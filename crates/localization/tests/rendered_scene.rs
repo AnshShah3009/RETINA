@@ -14,12 +14,12 @@ use rendered::*;
 
 type Detector = fn(&GrayImage) -> Descriptors;
 
-fn sift(img: &GrayImage) -> Descriptors {
+fn sift_with(img: &GrayImage, n_features: usize) -> Descriptors {
     let shape = TensorShape::new(1, img.height() as usize, img.width() as usize);
     let image = CpuTensor::from_vec(img.as_raw().clone(), shape).unwrap();
     let cpu = CpuBackend::new().unwrap();
     let detector = Sift {
-        n_features: 1000,
+        n_features,
         ..Sift::new()
     };
     detector
@@ -28,8 +28,21 @@ fn sift(img: &GrayImage) -> Descriptors {
         .1
 }
 
+fn sift(img: &GrayImage) -> Descriptors {
+    sift_with(img, 1000)
+}
+
+/// So few features that neighbouring images share a handful.
+fn sparse_sift(img: &GrayImage) -> Descriptors {
+    sift_with(img, 120)
+}
+
 fn orb(img: &GrayImage) -> Descriptors {
     cv_features::orb::orb_detect_and_compute(img, 1000).1
+}
+
+fn sparse_orb(img: &GrayImage) -> Descriptors {
+    cv_features::orb::orb_detect_and_compute(img, 200).1
 }
 
 fn keypoints(descriptors: &Descriptors) -> Vec<KeyPoint> {
@@ -175,12 +188,31 @@ fn orb_queries_are_localized() {
 #[ignore = "report"]
 fn report() {
     let queries = queries(21);
-    for (step, count) in [(14.0, 8), (28.0, 4)] {
-        for (name, detect) in [("ORB", orb as Detector), ("SIFT", sift)] {
-            for words in [None, Some(200)] {
-                let db = database(&orbit(count, step), detect, words);
-                let s = localize(&db, &queries, detect, LocalizerConfig::default());
-                println!("{count} views {step} deg apart, {name}, vocabulary {words:?}: {s:.4?}");
+    let pooled = LocalizerConfig::default();
+    let alone = LocalizerConfig {
+        pooled_views: 1,
+        rematch_radius: 0.0,
+        ..pooled
+    };
+    let pool_only = LocalizerConfig {
+        rematch_radius: 0.0,
+        ..pooled
+    };
+    for (name, detect) in [
+        ("ORB, 1000 features", orb as Detector),
+        ("SIFT, 1000 features", sift),
+        ("ORB, 200 features", sparse_orb),
+        ("SIFT, 120 features", sparse_sift),
+    ] {
+        for words in [None, Some(200)] {
+            let db = database(&orbit(8, 14.0), detect, words);
+            for (how, config) in [
+                ("alone", alone),
+                ("pool", pool_only),
+                ("pool+rematch", pooled),
+            ] {
+                let s = localize(&db, &queries, detect, config);
+                println!("{name}, vocabulary {words:?}, {how}: {s:.4?}");
             }
         }
     }
