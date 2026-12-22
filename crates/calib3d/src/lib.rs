@@ -68,12 +68,15 @@ pub mod triangulation;
 pub use triangulation::{recover_pose_from_essential, triangulate_points};
 
 pub mod calibration;
+mod calibration_solver;
 pub use calibration::{
     CalibrationFileReport, CameraCalibrationOptions, CameraCalibrationResult,
-    calibrate_camera_from_chessboard_files, calibrate_camera_from_chessboard_files_with_options,
-    calibrate_camera_from_chessboard_images, calibrate_camera_from_chessboard_images_with_options,
-    calibrate_camera_planar, calibrate_camera_planar_with_options,
-    generate_chessboard_object_points, refine_camera_calibration_iterative,
+    ExtendedCalibrationOptions, FisheyeCalibrationOptions, calibrate_camera_extended,
+    calibrate_camera_fisheye, calibrate_camera_from_chessboard_files,
+    calibrate_camera_from_chessboard_files_with_options, calibrate_camera_from_chessboard_images,
+    calibrate_camera_from_chessboard_images_with_options, calibrate_camera_planar,
+    calibrate_camera_planar_with_options, generate_chessboard_object_points,
+    refine_camera_calibration_iterative,
 };
 
 pub mod essential;
