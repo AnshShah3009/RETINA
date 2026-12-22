@@ -529,6 +529,237 @@ fn argmax_of_a_million_values_keeps_the_first_of_equal_maxima() {
 // ICP
 // ---------------------------------------------------------------------------
 
+/// A source point with no nearest target contributes nothing. It used to be
+/// paired with target 0 and the made-up normal `(0, 0, 1)`: beyond `1e5` from
+/// every target because the search started at a squared distance of `1e10`, and
+/// for NaN because no comparison succeeds. One such point put NaN, or a
+/// residual of its full distance, into the normal equations.
+#[test]
+fn icp_points_without_a_correspondence_have_zero_rows() {
+    let target = [0.0, 0.0, 0.0, 5.0, 0.0, 0.0];
+    let normals = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let source = [f32::NAN, 0.0, 0.0, 4.0, 3.0, 2.0, 2e5, 0.0, 7.0];
+    for (name, c) in clients() {
+        let (s, t, n) = (
+            up_points(&c, &source),
+            up_points(&c, &target),
+            up_points(&c, &normals),
+        );
+        let r = opt::point_to_plane_icp(&ctx(&c), &s, &t, &n).unwrap();
+        // The far point's nearest target is 1, whose normal is y.
+        assert_eq!(down(&c, &r), [0.0, 3.0, 0.0], "{name}");
+        let j = opt::icp_jacobian_rows(&ctx(&c), &s, &t, &n).unwrap();
+        #[rustfmt::skip]
+        let want = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, -2.0, 0.0, 4.0,
+            0.0, 1.0, 0.0, -7.0, 0.0, 2e5,
+        ];
+        assert_eq!(down(&c, &j), want, "{name}");
+        let (jtj, jtr) = opt::accumulate_normal_equations(&c, &j, &r).unwrap();
+        assert_eq!(jtr, [0.0, 3.0, 0.0, -6.0, 0.0, 12.0], "{name}");
+        assert_eq!(jtj[7], 2.0, "{name}");
+    }
+}
+
+/// One million rows: a running `f32` sum stops resolving its addends.
+#[test]
+fn icp_normal_equations_of_a_million_rows_match_f64() {
+    let n = 1_000_000;
+    let mut rng = Rng(17);
+    let rows: Vec<f32> = (0..n * 6).map(|_| rng.next() + 1.0).collect();
+    let residuals: Vec<f32> = (0..n).map(|_| rng.next() * 0.01 + 0.01).collect();
+    let (mut jtj, mut jtr) = ([0.0f64; 36], [0.0f64; 6]);
+    for (j, &r) in rows.chunks_exact(6).zip(&residuals) {
+        for a in 0..6 {
+            jtr[a] += j[a] as f64 * r as f64;
+            for b in 0..6 {
+                jtj[a * 6 + b] += j[a] as f64 * j[b] as f64;
+            }
+        }
+    }
+    for (name, c) in clients() {
+        let j = up(&c, &rows, vec![n, 6]);
+        let r = up(&c, &residuals, vec![n]);
+        let (gj, gr) = opt::accumulate_normal_equations(&c, &j, &r).unwrap();
+        assert_rel(&format!("{name} JtJ"), &gj, &jtj.map(|v| v as f32), 1e-6);
+        assert_rel(&format!("{name} Jtr"), &gr, &jtr.map(|v| v as f32), 1e-6);
+    }
+}
+
+/// The rigid motion the Open3D literals below were computed for.
+fn pose() -> nalgebra::Matrix4<f32> {
+    #[rustfmt::skip]
+    let m = nalgebra::Matrix4::new(
+        0.99995, -0.00999983, 0.0, 0.02,
+        0.00999983, 0.99995, 0.0, -0.01,
+        0.0, 0.0, 1.0, 0.015,
+        0.0, 0.0, 0.0, 1.0,
+    );
+    m
+}
+
+/// The Gauss-Newton step, composed as Open3D's `TransformVector6dToMatrix4d`
+/// does: `Rz * Ry * Rx`.
+fn step(e: &opt::IcpNormalEquations) -> nalgebra::Matrix4<f64> {
+    use nalgebra::{Matrix6, Rotation3, Translation3, Vector6};
+    let jtj = Matrix6::from_row_slice(&e.jtj.map(f64::from));
+    let jtr = Vector6::from_row_slice(&e.jtr.map(f64::from));
+    let x = jtj.cholesky().expect("positive definite").solve(&-jtr);
+    (Translation3::new(x[0], x[1], x[2]) * Rotation3::from_euler_angles(x[3], x[4], x[5]))
+        .to_homogeneous()
+}
+
+/// `evaluate_registration` and
+/// `TransformationEstimationPointToPlane::compute_transformation` of Open3D
+/// 0.20: 3000 source points moved by `pose()` against 20k target points, for
+/// three correspondence distances. Checks which pairs are found, the residual,
+/// and the pose update the normal equations lead to.
+#[test]
+fn icp_step_matches_open3d() {
+    let (target, normals) = surface(20_000, 12345);
+    let (source, _) = surface(3_000, 777);
+    #[rustfmt::skip]
+    let cases: [(f32, usize, u64, f64, [f64; 12]); 3] = [
+        (0.05, 2990, 0x3084_d0df_e018_219a, 0.012455206773527272, [
+            9.99949755e-01, 1.00149022e-02, -4.35135583e-04, -1.98352229e-02,
+            -1.00149020e-02, 9.99949850e-01, 2.77528325e-06, 1.33307499e-02,
+            4.35141555e-04, 1.58269640e-06, 9.99999905e-01, -1.49315054e-02,
+        ]),
+        (0.02, 1565, 0xd62e_7393_437d_392d, 0.009350465474099932, [
+            9.99950173e-01, 9.97252124e-03, -4.46986525e-04, -1.98447750e-02,
+            -9.97250868e-03, 9.99950273e-01, 3.03279027e-05, 1.33005486e-02,
+            4.47266743e-04, -2.58688145e-05, 9.99999900e-01, -1.49288213e-02,
+        ]),
+        (10.0, 3000, 0x6f3f_1849_5275_9330, 0.012457360731302231, [
+            9.99949738e-01, 1.00165760e-02, -4.34708757e-04, -1.98366519e-02,
+            -1.00165757e-02, 9.99949833e-01, 3.03416230e-06, 1.33297281e-02,
+            4.34717341e-04, 1.32028336e-06, 9.99999906e-01, -1.49315147e-02,
+        ]),
+    ];
+    let moved: Vec<f32> = source
+        .chunks_exact(3)
+        .flat_map(|p| {
+            let q = pose() * nalgebra::Vector4::new(p[0], p[1], p[2], 1.0);
+            [q.x, q.y, q.z]
+        })
+        .collect();
+    for (name, c) in clients() {
+        let ctx = ctx(&c);
+        let (s, t, n) = (
+            up_points(&c, &source),
+            up_points(&c, &target),
+            up_points(&c, &normals),
+        );
+        for (max_dist, count, pairs_fnv, rmse, want) in &cases {
+            let what = format!("{name} max_dist={max_dist}");
+            let m = up_points(&c, &moved);
+            let (_, nearest) = opt::icp_correspondences(&ctx, &m, &t, *max_dist).unwrap();
+            let pairs: Vec<u32> = (0..)
+                .zip(down_u32(&c, &nearest))
+                .filter(|&(_, t)| t != opt::NO_CORRESPONDENCE)
+                .flat_map(|(s, t)| [s, t])
+                .collect();
+            assert_eq!(fnv(pairs.iter().copied()), *pairs_fnv, "{what}");
+
+            let fused = opt::icp_normal_equations(&ctx, &s, &t, &n, &pose(), *max_dist).unwrap();
+            let pairs = TensorHandle::new_contiguous(
+                vec![pairs.len() / 2, 2],
+                c.create_from_slice(bytemuck::cast_slice(&pairs)),
+                proto::u32_storage(),
+            );
+            let paired = opt::icp_accumulate(&ctx, &s, &t, &n, &pairs, &pose()).unwrap();
+            for e in [fused, paired] {
+                assert_eq!(e.correspondences, *count, "{what}");
+                let got = (e.squared_error as f64 / *count as f64).sqrt();
+                assert!((got - rmse).abs() < 1e-7, "{what}: rmse {got} vs {rmse}");
+                let got = step(&e);
+                for (i, w) in want.iter().enumerate() {
+                    let g = got[(i / 4, i % 4)];
+                    assert!((g - w).abs() < 1e-6, "{what} T[{i}]: {g} vs {w}");
+                }
+            }
+        }
+    }
+}
+
+/// Arbitrary pairs, not nearest neighbours, and three that index past the end
+/// of a cloud, which the CPU backend skips.
+#[test]
+fn icp_accumulate_matches_the_cpu_backend_and_skips_bad_pairs() {
+    use cv_core::CpuTensor;
+    use cv_hal::context::ComputeContext;
+    let (target, normals) = surface(500, 31);
+    let (source, _) = surface(400, 32);
+    let mut pairs: Vec<(u32, u32)> = (0..400).map(|i| (i, (i * 7) % 500)).collect();
+    pairs.extend([(400, 0), (0, 500), (u32::MAX, u32::MAX)]);
+    let vec4 = |p: &[f32]| {
+        let data: Vec<f32> = as_vec4(p).into_iter().flatten().collect();
+        let shape = cv_core::TensorShape::new(1, data.len() / 4, 4);
+        CpuTensor::from_vec(data, shape).unwrap()
+    };
+    let (jtj, jtr) = cv_hal::cpu::CpuBackend::new()
+        .unwrap()
+        .icp_accumulate(
+            &vec4(&source),
+            &vec4(&target),
+            &vec4(&normals),
+            &pairs,
+            &pose(),
+        )
+        .unwrap();
+    let flat: Vec<u32> = pairs.iter().flat_map(|&(s, t)| [s, t]).collect();
+    for (name, c) in clients() {
+        let pairs = TensorHandle::new_contiguous(
+            vec![flat.len() / 2, 2],
+            c.create_from_slice(bytemuck::cast_slice(&flat)),
+            proto::u32_storage(),
+        );
+        let e = opt::icp_accumulate(
+            &ctx(&c),
+            &up_points(&c, &source),
+            &up_points(&c, &target),
+            &up_points(&c, &normals),
+            &pairs,
+            &pose(),
+        )
+        .unwrap();
+        assert_eq!(e.correspondences, 400, "{name}");
+        for a in 0..6 {
+            assert!((e.jtr[a] - jtr[a]).abs() < 1e-3, "{name} Jtr[{a}]");
+            for b in 0..6 {
+                let (g, w) = (e.jtj[a * 6 + b], jtj[(a, b)]);
+                assert!((g - w).abs() < 1e-3, "{name} JtJ[{a}][{b}]: {g} vs {w}");
+            }
+        }
+    }
+}
+
+#[test]
+fn icp_step_without_correspondences_is_a_zero_system() {
+    let id = nalgebra::Matrix4::identity();
+    for (name, c) in clients() {
+        let ctx = ctx(&c);
+        let none = up(&c, &[], vec![0, 3]);
+        let one = up_points(&c, &[1.0, 2.0, 3.0]);
+        let nan = up_points(&c, &[f32::NAN, 2.0, 3.0]);
+        for (s, t) in [(&none, &one), (&one, &none), (&nan, &one)] {
+            let e = opt::icp_normal_equations(&ctx, s, t, t, &id, 1.0).unwrap();
+            assert_eq!(e.correspondences, 0, "{name}");
+            assert_eq!((e.jtj, e.jtr), ([0.0; 36], [0.0; 6]), "{name}");
+        }
+        // Exactly at `max_dist` is still in range, the next float is not.
+        let near = up_points(&c, &[1.5, 2.0, 3.0]);
+        for (max_dist, found) in [(0.5, 1), (0.499_999_97, 0), (0.0, 0)] {
+            let e = opt::icp_normal_equations(&ctx, &near, &one, &one, &id, max_dist).unwrap();
+            assert_eq!(e.correspondences, found, "{name} {max_dist}");
+        }
+        assert!(opt::icp_normal_equations(&ctx, &one, &one, &one, &id, f32::NAN).is_err());
+        assert!(opt::icp_normal_equations(&ctx, &one, &one, &none, &id, 1.0).is_err());
+        assert!(opt::icp_accumulate(&ctx, &one, &one, &one, &one, &id).is_err());
+    }
+}
+
 #[test]
 fn icp_accepts_an_empty_source() {
     for (name, c) in clients() {
@@ -589,10 +820,49 @@ fn as_vec4(points: &[f32]) -> Vec<[f32; 4]> {
         .collect()
 }
 
+/// Submit one compute pass of `source` over `buffers`, bound in order.
+fn dispatch_wgsl(source: &str, buffers: &[&wgpu::Buffer], groups: u32) {
+    let gpu = gpu();
+    let pipeline = gpu.create_compute_pipeline(source, "main");
+    let entries: Vec<_> = buffers
+        .iter()
+        .zip(0..)
+        .map(|(b, binding)| wgpu::BindGroupEntry {
+            binding,
+            resource: b.as_entire_binding(),
+        })
+        .collect();
+    let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &entries,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(groups, 1, 1);
+    }
+    gpu.queue.submit([encoder.finish()]);
+}
+
+fn read_wgsl(buffer: &wgpu::Buffer, bytes: usize) -> Vec<f32> {
+    let gpu = gpu();
+    pollster::block_on(cv_hal::gpu_kernels::buffer_utils::read_buffer(
+        gpu.device.clone(),
+        &gpu.queue,
+        buffer,
+        0,
+        bytes,
+    ))
+    .unwrap()
+}
+
 #[test]
 #[ignore = "timing"]
 fn timing_knn_against_knn_bruteforce_wgsl() {
-    use cv_hal::gpu_kernels::buffer_utils::{create_buffer, create_buffer_uninit, read_buffer};
+    use cv_hal::gpu_kernels::buffer_utils::{create_buffer, create_buffer_uninit};
     use wgpu::BufferUsages as Usage;
     let gpu = gpu();
     println!("WGSL on {}", gpu.device.adapter_info().name);
@@ -619,40 +889,12 @@ fn timing_knn_against_knn_bruteforce_wgsl() {
             ];
             let want = std::cell::RefCell::new(Vec::new());
             let run_wgsl = || {
-                let pipeline = gpu.create_compute_pipeline(
+                dispatch_wgsl(
                     include_str!("../src/gpu_kernels/knn_bruteforce.wgsl"),
-                    "main",
+                    &buffers.each_ref(),
+                    (nq as u32).div_ceil(64),
                 );
-                let entries: Vec<_> = buffers
-                    .iter()
-                    .zip(0..)
-                    .map(|(b, binding)| wgpu::BindGroupEntry {
-                        binding,
-                        resource: b.as_entire_binding(),
-                    })
-                    .collect();
-                let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &pipeline.get_bind_group_layout(0),
-                    entries: &entries,
-                });
-                let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = encoder.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(&pipeline);
-                    pass.set_bind_group(0, &group, &[]);
-                    pass.dispatch_workgroups((nq as u32).div_ceil(64), 1, 1);
-                }
-                gpu.queue.submit([encoder.finish()]);
-                let out = pollster::block_on(read_buffer::<f32>(
-                    gpu.device.clone(),
-                    &gpu.queue,
-                    &buffers[2],
-                    0,
-                    bytes,
-                ))
-                .unwrap();
-                *want.borrow_mut() = out;
+                *want.borrow_mut() = read_wgsl(&buffers[2], bytes);
             };
             let mut runs: Vec<(&str, Box<dyn FnMut()>)> = vec![("WGSL", Box::new(run_wgsl))];
             for (name, c) in clients() {
@@ -669,5 +911,164 @@ fn timing_knn_against_knn_bruteforce_wgsl() {
             }
             print_medians(&format!("knn n={n} q={nq} k={k}"), samples, &mut runs);
         }
+    }
+}
+
+fn wgsl_cloud(points: &[f32]) -> cv_hal::GpuTensor<f32> {
+    use cv_hal::storage::WgpuGpuStorage;
+    let data = as_vec4(points);
+    let buffer = cv_hal::gpu_kernels::buffer_utils::create_buffer(
+        &gpu().device,
+        &data,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    cv_core::Tensor {
+        storage: WgpuGpuStorage::from_buffer(std::sync::Arc::new(buffer), data.len() * 4),
+        shape: cv_core::TensorShape::new(1, data.len(), 4),
+        dtype: cv_core::DataType::F32,
+        _phantom: std::marker::PhantomData,
+    }
+}
+
+/// Normal equations over given pairs. "WGSL fn" is `icp::icp_accumulate`, which
+/// reads both clouds back to interleave them on the host; "WGSL kernel" is its
+/// shader alone, with every input resident.
+#[test]
+#[ignore = "timing"]
+fn timing_icp_accumulate_against_wgsl() {
+    use cv_hal::gpu_kernels::buffer_utils::create_buffer;
+    use wgpu::BufferUsages as Usage;
+    for n in [10_000, 100_000, 1_000_000] {
+        let (target, normals) = surface(n, 12345);
+        let (source, _) = surface(n, 777);
+        let pairs: Vec<(u32, u32)> = (0..n as u32).map(|i| (i, i)).collect();
+        let flat: Vec<u32> = pairs.iter().flat_map(|&(s, t)| [s, t]).collect();
+        let (ws, wt, wn) = (
+            wgsl_cloud(&source),
+            wgsl_cloud(&target),
+            wgsl_cloud(&normals),
+        );
+
+        let device = &gpu().device;
+        let interleaved: Vec<[f32; 4]> = as_vec4(&source)
+            .into_iter()
+            .zip(as_vec4(&target))
+            .flat_map(|(s, t)| [s, t])
+            .collect();
+        let mut params = [0f32; 20];
+        params[4..].copy_from_slice(pose().as_slice());
+        let accumulator = Usage::STORAGE | Usage::COPY_SRC;
+        let point_pairs = create_buffer(device, &interleaved, Usage::STORAGE);
+        let normal_buffer = create_buffer(device, &as_vec4(&normals), Usage::STORAGE);
+        let pair_buffer = create_buffer(device, &flat, Usage::STORAGE);
+        let params = create_buffer(device, &params, Usage::UNIFORM);
+
+        let mut runs: Vec<(&str, Box<dyn FnMut()>)> = vec![
+            (
+                "WGSL fn",
+                Box::new(|| {
+                    cv_hal::gpu_kernels::icp::icp_accumulate(gpu(), &ws, &wt, &wn, &pairs, &pose())
+                        .unwrap();
+                }),
+            ),
+            (
+                "WGSL kernel",
+                Box::new(|| {
+                    let sums = create_buffer(device, &[0f32; 42], accumulator);
+                    dispatch_wgsl(
+                        include_str!("../shaders/icp_accumulate.wgsl"),
+                        &[&point_pairs, &normal_buffer, &pair_buffer, &sums, &params],
+                        (n as u32).div_ceil(256),
+                    );
+                    assert!(read_wgsl(&sums, 42 * 4)[0] > 0.0);
+                }),
+            ),
+        ];
+        for (name, c) in clients() {
+            let (s, t, m) = (
+                up_points(&c, &source),
+                up_points(&c, &target),
+                up_points(&c, &normals),
+            );
+            let p = TensorHandle::new_contiguous(
+                vec![n, 2],
+                c.create_from_slice(bytemuck::cast_slice(&flat)),
+                proto::u32_storage(),
+            );
+            let run = move || {
+                let e = opt::icp_accumulate(&ctx(&c), &s, &t, &m, &p, &pose()).unwrap();
+                assert_eq!(e.correspondences, n);
+            };
+            runs.push((name, Box::new(run)));
+        }
+        let samples = if n == 1_000_000 { 5 } else { 21 };
+        print_medians(&format!("icp_accumulate n={n}"), samples, &mut runs);
+    }
+}
+
+/// A whole point-to-plane step: nearest neighbours within 0.05, then the normal
+/// equations. The WGSL and CPU paths are the backend's `icp_correspondences`
+/// followed by `icp_accumulate`; their source is moved to the target frame
+/// beforehand, so they skip that part of the CubeCL step.
+#[test]
+#[ignore = "timing"]
+fn timing_icp_step_against_wgsl_and_cpu() {
+    use cv_hal::context::ComputeContext;
+    let id = nalgebra::Matrix4::identity();
+    for (ns, nt) in [(10_000, 10_000), (100_000, 100_000)] {
+        let (target, normals) = surface(nt, 12345);
+        let (source, _) = surface(ns, 777);
+        let (ws, wt, wn) = (
+            wgsl_cloud(&source),
+            wgsl_cloud(&target),
+            wgsl_cloud(&normals),
+        );
+        let host = |p: &[f32]| {
+            let data: Vec<f32> = as_vec4(p).into_iter().flatten().collect();
+            let shape = cv_core::TensorShape::new(1, data.len() / 4, 4);
+            cv_core::CpuTensor::from_vec(data, shape).unwrap()
+        };
+        let (hs, ht, hn) = (host(&source), host(&target), host(&normals));
+        let cpu = cv_hal::cpu::CpuBackend::new().unwrap();
+
+        let mut runs: Vec<(&str, Box<dyn FnMut()>)> = vec![
+            (
+                "CPU",
+                Box::new(|| {
+                    let pairs: Vec<(u32, u32)> = cpu
+                        .icp_correspondences(&hs, &ht, 0.05)
+                        .unwrap()
+                        .iter()
+                        .map(|&(s, t, _)| (s as u32, t as u32))
+                        .collect();
+                    cpu.icp_accumulate(&hs, &ht, &hn, &pairs, &id).unwrap();
+                }),
+            ),
+            (
+                "WGSL",
+                Box::new(|| {
+                    use cv_hal::gpu_kernels::icp;
+                    let pairs: Vec<(u32, u32)> = icp::icp_correspondences(gpu(), &ws, &wt, 0.05)
+                        .unwrap()
+                        .iter()
+                        .map(|&(s, t, _)| (s as u32, t as u32))
+                        .collect();
+                    icp::icp_accumulate(gpu(), &ws, &wt, &wn, &pairs, &id).unwrap();
+                }),
+            ),
+        ];
+        for (name, c) in clients() {
+            let (s, t, m) = (
+                up_points(&c, &source),
+                up_points(&c, &target),
+                up_points(&c, &normals),
+            );
+            let run = move || {
+                let e = opt::icp_normal_equations(&ctx(&c), &s, &t, &m, &id, 0.05).unwrap();
+                assert!(e.correspondences > ns / 2);
+            };
+            runs.push((name, Box::new(run)));
+        }
+        print_medians(&format!("icp step {ns} x {nt}"), 11, &mut runs);
     }
 }

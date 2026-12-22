@@ -20,7 +20,9 @@
 //! | fused kernels | **true**, trivially — see [`element_wise_opt`] |
 //! | fp16 / tensor-core paths | **false** — `half::from_f32` is not a CubeCL type and `Tensor<half>` cannot be instantiated. Removed; see [`fp16_is_not_implemented`] |
 //!
-//! `conv2d` is the tiled kernel. The others are still correct scalar reference
+//! `conv2d` is the tiled kernel, and `knn` and the ICP normal equations are
+//! tuned too; `crates/hal/tests/cubecl_3d.rs` times both against the
+//! hand-written WGSL. The others are still correct scalar reference
 //! implementations, no faster than [`crate::gpu_kernels::cubecl_backend`].
 //! Where a defect in the original survived the port it is called out with a
 //! `BUG(original)` comment, and where it is reachable from Rust the wrapper
@@ -1912,14 +1914,87 @@ pub fn knn(
 // ICP with analytical Jacobians
 // ============================================================================
 
+/// Columns of one partial sum: the 28 distinct entries of the outer product of
+/// the 7-vector `[J | r]` with itself, then the number of rows.
+const ICP_SUMS: usize = 29;
+
+/// Shared values that hold the sums of every unit of a cube, 7.25 KiB.
+const ICP_SHARED_LEN: usize = ICP_SUMS * proto::CUBE_DIM as usize;
+
+/// Cubes that reduce the normal equations, at most. Every unit sums an equal
+/// share of the rows, and the host adds up one partial per cube, so this bounds
+/// the read-back at 29 KiB.
+const ICP_MAX_CUBES: usize = 256;
+
+/// Index written for a source point without a correspondence.
+pub const NO_CORRESPONDENCE: u32 = u32::MAX;
+
 mod icp_opt {
     use super::*;
 
-    /// Point-to-plane ICP residual with the analytic point-to-plane Jacobian.
+    /// `output[i] = R * points[i] + t`, with `[R | t]` in `transform` as three
+    /// row-major rows of four.
+    #[cube(launch_unchecked)]
+    pub fn transform_kernel(
+        points: &Tensor<f32>,
+        transform: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        num_points: usize,
+    ) {
+        let idx = ABSOLUTE_POS;
+        if idx >= num_points {
+            terminate!();
+        }
+        let x = points[idx * 3];
+        let y = points[idx * 3 + 1];
+        let z = points[idx * 3 + 2];
+        #[unroll]
+        for row in 0usize..3 {
+            output[idx * 3 + row] = transform[row * 4] * x
+                + transform[row * 4 + 1] * y
+                + transform[row * 4 + 2] * z
+                + transform[row * 4 + 3];
+        }
+    }
+
+    /// The point-to-plane row of source point `s` against target point `t`:
+    /// the Jacobian in `row[0..6]` and the residual in `row[6]`.
     ///
-    /// One unit per source point; writes `residuals[i]`. The caller applies
-    /// `transform` before calling this, so `source` is expected to already be
-    /// in the target frame.
+    /// For a point-to-plane residual `r = n^T (R p + t - q)` the Jacobian with
+    /// respect to the left-multiplied twist `(v, w)` is `J = [n, p x n]`, with
+    /// `p` the *transformed* source point.
+    #[cube]
+    fn point_to_plane_row(
+        source: &Tensor<f32>,
+        target: &Tensor<f32>,
+        target_normals: &Tensor<f32>,
+        s: usize,
+        t: usize,
+        row: &mut Array<f32>,
+    ) {
+        let px = source[s * 3];
+        let py = source[s * 3 + 1];
+        let pz = source[s * 3 + 2];
+        let nx = target_normals[t * 3];
+        let ny = target_normals[t * 3 + 1];
+        let nz = target_normals[t * 3 + 2];
+        row[0] = nx;
+        row[1] = ny;
+        row[2] = nz;
+        row[3] = py * nz - pz * ny;
+        row[4] = pz * nx - px * nz;
+        row[5] = px * ny - py * nx;
+        // r = n^T (p - q)
+        row[6] = (px - target[t * 3]) * nx
+            + (py - target[t * 3 + 1]) * ny
+            + (pz - target[t * 3 + 2]) * nz;
+    }
+
+    /// Point-to-plane ICP rows, one unit per source point, for the target
+    /// points found by [`super::pointcloud_opt::knn_kernel`]. A source point
+    /// without a correspondence gets a zero row.
+    ///
+    /// `first..first + width` selects the columns of `[J | r]` to write.
     ///
     /// BUG(original): the residual used the wrong correspondence. The kernel
     /// searched the target cloud for the nearest point and remembered that
@@ -1930,256 +2005,510 @@ mod icp_opt {
     /// residual was `n^T (p_i - q_i)` with an unrelated `q_i` — in general not
     /// the distance to the surface at all. The search result is now carried
     /// forward: the nearest target index is tracked and used.
+    ///
+    /// BUG(port): the first port started that search at a squared distance of
+    /// `1e10` with the normal `(0, 0, 1)`. A source point further than `1e5`
+    /// from every target, or one with a NaN coordinate, kept both, and so
+    /// entered the normal equations against target 0 with a made-up normal.
     #[cube(launch_unchecked)]
-    pub fn point_to_plane_icp_kernel(
+    pub fn icp_rows_kernel(
         source: &Tensor<f32>,
         target: &Tensor<f32>,
         target_normals: &Tensor<f32>,
-        residuals: &mut Tensor<f32>,
+        nearest: &Tensor<u32>,
+        output: &mut Tensor<f32>,
         num_points: usize,
-        num_target: usize,
+        #[comptime] first: usize,
+        #[comptime] width: usize,
     ) {
         let idx = ABSOLUTE_POS;
         if idx >= num_points {
             terminate!();
         }
-
-        let tx = source[idx * 3];
-        let ty = source[idx * 3 + 1];
-        let tz = source[idx * 3 + 2];
-
-        // Nearest target point and its normal.
-        let mut min_dist = 1e10f32;
-        let mut closest = 0u32;
-        let mut nx = 0.0f32;
-        let mut ny = 0.0f32;
-        let mut nz = 1.0f32;
-
-        for t_idx in 0..num_target {
-            let dx = tx - target[t_idx * 3];
-            let dy = ty - target[t_idx * 3 + 1];
-            let dz = tz - target[t_idx * 3 + 2];
-            let dist = dx * dx + dy * dy + dz * dz;
-
-            if dist < min_dist {
-                min_dist = dist;
-                closest = t_idx as u32;
-                nx = target_normals[t_idx * 3];
-                ny = target_normals[t_idx * 3 + 1];
-                nz = target_normals[t_idx * 3 + 2];
-            }
+        let mut row = Array::<f32>::new(7usize);
+        #[unroll]
+        for c in 0usize..7 {
+            row[c] = 0.0f32;
         }
-
-        let qx = target[closest as usize * 3];
-        let qy = target[closest as usize * 3 + 1];
-        let qz = target[closest as usize * 3 + 2];
-
-        // Point-to-plane residual: r = n^T (p - q).
-        residuals[idx] = (tx - qx) * nx + (ty - qy) * ny + (tz - qz) * nz;
+        let t = nearest[idx];
+        if t != NO_CORRESPONDENCE {
+            point_to_plane_row(source, target, target_normals, idx, t as usize, &mut row);
+        }
+        #[unroll]
+        for c in 0..width {
+            output[idx * width + c] = row[first + c];
+        }
     }
 
-    /// The analytic point-to-plane Jacobian row for one correspondence.
+    /// Add the outer product of `row` with itself to `sums`, upper triangle row
+    /// by row, and count it.
+    #[cube]
+    fn add_row(sums: &mut Array<f32>, row: &Array<f32>) {
+        #[unroll]
+        for a in 0usize..7 {
+            #[unroll]
+            for b in a..7 {
+                sums[a * 7 - a * (a + 1) / 2 + b] += row[a] * row[b];
+            }
+        }
+        sums[28] += 1.0f32;
+    }
+
+    /// Add the sums of all units of the cube and write them as row `CUBE_POS`
+    /// of `partials`. Every unit has to call this.
+    #[cube]
+    fn write_partial(sums: &Array<f32>, partials: &mut Tensor<f32>) {
+        let units = CUBE_DIM as usize;
+        let mut shared = Shared::<[f32]>::new_slice(ICP_SHARED_LEN);
+        let unit = UNIT_POS as usize;
+        #[unroll]
+        for c in 0..ICP_SUMS {
+            shared[c * units + unit] = sums[c];
+        }
+        sync_cube();
+        // One unit per column.
+        if unit < ICP_SUMS {
+            let mut total = 0.0f32;
+            for u in 0..units {
+                total += shared[unit * units + u];
+            }
+            partials[CUBE_POS * ICP_SUMS + unit] = total;
+        }
+    }
+
+    /// Partial sums of the point-to-plane normal equations over
+    /// correspondences.
     ///
-    /// Writes six values: `jacobian[6 * i + 0..=5]`.
+    /// With a `stride` of 2, `correspondences` holds `[source, target]` index
+    /// pairs; with 1, entry `i` is the target of source point `i`. An index past
+    /// the end of its cloud, [`NO_CORRESPONDENCE`] included, drops the pair.
     ///
-    /// For a point-to-plane residual `r = n^T (R p + t - q)` the Jacobian with
-    /// respect to the left-multiplied twist `(w, v)` is
-    /// `J = [n, p x n]` — which is exactly what the original computed and got
-    /// right.
+    /// Units take every `units`-th correspondence, so neighbours in a subgroup
+    /// read neighbouring memory.
     ///
     /// BUG(original): the *output* was dropped. The kernel computed `j0..j5`
     /// into locals and then reached a comment — "In practice, would use atomic
     /// operations for parallel safety" — and fell off the end. No accumulation
     /// statement existed, so the caller's `jt_j` and `jt_r` were never written
     /// at all. That comment was not honest: it described an intention, and the
-    /// 6x6 normal equations were silently absent.
-    ///
-    /// The honest port exposes the per-point Jacobian, which is what the
-    /// original code actually computed and which is well-defined without
-    /// atomics. Reducing those rows into `jt_j`/`jt_r` on the host is exact and
-    /// single-threaded; doing it on the device would need either a float
-    /// `fetch_add` the runtime may not have or a two-pass tree reduction, and
-    /// is left as future work rather than shipped as a race.
+    /// 6x6 normal equations were silently absent. No atomics are needed: each
+    /// unit sums into registers, the cube adds those up in shared memory, and
+    /// the host adds one partial per cube.
     #[cube(launch_unchecked)]
-    pub fn jacobian_row_kernel(
+    pub fn icp_sums_kernel(
         source: &Tensor<f32>,
         target: &Tensor<f32>,
         target_normals: &Tensor<f32>,
-        jacobian: &mut Tensor<f32>,
-        num_points: usize,
-        num_target: usize,
+        correspondences: &Tensor<u32>,
+        partials: &mut Tensor<f32>,
+        count: usize,
+        num_source: u32,
+        num_target: u32,
+        units: usize,
+        #[comptime] stride: usize,
     ) {
-        let idx = ABSOLUTE_POS;
-        if idx >= num_points {
-            terminate!();
+        let mut sums = Array::<f32>::new(ICP_SUMS);
+        #[unroll]
+        for c in 0..ICP_SUMS {
+            sums[c] = 0.0f32;
         }
-
-        let tx = source[idx * 3];
-        let ty = source[idx * 3 + 1];
-        let tz = source[idx * 3 + 2];
-
-        let mut min_dist = 1e10f32;
-        let mut nx = 0.0f32;
-        let mut ny = 0.0f32;
-        let mut nz = 1.0f32;
-
-        for t_idx in 0..num_target {
-            let dx = tx - target[t_idx * 3];
-            let dy = ty - target[t_idx * 3 + 1];
-            let dz = tz - target[t_idx * 3 + 2];
-            let dist = dx * dx + dy * dy + dz * dz;
-
-            if dist < min_dist {
-                min_dist = dist;
-                nx = target_normals[t_idx * 3];
-                ny = target_normals[t_idx * 3 + 1];
-                nz = target_normals[t_idx * 3 + 2];
+        let mut row = Array::<f32>::new(7usize);
+        let mut i = ABSOLUTE_POS;
+        while i < count {
+            let mut s = i as u32;
+            if stride == 2usize {
+                s = correspondences[i * 2];
             }
+            let t = correspondences[i * stride + (stride - 1)];
+            if s < num_source && t < num_target {
+                point_to_plane_row(
+                    source,
+                    target,
+                    target_normals,
+                    s as usize,
+                    t as usize,
+                    &mut row,
+                );
+                add_row(&mut sums, &row);
+            }
+            i += units;
         }
+        write_partial(&sums, partials);
+    }
 
-        // J = [n, p x n]  (p is the *transformed* source point).
-        jacobian[idx * 6] = nx;
-        jacobian[idx * 6 + 1] = ny;
-        jacobian[idx * 6 + 2] = nz;
-        jacobian[idx * 6 + 3] = ty * nz - tz * ny;
-        jacobian[idx * 6 + 4] = tz * nx - tx * nz;
-        jacobian[idx * 6 + 5] = tx * ny - ty * nx;
+    /// Partial sums of the normal equations over given rows `[count, 6]` and
+    /// residuals `[count]`.
+    #[cube(launch_unchecked)]
+    pub fn row_sums_kernel(
+        jacobian: &Tensor<f32>,
+        residuals: &Tensor<f32>,
+        partials: &mut Tensor<f32>,
+        count: usize,
+        units: usize,
+    ) {
+        let mut sums = Array::<f32>::new(ICP_SUMS);
+        #[unroll]
+        for c in 0..ICP_SUMS {
+            sums[c] = 0.0f32;
+        }
+        let mut row = Array::<f32>::new(7usize);
+        let mut i = ABSOLUTE_POS;
+        while i < count {
+            #[unroll]
+            for c in 0usize..6 {
+                row[c] = jacobian[i * 6 + c];
+            }
+            row[6] = residuals[i];
+            add_row(&mut sums, &row);
+            i += units;
+        }
+        write_partial(&sums, partials);
     }
 }
 
-/// Point-to-plane ICP residuals.
+/// The Gauss-Newton system of a point-to-plane ICP step.
+///
+/// Parameters are ordered translation first: a row is `J = [n, p x n]`. The
+/// step is the solution of `jtj * x = -jtr`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IcpNormalEquations {
+    /// `J^T J`, 6x6, symmetric.
+    pub jtj: [f32; 36],
+    /// `J^T r`.
+    pub jtr: [f32; 6],
+    /// Sum of the squared point-to-plane residuals.
+    pub squared_error: f32,
+    /// Number of correspondences in the sums.
+    pub correspondences: usize,
+}
+
+impl IcpNormalEquations {
+    /// Add up per-cube partials, in `f64`: a cube sums few enough rows for
+    /// `f32`, the whole cloud does not.
+    fn from_partials(partials: &[f32]) -> Self {
+        let mut sums = [0.0f64; ICP_SUMS];
+        for partial in partials.chunks_exact(ICP_SUMS) {
+            for (sum, &v) in sums.iter_mut().zip(partial) {
+                *sum += v as f64;
+            }
+        }
+        let mut upper = sums.iter().map(|&v| v as f32);
+        let mut out = Self {
+            jtj: [0.0; 36],
+            jtr: [0.0; 6],
+            squared_error: sums[27] as f32,
+            correspondences: sums[28] as usize,
+        };
+        for a in 0..6 {
+            for b in a..6 {
+                let v = upper.next().unwrap_or_default();
+                out.jtj[a * 6 + b] = v;
+                out.jtj[b * 6 + a] = v;
+            }
+            out.jtr[a] = upper.next().unwrap_or_default();
+        }
+        out
+    }
+}
+
+/// Cubes, and units in all of them, that reduce `count` rows.
+fn icp_reduction_size(count: usize) -> (usize, usize) {
+    let cubes = count.div_ceil(CUBE_DIM as usize).clamp(1, ICP_MAX_CUBES);
+    (cubes, cubes * CUBE_DIM as usize)
+}
+
+fn expect_target(target: &TensorHandle, target_normals: &TensorHandle) -> crate::Result<usize> {
+    let num_target = expect_points(target, "target")?;
+    if target_normals.shape() != target.shape() {
+        return Err(crate::Error::InvalidInput(format!(
+            "target_normals {:?} must match target {:?}",
+            target_normals.shape(),
+            target.shape()
+        )));
+    }
+    expect_points(target_normals, "target_normals").map(|_| num_target)
+}
+
+/// Rows of [`icp_opt::icp_rows_kernel`], columns `first..first + width`.
+fn icp_rows(
+    ctx: &OptimizedContext,
+    source: &TensorHandle,
+    target: &TensorHandle,
+    target_normals: &TensorHandle,
+    first: usize,
+    shape: impl FnOnce(usize) -> Vec<usize>,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let num_points = expect_points(source, "source")?;
+    if expect_target(target, target_normals)? == 0 {
+        return Err(crate::Error::InvalidInput(
+            "target must be non-empty".into(),
+        ));
+    }
+    let output = empty_contiguous(client, shape(num_points), f32_storage());
+    if num_points == 0 {
+        return Ok(output);
+    }
+    let width = if first == 6 { 1 } else { 6 };
+    let (_, nearest) = launch_knn(client, target, source, 1, f32::INFINITY, NO_CORRESPONDENCE);
+
+    unsafe {
+        icp_opt::icp_rows_kernel::launch_unchecked(
+            client,
+            cubes_for(num_points),
+            CubeDim::new_1d(CUBE_DIM),
+            source.clone().into_arg(),
+            target.clone().into_arg(),
+            target_normals.clone().into_arg(),
+            nearest.into_arg(),
+            output.clone().into_arg(),
+            num_points,
+            first,
+            width,
+        )
+    };
+
+    Ok(output)
+}
+
+/// Point-to-plane ICP residuals, `[num_points]`.
 ///
 /// * `source` — `[num_points, 3]`, already transformed into the target frame
 /// * `target` — `[num_target, 3]`
 /// * `target_normals` — `[num_target, 3]`
 ///
+/// A source point with a NaN coordinate has no nearest target and a residual
+/// of 0. [`icp_normal_equations`] does the search once and never materialises
+/// the rows; use this to inspect them.
+///
 /// BUG(original): the original paired the residual against `target[idx]` rather
 /// than the target point it had actually found. See
-/// [`icp_opt::point_to_plane_icp_kernel`].
+/// [`icp_opt::icp_rows_kernel`].
 pub fn point_to_plane_icp(
     ctx: &OptimizedContext,
     source: &TensorHandle,
     target: &TensorHandle,
     target_normals: &TensorHandle,
 ) -> crate::Result<TensorHandle> {
-    let client = ctx.client();
-    let num_points = expect_points(source, "source")?;
-    let num_target = expect_points(target, "target")?;
-    if target_normals.shape() != target.shape() {
-        return Err(crate::Error::InvalidInput(format!(
-            "target_normals {:?} must match target {:?}",
-            target_normals.shape(),
-            target.shape()
-        )));
-    }
-    if num_target == 0 {
-        return Err(crate::Error::InvalidInput(
-            "target must be non-empty".into(),
-        ));
-    }
-
-    let residuals = empty_contiguous(client, vec![num_points], f32_storage());
-
-    unsafe {
-        icp_opt::point_to_plane_icp_kernel::launch_unchecked(
-            client,
-            cubes_for(num_points),
-            CubeDim::new_1d(CUBE_DIM),
-            source.clone().into_arg(),
-            target.clone().into_arg(),
-            target_normals.clone().into_arg(),
-            residuals.clone().into_arg(),
-            num_points,
-            num_target,
-        )
-    };
-
-    Ok(residuals)
+    icp_rows(ctx, source, target, target_normals, 6, |n| vec![n])
 }
 
-/// Per-correspondence point-to-plane Jacobian rows, `[num_points, 6]`.
+/// Per-correspondence point-to-plane Jacobian rows `[n, p x n]`,
+/// `[num_points, 6]`. A source point without a nearest target has a zero row.
 ///
 /// BUG(original): the original kernel computed these six values and then
 /// **discarded them** — the accumulation into `jt_j`/`jt_r` existed only as the
 /// comment "In practice, would use atomic operations for parallel safety", so
 /// the normal equations the caller allocated were never written. That comment
 /// was dishonest: it described work that was not done. This returns the rows
-/// themselves (no atomics needed) and documents that the reduction to `jt_j` /
-/// `jt_r` belongs on the host.
+/// themselves; [`accumulate_normal_equations`] reduces them.
 pub fn icp_jacobian_rows(
     ctx: &OptimizedContext,
     source: &TensorHandle,
     target: &TensorHandle,
     target_normals: &TensorHandle,
 ) -> crate::Result<TensorHandle> {
-    let client = ctx.client();
-    let num_points = expect_points(source, "source")?;
-    let num_target = expect_points(target, "target")?;
-    if target_normals.shape() != target.shape() {
-        return Err(crate::Error::InvalidInput(format!(
-            "target_normals {:?} must match target {:?}",
-            target_normals.shape(),
-            target.shape()
-        )));
-    }
-    if num_target == 0 {
-        return Err(crate::Error::InvalidInput(
-            "target must be non-empty".into(),
-        ));
-    }
-
-    let jacobian = empty_contiguous(client, vec![num_points, 6], f32_storage());
-
-    unsafe {
-        icp_opt::jacobian_row_kernel::launch_unchecked(
-            client,
-            cubes_for(num_points),
-            CubeDim::new_1d(CUBE_DIM),
-            source.clone().into_arg(),
-            target.clone().into_arg(),
-            target_normals.clone().into_arg(),
-            jacobian.clone().into_arg(),
-            num_points,
-            num_target,
-        )
-    };
-
-    Ok(jacobian)
+    icp_rows(ctx, source, target, target_normals, 0, |n| vec![n, 6])
 }
 
 /// Reduce `[num_points, 6]` Jacobian rows into the 6x6 `JTJ` and 6-vector `JTr`
-/// of the point-to-plane normal equations, on the host.
+/// of the point-to-plane normal equations, on the device.
 ///
 /// Exists so the caller that used to get two silently-zero tensors gets the
-/// real thing. The device-side reduction that the original comment promised is
-/// not attempted — see [`icp_opt::jacobian_row_kernel`].
+/// real thing.
 pub fn accumulate_normal_equations(
     client: &Client,
     jacobian: &TensorHandle,
     residuals: &TensorHandle,
 ) -> crate::Result<([f32; 36], [f32; 6])> {
-    let j = proto::tensor_to_slice(client, jacobian)?;
-    let r = proto::tensor_to_slice(client, residuals)?;
-    let n = r.len();
-    if j.len() != n * 6 {
+    let n: usize = residuals.shape().iter().product();
+    let values: usize = jacobian.shape().iter().product();
+    if values != n * 6 {
         return Err(crate::Error::InvalidInput(format!(
-            "jacobian has {} values, expected {} for {n} points",
-            j.len(),
+            "jacobian has {values} values, expected {} for {n} points",
             n * 6
         )));
     }
-
-    let mut jtj = [0.0f32; 36];
-    let mut jtr = [0.0f32; 6];
-    for i in 0..n {
-        for a in 0..6 {
-            jtr[a] += j[i * 6 + a] * r[i];
-            for b in 0..6 {
-                jtj[a * 6 + b] += j[i * 6 + a] * j[i * 6 + b];
-            }
-        }
+    if n == 0 {
+        return Ok(([0.0; 36], [0.0; 6]));
     }
-    Ok((jtj, jtr))
+
+    let (cubes, units) = icp_reduction_size(n);
+    let partials = empty_contiguous(client, vec![cubes, ICP_SUMS], f32_storage());
+    unsafe {
+        icp_opt::row_sums_kernel::launch_unchecked(
+            client,
+            CubeCount::new_1d(cubes as u32),
+            CubeDim::new_1d(CUBE_DIM),
+            jacobian.clone().into_arg(),
+            residuals.clone().into_arg(),
+            partials.clone().into_arg(),
+            n,
+            units,
+        )
+    };
+    let sums = IcpNormalEquations::from_partials(&proto::tensor_to_slice(client, &partials)?);
+    Ok((sums.jtj, sums.jtr))
+}
+
+/// Nearest target of every source point within `max_dist`.
+///
+/// Returns squared distances and target indices, both `[num_source, 1]`. A
+/// source point without a target in range has distance `1e30` and index
+/// [`NO_CORRESPONDENCE`]. The smaller index wins a tie.
+pub fn icp_correspondences(
+    ctx: &OptimizedContext,
+    source: &TensorHandle,
+    target: &TensorHandle,
+    max_dist: f32,
+) -> crate::Result<(TensorHandle, TensorHandle)> {
+    expect_points(source, "source")?;
+    expect_points(target, "target")?;
+    if !(max_dist >= 0.0) {
+        return Err(crate::Error::InvalidInput(format!(
+            "max_dist must be >= 0, got {max_dist}"
+        )));
+    }
+    Ok(launch_knn(
+        ctx.client(),
+        target,
+        source,
+        1,
+        below_radius(max_dist),
+        NO_CORRESPONDENCE,
+    ))
+}
+
+/// One point-to-plane ICP step on the device: transform `source`, find the
+/// nearest target of every point within `max_dist`, and reduce the normal
+/// equations. Only the per-cube partial sums are read back.
+///
+/// * `source` — `[num_source, 3]`
+/// * `target`, `target_normals` — `[num_target, 3]`
+/// * `transform` — current rigid estimate, source to target
+pub fn icp_normal_equations(
+    ctx: &OptimizedContext,
+    source: &TensorHandle,
+    target: &TensorHandle,
+    target_normals: &TensorHandle,
+    transform: &nalgebra::Matrix4<f32>,
+    max_dist: f32,
+) -> crate::Result<IcpNormalEquations> {
+    let count = expect_points(source, "source")?;
+    expect_target(target, target_normals)?;
+    let moved = transform_points(ctx.client(), source, transform);
+    let (_, nearest) = icp_correspondences(ctx, &moved, target, max_dist)?;
+    icp_sums(
+        ctx.client(),
+        &moved,
+        target,
+        target_normals,
+        &nearest,
+        count,
+        1,
+    )
+}
+
+/// The normal equations over given correspondences, the counterpart of
+/// `icp::icp_accumulate`.
+///
+/// `correspondences` is `[m, 2]` `u32`: source index, target index. As on the
+/// CPU, a pair with an index past the end of its cloud is skipped.
+pub fn icp_accumulate(
+    ctx: &OptimizedContext,
+    source: &TensorHandle,
+    target: &TensorHandle,
+    target_normals: &TensorHandle,
+    correspondences: &TensorHandle,
+    transform: &nalgebra::Matrix4<f32>,
+) -> crate::Result<IcpNormalEquations> {
+    expect_points(source, "source")?;
+    expect_target(target, target_normals)?;
+    if correspondences.shape().len() != 2
+        || correspondences.shape()[1] != 2
+        || correspondences.dtype != u32_storage()
+    {
+        return Err(crate::Error::InvalidInput(format!(
+            "correspondences must be [m, 2] u32, got {correspondences:?}"
+        )));
+    }
+    let moved = transform_points(ctx.client(), source, transform);
+    icp_sums(
+        ctx.client(),
+        &moved,
+        target,
+        target_normals,
+        correspondences,
+        correspondences.shape()[0],
+        2,
+    )
+}
+
+fn transform_points(
+    client: &Client,
+    points: &TensorHandle,
+    transform: &nalgebra::Matrix4<f32>,
+) -> TensorHandle {
+    let num_points = points.shape()[0];
+    let output = empty_contiguous(client, vec![num_points, 3], f32_storage());
+    if num_points == 0 {
+        return output;
+    }
+    let rows: [f32; 12] = std::array::from_fn(|i| transform[(i / 4, i % 4)]);
+    let rows = TensorHandle::new_contiguous(
+        vec![12],
+        client.create_from_slice(bytemuck::cast_slice(&rows)),
+        f32_storage(),
+    );
+    unsafe {
+        icp_opt::transform_kernel::launch_unchecked(
+            client,
+            cubes_for(num_points),
+            CubeDim::new_1d(CUBE_DIM),
+            points.clone().into_arg(),
+            rows.into_arg(),
+            output.clone().into_arg(),
+            num_points,
+        )
+    };
+    output
+}
+
+fn icp_sums(
+    client: &Client,
+    source: &TensorHandle,
+    target: &TensorHandle,
+    target_normals: &TensorHandle,
+    correspondences: &TensorHandle,
+    count: usize,
+    stride: usize,
+) -> crate::Result<IcpNormalEquations> {
+    let (num_source, num_target) = (source.shape()[0], target.shape()[0]);
+    if count == 0 || num_source == 0 || num_target == 0 {
+        return Ok(IcpNormalEquations::from_partials(&[]));
+    }
+    let (cubes, units) = icp_reduction_size(count);
+    let partials = empty_contiguous(client, vec![cubes, ICP_SUMS], f32_storage());
+    unsafe {
+        icp_opt::icp_sums_kernel::launch_unchecked(
+            client,
+            CubeCount::new_1d(cubes as u32),
+            CubeDim::new_1d(CUBE_DIM),
+            source.clone().into_arg(),
+            target.clone().into_arg(),
+            target_normals.clone().into_arg(),
+            correspondences.clone().into_arg(),
+            partials.clone().into_arg(),
+            count,
+            num_source as u32,
+            num_target as u32,
+            units,
+            stride,
+        )
+    };
+    Ok(IcpNormalEquations::from_partials(&proto::tensor_to_slice(
+        client, &partials,
+    )?))
 }
 
 // ============================================================================
@@ -2241,8 +2570,8 @@ pub fn calculate_launch_config(num_elements: usize) -> (u32, u32, u32) {
 
 /// Whether this device advertises atomic f32 add.
 ///
-/// Used to decide whether a device-side normal-equation accumulation is even
-/// possible. Requires a concrete runtime to answer, so this is the
+/// No kernel here depends on it: the normal equations are reduced in shared
+/// memory. Requires a concrete runtime to answer, so this is the
 /// runtime-generic form.
 pub fn has_float_atomic_add_on(client: &Client) -> bool {
     has_float_atomic_add(client)
