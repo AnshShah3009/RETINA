@@ -262,6 +262,24 @@ pub fn binary_descriptors(
 /// A query is left out if its second-best distance is 0, or if its best one is
 /// above `ratio_threshold` times the second. A single train descriptor has no
 /// second best and passes. The smaller train index wins a tie.
+///
+/// # Example
+///
+/// ```
+/// use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
+/// use cv_hal::gpu_kernels::cubecl_features::{binary_descriptors, match_descriptors};
+///
+/// # fn main() -> cv_hal::Result<()> {
+/// let ctx = AdvancedContext::from_device(&cubecl::Device::Wgpu(Default::default()));
+/// let query = binary_descriptors(&ctx, &[0b1111, 0, 0, 0], 1)?;
+/// let train = binary_descriptors(&ctx, &[0, 0, 255, 255, 0b0111, 0, 0, 0], 2)?;
+///
+/// let found = match_descriptors(&ctx, &query, &train, 0.8)?;
+/// assert_eq!(found.matches[0].train_idx, 1);
+/// assert_eq!(found.matches[0].distance, 1.0);
+/// # Ok(())
+/// # }
+/// ```
 pub fn match_descriptors(
     ctx: &AdvancedContext,
     query: &TensorHandle,
@@ -737,6 +755,28 @@ mod fast {
 /// The score of a corner is the mean absolute difference to the 16 pixels of
 /// the ring; everything else, a border of three pixels included, is 0. Of
 /// equal neighbouring scores the last in row-major order stays.
+///
+/// # Example
+///
+/// ```
+/// use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
+/// use cv_hal::gpu_kernels::cubecl_features::{extract_keypoints, fast_detect};
+/// use cv_hal::gpu_kernels::cubecl_proto::tensor_from_slice;
+///
+/// # fn main() -> cv_hal::Result<()> {
+/// let ctx = AdvancedContext::from_device(&cubecl::Device::Wgpu(Default::default()));
+/// // A bright square from (8, 8) on: its corner is one.
+/// let square = |i: usize| if i % 20 >= 8 && i / 20 >= 8 { 200.0 } else { 0.0 };
+/// let pixels: Vec<f32> = (0..400).map(square).collect();
+/// let image = tensor_from_slice(ctx.client(), &pixels, vec![20, 20])?;
+///
+/// let scores = fast_detect(&ctx, &image, 20.0, true)?;
+/// let corners = extract_keypoints(&ctx, &scores)?;
+/// assert_eq!(corners.len(), 1);
+/// assert_eq!((corners[0].x, corners[0].y), (8.0, 8.0));
+/// # Ok(())
+/// # }
+/// ```
 pub fn fast_detect(
     ctx: &AdvancedContext,
     input: &TensorHandle,
@@ -1506,6 +1546,27 @@ fn later_boxes(n: usize, words: usize) -> Vec<u32> {
 /// so the result is that of the CPU backend to the last tie. Any number of
 /// boxes is accepted; the overlaps are found for a few thousand boxes at a
 /// time, the best that are not suppressed yet.
+///
+/// # Example
+///
+/// ```
+/// use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
+/// use cv_hal::gpu_kernels::cubecl_features::nms_boxes;
+/// use cv_hal::gpu_kernels::cubecl_proto::tensor_from_slice;
+///
+/// # fn main() -> cv_hal::Result<()> {
+/// let ctx = AdvancedContext::from_device(&cubecl::Device::Wgpu(Default::default()));
+/// let boxes = [
+///     [0.0, 0.0, 10.0, 10.0, 0.8],
+///     [1.0, 0.0, 11.0, 10.0, 0.9],
+///     [30.0, 0.0, 40.0, 10.0, 0.5],
+/// ];
+/// let boxes = tensor_from_slice(ctx.client(), boxes.as_flattened(), vec![3, 5])?;
+///
+/// assert_eq!(nms_boxes(&ctx, &boxes, 0.5)?, [1, 2]);
+/// # Ok(())
+/// # }
+/// ```
 pub fn nms_boxes(
     ctx: &AdvancedContext,
     boxes: &TensorHandle,
@@ -2582,6 +2643,25 @@ mod template {
 /// scores. As in OpenCV they add up over the channels, and the normalised
 /// methods have its rules for windows and templates without contrast; see
 /// [`crate::cpu::template_match`].
+///
+/// # Example
+///
+/// ```
+/// use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
+/// use cv_hal::context::TemplateMatchMethod;
+/// use cv_hal::gpu_kernels::cubecl_features::match_template;
+/// use cv_hal::gpu_kernels::cubecl_proto::{tensor_from_slice, tensor_to_slice};
+///
+/// # fn main() -> cv_hal::Result<()> {
+/// let ctx = AdvancedContext::from_device(&cubecl::Device::Wgpu(Default::default()));
+/// let image = tensor_from_slice(ctx.client(), &[1.0, 5.0, 7.0, 2.0], vec![1, 4])?;
+/// let template = tensor_from_slice(ctx.client(), &[5.0, 7.0], vec![1, 2])?;
+///
+/// let scores = match_template(&ctx, &image, &template, TemplateMatchMethod::SqDiff)?;
+/// assert_eq!(tensor_to_slice(ctx.client(), &scores)?, [20.0, 0.0, 29.0]);
+/// # Ok(())
+/// # }
+/// ```
 pub fn match_template(
     ctx: &AdvancedContext,
     image: &TensorHandle,
@@ -3277,6 +3357,27 @@ fn accumulator_len(client: &Client, what: &str, sizes: &[usize]) -> crate::Resul
 /// * `threshold`: a line needs more votes than that
 ///
 /// Returns the lines by votes, the most first, exactly as the CPU backend.
+///
+/// # Example
+///
+/// ```
+/// use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
+/// use cv_hal::gpu_kernels::cubecl_features::{canny, hough_lines};
+/// use cv_hal::gpu_kernels::cubecl_proto::tensor_from_slice;
+///
+/// # fn main() -> cv_hal::Result<()> {
+/// let ctx = AdvancedContext::from_device(&cubecl::Device::Wgpu(Default::default()));
+/// // Dark on the left, bright from column 12 on.
+/// let pixels: Vec<f32> = (0..900).map(|i| if i % 30 < 12 { 0.0 } else { 200.0 }).collect();
+/// let image = tensor_from_slice(ctx.client(), &pixels, vec![30, 30])?;
+///
+/// let edges = canny(&ctx, &image, 50.0, 100.0, false)?;
+/// let lines = hough_lines(&ctx, &edges, 1.0, 1f32.to_radians(), 25)?;
+/// assert!((lines[0].rho - 12.0).abs() <= 1.0);
+/// assert_eq!((lines[0].theta, lines[0].score), (0.0, 30));
+/// # Ok(())
+/// # }
+/// ```
 pub fn hough_lines(
     ctx: &AdvancedContext,
     input: &TensorHandle,
@@ -3392,6 +3493,30 @@ const HOUGH_MAX_RADIUS: usize = 30_000;
 /// infinite or NaN neighbour have no gradient, where the CPU has them vote for
 /// the first column or row. From a radius of 2048 on, a distance that is within `f32`
 /// precision of a half may count for the next radius there.
+///
+/// # Example
+///
+/// ```
+/// use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
+/// use cv_hal::gpu_kernels::cubecl_features::hough_circles;
+/// use cv_hal::gpu_kernels::cubecl_proto::tensor_from_slice;
+///
+/// # fn main() -> cv_hal::Result<()> {
+/// let ctx = AdvancedContext::from_device(&cubecl::Device::Wgpu(Default::default()));
+/// // A ring of radius 6 around (12, 10), brighter outwards.
+/// let ring = |i: usize| {
+///     let r = ((i % 24) as f32 - 12.0).hypot((i / 24) as f32 - 10.0);
+///     if (r - 6.0).abs() < 1.5 { r } else { 0.0 }
+/// };
+/// let pixels: Vec<f32> = (0..24 * 21).map(ring).collect();
+/// let edges = tensor_from_slice(ctx.client(), &pixels, vec![21, 24])?;
+///
+/// let circles = hough_circles(&ctx, &edges, 3.0, 9.0, 20)?;
+/// assert_eq!(circles.len(), 1);
+/// assert_eq!((circles[0].cx, circles[0].cy, circles[0].r), (12.0, 10.0, 6.0));
+/// # Ok(())
+/// # }
+/// ```
 pub fn hough_circles(
     ctx: &AdvancedContext,
     input: &TensorHandle,
