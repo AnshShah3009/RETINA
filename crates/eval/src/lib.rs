@@ -49,6 +49,7 @@
 
 #![forbid(unsafe_code)]
 
+mod nearest;
 pub mod reconstruction;
 pub mod retrieval;
 pub mod trajectory;
