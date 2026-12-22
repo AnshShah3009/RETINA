@@ -279,6 +279,7 @@ fn cuda_runs_the_whole_network_and_agrees_with_tract() {
             assert!(report.all_operators_on_device && report.fallback_reason.is_none());
             let worst = difference(&expected[0], &net.run(&input).unwrap()[0]);
             println!("largest relative difference {worst:e}");
+            // TF32 convolutions; 1e-6 with NVIDIA_TF32_OVERRIDE=0.
             assert!(worst < 1e-3, "{worst:e}");
         }
     }

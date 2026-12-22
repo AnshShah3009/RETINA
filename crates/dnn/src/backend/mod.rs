@@ -36,6 +36,10 @@ pub enum Device {
     /// An Nvidia GPU, through ONNX Runtime. RETINA cannot split this work into
     /// short slices as it does its own, so a slow network holds up a desktop that
     /// the same GPU draws.
+    ///
+    /// Nvidia's library rounds the inputs of convolutions to 10 bits on GPUs
+    /// that have TF32, which changes outputs by a few parts in 10,000. Set the
+    /// environment variable `NVIDIA_TF32_OVERRIDE=0` for full precision.
     Cuda,
     /// A neural processing unit, through ONNX Runtime. Only AMD's Ryzen AI
     /// units (the VitisAI provider) are supported, and they need AMD's own
