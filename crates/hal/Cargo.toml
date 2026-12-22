@@ -42,7 +42,11 @@ cubecl-wgpu = { version = "0.11.3", optional = true }
 # Already in the tree under `cubecl`; named directly only for `StreamId`, which
 # `cubecl` does not re-export (its `environment` path is shadowed).
 cubecl-environment = { version = "0.11.3", optional = true, default-features = false }
-cubecl-cuda = { version = "0.11.3", optional = true }
+# Never used in code: a version ceiling for the CUDA runtime's LLVM compiler.
+# 231.0.6 hides `LLVM_InitializeAll*` behind the `disable-alltargets-init`
+# feature that cubecl-llvm 0.11.4 turns on, and pliron-llvm 0.19.0 imports them
+# regardless, so nothing above it compiles. Drop this once either is fixed.
+llvm-sys = { version = ">=231, <231.0.6", optional = true, default-features = false }
 
 [features]
 default = ["full-precision"]
@@ -54,6 +58,13 @@ directml = []
 webgpu = []
 mlx = []
 cubecl = ["dep:cubecl", "dep:cubecl-wgpu", "dep:cubecl-environment"]
+# Links CubeCL's CUDA runtime beside its wgpu one, so the same kernels can run
+# natively on NVIDIA. `cubecl_proto::default_device` picks between the two at
+# run time, and the binary still starts on a machine without CUDA: the driver is
+# opened with dlopen. Building needs no toolkit, but where `nvcc` is on PATH its
+# version selects the driver bindings, and cudarc 0.19.10 panics on one newer
+# than 13.4. Set CUDARC_CUDA_VERSION=13040 there.
+cubecl-cuda = ["cubecl", "cubecl?/cuda", "dep:llvm-sys"]
 wgpu_backend = []
 full-precision = ["cv-core/full-precision"]
 half-precision = ["cv-core/half-precision"]

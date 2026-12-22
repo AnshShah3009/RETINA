@@ -135,32 +135,27 @@ pub fn tanh(ctx: &CubeCLContext, input: &TensorHandle) -> crate::Result<TensorHa
 // ============================================================================
 //
 // The original file called `input.sum(axis)` / `input.max(axis)` on a
-// `Tensor<f32>`, which never existed in CubeCL. 0.9 has no built-in reduction
-// tensor method, and a correct parallel reduction needs a multi-pass algorithm
-// (workgroup reduction -> partials -> final reduce).
-//
-// Rather than ship a reduction that may be subtly wrong, these are provided as
-// host-side reference implementations over the read-back data. They are
-// correct, and obviously not fast. `sum/max/min/mean` are marked accordingly.
+// `Tensor<f32>`, which never existed in CubeCL. These run the multi-pass
+// reduction kernel of `cubecl_proto`.
 
-/// Sum reduction along `axis`, computed on the host.
+/// Sum reduction along `axis`.
 pub fn sum(ctx: &CubeCLContext, input: &TensorHandle, axis: usize) -> crate::Result<TensorHandle> {
-    proto::host_reduce(&ctx.client, input, axis, proto::RedOp::Sum)
+    proto::reduce(&ctx.client, input, axis, proto::RedOp::Sum)
 }
 
-/// Max reduction along `axis`, computed on the host.
+/// Max reduction along `axis`.
 pub fn max(ctx: &CubeCLContext, input: &TensorHandle, axis: usize) -> crate::Result<TensorHandle> {
-    proto::host_reduce(&ctx.client, input, axis, proto::RedOp::Max)
+    proto::reduce(&ctx.client, input, axis, proto::RedOp::Max)
 }
 
-/// Min reduction along `axis`, computed on the host.
+/// Min reduction along `axis`.
 pub fn min(ctx: &CubeCLContext, input: &TensorHandle, axis: usize) -> crate::Result<TensorHandle> {
-    proto::host_reduce(&ctx.client, input, axis, proto::RedOp::Min)
+    proto::reduce(&ctx.client, input, axis, proto::RedOp::Min)
 }
 
-/// Mean reduction along `axis`, computed on the host.
+/// Mean reduction along `axis`.
 pub fn mean(ctx: &CubeCLContext, input: &TensorHandle, axis: usize) -> crate::Result<TensorHandle> {
-    proto::host_reduce(&ctx.client, input, axis, proto::RedOp::Mean)
+    proto::reduce(&ctx.client, input, axis, proto::RedOp::Mean)
 }
 
 // ============================================================================
@@ -319,7 +314,7 @@ pub fn conv2d(
     let height_out = h_num as usize / stride + 1;
     let width_out = w_num as usize / stride + 1;
 
-    let output = TensorHandle::empty(
+    let output = proto::empty(
         client,
         vec![batch, channels_out, height_out, width_out],
         f32_storage(),
@@ -350,8 +345,8 @@ pub(crate) fn launch_conv2d_into(
             client,
             cubes_for(total),
             CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
-            weights.clone().into_arg(),
+            proto::packed(client, input).into_arg(),
+            proto::packed(client, weights).into_arg(),
             output.clone().into_arg(),
             k as u32,
             stride as u32,

@@ -1913,7 +1913,6 @@ dependencies = [
  "bytemuck",
  "criterion",
  "cubecl",
- "cubecl-cuda",
  "cubecl-environment",
  "cubecl-wgpu",
  "cv-core",
@@ -1921,6 +1920,7 @@ dependencies = [
  "half",
  "hashbrown 0.17.2",
  "image",
+ "llvm-sys",
  "nalgebra",
  "ndarray",
  "ndarray-npy",
@@ -4223,9 +4223,9 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "llvm-sys"
-version = "231.0.6"
+version = "231.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e7ca9f3fd66ce943f9a2563eb03fcf246f0ac4f4260d8d48326b8009d4938f3"
+checksum = "334503245091f9d3c476ff9728561e5d50f08e1086432a73b79cb1cc2c5cf5fc"
 dependencies = [
  "anyhow",
  "cc",
