@@ -1,8 +1,31 @@
-//! COLMAP text-model dataset loader.
+//! COLMAP dataset loader, for the text and the binary model.
+//!
+//! Both forms use the same [`Camera`], [`Image`] and [`Point3D`]. The binary
+//! functions ([`read_cameras_binary`] and so on) document their layout in
+//! `colmap/binary.rs`; the rest of this page is about the text form.
+//!
+//! ```
+//! use cv_io::datasets::colmap::{Point3D, read_points3d_binary, write_points3d_binary};
+//!
+//! # fn main() -> cv_core::Result<()> {
+//! let path = std::env::temp_dir().join(format!("points3D_doc_{}.bin", std::process::id()));
+//! let point = Point3D {
+//!     id: 7,
+//!     position: nalgebra::Point3::new(1.0, 2.0, 3.0),
+//!     color: [255, 128, 0],
+//!     error: 0.4,
+//!     track: vec![(1, 12), (2, 9)],
+//! };
+//! write_points3d_binary(&path, std::slice::from_ref(&point))?;
+//! assert_eq!(read_points3d_binary(&path)?, [point]);
+//! # std::fs::remove_file(&path).ok();
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! Source of the formats below: the **COLMAP** documentation, "Output Format —
-//! Text", <https://colmap.github.io/format.html>. Only the plain-text model is
-//! supported; headers/comments begin with `#` and are skipped.
+//! Text", <https://colmap.github.io/format.html>. Headers/comments begin with
+//! `#` and are skipped.
 //!
 //! ## `read_cameras_text` — `cameras.txt`
 //!
@@ -52,7 +75,13 @@ use nalgebra::{Point3, Vector3};
 use std::fs;
 use std::path::Path;
 
-/// A camera from `cameras.txt`.
+mod binary;
+pub use binary::{
+    read_cameras_binary, read_images_binary, read_points3d_binary, write_cameras_binary,
+    write_images_binary, write_points3d_binary,
+};
+
+/// A camera from `cameras.txt` or `cameras.bin`.
 #[derive(Debug, Clone)]
 pub struct Camera {
     /// Camera id.
@@ -80,7 +109,7 @@ pub struct Point2D {
     pub point3d_id: i64,
 }
 
-/// An image from `images.txt`.
+/// An image from `images.txt` or `images.bin`.
 #[derive(Debug, Clone)]
 pub struct Image {
     /// Image id.
@@ -99,7 +128,7 @@ pub struct Image {
     pub points2d: Vec<Point2D>,
 }
 
-/// A 3-D point from `points3D.txt`.
+/// A 3-D point from `points3D.txt` or `points3D.bin`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Point3D {
     /// Point id.
@@ -167,44 +196,7 @@ pub fn read_cameras_text<P: AsRef<Path>>(path: P) -> Result<Vec<Camera>> {
             params.push(parse_f64(field, &ctx)?);
         }
 
-        let intrinsics = match model.as_str() {
-            "SIMPLE_PINHOLE" => {
-                if params.len() < 3 {
-                    return Err(Error::ParseError(format!(
-                        "{ctx}: SIMPLE_PINHOLE needs 3 params (f, cx, cy), found {}",
-                        params.len()
-                    )));
-                }
-                check_intrinsics_values(
-                    &ctx,
-                    &[(params[0], "f"), (params[1], "cx"), (params[2], "cy")],
-                )?;
-                Some(CameraIntrinsics::new(
-                    params[0], params[0], params[1], params[2], width, height,
-                ))
-            }
-            "PINHOLE" => {
-                if params.len() < 4 {
-                    return Err(Error::ParseError(format!(
-                        "{ctx}: PINHOLE needs 4 params (fx, fy, cx, cy), found {}",
-                        params.len()
-                    )));
-                }
-                check_intrinsics_values(
-                    &ctx,
-                    &[
-                        (params[0], "fx"),
-                        (params[1], "fy"),
-                        (params[2], "cx"),
-                        (params[3], "cy"),
-                    ],
-                )?;
-                Some(CameraIntrinsics::new(
-                    params[0], params[1], params[2], params[3], width, height,
-                ))
-            }
-            _ => None,
-        };
+        let intrinsics = pinhole_intrinsics(&model, &params, width, height, &ctx)?;
 
         cameras.push(Camera {
             id,
@@ -217,6 +209,54 @@ pub fn read_cameras_text<P: AsRef<Path>>(path: P) -> Result<Vec<Camera>> {
     }
 
     Ok(cameras)
+}
+
+/// Intrinsics for the two pinhole models; `None` for every other model.
+fn pinhole_intrinsics(
+    model: &str,
+    params: &[f64],
+    width: u32,
+    height: u32,
+    ctx: &str,
+) -> Result<Option<CameraIntrinsics>> {
+    Ok(match model {
+        "SIMPLE_PINHOLE" => {
+            if params.len() < 3 {
+                return Err(Error::ParseError(format!(
+                    "{ctx}: SIMPLE_PINHOLE needs 3 params (f, cx, cy), found {}",
+                    params.len()
+                )));
+            }
+            check_intrinsics_values(
+                ctx,
+                &[(params[0], "f"), (params[1], "cx"), (params[2], "cy")],
+            )?;
+            Some(CameraIntrinsics::new(
+                params[0], params[0], params[1], params[2], width, height,
+            ))
+        }
+        "PINHOLE" => {
+            if params.len() < 4 {
+                return Err(Error::ParseError(format!(
+                    "{ctx}: PINHOLE needs 4 params (fx, fy, cx, cy), found {}",
+                    params.len()
+                )));
+            }
+            check_intrinsics_values(
+                ctx,
+                &[
+                    (params[0], "fx"),
+                    (params[1], "fy"),
+                    (params[2], "cx"),
+                    (params[3], "cy"),
+                ],
+            )?;
+            Some(CameraIntrinsics::new(
+                params[0], params[1], params[2], params[3], width, height,
+            ))
+        }
+        _ => None,
+    })
 }
 
 /// Value-check the intrinsic parameters of a pinhole camera model.
