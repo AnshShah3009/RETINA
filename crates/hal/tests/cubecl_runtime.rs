@@ -232,6 +232,20 @@ fn kernels_accept_padded_inputs() {
     }
 }
 
+/// CubeCL cannot read back or bind a rank-0 tensor, so reducing a vector has to
+/// give a one-element vector that can be read and passed on to another kernel.
+#[test]
+fn a_reduced_vector_is_a_usable_tensor() {
+    for (id, ctx) in runtimes() {
+        let v = up(&ctx, &[1.0, -2.0, -3.0], &[3]);
+        let sum = be::sum(&ctx, &v, 0).unwrap();
+        assert_eq!(sum.shape().to_vec(), [1]);
+        assert_eq!(down(&ctx, &sum), [-4.0], "sum on {id:?}");
+        let square = be::mul(&ctx, &sum, &sum).unwrap();
+        assert_eq!(down(&ctx, &square), [16.0], "square on {id:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Timings
 // ---------------------------------------------------------------------------

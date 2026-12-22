@@ -381,6 +381,9 @@ pub enum RedOp {
 
 /// Reduce `input` along `axis` on the host, returning a rank-`n-1` tensor.
 ///
+/// A vector reduces to shape `[1]`, not to rank 0: CubeCL panics reading a
+/// rank-0 tensor back, and binding one to a kernel is a wgpu validation error.
+///
 /// Correct but slow: this reads the tensor back and reduces on the CPU.
 /// CubeCL 0.9 has no built-in reduction, and a hand-written two-pass parallel
 /// reduction is easy to get subtly wrong, so this is deliberately the simple
@@ -423,11 +426,14 @@ pub fn host_reduce(
     let inner: usize = shape[axis + 1..].iter().product();
     let outer: usize = shape[..axis].iter().product();
 
-    let out_shape: Vec<usize> = shape[..axis]
+    let mut out_shape: Vec<usize> = shape[..axis]
         .iter()
         .chain(shape[axis + 1..].iter())
         .copied()
         .collect();
+    if out_shape.is_empty() {
+        out_shape.push(1);
+    }
     let out_len: usize = out_shape.iter().product::<usize>().max(1);
 
     let mut out = vec![0.0f32; out_len];
