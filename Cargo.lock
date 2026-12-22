@@ -2053,10 +2053,13 @@ dependencies = [
  "cv-dnn",
  "cv-features",
  "cv-geometry2d",
+ "cv-hal",
  "cv-imgproc",
  "cv-math",
  "cv-optimize",
  "cv-photo",
+ "cv-pointcloud",
+ "cv-registration",
  "cv-runtime",
  "cv-signal",
  "cv-slam",
@@ -2065,7 +2068,7 @@ dependencies = [
  "nalgebra",
  "numpy",
  "pyo3",
- "rustfft",
+ "rayon",
 ]
 
 [[package]]

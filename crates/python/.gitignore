@@ -1,0 +1,3 @@
+# Built in place by `maturin develop`.
+/python/cv_native/*.so
+/python/cv_native/*.pyd

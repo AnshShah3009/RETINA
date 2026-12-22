@@ -1,55 +1,559 @@
-use nalgebra::{Point3, Vector3};
-use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray2, PyReadonlyArray2};
+//! The one conversion layer between Python and RETINA.
+//!
+//! Every binding follows the same three steps:
+//!
+//! 1. **Read** the arguments with [`read`] (or [`Gray`], [`points`], [`matrix`],
+//!    ...). This checks the type, dtype and shape and copies the data once.
+//! 2. **Run** the Rust function inside [`run`], which releases the GIL, turns
+//!    errors into exceptions and stops panics.
+//! 3. **Write** the result with [`array1`], [`array2`], [`array_nd`] or
+//!    [`Gray::write`]. The `Vec` is handed to NumPy, not copied.
+//!
+//! # Why inputs are copied, not borrowed
+//!
+//! The `numpy` crate can borrow an array (`PyReadonlyArray`), but its borrow
+//! flags are only seen by other Rust extensions. Python code in another thread
+//! can still write to the array while the GIL is released, which would be a data
+//! race under a `&[T]` that Rust believes is constant. Clearing the array's
+//! `writeable` flag does not help: views taken earlier stay writable. So the copy
+//! happens while the GIL is held, and the work happens on data Rust owns.
+//!
+//! It costs one `memcpy` (0.1 to 0.2 ms for a 1080p gray image), and RETINA's image
+//! functions take an owned `GrayImage` in any case.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use cv_core::tensor::{CpuTensor, TensorShape};
+use image::{GrayImage, RgbImage};
+use nalgebra::{Point, Point3, SMatrix, Vector3};
+use numpy::ndarray::{Array1, Array2, ArrayD, IxDyn};
+use numpy::{
+    Element, IntoPyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods,
+    PyUntypedArray, PyUntypedArrayMethods, dtype,
+};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
-pub fn pts_from_py(points: &[(f32, f32, f32)]) -> Vec<Point3<f32>> {
-    points
-        .iter()
-        .map(|&(x, y, z)| Point3::new(x, y, z))
-        .collect()
-}
+use crate::errors::Result;
 
-pub fn normals_to_py(normals: Vec<Vector3<f32>>) -> Vec<(f32, f32, f32)> {
-    normals.into_iter().map(|n| (n.x, n.y, n.z)).collect()
-}
+// ── Running Rust code ────────────────────────────────────────────────────────
 
-/// Convert a `catch_unwind` panic payload into a human-readable string.
-pub fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic".to_string()
+/// Run `f` without the GIL and turn its error, or its panic, into an exception.
+///
+/// Arguments must be validated before this, with a message that names the
+/// argument. A panic that still happens is a bug in RETINA, so it is reported as
+/// `RuntimeError("<what>: internal error: ...")` and never as `PanicException`,
+/// which `except Exception` does not catch.
+pub fn run<T: Send>(
+    py: Python<'_>,
+    what: &str,
+    f: impl FnOnce() -> Result<T> + Send,
+) -> PyResult<T> {
+    match py.detach(|| catch_unwind(AssertUnwindSafe(f))) {
+        Ok(result) => result.map_err(PyErr::from),
+        Err(payload) => Err(PyRuntimeError::new_err(format!(
+            "{what}: internal error: {}",
+            panic_message(payload)
+        ))),
     }
 }
 
-pub fn ndarray_to_points(pts: &PyReadonlyArray2<f32>) -> PyResult<Vec<Point3<f32>>> {
-    let arr = pts.as_array();
-    let n = arr.shape()[0];
-    // The callers read columns 0..=2, so a `(N, 2)` (or narrower) array would
-    // index out of bounds and panic. Reject it with a Python ValueError instead.
-    if arr.shape()[1] < 3 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "points array must have at least 3 columns (x, y, z)",
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(s) => *s,
+        Err(payload) => payload
+            .downcast_ref::<&str>()
+            .map_or("unknown panic", |s| s)
+            .to_string(),
+    }
+}
+
+// ── Scalars and options ──────────────────────────────────────────────────────
+
+/// A `ValueError` of the form `"<argument>: <problem>"`.
+pub fn value_error(name: &str, problem: impl std::fmt::Display) -> PyErr {
+    PyValueError::new_err(format!("{name}: {problem}"))
+}
+
+/// Return `value` when `ok`, otherwise `"<name>: expected <expected>, got <value>"`.
+///
+/// ```ignore
+/// let k = require("k", k, k > 0, "a positive integer")?;
+/// ```
+pub fn require<T: std::fmt::Display>(
+    name: &str,
+    value: T,
+    ok: bool,
+    expected: &str,
+) -> PyResult<T> {
+    if ok {
+        Ok(value)
+    } else {
+        Err(value_error(
+            name,
+            format!("expected {expected}, got {value}"),
+        ))
+    }
+}
+
+/// Return a scalar that must be finite and greater than zero.
+pub fn positive<T: Copy + std::fmt::Display + Into<f64>>(name: &str, value: T) -> PyResult<T> {
+    let v: f64 = value.into();
+    require(name, value, v.is_finite() && v > 0.0, "a positive number")
+}
+
+/// Look a string option up in its table of allowed values.
+pub fn choice<T: Copy>(name: &str, value: &str, options: &[(&str, T)]) -> PyResult<T> {
+    options
+        .iter()
+        .find(|(key, _)| *key == value)
+        .map(|&(_, v)| v)
+        .ok_or_else(|| {
+            let keys: Vec<String> = options.iter().map(|(key, _)| format!("'{key}'")).collect();
+            value_error(
+                name,
+                format!("expected one of {}, got '{value}'", keys.join(", ")),
+            )
+        })
+}
+
+/// A `(width, height)` pair as OpenCV writes sizes; both must be positive.
+pub fn size(name: &str, (width, height): (u32, u32)) -> PyResult<(u32, u32)> {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > u64::from(u32::MAX) {
+        return Err(value_error(
+            name,
+            format!("expected a positive (width, height), got ({width}, {height})"),
         ));
     }
-    Ok((0..n)
-        .map(|i| Point3::new(arr[[i, 0]], arr[[i, 1]], arr[[i, 2]]))
+    Ok((width, height))
+}
+
+// ── Reading arrays ───────────────────────────────────────────────────────────
+
+/// An input array, copied out of Python in row-major order.
+#[derive(Debug, Clone)]
+pub struct Input<T> {
+    pub data: Vec<T>,
+    pub shape: Vec<usize>,
+}
+
+/// Whether `shape` matches `spec`, e.g. `(480, 640)` and `"(H, W) or (H, W, 3)"`.
+///
+/// A number must match exactly; a letter matches any length.
+fn shape_matches(spec: &str, shape: &[usize]) -> bool {
+    spec.split(" or ").any(|alternative| {
+        let mut dims = alternative
+            .trim_matches(|c| c == '(' || c == ')')
+            .split(',')
+            .map(str::trim)
+            .filter(|d| !d.is_empty());
+        shape.iter().all(|&len| {
+            dims.next()
+                .is_some_and(|d| d.parse::<usize>().map_or(true, |fixed| fixed == len))
+        }) && dims.next().is_none()
+    })
+}
+
+/// A shape as Python prints it: `(3,)`, `(480, 640)`.
+fn show_shape(shape: &[usize]) -> String {
+    match shape {
+        [n] => format!("({n},)"),
+        _ => {
+            let dims: Vec<String> = shape.iter().map(usize::to_string).collect();
+            format!("({})", dims.join(", "))
+        }
+    }
+}
+
+/// Copy a NumPy array into Rust after checking its type, dtype and shape.
+///
+/// `shape` is the documentation *and* the check: `"(N, 3)"` or
+/// `"(H, W) or (H, W, 3)"`. Any memory layout works: strided, Fortran-ordered,
+/// read-only and unaligned arrays all arrive in row-major order. The dtype is
+/// never converted; a wrong one is a `TypeError`, a wrong shape a `ValueError`.
+pub fn read<T: Element + Copy>(
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+    shape: &str,
+) -> PyResult<Input<T>> {
+    let py = obj.py();
+    let want = dtype::<T>(py);
+    let Ok(untyped) = obj.cast::<PyUntypedArray>() else {
+        return Err(PyTypeError::new_err(format!(
+            "{name}: expected a numpy.ndarray of dtype {want} and shape {shape}, got {}",
+            obj.get_type().name()?
+        )));
+    };
+    let got = untyped.dtype();
+    if !got.is_equiv_to(&want) {
+        return Err(PyTypeError::new_err(format!(
+            "{name}: expected dtype {want} and shape {shape}, got dtype {got} and shape {}; \
+             convert it with .astype(numpy.{want})",
+            show_shape(untyped.shape())
+        )));
+    }
+    if !shape_matches(shape, untyped.shape()) {
+        return Err(PyValueError::new_err(format!(
+            "{name}: expected shape {shape}, got {}",
+            show_shape(untyped.shape())
+        )));
+    }
+
+    let mut array = obj.cast::<PyArrayDyn<T>>()?.clone();
+    if !array.is_aligned() {
+        // Rust may not even form a reference to unaligned elements; let NumPy
+        // make the aligned copy.
+        array = array.call_method1("copy", ("C",))?.cast_into()?;
+    }
+    let shape = array.shape().to_vec();
+    let view = array
+        .try_readonly()
+        .map_err(|e| PyRuntimeError::new_err(format!("{name}: {e}")))?;
+    let data = if array.is_c_contiguous() {
+        view.as_slice()?.to_vec()
+    } else {
+        view.as_array().iter().copied().collect()
+    };
+    Ok(Input { data, shape })
+}
+
+/// Whether `obj` is an array of exactly this dtype, for functions that accept
+/// more than one.
+pub fn has_dtype<T: Element>(obj: &Bound<'_, PyAny>) -> bool {
+    obj.cast::<PyUntypedArray>()
+        .is_ok_and(|a| a.dtype().is_equiv_to(&dtype::<T>(obj.py())))
+}
+
+/// An `(N, 3)` float32 array as points.
+pub fn points(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<Point3<f32>>> {
+    let input = read::<f32>(name, obj, "(N, 3)")?;
+    Ok(input
+        .data
+        .chunks_exact(3)
+        .map(|p| Point3::new(p[0], p[1], p[2]))
         .collect())
 }
 
-pub fn normals_to_ndarray<'py>(
-    py: Python<'py>,
-    normals: Vec<Vector3<f32>>,
-) -> Bound<'py, PyArray2<f32>> {
-    let n = normals.len();
-    let mut arr = Array2::<f32>::zeros((n, 3));
-    for (i, v) in normals.iter().enumerate() {
-        arr[[i, 0]] = v.x;
-        arr[[i, 1]] = v.y;
-        arr[[i, 2]] = v.z;
+/// An `(N, 3)` float32 array as vectors, one per point when `count` is given.
+pub fn vectors(
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+    count: Option<usize>,
+) -> PyResult<Vec<Vector3<f32>>> {
+    let vectors: Vec<Vector3<f32>> = points(name, obj)?.into_iter().map(|p| p.coords).collect();
+    if let Some(n) = count {
+        same_length(name, vectors.len(), n)?;
     }
-    arr.into_pyarray(py)
+    Ok(vectors)
+}
+
+/// An `(N, 2)` float64 array of 2-D points.
+pub fn points2(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<[f64; 2]>> {
+    let input = read::<f64>(name, obj, "(N, 2)")?;
+    Ok(input.data.chunks_exact(2).map(|p| [p[0], p[1]]).collect())
+}
+
+/// Check that a per-item array has one row per item.
+pub fn same_length(name: &str, got: usize, expected: usize) -> PyResult<()> {
+    if got == expected {
+        Ok(())
+    } else {
+        Err(value_error(
+            name,
+            format!("expected {expected} rows, one per item, got {got}"),
+        ))
+    }
+}
+
+/// A float64 matrix of fixed size, laid out as NumPy shows it.
+///
+/// Matrices and poses are float64 at every Python boundary, also where the Rust
+/// function computes in `f32`, so that no caller has to know which one does.
+pub fn matrix<const R: usize, const C: usize>(
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<SMatrix<f64, R, C>> {
+    let input = read::<f64>(name, obj, &format!("({R}, {C})"))?;
+    if let Some(bad) = input.data.iter().find(|v| !v.is_finite()) {
+        return Err(value_error(
+            name,
+            format!("expected finite values, got {bad}"),
+        ));
+    }
+    Ok(SMatrix::from_row_slice(&input.data))
+}
+
+/// The `[fx, fy, cx, cy]` of a `(3, 3)` float64 pinhole camera matrix.
+pub fn pinhole(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<[f64; 4]> {
+    let k = matrix::<3, 3>(name, obj)?;
+    let zeros = [k[(0, 1)], k[(1, 0)], k[(2, 0)], k[(2, 1)]];
+    if zeros != [0.0; 4] || k[(2, 2)] != 1.0 || k[(0, 0)] <= 0.0 || k[(1, 1)] <= 0.0 {
+        return Err(value_error(
+            name,
+            "expected [[fx, 0, cx], [0, fy, cy], [0, 0, 1]] with positive fx and fy",
+        ));
+    }
+    Ok([k[(0, 0)], k[(1, 1)], k[(0, 2)], k[(1, 2)]])
+}
+
+/// Refuse points with a NaN or infinite coordinate, where the Rust function
+/// cannot give them a meaning.
+pub fn finite<const D: usize>(name: &str, points: &[Point<f32, D>]) -> PyResult<()> {
+    match points.iter().position(|p| !p.iter().all(|v| v.is_finite())) {
+        Some(i) => Err(value_error(
+            name,
+            format!("expected finite coordinates, but row {i} is not"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Non-negative integer indices (int64), as `usize`.
+pub fn indices(name: &str, obj: &Bound<'_, PyAny>, shape: &str) -> PyResult<Vec<usize>> {
+    read::<i64>(name, obj, shape)?
+        .data
+        .into_iter()
+        .map(|i| {
+            usize::try_from(i)
+                .map_err(|_| value_error(name, format!("expected non-negative indices, got {i}")))
+        })
+        .collect()
+}
+
+// ── Writing arrays ───────────────────────────────────────────────────────────
+
+/// A 1-D array that takes over `data`.
+pub fn array1<T: Element>(py: Python<'_>, data: Vec<T>) -> Bound<'_, PyArray1<T>> {
+    Array1::from_vec(data).into_pyarray(py)
+}
+
+/// An `(N, cols)` array that takes over row-major `data`.
+pub fn array2<T: Element>(
+    py: Python<'_>,
+    data: Vec<T>,
+    cols: usize,
+) -> PyResult<Bound<'_, PyArray2<T>>> {
+    let rows = data.len().checked_div(cols).unwrap_or(0);
+    Array2::from_shape_vec((rows, cols), data)
+        .map(|a| a.into_pyarray(py))
+        .map_err(|e| PyRuntimeError::new_err(format!("result does not fit {cols} columns: {e}")))
+}
+
+/// An array of any rank that takes over row-major `data`.
+pub fn array_nd<'py, T: Element>(
+    py: Python<'py>,
+    data: Vec<T>,
+    shape: &[usize],
+) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
+    ArrayD::from_shape_vec(IxDyn(shape), data)
+        .map(|a| a.into_pyarray(py))
+        .map_err(|e| {
+            PyRuntimeError::new_err(format!(
+                "result does not have shape {}: {e}",
+                show_shape(shape)
+            ))
+        })
+}
+
+/// An `(N, D)` array from fixed-size rows.
+pub fn rows<T: Element + Copy, const D: usize>(
+    py: Python<'_>,
+    rows: impl IntoIterator<Item = [T; D]>,
+) -> PyResult<Bound<'_, PyArray2<T>>> {
+    array2(py, rows.into_iter().flatten().collect(), D)
+}
+
+/// Indices as the int64 array NumPy uses for indexing.
+pub fn index_array(
+    py: Python<'_>,
+    indices: impl IntoIterator<Item = usize>,
+) -> Bound<'_, PyArray1<i64>> {
+    array1(py, indices.into_iter().map(|i| i as i64).collect())
+}
+
+/// A matrix as float64, laid out as NumPy shows it.
+pub fn matrix_to_py<'py, T, const R: usize, const C: usize>(
+    py: Python<'py>,
+    m: &SMatrix<T, R, C>,
+) -> PyResult<Bound<'py, PyArray2<f64>>>
+where
+    T: nalgebra::Scalar + Copy + Into<f64>,
+{
+    // nalgebra stores columns first; iterate the transpose to emit rows.
+    array2(py, m.transpose().iter().map(|&v| v.into()).collect(), C)
+}
+
+// ── Images ───────────────────────────────────────────────────────────────────
+
+/// The `(height, width)` of an image shape, refusing empty and oversized images.
+pub fn image_size(name: &str, shape: &[usize]) -> PyResult<(u32, u32)> {
+    let fits = |n: usize| u32::try_from(n).ok().filter(|&n| n > 0);
+    match (fits(shape[0]), fits(shape[1])) {
+        (Some(h), Some(w)) if u64::from(h) * u64::from(w) <= u64::from(u32::MAX) => Ok((h, w)),
+        _ => Err(value_error(
+            name,
+            format!(
+                "expected a non-empty image of at most 2**32 - 1 pixels, got shape {}",
+                show_shape(shape)
+            ),
+        )),
+    }
+}
+
+/// A single-channel uint8 image, `(H, W)` or `(H, W, 1)`.
+///
+/// It remembers which of the two it was, so [`Gray::write`] gives the result the
+/// same number of dimensions.
+pub struct Gray {
+    pub image: GrayImage,
+    channel_axis: bool,
+}
+
+impl Gray {
+    pub fn read(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let input = read::<u8>(name, obj, "(H, W) or (H, W, 1)")?;
+        let (h, w) = image_size(name, &input.shape)?;
+        let image = GrayImage::from_raw(w, h, input.data)
+            .ok_or_else(|| value_error(name, "the buffer does not match its shape"))?;
+        Ok(Self {
+            image,
+            channel_axis: input.shape.len() == 3,
+        })
+    }
+
+    /// Read a second image that must have the size of this one.
+    pub fn read_same_size(&self, name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let other = Self::read(name, obj)?;
+        if other.image.dimensions() != self.image.dimensions() {
+            return Err(value_error(
+                name,
+                format!(
+                    "expected shape ({}, {}) like the first image, got ({}, {})",
+                    self.image.height(),
+                    self.image.width(),
+                    other.image.height(),
+                    other.image.width()
+                ),
+            ));
+        }
+        Ok(other)
+    }
+
+    /// `out` as an array with the number of dimensions this input had.
+    pub fn write<'py>(
+        &self,
+        py: Python<'py>,
+        out: GrayImage,
+    ) -> PyResult<Bound<'py, PyArrayDyn<u8>>> {
+        let (h, w) = (out.height() as usize, out.width() as usize);
+        let shape: &[usize] = if self.channel_axis {
+            &[h, w, 1]
+        } else {
+            &[h, w]
+        };
+        array_nd(py, out.into_raw(), shape)
+    }
+
+    /// Run an image-to-image function on this image: the whole binding of a
+    /// filter.
+    pub fn filter<'py>(
+        self,
+        py: Python<'py>,
+        what: &str,
+        f: impl FnOnce(&GrayImage) -> Result<GrayImage> + Send,
+    ) -> PyResult<Bound<'py, PyArrayDyn<u8>>> {
+        let out = run(py, what, || f(&self.image))?;
+        self.write(py, out)
+    }
+}
+
+/// A gray image as a fresh `(H, W)` array.
+pub fn gray_to_py(py: Python<'_>, image: GrayImage) -> PyResult<Bound<'_, PyArray2<u8>>> {
+    let w = image.width() as usize;
+    array2(py, image.into_raw(), w)
+}
+
+/// Read an `(H, W, 3)` uint8 image.
+pub fn read_rgb(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<RgbImage> {
+    let input = read::<u8>(name, obj, "(H, W, 3)")?;
+    let (h, w) = image_size(name, &input.shape)?;
+    RgbImage::from_raw(w, h, input.data)
+        .ok_or_else(|| value_error(name, "the buffer does not match its shape"))
+}
+
+/// An RGB image as an `(H, W, 3)` array.
+pub fn rgb_to_py(py: Python<'_>, image: RgbImage) -> PyResult<Bound<'_, PyArrayDyn<u8>>> {
+    let shape = [image.height() as usize, image.width() as usize, 3];
+    array_nd(py, image.into_raw(), &shape)
+}
+
+/// An image as a RETINA tensor.
+///
+/// NumPy keeps channels last, `(H, W, C)`; `Tensor` keeps them first. This and
+/// [`tensor_to_py`] are the only places that know.
+pub fn read_tensor<T>(name: &str, obj: &Bound<'_, PyAny>, shape: &str) -> PyResult<CpuTensor<T>>
+where
+    T: Element + Copy + Default + std::fmt::Debug + 'static,
+{
+    let input = read::<T>(name, obj, shape)?;
+    image_size(name, &input.shape)?;
+    let (h, w) = (input.shape[0], input.shape[1]);
+    let c = input.shape.get(2).copied().unwrap_or(1);
+    let data = if c == 1 {
+        input.data
+    } else {
+        (0..c)
+            .flat_map(|ch| input.data[ch..].iter().step_by(c).copied())
+            .collect()
+    };
+    CpuTensor::from_vec(data, TensorShape::new(c, h, w)).map_err(|e| value_error(name, e))
+}
+
+/// A tensor as an image array: `(H, W)` when `ndim` is 2, else `(H, W, C)`.
+pub fn tensor_to_py<'py, T>(
+    py: Python<'py>,
+    tensor: &CpuTensor<T>,
+    ndim: usize,
+) -> PyResult<Bound<'py, PyArrayDyn<T>>>
+where
+    T: Element + Copy + Default + std::fmt::Debug + 'static,
+{
+    let (c, h, w) = tensor.shape.chw();
+    let planes = tensor.as_slice().map_err(crate::errors::Error::from)?;
+    if c == 1 && ndim == 2 {
+        return array_nd(py, planes.to_vec(), &[h, w]);
+    }
+    let data = (0..h * w)
+        .flat_map(|i| (0..c).map(move |ch| planes[ch * h * w + i]))
+        .collect();
+    array_nd(py, data, &[h, w, c])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{shape_matches, show_shape};
+
+    #[test]
+    fn shape_specs_match_like_their_documentation_reads() {
+        assert!(shape_matches("(N, 3)", &[0, 3]));
+        assert!(!shape_matches("(N, 3)", &[3]));
+        assert!(!shape_matches("(N, 3)", &[5, 2]));
+        assert!(!shape_matches("(N, 3)", &[5, 3, 1]));
+        assert!(shape_matches("(N,)", &[7]));
+        assert!(!shape_matches("(N,)", &[7, 1]));
+        assert!(shape_matches("(4, 4)", &[4, 4]));
+
+        let image = "(H, W) or (H, W, 3)";
+        assert!(shape_matches(image, &[2, 5]));
+        assert!(shape_matches(image, &[2, 5, 3]));
+        assert!(!shape_matches(image, &[2, 5, 4]));
+        assert!(!shape_matches(image, &[]));
+    }
+
+    #[test]
+    fn shapes_print_as_python_tuples() {
+        assert_eq!(show_shape(&[3]), "(3,)");
+        assert_eq!(show_shape(&[480, 640]), "(480, 640)");
+        assert_eq!(show_shape(&[]), "()");
+    }
 }

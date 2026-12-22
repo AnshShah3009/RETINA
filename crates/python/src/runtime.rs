@@ -1,8 +1,299 @@
-use cv_runtime::device_registry::registry;
-use cv_runtime::orchestrator::{AdaptiveLevel, ExecutionMode, WorkloadHint, scheduler};
-use pyo3::prelude::*;
+//! `cv_native.runtime`: which device runs the work, and the shared-memory
+//! coordinator that lets several processes share one GPU.
 
-#[pyclass(eq, eq_int, from_py_object)]
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use cv_hal::BackendType;
+use cv_hal::compute::ComputeDevice;
+use cv_runtime::device_registry::{BackendContext, registry};
+use cv_runtime::observe::events::RuntimeEvent;
+use cv_runtime::orchestrator::{
+    AdaptiveLevel, ExecutionMode, GroupPolicy, ResourceGroup, RuntimeRunner, WorkloadHint,
+    best_runner, default_runner, get_execution_mode as current_execution_mode, scheduler,
+    set_execution_mode as set_mode,
+};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyTuple};
+
+use crate::errors::{Error, Result};
+use crate::helpers::{choice, run};
+
+// ── Device choice, used by every binding that can run on a GPU ───────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Device {
+    Auto = 0,
+    Cpu = 1,
+    Gpu = 2,
+}
+
+const DEVICES: &[(&str, Device)] = &[
+    ("auto", Device::Auto),
+    ("cpu", Device::Cpu),
+    ("gpu", Device::Gpu),
+];
+
+/// The process-wide choice made by `set_device`.
+static DEVICE: AtomicU8 = AtomicU8::new(Device::Auto as u8);
+
+thread_local! {
+    /// The choice of the innermost `use_device` block on this thread.
+    static OVERRIDE: Cell<Option<Device>> = const { Cell::new(None) };
+}
+
+fn device() -> Device {
+    OVERRIDE.get().unwrap_or_else(|| {
+        let index = usize::from(DEVICE.load(Ordering::Relaxed));
+        DEVICES[index].1
+    })
+}
+
+fn device_name(device: Device) -> &'static str {
+    DEVICES[device as usize].0
+}
+
+/// Whether the caller ruled the GPU out, for Rust functions that take no device.
+pub fn cpu_only() -> bool {
+    device() == Device::Cpu
+}
+
+/// The runner for the chosen device, for `*_ctx` functions that take one.
+///
+/// Call it inside [`run`]: the first call in a process looks for GPUs, which can
+/// take a while.
+pub fn runner() -> Result<RuntimeRunner> {
+    Ok(match device() {
+        Device::Auto => best_runner()?.0,
+        Device::Cpu => default_runner()?,
+        Device::Gpu => RuntimeRunner::Group(gpu_group()?),
+    })
+}
+
+/// The runner for operations whose GPU kernel supports only one variant:
+/// the chosen device when `gpu_supported`, the CPU otherwise.
+pub fn runner_if(gpu_supported: bool) -> Result<RuntimeRunner> {
+    if gpu_supported {
+        runner()
+    } else {
+        Ok(default_runner()?)
+    }
+}
+
+/// Like [`runner`], for functions that take a [`ResourceGroup`].
+pub fn group() -> Result<Arc<ResourceGroup>> {
+    Ok(match device() {
+        Device::Auto => scheduler()?.best_gpu_or_cpu()?,
+        Device::Cpu => scheduler()?.get_default_group()?,
+        Device::Gpu => gpu_group()?,
+    })
+}
+
+/// Like [`runner`], for functions that take a [`ComputeDevice`].
+pub fn compute_device() -> Result<ComputeDevice<'static>> {
+    Ok(runner()?.device()?)
+}
+
+/// A group on the default GPU.
+///
+/// It is not registered with the scheduler: a registered GPU group would change
+/// what `"auto"` picks for the rest of the process.
+fn gpu_group() -> Result<Arc<ResourceGroup>> {
+    static GROUP: OnceLock<Arc<ResourceGroup>> = OnceLock::new();
+    if let Some(group) = GROUP.get() {
+        return Ok(group.clone());
+    }
+    let gpu = registry()?.default_gpu().ok_or_else(|| {
+        Error::Runtime("no GPU available; use set_device('auto') or set_device('cpu')".into())
+    })?;
+    let group = ResourceGroup::new("cv_native.gpu", gpu.id(), 1, None, GroupPolicy::default())?;
+    Ok(GROUP.get_or_init(|| Arc::new(group)).clone())
+}
+
+/// Choose the device for every following call in this process.
+///
+/// Args:
+///     device: "auto" lets RETINA's scheduler decide (the default), "cpu" never uses a
+///         GPU, "gpu" uses the GPU for every function that has a GPU version and the CPU
+///         for the rest.
+///
+/// Raises:
+///     RuntimeError: "gpu" was asked for and there is no usable GPU.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.set_device("cpu")
+///     >>> runtime.get_device()
+///     'cpu'
+///     >>> runtime.set_device("auto")
+#[pyfunction]
+fn set_device(py: Python<'_>, device: &str) -> PyResult<()> {
+    let device = checked_device(py, device)?;
+    DEVICE.store(device as u8, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Parse a device name and, for "gpu", make sure there is one.
+fn checked_device(py: Python<'_>, name: &str) -> PyResult<Device> {
+    let device = choice("device", name, DEVICES)?;
+    if device == Device::Gpu {
+        run(py, "set_device", || gpu_group().map(drop))?;
+    }
+    Ok(device)
+}
+
+/// Return the device in effect on this thread: "auto", "cpu" or "gpu".
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.get_device()
+///     'auto'
+#[pyfunction]
+fn get_device() -> &'static str {
+    device_name(device())
+}
+
+/// Choose the device for one `with` block, on the current thread only.
+///
+/// Args:
+///     device: "auto", "cpu" or "gpu", as for `set_device`.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> with runtime.use_device("cpu"):
+///     ...     runtime.get_device()
+///     'cpu'
+///     >>> runtime.get_device()
+///     'auto'
+#[pyclass(module = "cv_native.runtime", name = "use_device")]
+pub struct UseDevice {
+    device: Device,
+    previous: Vec<Option<Device>>,
+}
+
+#[pymethods]
+impl UseDevice {
+    #[new]
+    fn new(py: Python<'_>, device: &str) -> PyResult<Self> {
+        Ok(Self {
+            device: checked_device(py, device)?,
+            previous: Vec::new(),
+        })
+    }
+
+    fn __enter__(&mut self) {
+        self.previous.push(OVERRIDE.replace(Some(self.device)));
+    }
+
+    #[pyo3(signature = (*exc_info))]
+    fn __exit__(&mut self, exc_info: &Bound<'_, PyTuple>) {
+        let _ = exc_info;
+        if let Some(previous) = self.previous.pop() {
+            OVERRIDE.set(previous);
+        }
+    }
+}
+
+/// A compute device RETINA can use, as listed by `devices()`.
+///
+/// Attributes:
+///     id: number of the device in RETINA's registry.
+///     backend: "cpu", "webgpu", "vulkan", "metal", "mlx", ...
+///     name: name of the adapter, or "cpu".
+///     memory_mb: estimated memory in megabytes, 0 when unknown.
+#[pyclass(module = "cv_native.runtime", name = "Device", frozen, get_all)]
+pub struct PyDevice {
+    id: u64,
+    backend: String,
+    name: String,
+    memory_mb: u32,
+}
+
+#[pymethods]
+impl PyDevice {
+    fn __repr__(&self) -> String {
+        format!(
+            "Device(id={}, backend='{}', name='{}', memory_mb={})",
+            self.id, self.backend, self.name, self.memory_mb
+        )
+    }
+}
+
+/// List the compute devices, the CPU first.
+///
+/// The first call looks for GPUs and starts the default one if there is one.
+///
+/// Returns:
+///     A list of Device.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.devices()[0].backend
+///     'cpu'
+#[pyfunction]
+fn devices(py: Python<'_>) -> PyResult<Vec<PyDevice>> {
+    run(py, "devices", || {
+        let mut devices: Vec<PyDevice> = registry()?
+            .all_devices()
+            .iter()
+            .map(|d| PyDevice {
+                id: d.id().0.into(),
+                backend: format!("{:?}", d.backend()).to_lowercase(),
+                name: match d.context() {
+                    BackendContext::Gpu(gpu) => gpu.device.adapter_info().name,
+                    _ => format!("{:?}", d.backend()).to_lowercase(),
+                },
+                memory_mb: d.estimated_memory_mb(),
+            })
+            .collect();
+        devices.sort_by_key(|d| (d.backend != "cpu", d.id));
+        Ok(devices)
+    })
+}
+
+/// Return whether `set_device("gpu")` would work.
+///
+/// The first call looks for GPUs and starts the default one if there is one.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.gpu_available() in (True, False)
+///     True
+#[pyfunction]
+fn gpu_available(py: Python<'_>) -> PyResult<bool> {
+    run(py, "gpu_available", || {
+        Ok(registry()?
+            .default_gpu()
+            .is_some_and(|gpu| gpu.backend() != BackendType::Cpu))
+    })
+}
+
+/// Return the number of CPU worker threads.
+///
+/// Set the environment variable RAYON_NUM_THREADS before the first call to change it.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.num_threads() >= 1
+///     True
+#[pyfunction]
+fn num_threads() -> usize {
+    rayon::current_num_threads()
+}
+
+// ── Scheduling hints ─────────────────────────────────────────────────────────
+
+/// What a long-lived worker (a DNN session) should be scheduled for.
+#[pyclass(
+    module = "cv_native.runtime",
+    name = "WorkloadHint",
+    eq,
+    eq_int,
+    from_py_object
+)]
 #[derive(Clone, Copy, PartialEq)]
 pub enum PyWorkloadHint {
     Latency,
@@ -22,328 +313,378 @@ impl From<PyWorkloadHint> for WorkloadHint {
     }
 }
 
-#[pyclass(eq, eq_int, from_py_object)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PyExecutionMode {
-    Strict,
-    Normal,
-    AdaptiveBasic,
-    AdaptiveAggressive,
+const EXECUTION_MODES: &[(&str, ExecutionMode)] = &[
+    ("strict", ExecutionMode::Strict),
+    ("normal", ExecutionMode::Normal),
+    (
+        "adaptive_basic",
+        ExecutionMode::Adaptive(AdaptiveLevel::Basic),
+    ),
+    (
+        "adaptive_aggressive",
+        ExecutionMode::Adaptive(AdaptiveLevel::Aggressive),
+    ),
+];
+
+/// Set how the scheduler reacts when a device fails or is full.
+///
+/// Args:
+///     mode: "strict" (raise), "normal", "adaptive_basic" or "adaptive_aggressive"
+///         (fall back to another device).
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.set_execution_mode("normal")
+///     >>> runtime.get_execution_mode()
+///     'normal'
+#[pyfunction]
+fn set_execution_mode(mode: &str) -> PyResult<()> {
+    set_mode(choice("mode", mode, EXECUTION_MODES)?);
+    Ok(())
 }
 
-impl From<PyExecutionMode> for ExecutionMode {
-    fn from(mode: PyExecutionMode) -> Self {
-        match mode {
-            PyExecutionMode::Strict => ExecutionMode::Strict,
-            PyExecutionMode::Normal => ExecutionMode::Normal,
-            PyExecutionMode::AdaptiveBasic => ExecutionMode::Adaptive(AdaptiveLevel::Basic),
-            PyExecutionMode::AdaptiveAggressive => {
-                ExecutionMode::Adaptive(AdaptiveLevel::Aggressive)
-            }
+/// Return the execution mode set by `set_execution_mode`.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.get_execution_mode()
+///     'normal'
+#[pyfunction]
+fn get_execution_mode() -> &'static str {
+    let mode = current_execution_mode();
+    EXECUTION_MODES
+        .iter()
+        .find(|(_, m)| *m == mode)
+        .map_or("normal", |(name, _)| name)
+}
+
+/// Return the most recent decisions about where work ran, oldest first.
+///
+/// Use it to find work that fell back to the CPU.
+///
+/// Args:
+///     count: the most entries to return.
+///
+/// Returns:
+///     A list of dicts with the keys "operation", "intended", "actual", "reason"
+///     (strings), "wait_ms" (int) and "fallback" (bool).
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> isinstance(runtime.dispatch_log(count=5), list)
+///     True
+#[pyfunction]
+#[pyo3(signature = (count=50))]
+fn dispatch_log(py: Python<'_>, count: usize) -> PyResult<Vec<Bound<'_, PyDict>>> {
+    let events = cv_runtime::observability().get_recent_events(usize::MAX);
+    let dispatches: Vec<&RuntimeEvent> = events
+        .iter()
+        .filter(|e| matches!(e, RuntimeEvent::Dispatch { .. }))
+        .collect();
+    let skip = dispatches.len().saturating_sub(count);
+    let mut log = Vec::new();
+    for event in &dispatches[skip..] {
+        if let RuntimeEvent::Dispatch {
+            operation,
+            intended_backend,
+            actual_backend,
+            reason,
+            wait_ms,
+            ..
+        } = event
+        {
+            let entry = PyDict::new(py);
+            entry.set_item("operation", operation)?;
+            entry.set_item("intended", format!("{intended_backend:?}").to_lowercase())?;
+            entry.set_item("actual", format!("{actual_backend:?}").to_lowercase())?;
+            entry.set_item("reason", format!("{reason:?}"))?;
+            entry.set_item("wait_ms", wait_ms)?;
+            entry.set_item("fallback", event.is_fallback())?;
+            log.push(entry);
         }
     }
+    Ok(log)
 }
 
-/// Per-device memory information exposed to Python.
-#[pyclass]
-#[derive(Clone)]
-pub struct PyDeviceInfo {
-    #[pyo3(get)]
-    pub device_idx: u8,
-    #[pyo3(get)]
-    pub total_mb: u32,
-    #[pyo3(get)]
-    pub used_mb: u32,
-    #[pyo3(get)]
-    pub owner_count: u32,
+// ── GPU memory shared between processes ──────────────────────────────────────
+
+/// Memory use of one device, summed over every process that shares the coordinator.
+///
+/// Attributes:
+///     device: index of the device in the coordinator.
+///     used_mb: reserved megabytes.
+///     total_mb: megabytes that can be reserved.
+#[pyclass(module = "cv_native.runtime", frozen, get_all)]
+pub struct DeviceMemory {
+    device: u8,
+    used_mb: u32,
+    total_mb: u32,
 }
 
 #[pymethods]
-impl PyDeviceInfo {
-    pub fn free_mb(&self) -> u32 {
+impl DeviceMemory {
+    /// Megabytes that are still free.
+    #[getter]
+    fn free_mb(&self) -> u32 {
         self.total_mb.saturating_sub(self.used_mb)
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "DeviceInfo(idx={}, used={}/{}MB, owners={})",
-            self.device_idx, self.used_mb, self.total_mb, self.owner_count
+            "DeviceMemory(device={}, used_mb={}, total_mb={})",
+            self.device, self.used_mb, self.total_mb
         )
     }
 }
 
-/// Handle for an affinity group membership.
-#[pyclass]
-pub struct PyAffinityGroup {
-    #[pyo3(get)]
-    pub group_id: u32,
-}
-
-#[pymethods]
-impl PyAffinityGroup {
-    /// Leave this affinity group.
-    ///
-    /// A process holds exactly one group id, so leaving is a process-level
-    /// operation: the coordinator's `leave_group` is itself `join_group(0)`
-    /// ("set to 0 = ungrouped", crates/distributed/src/distributed/shared_memory.rs:551),
-    /// which is what `join_affinity_group(0)` does here. `self.group_id` is
-    /// therefore informational only - it records the group this handle was
-    /// issued for, and a stale handle cannot be used to leave some *other*
-    /// group, because there is no other group to act on.
-    pub fn leave(&self) -> PyResult<()> {
-        let s = scheduler()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        s.join_affinity_group(0)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
-    }
-
-    fn __repr__(&self) -> String {
-        format!("AffinityGroup(id={})", self.group_id)
-    }
-}
-
-#[pyclass]
-pub struct PyRuntime;
-
-#[pymethods]
-impl PyRuntime {
-    /// Get the aggregate per-device load from all coordinated processes.
-    ///
-    /// Returns:
-    ///     List of (device_id, load) tuples.
-    #[staticmethod]
-    pub fn get_global_load() -> PyResult<Vec<(u32, usize)>> {
-        let s = scheduler()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        // Return coordinator device usage if available
-        if let Some(usage) = s.coordinator_device_usage() {
-            Ok(usage
-                .into_iter()
-                .map(|(idx, used, _total)| (idx as u32, used as usize))
-                .collect())
-        } else {
-            Ok(vec![])
-        }
-    }
-
-    /// Get the number of compute devices registered in the runtime.
-    ///
-    /// Returns:
-    ///     Number of devices (CPU + GPU).
-    #[staticmethod]
-    pub fn get_num_devices() -> usize {
-        match registry() {
-            Ok(reg) => reg.all_devices().len(),
-            Err(_) => 1,
-        }
-    }
-
-    /// Get detailed info for all devices tracked by the coordinator.
-    ///
-    /// Returns:
-    ///     List of DeviceInfo objects with memory usage details.
-    #[staticmethod]
-    pub fn get_device_info() -> PyResult<Vec<PyDeviceInfo>> {
-        let s = scheduler()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        match s.coordinator_device_usage() {
-            Some(usage) => Ok(usage
-                .into_iter()
-                .map(|(idx, used, total)| PyDeviceInfo {
-                    device_idx: idx,
-                    total_mb: total,
-                    used_mb: used,
-                    owner_count: 0, // not tracked at coordinator level
-                })
-                .collect()),
-            None => Ok(vec![]),
-        }
-    }
-
-    /// Reserve memory on a specific device.
-    ///
-    /// Args:
-    ///     device_idx: Device index (0-7).
-    ///     memory_mb: Memory to reserve in megabytes.
-    ///
-    /// Raises:
-    ///     RuntimeError: If reservation fails (over budget or no coordinator).
-    #[staticmethod]
-    pub fn reserve_device(device_idx: u8, memory_mb: u32) -> PyResult<()> {
-        let s = scheduler()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        s.reserve_device(device_idx, memory_mb)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
-    }
-
-    /// Release a device reservation.
-    ///
-    /// Args:
-    ///     device_idx: Device index to release.
-    #[staticmethod]
-    pub fn release_device(device_idx: u8) -> PyResult<()> {
-        let s = scheduler()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        s.release_device(device_idx)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
-    }
-
-    /// Join an affinity group for co-placement with peer processes.
-    ///
-    /// Args:
-    ///     group_id: Non-zero group identifier.
-    ///
-    /// Returns:
-    ///     AffinityGroup handle that can be used to leave the group.
-    #[staticmethod]
-    pub fn join_group(group_id: u32) -> PyResult<PyAffinityGroup> {
-        let s = scheduler()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        s.join_affinity_group(group_id)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        Ok(PyAffinityGroup { group_id })
-    }
-
-    /// Find the best device for this process considering affinity peers.
-    ///
-    /// Args:
-    ///     needed_mb: Minimum free memory required in megabytes.
-    ///
-    /// Returns:
-    ///     Device index, or -1 if no suitable device found.
-    #[staticmethod]
-    pub fn best_device(needed_mb: u32) -> i32 {
-        match scheduler() {
-            Ok(s) => s.best_device_for_group(needed_mb).map_or(-1, |d| d as i32),
-            Err(_) => -1,
-        }
-    }
-
-    /// Wait for GPU VRAM to become available on a device.
-    ///
-    /// Blocks until the device has at least `needed_mb` free or the timeout
-    /// expires. If no timeout is given, uses the process-wide default
-    /// (set via `set_gpu_wait_timeout` or `CV_GPU_WAIT_TIMEOUT_MS`, default 30s).
-    ///
-    /// Args:
-    ///     device_idx: Device index (0-7).
-    ///     needed_mb: Minimum free memory required in megabytes.
-    ///     timeout_ms: Optional timeout in milliseconds. None uses the default.
-    ///
-    /// Raises:
-    ///     RuntimeError: If the wait times out.
-    #[staticmethod]
-    #[pyo3(signature = (device_idx, needed_mb, timeout_ms=None))]
-    pub fn wait_for_gpu(
-        py: Python<'_>,
-        device_idx: u8,
-        needed_mb: u32,
-        timeout_ms: Option<u64>,
-    ) -> PyResult<()> {
-        let s = scheduler()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        let timeout = timeout_ms.map(std::time::Duration::from_millis);
-        // Blocks up to the (default 30 s) timeout on a futex — must release
-        // the GIL so other Python threads keep running.
-        py.detach(move || s.wait_for_gpu_with_timeout(device_idx, needed_mb, timeout))
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
-    }
-
-    /// Set the process-wide GPU VRAM wait timeout.
-    ///
-    /// Overrides `CV_GPU_WAIT_TIMEOUT_MS` for this process. Pass 0 to disable
-    /// waiting (fail immediately when GPU memory is full).
-    ///
-    /// Args:
-    ///     timeout_ms: Timeout in milliseconds.
-    #[staticmethod]
-    pub fn set_gpu_wait_timeout(timeout_ms: u64) -> PyResult<()> {
-        let s = scheduler()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        s.set_gpu_wait_timeout(std::time::Duration::from_millis(timeout_ms));
-        Ok(())
-    }
-
-    /// Get the current GPU wait timeout in milliseconds.
-    #[staticmethod]
-    pub fn get_gpu_wait_timeout() -> PyResult<u64> {
-        let s = scheduler()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        Ok(s.gpu_wait_timeout().as_millis() as u64)
-    }
-
-    /// Get recent dispatch events showing GPU/CPU routing decisions.
-    ///
-    /// Each entry is a dict with: operation, intended, actual, reason, wait_ms.
-    /// Useful for profiling to find silent CPU fallbacks.
-    ///
-    /// Args:
-    ///     count: Max number of recent events to return (default 50).
-    ///
-    /// Returns:
-    ///     List of dicts describing each dispatch decision.
-    #[staticmethod]
-    #[pyo3(signature = (count=50))]
-    pub fn get_dispatch_log(count: usize) -> Vec<std::collections::HashMap<String, String>> {
-        use cv_runtime::observe::events::RuntimeEvent;
-
-        let layer = cv_runtime::observability();
-        let events = layer.get_recent_events(count * 2); // over-fetch, then filter
-
-        events
+/// Return the memory use of every device in the coordinator.
+///
+/// Processes that set the same CV_RUNTIME_SHM name share a coordinator. Without one
+/// the list is empty.
+///
+/// Returns:
+///     A list of DeviceMemory.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> all(m.used_mb <= m.total_mb for m in runtime.device_memory())
+///     True
+#[pyfunction]
+fn device_memory(py: Python<'_>) -> PyResult<Vec<DeviceMemory>> {
+    run(py, "device_memory", || {
+        Ok(scheduler()?
+            .coordinator_device_usage()
+            .unwrap_or_default()
             .into_iter()
-            .filter_map(|e| {
-                if let RuntimeEvent::Dispatch {
-                    operation,
-                    intended_backend,
-                    actual_backend,
-                    reason,
-                    wait_ms,
-                    ..
-                } = e
-                {
-                    let mut m = std::collections::HashMap::new();
-                    m.insert("operation".into(), operation);
-                    m.insert("intended".into(), format!("{:?}", intended_backend));
-                    m.insert("actual".into(), format!("{:?}", actual_backend));
-                    m.insert("reason".into(), format!("{:?}", reason));
-                    m.insert("wait_ms".into(), wait_ms.to_string());
-                    m.insert(
-                        "fallback".into(),
-                        (intended_backend != actual_backend).to_string(),
-                    );
-                    Some(m)
-                } else {
-                    None
-                }
+            .map(|(device, used_mb, total_mb)| DeviceMemory {
+                device,
+                used_mb,
+                total_mb,
             })
-            .take(count)
-            .collect()
-    }
+            .collect())
+    })
+}
 
-    /// Manually initialize a device in the coordinator with a specific memory limit.
-    /// Useful for testing coordination when no real GPU is present.
-    #[staticmethod]
-    pub fn mock_init_device(device_idx: u8, total_mb: u32) -> PyResult<()> {
-        let s = scheduler()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-        s.mock_init_device(device_idx, total_mb)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+/// Reserve device memory for this process.
+///
+/// Args:
+///     device: index of the device in the coordinator.
+///     memory_mb: megabytes to reserve.
+///
+/// Raises:
+///     RuntimeError: there is no coordinator, or not enough memory is free.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.reserve_device(0, 100)  # doctest: +SKIP
+#[pyfunction]
+fn reserve_device(py: Python<'_>, device: u8, memory_mb: u32) -> PyResult<()> {
+    run(py, "reserve_device", || {
+        Ok(scheduler()?.reserve_device(device, memory_mb)?)
+    })
+}
+
+/// Give back everything this process reserved on a device.
+///
+/// Args:
+///     device: index of the device in the coordinator.
+///
+/// Raises:
+///     RuntimeError: there is no coordinator.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.release_device(0)  # doctest: +SKIP
+#[pyfunction]
+fn release_device(py: Python<'_>, device: u8) -> PyResult<()> {
+    run(py, "release_device", || {
+        Ok(scheduler()?.release_device(device)?)
+    })
+}
+
+/// Return the device with the most room, preferring the one this affinity group uses.
+///
+/// Args:
+///     needed_mb: megabytes that must be free.
+///
+/// Returns:
+///     The index of the device, or None when no device fits or there is no coordinator.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.best_device(100)  # doctest: +SKIP
+///     0
+#[pyfunction]
+fn best_device(py: Python<'_>, needed_mb: u32) -> PyResult<Option<u8>> {
+    run(py, "best_device", || {
+        Ok(scheduler()?.best_device_for_group(needed_mb))
+    })
+}
+
+/// Join a group of processes that want to share a device.
+///
+/// A process is in one group at a time.
+///
+/// Args:
+///     group_id: a positive number that the processes agree on.
+///
+/// Raises:
+///     RuntimeError: there is no coordinator.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.join_affinity_group(7)  # doctest: +SKIP
+#[pyfunction]
+fn join_affinity_group(py: Python<'_>, group_id: u32) -> PyResult<()> {
+    crate::helpers::require("group_id", group_id, group_id > 0, "a positive number")?;
+    run(py, "join_affinity_group", || {
+        Ok(scheduler()?.join_affinity_group(group_id)?)
+    })
+}
+
+/// Leave the group joined with `join_affinity_group`.
+///
+/// Raises:
+///     RuntimeError: there is no coordinator.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.leave_affinity_group()  # doctest: +SKIP
+#[pyfunction]
+fn leave_affinity_group(py: Python<'_>) -> PyResult<()> {
+    run(py, "leave_affinity_group", || {
+        // Group 0 means "no group" in the coordinator.
+        Ok(scheduler()?.join_affinity_group(0)?)
+    })
+}
+
+/// Wait until a device has memory free. Other Python threads keep running.
+///
+/// Args:
+///     device: index of the device in the coordinator.
+///     needed_mb: megabytes that must be free.
+///     timeout_ms: longest wait in milliseconds; None uses `get_gpu_wait_timeout()`.
+///
+/// Raises:
+///     RuntimeError: the wait timed out.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.wait_for_gpu(0, 100, timeout_ms=5000)  # doctest: +SKIP
+#[pyfunction]
+#[pyo3(signature = (device, needed_mb, timeout_ms=None))]
+fn wait_for_gpu(
+    py: Python<'_>,
+    device: u8,
+    needed_mb: u32,
+    timeout_ms: Option<u64>,
+) -> PyResult<()> {
+    let timeout = timeout_ms.map(Duration::from_millis);
+    run(py, "wait_for_gpu", || {
+        Ok(scheduler()?.wait_for_gpu_with_timeout(device, needed_mb, timeout)?)
+    })
+}
+
+/// Set how long this process waits for GPU memory before it falls back to the CPU.
+///
+/// Args:
+///     timeout_ms: milliseconds; 0 does not wait. The default comes from
+///         CV_GPU_WAIT_TIMEOUT_MS, or is 30 seconds.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.set_gpu_wait_timeout(30_000)
+///     >>> runtime.get_gpu_wait_timeout()
+///     30000
+#[pyfunction]
+fn set_gpu_wait_timeout(py: Python<'_>, timeout_ms: u64) -> PyResult<()> {
+    run(py, "set_gpu_wait_timeout", || {
+        scheduler()?.set_gpu_wait_timeout(Duration::from_millis(timeout_ms));
         Ok(())
-    }
+    })
+}
 
-    /// Set the process-wide execution mode.
-    #[staticmethod]
-    pub fn set_execution_mode(mode: PyExecutionMode) {
-        cv_runtime::orchestrator::set_execution_mode(mode.into());
-    }
+/// Return how long this process waits for GPU memory, in milliseconds.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.get_gpu_wait_timeout() >= 0
+///     True
+#[pyfunction]
+fn get_gpu_wait_timeout(py: Python<'_>) -> PyResult<u64> {
+    run(py, "get_gpu_wait_timeout", || {
+        let millis = scheduler()?.gpu_wait_timeout().as_millis();
+        Ok(u64::try_from(millis).unwrap_or(u64::MAX))
+    })
+}
+
+/// Register a device with a memory limit in the coordinator, to test memory sharing
+/// without a GPU.
+///
+/// Args:
+///     device: index of the device in the coordinator.
+///     total_mb: megabytes that can be reserved.
+///
+/// Raises:
+///     OSError: there is no coordinator, or the index is out of range.
+///
+/// Example:
+///     >>> from cv_native import runtime
+///     >>> runtime.mock_init_device(0, 1000)  # doctest: +SKIP
+#[pyfunction]
+fn mock_init_device(py: Python<'_>, device: u8, total_mb: u32) -> PyResult<()> {
+    run(py, "mock_init_device", || {
+        Ok(scheduler()?.mock_init_device(device, total_mb)?)
+    })
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<UseDevice>()?;
+    m.add_class::<PyDevice>()?;
     m.add_class::<PyWorkloadHint>()?;
-    m.add_class::<PyExecutionMode>()?;
-    m.add_class::<PyRuntime>()?;
-    m.add_class::<PyDeviceInfo>()?;
-    m.add_class::<PyAffinityGroup>()?;
+    m.add_class::<DeviceMemory>()?;
+    crate::functions!(
+        m,
+        set_device,
+        get_device,
+        devices,
+        gpu_available,
+        num_threads,
+        set_execution_mode,
+        get_execution_mode,
+        dispatch_log,
+        device_memory,
+        reserve_device,
+        release_device,
+        best_device,
+        join_affinity_group,
+        leave_affinity_group,
+        wait_for_gpu,
+        set_gpu_wait_timeout,
+        get_gpu_wait_timeout,
+        mock_init_device,
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEVICES, OVERRIDE, device, device_name};
+
+    #[test]
+    fn the_device_table_is_indexed_by_the_enum() {
+        for (i, &(name, d)) in DEVICES.iter().enumerate() {
+            assert_eq!(d as usize, i);
+            assert_eq!(device_name(d), name);
+        }
+    }
+
+    #[test]
+    fn an_override_only_affects_its_own_thread() {
+        OVERRIDE.set(Some(super::Device::Cpu));
+        assert_eq!(device(), super::Device::Cpu);
+        let other = std::thread::spawn(device).join().expect("thread");
+        assert_eq!(other, super::Device::Auto);
+        OVERRIDE.set(None);
+    }
 }
