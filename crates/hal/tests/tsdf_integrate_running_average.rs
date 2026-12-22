@@ -96,3 +96,18 @@ fn a_moved_surface_is_followed_after_the_cap() {
     let (tsdf, _) = column(&volume)[3];
     assert!((tsdf - want).abs() < 1e-4, "tsdf {tsdf}, want {want}");
 }
+
+/// A NaN depth is a missing measurement, as 0 is: depth cameras report both.
+/// Open3D integrates a pixel only `if (d > 0)`, which NaN fails. The test here
+/// was `d <= 0 || d > 10`, which NaN passes, and one such frame left every
+/// voxel it touched NaN for good.
+#[test]
+fn a_nan_depth_is_not_integrated() {
+    let mut volume = empty_volume();
+    integrate(&mut volume, 0.42);
+    let before = volume.as_slice().unwrap().to_vec();
+    for missing in [f32::NAN, 0.0, -1.0, f32::INFINITY] {
+        integrate(&mut volume, missing);
+        assert_eq!(volume.as_slice().unwrap(), before, "depth {missing}");
+    }
+}

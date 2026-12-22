@@ -2438,7 +2438,9 @@ impl ComputeContext for CpuBackend {
                             }
 
                             let d = depth_f32[v as usize * img_w + u as usize];
-                            if d <= 0.0 || d > 10.0 {
+                            // Written so that a NaN depth, a missing
+                            // measurement, fails it and is skipped too.
+                            if !(d > 0.0 && d <= 10.0) {
                                 continue;
                             }
 
