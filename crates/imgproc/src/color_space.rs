@@ -7,9 +7,11 @@
 //! `tests/color_space_opencv_parity.rs`.
 
 use crate::Result;
+use fearless_simd::{Level, Simd, dispatch, f32x4, f32x8, mask32x8, prelude::*};
+use fearless_simd::{u8x16, u8x32, u32x8};
 use rayon::prelude::*;
 use std::sync::LazyLock;
-use wide::{f32x8, i16x8, i32x4, i32x8};
+use wide::{i16x8, i32x4, i32x8};
 
 /// Order of the red and blue channels in an interleaved colour buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -162,7 +164,7 @@ fn check_lengths(src: usize, dst: usize) -> Result<()> {
 /// Pixels handled by one parallel task. A multiple of [`LANES`].
 const CHUNK: usize = 4096;
 /// Pixels handled by one step of a vector kernel.
-const LANES: usize = 8;
+pub(crate) const LANES: usize = 8;
 
 /// The buffers of one conversion and where red is on each side. Kernels
 /// always see red first.
@@ -202,70 +204,260 @@ impl<T: Copy + Send + Sync + Default> Runner<'_, T> {
 
     /// Run a kernel that converts [`LANES`] pixels at a time. A shorter end
     /// of the buffer is padded with zeros, so it gives the same results.
-    fn vector(
-        self,
-        load: impl Fn(T) -> f32 + Sync,
-        store: impl Fn(f32x8) -> [T; LANES] + Sync,
-        f: impl Fn([f32x8; 3]) -> [f32x8; 3] + Sync,
-    ) {
-        let (sr, sb) = red_blue(self.src_order);
-        let (dr, db) = red_blue(self.dst_order);
-        let block = |src: &[[T; 3]; LANES], dst: &mut [[T; 3]; LANES]| {
-            let lane = |c: usize| {
-                let mut lane = [0.0f32; LANES];
-                for (l, px) in lane.iter_mut().zip(src) {
-                    *l = load(px[c]);
-                }
-                f32x8::from(lane)
+    fn vector(self, kernel: impl Kernel)
+    where
+        T: Interleaved,
+    {
+        #[inline(always)]
+        fn block<S: Simd, T: Interleaved>(
+            simd: S,
+            src: &[[T; 3]; LANES],
+            dst: &mut [[T; 3]; LANES],
+            [src_order, dst_order]: [ChannelOrder; 2],
+            kernel: impl Kernel,
+        ) {
+            let [a, b, c] = T::load(simd, src);
+            let color = match src_order {
+                ChannelOrder::Rgb => [a, b, c],
+                ChannelOrder::Bgr => [c, b, a],
             };
-            let [r, g, b] = f([lane(sr), lane(1), lane(sb)]).map(&store);
-            for (i, px) in dst.iter_mut().enumerate() {
-                px[dr] = r[i];
-                px[1] = g[i];
-                px[db] = b[i];
-            }
-        };
+            let [a, b, c] = kernel.apply(simd, color);
+            let color = match dst_order {
+                ChannelOrder::Rgb => [a, b, c],
+                ChannelOrder::Bgr => [c, b, a],
+            };
+            T::store(simd, color, dst);
+        }
+        let orders = [self.src_order, self.dst_order];
         self.dst
             .par_chunks_mut(CHUNK * 3)
             .zip(self.src.par_chunks(CHUNK * 3))
             .for_each(|(dst, src)| {
                 let (dst, dst_rest) = dst.as_chunks_mut::<3>().0.as_chunks_mut::<LANES>();
                 let (src, src_rest) = src.as_chunks::<3>().0.as_chunks::<LANES>();
-                for (d, s) in dst.iter_mut().zip(src) {
-                    block(s, d);
-                }
-                if !src_rest.is_empty() {
-                    let mut s = [[T::default(); 3]; LANES];
-                    let mut d = s;
-                    s[..src_rest.len()].copy_from_slice(src_rest);
-                    block(&s, &mut d);
-                    dst_rest.copy_from_slice(&d[..src_rest.len()]);
-                }
+                let mut end = [[T::default(); 3]; LANES];
+                end[..src_rest.len()].copy_from_slice(src_rest);
+                let mut end_out = end;
+                dispatch!(Level::new(), simd => {
+                    for (d, s) in dst.iter_mut().zip(src) {
+                        block(simd, s, d, orders, kernel);
+                    }
+                    block(simd, &end, &mut end_out, orders, kernel);
+                });
+                dst_rest.copy_from_slice(&end_out[..src_rest.len()]);
             });
     }
 }
 
-impl Runner<'_, u8> {
-    /// [`Runner::vector`] on `0.0..=255.0`, rounding halves to even.
-    fn bytes(self, f: impl Fn([f32x8; 3]) -> [f32x8; 3] + Sync) {
-        self.vector(f32::from, |v| store_bytes(v.fast_round_int()), f);
-    }
+/// Converts the channels of [`LANES`] pixels, red first. Implementations are
+/// `inline(always)`, see `sampling.rs`.
+trait Kernel: Copy + Sync {
+    fn apply<S: Simd>(self, simd: S, color: [f32x8<S>; 3]) -> [f32x8<S>; 3];
+}
 
-    /// [`Runner::bytes`] cutting off the fraction.
-    fn bytes_truncated(self, f: impl Fn([f32x8; 3]) -> [f32x8; 3] + Sync) {
-        self.vector(f32::from, |v| store_bytes(v.fast_trunc_int()), f);
+/// Defines each kernel as a tuple struct of its parameters.
+macro_rules! kernels {
+    ($($(#[$doc:meta])* $name:ident($($field:ident: $type:ty),*) =
+        |$simd:pat_param, $color:pat_param| $body:expr;)*) => {$(
+        $(#[$doc])*
+        #[derive(Clone, Copy)]
+        struct $name($($type),*);
+
+        impl Kernel for $name {
+            #[inline(always)]
+            fn apply<S: Simd>(self, $simd: S, $color: [f32x8<S>; 3]) -> [f32x8<S>; 3] {
+                let $name($($field),*) = self;
+                $body
+            }
+        }
+    )*};
+}
+
+/// Runs a kernel whose result is cut off, not rounded, when it is stored.
+#[derive(Clone, Copy)]
+struct Truncated<K>(K);
+
+impl<K: Kernel> Kernel for Truncated<K> {
+    #[inline(always)]
+    fn apply<S: Simd>(self, simd: S, color: [f32x8<S>; 3]) -> [f32x8<S>; 3] {
+        let [a, b, c] = self.0.apply(simd, color);
+        [a.trunc(), b.trunc(), c.trunc()]
     }
 }
 
-impl Runner<'_, f32> {
-    fn floats(self, f: impl Fn([f32x8; 3]) -> [f32x8; 3] + Sync) {
-        self.vector(|v| v, |v| v.to_array(), f);
+/// Runs a kernel for values of `0.0..=1.0` on bytes, but for its first input
+/// or output, the hue.
+#[derive(Clone, Copy)]
+struct FromBytes<K>(K);
+#[derive(Clone, Copy)]
+struct ToBytes<K>(K);
+
+impl<K: Kernel> Kernel for FromBytes<K> {
+    /// Hue, two channels to RGB.
+    #[inline(always)]
+    fn apply<S: Simd>(self, simd: S, [h, a, b]: [f32x8<S>; 3]) -> [f32x8<S>; 3] {
+        let inv = 1.0 / 255.0;
+        let [r, g, b] = self.0.apply(simd, [h, a * inv, b * inv]);
+        [r * 255.0, g * 255.0, b * 255.0]
+    }
+}
+
+impl<K: Kernel> Kernel for ToBytes<K> {
+    /// RGB to hue, two channels.
+    #[inline(always)]
+    fn apply<S: Simd>(self, simd: S, [r, g, b]: [f32x8<S>; 3]) -> [f32x8<S>; 3] {
+        let inv = 1.0 / 255.0;
+        let [h, a, b] = self.0.apply(simd, [r * inv, g * inv, b * inv]);
+        [h, a * 255.0, b * 255.0]
+    }
+}
+
+/// Interleaved pixels to and from a vector per channel.
+trait Interleaved: Copy + Send + Sync + Default {
+    fn load<S: Simd>(simd: S, pixels: &[[Self; 3]; LANES]) -> [f32x8<S>; 3];
+    fn store<S: Simd>(simd: S, channels: [f32x8<S>; 3], pixels: &mut [[Self; 3]; LANES]);
+}
+
+/// The bytes of [`LANES`] pixels, one pixel per `u32`, its first channel in
+/// the lowest byte. The highest byte holds anything.
+#[inline(always)]
+pub(crate) fn load_words<S: Simd>(simd: S, pixels: &[[u8; 3]; LANES]) -> u32x8<S> {
+    #[rustfmt::skip]
+    const UNPACK: [u8; 32] = [
+        0, 1, 2, 2, 3, 4, 5, 5, 6, 7, 8, 8, 9, 10, 11, 11,
+        4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 12, 12, 13, 14, 15, 15,
+    ];
+    let bytes = pixels.as_flattened();
+    let low = u8x16::from_slice(simd, &bytes[..16]);
+    let high = u8x16::from_slice(simd, &bytes[8..]);
+    let unpack = u8x32::load_array_ref(simd, &UNPACK);
+    u32x8::from_bytes(low.combine(high).swizzle_dyn_within_blocks(unpack))
+}
+
+impl Interleaved for u8 {
+    #[inline(always)]
+    fn load<S: Simd>(simd: S, pixels: &[[u8; 3]; LANES]) -> [f32x8<S>; 3] {
+        let words = load_words(simd, pixels);
+        [
+            (words & 0xff).to_float(),
+            ((words >> 8) & 0xff).to_float(),
+            ((words >> 16) & 0xff).to_float(),
+        ]
+    }
+
+    /// Saturated, and halves rounded to even.
+    #[inline(always)]
+    fn store<S: Simd>(simd: S, [a, b, c]: [f32x8<S>; 3], pixels: &mut [[u8; 3]; LANES]) {
+        // Pixels 0 to 3 at the start of a block, pixels 4 to 7 at its end.
+        #[rustfmt::skip]
+        const PACK: [u8; 32] = [
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 15, 15, 15,
+            0, 0, 0, 0, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14,
+        ];
+        let words = to_byte(a) | to_byte(b) << 8 | to_byte(c) << 16;
+        let pack = u8x32::load_array_ref(simd, &PACK);
+        let (low, high) = words.to_bytes().swizzle_dyn_within_blocks(pack).split();
+        let bytes = pixels.as_flattened_mut();
+        high.store_slice(&mut bytes[8..]);
+        bytes[..12].copy_from_slice(&low.as_slice()[..12]);
+    }
+}
+
+#[inline(always)]
+fn to_byte<S: Simd>(v: f32x8<S>) -> u32x8<S> {
+    v.max(0.0).min(255.0).round_ties_even().to_int()
+}
+
+/// Which 32-bit lanes of a block are the second or the third, and how the
+/// lanes of a channel spread over three vectors of interleaved pixels:
+///
+/// ```text
+/// r0 g0 b0 r1 | g1 b1 r2 g2 | b2 r3 g3 b3
+/// ```
+struct Spread<S: Simd> {
+    second: mask32x8<S>,
+    third: mask32x8<S>,
+    /// Swaps lanes 1 and 3, 0 and 1 (and 2 and 3), 0 and 2.
+    swaps: [u8x32<S>; 3],
+}
+
+impl<S: Simd> Spread<S> {
+    #[inline(always)]
+    fn new(simd: S) -> Self {
+        const fn swap(lanes: [u8; 4]) -> [u8; 32] {
+            let mut bytes = [0; 32];
+            let mut i = 0;
+            while i < 32 {
+                bytes[i] = lanes[i / 4 % 4] * 4 + (i % 4) as u8;
+                i += 1;
+            }
+            bytes
+        }
+        const SWAPS: [[u8; 32]; 3] = [swap([0, 3, 2, 1]), swap([1, 0, 3, 2]), swap([2, 1, 0, 3])];
+        Spread {
+            second: mask32x8::from_slice(simd, &[0, -1, 0, 0, 0, -1, 0, 0]),
+            third: mask32x8::from_slice(simd, &[0, 0, -1, 0, 0, 0, -1, 0]),
+            swaps: [
+                u8x32::load_array_ref(simd, &SWAPS[0]),
+                u8x32::load_array_ref(simd, &SWAPS[1]),
+                u8x32::load_array_ref(simd, &SWAPS[2]),
+            ],
+        }
+    }
+
+    /// Lanes 0 and 3 of `a`, lane 1 of `b`, lane 2 of `c`.
+    #[inline(always)]
+    fn blend(&self, a: f32x8<S>, b: f32x8<S>, c: f32x8<S>) -> f32x8<S> {
+        self.second.select(b, self.third.select(c, a))
+    }
+}
+
+impl Interleaved for f32 {
+    #[inline(always)]
+    fn load<S: Simd>(simd: S, pixels: &[[f32; 3]; LANES]) -> [f32x8<S>; 3] {
+        let values = pixels.as_flattened();
+        // Pixels 0 to 3 in the low blocks, 4 to 7 in the high ones.
+        let low = |i: usize| -> &[f32] { &values[i..i + 4] };
+        let a = f32x4::from_slice(simd, low(0)).combine(f32x4::from_slice(simd, low(12)));
+        let b = f32x4::from_slice(simd, low(4)).combine(f32x4::from_slice(simd, low(16)));
+        let c = f32x4::from_slice(simd, low(8)).combine(f32x4::from_slice(simd, low(20)));
+        let spread = Spread::new(simd);
+        [
+            spread
+                .blend(a, c, b)
+                .swizzle_dyn_within_blocks(spread.swaps[0]),
+            spread
+                .blend(b, a, c)
+                .swizzle_dyn_within_blocks(spread.swaps[1]),
+            spread
+                .blend(c, b, a)
+                .swizzle_dyn_within_blocks(spread.swaps[2]),
+        ]
+    }
+
+    #[inline(always)]
+    fn store<S: Simd>(simd: S, [r, g, b]: [f32x8<S>; 3], pixels: &mut [[f32; 3]; LANES]) {
+        let spread = Spread::new(simd);
+        let r = r.swizzle_dyn_within_blocks(spread.swaps[0]);
+        let g = g.swizzle_dyn_within_blocks(spread.swaps[1]);
+        let b = b.swizzle_dyn_within_blocks(spread.swaps[2]);
+        let vectors = [
+            spread.blend(r, g, b),
+            spread.blend(g, b, r),
+            spread.blend(b, r, g),
+        ];
+        let values = pixels.as_flattened_mut();
+        for (i, vector) in vectors.into_iter().enumerate() {
+            let (low, high) = vector.split();
+            low.store_slice(&mut values[i * 4..][..4]);
+            high.store_slice(&mut values[12 + i * 4..][..4]);
+        }
     }
 }
 
 /// Saturate to bytes.
 #[inline(always)]
-pub(crate) fn store_bytes(v: i32x8) -> [u8; LANES] {
+pub(crate) fn store_bytes(v: i32x8) -> [u8; 8] {
     let v = i16x8::from_i32x8_saturate(v);
     let v = v.max(i16x8::ZERO).min(i16x8::splat(255));
     v.to_array().map(|v| v as u8)
@@ -280,18 +472,15 @@ impl private::Convert for u8 {
             dst_order: ChannelOrder::Rgb,
         };
         match to {
-            ColorModel::Hsv => run.bytes(rgb_to_hsv_u8(180)),
-            ColorModel::HsvFull => run.bytes(rgb_to_hsv_u8(256)),
-            ColorModel::Hls => run.bytes(rgb_to_hls_u8(180.0 / 360.0)),
-            ColorModel::HlsFull => run.bytes(rgb_to_hls_u8(256.0 / 360.0)),
+            ColorModel::Hsv => run.vector(RgbToHsvBytes(180.0)),
+            ColorModel::HsvFull => run.vector(RgbToHsvBytes(256.0)),
+            ColorModel::Hls => run.vector(ToBytes(RgbToHls(180.0 / 360.0))),
+            ColorModel::HlsFull => run.vector(ToBytes(RgbToHls(256.0 / 360.0))),
             ColorModel::Lab => run.scalar(rgb_to_lab_u8()),
             ColorModel::Luv => run.scalar(rgb_to_luv_u8()),
-            ColorModel::YCrCb => run.bytes(|p| rgb_to_luma_chroma_u8(p, 11682.0, 9241.0)),
-            ColorModel::Yuv => run.bytes(|p| {
-                let [y, v, u] = rgb_to_luma_chroma_u8(p, 14369.0, 8061.0);
-                [y, u, v]
-            }),
-            ColorModel::Xyz => run.bytes(|p| matrix_u8(&RGB_TO_XYZ_Q12, p)),
+            ColorModel::YCrCb => run.vector(RgbToYCrCbBytes(11682.0, 9241.0)),
+            ColorModel::Yuv => run.vector(RgbToYuvBytes(14369.0, 8061.0)),
+            ColorModel::Xyz => run.vector(MatrixBytes(&RGB_TO_XYZ_Q12)),
         }
     }
 
@@ -304,19 +493,15 @@ impl private::Convert for u8 {
         };
         match from {
             // Truncated, not rounded: see `model_to_rgb`.
-            ColorModel::Hsv => run.bytes_truncated(hsv_to_rgb_u8(6.0 / 180.0)),
-            ColorModel::HsvFull => run.bytes_truncated(hsv_to_rgb_u8(6.0 / 255.0)),
-            ColorModel::Hls => run.bytes(hls_to_rgb_u8(6.0 / 180.0)),
-            ColorModel::HlsFull => run.bytes(hls_to_rgb_u8(6.0 / 255.0)),
+            ColorModel::Hsv => run.vector(Truncated(FromBytes(HsvToRgb(6.0 / 180.0)))),
+            ColorModel::HsvFull => run.vector(Truncated(FromBytes(HsvToRgb(6.0 / 255.0)))),
+            ColorModel::Hls => run.vector(FromBytes(HlsToRgb(6.0 / 180.0))),
+            ColorModel::HlsFull => run.vector(FromBytes(HlsToRgb(6.0 / 255.0))),
             ColorModel::Lab => run.scalar(lab_to_rgb_u8()),
             ColorModel::Luv => run.scalar(luv_to_rgb_u8()),
-            ColorModel::YCrCb => run.bytes(|[y, cr, cb]| {
-                luma_chroma_to_rgb_u8([y, cr, cb], [22987.0, -11698.0, -5636.0, 29049.0])
-            }),
-            ColorModel::Yuv => run.bytes(|[y, u, v]| {
-                luma_chroma_to_rgb_u8([y, v, u], [18678.0, -9519.0, -6472.0, 33292.0])
-            }),
-            ColorModel::Xyz => run.bytes(|p| matrix_u8(&XYZ_TO_RGB_Q12, p)),
+            ColorModel::YCrCb => run.vector(YCrCbBytesToRgb([22987.0, -11698.0, -5636.0, 29049.0])),
+            ColorModel::Yuv => run.vector(YuvBytesToRgb([18678.0, -9519.0, -6472.0, 33292.0])),
+            ColorModel::Xyz => run.vector(MatrixBytes(&XYZ_TO_RGB_Q12)),
         }
     }
 }
@@ -330,16 +515,13 @@ impl private::Convert for f32 {
             dst_order: ChannelOrder::Rgb,
         };
         match to {
-            ColorModel::Hsv | ColorModel::HsvFull => run.floats(rgb_to_hsv_f32),
-            ColorModel::Hls | ColorModel::HlsFull => run.floats(|p| rgb_to_hls(p, 1.0)),
+            ColorModel::Hsv | ColorModel::HsvFull => run.vector(RgbToHsv()),
+            ColorModel::Hls | ColorModel::HlsFull => run.vector(RgbToHls(1.0)),
             ColorModel::Lab => run.scalar(rgb_to_lab_f32()),
             ColorModel::Luv => run.scalar(rgb_to_luv_f32()),
-            ColorModel::YCrCb => run.floats(|p| rgb_to_luma_chroma_f32(p, 0.713, 0.564)),
-            ColorModel::Yuv => run.floats(|p| {
-                let [y, v, u] = rgb_to_luma_chroma_f32(p, 0.877, 0.492);
-                [y, u, v]
-            }),
-            ColorModel::Xyz => run.floats(|p| matrix_lanes(&RGB_TO_XYZ, p)),
+            ColorModel::YCrCb => run.vector(RgbToYCrCb(0.713, 0.564)),
+            ColorModel::Yuv => run.vector(RgbToYuv(0.877, 0.492)),
+            ColorModel::Xyz => run.vector(Matrix(&RGB_TO_XYZ)),
         }
     }
 
@@ -351,17 +533,13 @@ impl private::Convert for f32 {
             dst_order: order,
         };
         match from {
-            ColorModel::Hsv | ColorModel::HsvFull => run.floats(|p| hsv_to_rgb(p, 6.0 / 360.0)),
-            ColorModel::Hls | ColorModel::HlsFull => run.floats(|p| hls_to_rgb(p, 6.0 / 360.0)),
+            ColorModel::Hsv | ColorModel::HsvFull => run.vector(HsvToRgb(6.0 / 360.0)),
+            ColorModel::Hls | ColorModel::HlsFull => run.vector(HlsToRgb(6.0 / 360.0)),
             ColorModel::Lab => run.scalar(lab_to_rgb_f32()),
             ColorModel::Luv => run.scalar(luv_to_rgb_f32()),
-            ColorModel::YCrCb => run.floats(|[y, cr, cb]| {
-                luma_chroma_to_rgb_f32([y, cr, cb], [1.403, -0.714, -0.344, 1.773])
-            }),
-            ColorModel::Yuv => run.floats(|[y, u, v]| {
-                luma_chroma_to_rgb_f32([y, v, u], [1.140, -0.581, -0.395, 2.032])
-            }),
-            ColorModel::Xyz => run.floats(|p| matrix_lanes(&XYZ_TO_RGB, p)),
+            ColorModel::YCrCb => run.vector(YCrCbToRgb([1.403, -0.714, -0.344, 1.773])),
+            ColorModel::Yuv => run.vector(YuvToRgb([1.140, -0.581, -0.395, 2.032])),
+            ColorModel::Xyz => run.vector(Matrix(&XYZ_TO_RGB)),
         }
     }
 }
@@ -377,225 +555,223 @@ fn sat_u8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
-#[inline(always)]
-fn splat(v: f32) -> f32x8 {
-    f32x8::splat(v)
-}
-
-/// `a * b + c` rounded once, as OpenCV's AVX2 build computes it. The product
-/// is exact in `f64`, so only the sum rounds before the conversion. Needed
-/// where 8-bit results must not depend on it; a libm `fma` call per pixel
-/// would cost far more.
-#[inline(always)]
-fn fused(a: f32x8, b: f32x8, c: f32x8) -> f32x8 {
-    let (a, b, c) = (a.to_array(), b.to_array(), c.to_array());
-    f32x8::from(std::array::from_fn(|i| {
-        (f64::from(a[i]) * f64::from(b[i]) + f64::from(c[i])) as f32
-    }))
-}
-
 /// [`descale`] on lanes holding integers below 2^24 in size, which `f32`
 /// represents exactly.
 #[inline(always)]
-fn descale_lanes(v: f32x8, shift: i32) -> f32x8 {
-    let v = (v + splat((1 << (shift - 1)) as f32)).fast_trunc_int() >> shift;
-    f32x8::from_i32x8(v)
+fn descale_lanes<S: Simd>(v: f32x8<S>, shift: u32) -> f32x8<S> {
+    let v = v + (1 << (shift - 1)) as f32;
+    (v.to_int::<fearless_simd::i32x8<S>>() >> shift).to_float()
 }
 
 // ---------------------------------------------------------------- HSV
 
-fn rgb_to_hsv_u8(hue_range: i32) -> impl Fn([f32x8; 3]) -> [f32x8; 3] {
-    const SHIFT: i32 = 12;
-    // OpenCV reads the reciprocals from tables of `range * 2^12 / n`, rounded
-    // to integers and 0 for n = 0. For byte-sized n the f32 quotient rounds to
-    // the same integers.
-    let reciprocal = |range: f32, n: f32x8| {
-        let q = f32x8::from_i32x8((splat(range) / n.fast_max(splat(1.0))).fast_round_int());
-        q & n.simd_gt(splat(0.0))
-    };
-    let hue_range = hue_range as f32;
-    move |[r, g, b]| {
-        let (max, min) = max_min([r, g, b]);
-        let diff = max - min;
-        let s = descale_lanes(diff * reciprocal((255 << SHIFT) as f32, max), SHIFT);
-        let (red, green) = (max.simd_eq(r), max.simd_eq(g));
-        let h = red.select(
-            g - b,
-            green.select(b - r + diff * splat(2.0), r - g + diff * splat(4.0)),
-        );
-        let h = h * reciprocal(hue_range * 4096.0 / 6.0, diff);
-        // Lanes are truncated towards zero; the offset keeps them positive.
-        let h = descale_lanes(h + splat((256 << SHIFT) as f32), SHIFT) - splat(256.0);
-        let h = h + (splat(hue_range) & h.simd_lt(splat(0.0)));
-        [h, s, max]
-    }
+const HSV_SHIFT: u32 = 12;
+
+/// OpenCV reads the reciprocals from tables of `range * 2^12 / n`, rounded to
+/// integers and 0 for n = 0. For byte-sized n the f32 quotient rounds to the
+/// same integers.
+#[inline(always)]
+fn reciprocal<S: Simd>(range: f32, n: f32x8<S>) -> f32x8<S> {
+    let quotient = (range / n.max(1.0)).round_ties_even();
+    n.simd_gt(0.0).select(quotient, n)
 }
 
+/// The largest and smallest channel.
 #[inline(always)]
-fn max_min([r, g, b]: [f32x8; 3]) -> (f32x8, f32x8) {
-    (r.fast_max(g).fast_max(b), r.fast_min(g).fast_min(b))
+fn max_min<S: Simd>([r, g, b]: [f32x8<S>; 3]) -> (f32x8<S>, f32x8<S>) {
+    (r.max(g).max(b), r.min(g).min(b))
 }
 
-/// Hue in degrees, given the largest channel and `60 / (max - min)`.
+/// Hue in degrees, given the largest channel and `60 / (max - min)`. The sum
+/// is rounded once, as in OpenCV's AVX2 build.
 #[inline(always)]
-fn hue_degrees([r, g, b]: [f32x8; 3], max: f32x8, scale: f32x8) -> f32x8 {
+fn hue_degrees<S: Simd>(
+    simd: S,
+    [r, g, b]: [f32x8<S>; 3],
+    max: f32x8<S>,
+    scale: f32x8<S>,
+) -> f32x8<S> {
     let red = max.simd_eq(r);
     let green = max.simd_eq(g);
+    let degrees = |v: f32| f32x8::splat(simd, v);
     let diff = red.select(g - b, green.select(b - r, r - g));
-    let wrap = g.simd_lt(b) & splat(360.0);
-    let offset = red.select(wrap, green.select(splat(120.0), splat(240.0)));
-    fused(diff, scale, offset)
-}
-
-#[inline(always)]
-fn rgb_to_hsv_f32(rgb: [f32x8; 3]) -> [f32x8; 3] {
-    let (max, min) = max_min(rgb);
-    let eps = splat(f32::EPSILON);
-    let diff = max - min;
-    let s = diff / (max.abs() + eps);
-    [hue_degrees(rgb, max, splat(60.0) / (diff + eps)), s, max]
+    let wrap = g.simd_lt(b).select(degrees(360.0), degrees(0.0));
+    let offset = red.select(wrap, green.select(degrees(120.0), degrees(240.0)));
+    diff.mul_add_precise(scale, offset)
 }
 
 /// Given the largest, smallest and in-between channel of each colour, put
 /// them in the order the sextant `0..6` of its hue asks for.
 #[inline(always)]
-fn place_by_sextant(sextant: f32x8, max: f32x8, min: f32x8, mid: f32x8) -> [f32x8; 3] {
-    // Which sextants have the channel at its maximum and at its minimum.
-    let pick = |hi: [f32; 2], lo: [f32; 2]| {
-        let is = |k: [f32; 2]| sextant.simd_eq(splat(k[0])) | sextant.simd_eq(splat(k[1]));
-        is(hi).select(max, is(lo).select(min, mid))
-    };
+fn place_by_sextant<S: Simd>(
+    sextant: f32x8<S>,
+    max: f32x8<S>,
+    min: f32x8<S>,
+    mid: f32x8<S>,
+) -> [f32x8<S>; 3] {
+    let first = sextant.simd_eq(0.0);
+    let second = sextant.simd_eq(1.0);
+    let third = sextant.simd_eq(2.0);
+    let fourth = sextant.simd_eq(3.0);
+    let fifth = sextant.simd_eq(4.0);
+    let sixth = sextant.simd_eq(5.0);
     [
-        pick([0.0, 5.0], [2.0, 3.0]),
-        pick([1.0, 2.0], [4.0, 5.0]),
-        pick([3.0, 4.0], [0.0, 1.0]),
+        (first | sixth).select(max, (third | fourth).select(min, mid)),
+        (second | third).select(max, (fifth | sixth).select(min, mid)),
+        (fourth | fifth).select(max, (first | second).select(min, mid)),
     ]
 }
 
 /// Sextant of the hue circle (`0..6`), the position inside it, and whether
 /// the in-between channel falls there (odd sextants) or rises.
 #[inline(always)]
-fn sextant(h: f32x8) -> (f32x8, f32x8, f32x8) {
+fn sextant<S: Simd>(h: f32x8<S>) -> (f32x8<S>, f32x8<S>, mask32x8<S>) {
     let whole = h.floor();
-    let turns = (whole * splat(1.0 / 6.0)).floor();
-    let sextant = whole - turns * splat(6.0);
-    let falling = (sextant * splat(0.5)).floor() * splat(2.0);
+    let turns = (whole * (1.0 / 6.0)).floor();
+    let sextant = whole - turns * 6.0;
+    let falling = (sextant * 0.5).floor() * 2.0;
     (sextant, h - whole, falling.simd_ne(sextant))
 }
 
-#[inline(always)]
-fn hsv_to_rgb([h, s, v]: [f32x8; 3], sextants_per_unit: f32) -> [f32x8; 3] {
-    let one = splat(1.0);
-    let (sextant, f, falling) = sextant(h * splat(sextants_per_unit));
-    let min = v * (one - s);
-    let mid = v * fused(-s, falling.select(f, one - f), one);
-    place_by_sextant(sextant, v, min, mid)
-}
+kernels! {
+    /// The hue covers the given range.
+    RgbToHsvBytes(hue_range: f32) = |_, [r, g, b]| {
+        let (max, min) = max_min([r, g, b]);
+        let diff = max - min;
+        let s = descale_lanes(diff * reciprocal((255 << HSV_SHIFT) as f32, max), HSV_SHIFT);
+        let (red, green) = (max.simd_eq(r), max.simd_eq(g));
+        let h = red.select(
+            g - b,
+            green.select(b - r + diff * 2.0, r - g + diff * 4.0),
+        );
+        let h = h * reciprocal(hue_range * 4096.0 / 6.0, diff);
+        // Lanes are truncated towards zero; the offset keeps them positive.
+        let h = descale_lanes(h + (256 << HSV_SHIFT) as f32, HSV_SHIFT) - 256.0;
+        let h = h.simd_lt(0.0).select(h + hue_range, h);
+        [h, s, max]
+    };
 
-fn hsv_to_rgb_u8(sextants_per_unit: f32) -> impl Fn([f32x8; 3]) -> [f32x8; 3] {
-    move |[h, s, v]| {
-        let inv = splat(1.0 / 255.0);
-        hsv_to_rgb([h, s * inv, v * inv], sextants_per_unit).map(|c| c * splat(255.0))
-    }
-}
+    RgbToHsv() = |simd, rgb| {
+        let (max, min) = max_min(rgb);
+        let diff = max - min;
+        let s = diff / (max.abs() + f32::EPSILON);
+        [hue_degrees(simd, rgb, max, 60.0 / (diff + f32::EPSILON)), s, max]
+    };
 
-// ---------------------------------------------------------------- HLS
+    HsvToRgb(sextants_per_unit: f32) = |simd, [h, s, v]| {
+        let (sextant, f, falling) = sextant(h * sextants_per_unit);
+        let min = v * (1.0 - s);
+        let one = f32x8::splat(simd, 1.0);
+        let mid = v * (-s).mul_add_precise(falling.select(f, 1.0 - f), one);
+        place_by_sextant(sextant, v, min, mid)
+    };
 
-#[inline(always)]
-fn rgb_to_hls(rgb: [f32x8; 3], hue_scale: f32) -> [f32x8; 3] {
-    let (max, min) = max_min(rgb);
-    let (half, two) = (splat(0.5), splat(2.0));
-    let diff = max - min;
-    let sum = max + min;
-    let l = sum * half;
-    let s = diff / l.simd_lt(half).select(sum, two - sum);
-    let h = hue_degrees(rgb, max, splat(60.0) / diff) * splat(hue_scale);
-    let coloured = diff.simd_gt(splat(f32::EPSILON));
-    [h & coloured, l, s & coloured]
-}
+    RgbToHls(hue_scale: f32) = |simd, rgb| {
+        let (max, min) = max_min(rgb);
+        let diff = max - min;
+        let sum = max + min;
+        let l = sum * 0.5;
+        let s = diff / l.simd_lt(0.5).select(sum, 2.0 - sum);
+        let h = hue_degrees(simd, rgb, max, 60.0 / diff) * hue_scale;
+        let coloured = diff.simd_gt(f32::EPSILON);
+        let zero = f32x8::splat(simd, 0.0);
+        [coloured.select(h, zero), l, coloured.select(s, zero)]
+    };
 
-fn rgb_to_hls_u8(hue_scale: f32) -> impl Fn([f32x8; 3]) -> [f32x8; 3] {
-    move |rgb| {
-        let [h, l, s] = rgb_to_hls(rgb.map(|c| c * splat(1.0 / 255.0)), hue_scale);
-        [h, l * splat(255.0), s * splat(255.0)]
-    }
-}
-
-#[inline(always)]
-fn hls_to_rgb([h, l, s]: [f32x8; 3], sextants_per_unit: f32) -> [f32x8; 3] {
-    let ls = l * s;
-    let chroma = l.simd_le(splat(0.5)).select(ls, s - ls);
-    let (sextant, f, falling) = sextant(h * splat(sextants_per_unit));
-    let (max, min) = (l + chroma, l - chroma);
-    let mid = fused(
-        falling.select(-chroma, chroma),
-        f + f,
-        falling.select(max, min),
-    );
-    place_by_sextant(sextant, max, min, mid)
-}
-
-fn hls_to_rgb_u8(sextants_per_unit: f32) -> impl Fn([f32x8; 3]) -> [f32x8; 3] {
-    move |[h, l, s]| {
-        let inv = splat(1.0 / 255.0);
-        hls_to_rgb([h, l * inv, s * inv], sextants_per_unit).map(|c| c * splat(255.0))
-    }
+    HlsToRgb(sextants_per_unit: f32) = |_, [h, l, s]| {
+        let ls = l * s;
+        let chroma = l.simd_le(0.5).select(ls, s - ls);
+        let (sextant, f, falling) = sextant(h * sextants_per_unit);
+        let (max, min) = (l + chroma, l - chroma);
+        let mid = falling
+            .select(-chroma, chroma)
+            .mul_add_precise(f + f, falling.select(max, min));
+        place_by_sextant(sextant, max, min, mid)
+    };
 }
 
 // ---------------------------------------------------------------- YCrCb, YUV
 
 /// Bits of the 8-bit luma and chroma weights. Every sum below stays under
 /// 2^24, so `f32` lanes hold it exactly.
-const YUV_SHIFT: i32 = 14;
+const YUV_SHIFT: u32 = 14;
 
 /// Luma and the red and blue differences with the given weights, centred on
 /// 128.
 #[inline(always)]
-fn rgb_to_luma_chroma_u8([r, g, b]: [f32x8; 3], red_weight: f32, blue_weight: f32) -> [f32x8; 3] {
-    let y = r * splat(4899.0) + g * splat(9617.0) + b * splat(1868.0);
-    let y = descale_lanes(y, YUV_SHIFT);
-    let half = splat((128 << YUV_SHIFT) as f32);
-    let difference =
-        |c: f32x8, weight: f32| descale_lanes((c - y) * splat(weight) + half, YUV_SHIFT);
-    [y, difference(r, red_weight), difference(b, blue_weight)]
+fn rgb_to_luma_chroma_u8<S: Simd>(
+    [r, g, b]: [f32x8<S>; 3],
+    red_weight: f32,
+    blue_weight: f32,
+) -> [f32x8<S>; 3] {
+    let y = descale_lanes(r * 4899.0 + g * 9617.0 + b * 1868.0, YUV_SHIFT);
+    let half = (128 << YUV_SHIFT) as f32;
+    [
+        y,
+        descale_lanes((r - y) * red_weight + half, YUV_SHIFT),
+        descale_lanes((b - y) * blue_weight + half, YUV_SHIFT),
+    ]
 }
 
 /// Inverse with the weights red difference to red, red difference to green,
 /// blue difference to green, blue difference to blue.
 #[inline(always)]
-fn luma_chroma_to_rgb_u8([y, red, blue]: [f32x8; 3], k: [f32; 4]) -> [f32x8; 3] {
-    let half = splat(128.0);
-    let (red, blue) = (red - half, blue - half);
+fn luma_chroma_to_rgb_u8<S: Simd>([y, red, blue]: [f32x8<S>; 3], k: [f32; 4]) -> [f32x8<S>; 3] {
+    let (red, blue) = (red - 128.0, blue - 128.0);
     // Lanes are truncated towards zero; the offset keeps them positive.
-    let offset = splat((256 << YUV_SHIFT) as f32);
-    let add = |v: f32x8| y + descale_lanes(v + offset, YUV_SHIFT) - splat(256.0);
+    let offset = (256 << YUV_SHIFT) as f32;
     [
-        add(red * splat(k[0])),
-        add(red * splat(k[1]) + blue * splat(k[2])),
-        add(blue * splat(k[3])),
+        y + descale_lanes(red * k[0] + offset, YUV_SHIFT) - 256.0,
+        y + descale_lanes(red * k[1] + blue * k[2] + offset, YUV_SHIFT) - 256.0,
+        y + descale_lanes(blue * k[3] + offset, YUV_SHIFT) - 256.0,
     ]
 }
 
 #[inline(always)]
-fn rgb_to_luma_chroma_f32([r, g, b]: [f32x8; 3], red_weight: f32, blue_weight: f32) -> [f32x8; 3] {
-    let y = r * splat(0.299) + g * splat(0.587) + b * splat(0.114);
-    let half = splat(0.5);
-    [
-        y,
-        (r - y) * splat(red_weight) + half,
-        (b - y) * splat(blue_weight) + half,
-    ]
+fn rgb_to_luma_chroma_f32<S: Simd>(
+    [r, g, b]: [f32x8<S>; 3],
+    red_weight: f32,
+    blue_weight: f32,
+) -> [f32x8<S>; 3] {
+    let y = r * 0.299 + g * 0.587 + b * 0.114;
+    [y, (r - y) * red_weight + 0.5, (b - y) * blue_weight + 0.5]
 }
 
 #[inline(always)]
-fn luma_chroma_to_rgb_f32([y, red, blue]: [f32x8; 3], k: [f32; 4]) -> [f32x8; 3] {
-    let half = splat(0.5);
-    let (red, blue) = (red - half, blue - half);
+fn luma_chroma_to_rgb_f32<S: Simd>([y, red, blue]: [f32x8<S>; 3], k: [f32; 4]) -> [f32x8<S>; 3] {
+    let (red, blue) = (red - 0.5, blue - 0.5);
     [
-        y + red * splat(k[0]),
-        y + blue * splat(k[2]) + red * splat(k[1]),
-        y + blue * splat(k[3]),
+        y + red * k[0],
+        y + blue * k[2] + red * k[1],
+        y + blue * k[3],
     ]
+}
+
+kernels! {
+    RgbToYCrCbBytes(red_weight: f32, blue_weight: f32) =
+        |_, rgb| rgb_to_luma_chroma_u8(rgb, red_weight, blue_weight);
+
+    RgbToYuvBytes(red_weight: f32, blue_weight: f32) = |_, rgb| {
+        let [y, v, u] = rgb_to_luma_chroma_u8(rgb, red_weight, blue_weight);
+        [y, u, v]
+    };
+
+    YCrCbBytesToRgb(weights: [f32; 4]) = |_, color| luma_chroma_to_rgb_u8(color, weights);
+
+    YuvBytesToRgb(weights: [f32; 4]) =
+        |_, [y, u, v]| luma_chroma_to_rgb_u8([y, v, u], weights);
+
+    RgbToYCrCb(red_weight: f32, blue_weight: f32) =
+        |_, rgb| rgb_to_luma_chroma_f32(rgb, red_weight, blue_weight);
+
+    RgbToYuv(red_weight: f32, blue_weight: f32) = |_, rgb| {
+        let [y, v, u] = rgb_to_luma_chroma_f32(rgb, red_weight, blue_weight);
+        [y, u, v]
+    };
+
+    YCrCbToRgb(weights: [f32; 4]) = |_, color| luma_chroma_to_rgb_f32(color, weights);
+
+    YuvToRgb(weights: [f32; 4]) = |_, [y, u, v]| luma_chroma_to_rgb_f32([y, v, u], weights);
 }
 
 // ---------------------------------------------------------------- XYZ
@@ -628,19 +804,29 @@ fn dot_f32(row: &[f32; 3], p: [f32; 3]) -> f32 {
     row[0] * p[0] + row[1] * p[1] + row[2] * p[2]
 }
 
+/// Product of a row of a matrix and a colour.
 #[inline(always)]
-fn matrix_lanes(m: &[[f64; 3]; 3], [a, b, c]: [f32x8; 3]) -> [f32x8; 3] {
-    m.map(|row| a * splat(row[0] as f32) + b * splat(row[1] as f32) + c * splat(row[2] as f32))
+fn dot_lanes<S: Simd>(row: [f32; 3], [a, b, c]: [f32x8<S>; 3]) -> f32x8<S> {
+    a * row[0] + b * row[1] + c * row[2]
 }
 
+/// Product with a 12-bit row, rounded.
 #[inline(always)]
-fn matrix_u8(m: &[[i32; 3]; 3], [a, b, c]: [f32x8; 3]) -> [f32x8; 3] {
+fn dot_bytes<S: Simd>(row: [i32; 3], color: [f32x8<S>; 3]) -> f32x8<S> {
     // Lanes are truncated towards zero; the offset keeps them positive.
-    let offset = splat((1024 << LAB_SHIFT) as f32);
-    m.map(|row| {
-        let sum = a * splat(row[0] as f32) + b * splat(row[1] as f32) + c * splat(row[2] as f32);
-        descale_lanes(sum + offset, LAB_SHIFT as i32) - splat(1024.0)
-    })
+    let sum = dot_lanes(row.map(|v| v as f32), color) + (1024 << LAB_SHIFT) as f32;
+    descale_lanes(sum, LAB_SHIFT) - 1024.0
+}
+
+kernels! {
+    Matrix(m: &'static [[f64; 3]; 3]) = |_, color| {
+        let [a, b, c] = m.map(|row| row.map(|v| v as f32));
+        [dot_lanes(a, color), dot_lanes(b, color), dot_lanes(c, color)]
+    };
+
+    MatrixBytes(m: &'static [[i32; 3]; 3]) = |_, color| {
+        [dot_bytes(m[0], color), dot_bytes(m[1], color), dot_bytes(m[2], color)]
+    };
 }
 
 #[inline(always)]
