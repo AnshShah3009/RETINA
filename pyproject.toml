@@ -1,21 +1,53 @@
 [build-system]
-requires = ["maturin>=1.5,<2.0"]
+requires = ["maturin>=1.9.4,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "cv_native"
-version = "0.1.0"
-description = "Native Python bindings for Rust CV library"
-requires-python = ">=3.7"
-license = { file = "LICENSE" }
+name = "cv-native"
+# The version comes from Cargo: `workspace.package.version` in Cargo.toml.
+dynamic = ["version"]
+description = "Computer vision in Rust with NumPy arrays: image processing, features, point clouds, registration, SLAM"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/*"]
+authors = [{ name = "Ansh Shah and the RETINA contributors" }]
+keywords = ["computer-vision", "image-processing", "point-cloud", "slam", "opencv"]
 classifiers = [
-    "License :: OSI Approved :: MIT License",
-    "Programming Language :: Rust",
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: Implementation :: CPython",
-    "Programming Language :: Python :: Implementation :: PyPy",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Image Processing",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+    "Typing :: Typed",
 ]
+dependencies = ["numpy>=1.23"]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "mypy>=1.15"]
+
+[project.urls]
+Homepage = "https://github.com/AnshShah3009/RETINA"
+Documentation = "https://github.com/AnshShah3009/RETINA/blob/master/docs/PYTHON.md"
 
 [tool.maturin]
-features = ["pyo3/extension-module"]
-module-name = "cv_native"
 manifest-path = "crates/python/Cargo.toml"
+python-source = "crates/python/python"
+module-name = "cv_native._native"
+features = ["pyo3/extension-module"]
+strip = true
+
+[tool.pytest.ini_options]
+testpaths = ["crates/python/tests"]
+addopts = "--import-mode=importlib"
+
+[tool.ruff]
+line-length = 100

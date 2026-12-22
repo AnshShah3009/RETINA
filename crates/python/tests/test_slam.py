@@ -1,0 +1,85 @@
+"""cv_native.slam on a rendered camera path in front of a textured wall."""
+
+import numpy as np
+import pytest
+from cv_native import slam
+
+CAMERA = np.array([[400.0, 0, 160], [0, 400, 120], [0, 0, 1]])
+
+
+def make_wall():
+    """Random rectangles, 300 pixels per metre."""
+    rng = np.random.default_rng(11)
+    wall = np.full((900, 1200), 128, np.uint8)
+    for _ in range(900):
+        top, left = rng.integers(0, 890), rng.integers(0, 1190)
+        height, width = rng.integers(6, 50, 2)
+        wall[top : top + height, left : left + width] = rng.integers(0, 256)
+    return wall
+
+
+WALL = make_wall()
+
+
+def render(center, angle):
+    """Image, depth and world-to-camera transform of a camera that turned about y."""
+    y, x = np.mgrid[:240, :320]
+    rays = np.stack([(x - 160) / 400, (y - 120) / 400, np.ones_like(x, float)], axis=-1)
+    c, s = np.cos(angle), np.sin(angle)
+    rotation = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+    rays = rays @ rotation.T
+    depth = (2 - center[2]) / rays[..., 2]  # the wall is the plane z = 2
+    points = center + rays * depth[..., None]
+    u, v = points[..., 0] * 300 + 600, points[..., 1] * 300 + 450
+    left, top = np.int64(u), np.int64(v)
+    right, below = u - left, v - top
+    image = sum(
+        weight * WALL[top + dy, left + dx]
+        for dy, dx, weight in (
+            (0, 0, (1 - below) * (1 - right)),
+            (0, 1, (1 - below) * right),
+            (1, 0, below * (1 - right)),
+            (1, 1, below * right),
+        )
+    )
+    pose = np.eye(4)
+    pose[:3, :3], pose[:3, 3] = rotation.T, -rotation.T @ center
+    return np.uint8(image), depth.astype(np.float32), pose
+
+
+def test_rgbd_tracking_follows_the_camera():
+    tracker = slam.Slam((320, 240), CAMERA)
+    for i in range(20):
+        center = np.array([0.02 * i, 0.01 * np.sin(i / 4), 0.01 * i])
+        image, depth, truth = render(center, 0.004 * i)
+        pose, tracked = tracker.process_frame(image, depth)
+        assert pose.shape == (4, 4) and tracked.dtype == np.int64 and len(tracked) > 30
+        assert np.linalg.norm(pose[:3, :3].T @ -pose[:3, 3] - center) < 0.06
+        np.testing.assert_allclose(pose[:3, :3], truth[:3, :3], atol=0.04)
+    assert tracker.num_map_points >= len(tracked) and tracker.num_keyframes >= 1
+
+
+def test_the_first_frame_without_depth_has_no_pose():
+    tracker = slam.Slam((320, 240), CAMERA)
+    with pytest.raises(RuntimeError, match="no pose yet"):
+        tracker.process_frame(render(np.zeros(3), 0)[0])
+
+
+def test_bad_input():
+    with pytest.raises(ValueError, match="^size: expected a positive"):
+        slam.Slam((0, 240), CAMERA)
+    with pytest.raises(ValueError, match="^camera_matrix: expected"):
+        slam.Slam((320, 240), CAMERA.T)
+    with pytest.raises(TypeError, match="^camera_matrix: expected dtype float64"):
+        slam.Slam((320, 240), CAMERA.astype(np.float32))
+    tracker = slam.Slam((320, 240), CAMERA)
+    image, depth, _ = render(np.zeros(3), 0)
+    with pytest.raises(ValueError, match=r"^image: expected shape \(240, 320\), got \(320, 240\)"):
+        tracker.process_frame(image.T)
+    with pytest.raises(TypeError, match="^depth: expected dtype float32"):
+        tracker.process_frame(image, depth.astype(np.float64))
+    with pytest.raises(ValueError, match=r"^depth: expected shape \(240, 320\)"):
+        tracker.process_frame(image, depth[1:])
+    # An image without texture and a depth image without values are not a crash.
+    with pytest.raises(RuntimeError):
+        tracker.process_frame(np.zeros_like(image), np.zeros_like(depth))
