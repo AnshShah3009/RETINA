@@ -14,8 +14,9 @@
 //!    for every view, its `neighbours` most similar views, which is how a real
 //!    system keeps non-adjacent (loop-closing) pairs in the covisibility graph.
 //!
-//! 2. **Pair verification.** Descriptors are matched with Lowe's ratio test and
-//!    a mutual-consistency (cross) check, the fundamental matrix is estimated
+//! 2. **Pair verification.** Descriptors are matched (binary ones by Hamming
+//!    distance, SIFT by L2) with Lowe's ratio test and a mutual-consistency
+//!    (cross) check, the fundamental matrix is estimated
 //!    from the matches with a deterministic RANSAC (see *Determinism* below),
 //!    and a homography is fitted from those same matches. A normalized
 //!    MSAC model-selection score identifies pairs explained significantly better
@@ -101,7 +102,7 @@ use cv_calib3d::{
     solve_pnp_ransac, triangulate_points,
 };
 use cv_core::{CameraIntrinsics, Descriptors, KeyPoint, Pose};
-use cv_features::matcher::{MatchType, Matcher};
+use cv_features::matcher::{DescriptorKind, Matcher};
 use nalgebra::{Matrix3, Matrix3x4, Point2, Point3, Vector3};
 
 use crate::bundle_adjustment::{BundleAdjustmentConfig, SfMState, bundle_adjust};
@@ -137,6 +138,40 @@ impl View {
             width,
             height,
         }
+    }
+
+    /// Build a view from descriptors that carry their keypoints, as every
+    /// detector in `cv-features` returns them.
+    ///
+    /// Binary descriptors (ORB, BRIEF, AKAZE, ...) are matched by Hamming
+    /// distance and 128-byte SIFT descriptors by L2 distance; see
+    /// [`DescriptorKind`]. All views of a map need the same detector.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use cv_core::{CpuTensor, TensorShape};
+    /// use cv_features::Sift;
+    /// use cv_hal::{compute::ComputeDevice, cpu::CpuBackend};
+    /// use cv_sfm::View;
+    ///
+    /// // One bright square on black.
+    /// let (w, h) = (96, 64);
+    /// let inside = |i: usize| (24..40).contains(&(i / w)) && (40..56).contains(&(i % w));
+    /// let pixels = (0..w * h).map(|i| if inside(i) { 220 } else { 0 }).collect();
+    /// let image = CpuTensor::from_vec(pixels, TensorShape::new(1, h, w))?;
+    ///
+    /// let cpu = CpuBackend::new().expect("a CPU");
+    /// let (_, descriptors) = Sift::new()
+    ///     .detect_and_compute(&ComputeDevice::Cpu(&cpu), &image)
+    ///     .expect("features");
+    /// let view = View::from_descriptors(descriptors, w as u32, h as u32);
+    /// assert!(!view.is_empty());
+    /// # Ok::<(), cv_core::Error>(())
+    /// ```
+    pub fn from_descriptors(descriptors: Descriptors, width: u32, height: u32) -> Self {
+        let keypoints = descriptors.iter().map(|d| d.keypoint).collect();
+        Self::new(keypoints, descriptors, width, height)
     }
 
     /// Number of usable features (the minimum of the two parallel lists).
@@ -1108,7 +1143,8 @@ fn gather_correspondences_matching(
         return corr;
     }
 
-    let matcher = Matcher::new(MatchType::BruteForce).with_ratio_test(config.map_ratio);
+    let matcher =
+        Matcher::new(DescriptorKind::of(&map_descs).match_type()).with_ratio_test(config.map_ratio);
     for (view, entry) in corr.iter_mut().enumerate() {
         if est.cam_of_view[view].is_some() {
             continue;
@@ -1282,7 +1318,7 @@ fn verify_pair(
         return (0, None);
     }
 
-    let matcher = Matcher::new(MatchType::BruteForce)
+    let matcher = Matcher::new(DescriptorKind::of(&va.descriptors).match_type())
         .with_ratio_test(config.ratio)
         .with_cross_check();
     let matches = matcher.match_descriptors(&va.descriptors, &vb.descriptors);
