@@ -1,33 +1,13 @@
 name: Build and Test
 
+# Manual only, so pushes and pull requests use no Actions minutes. Run it on
+# `master` for a release: Actions > Build and Test > Run workflow, or
+# `gh workflow run build.yml --ref master`. Day to day, `scripts/check.sh`
+# runs these checks locally.
 on:
-  push:
-    branches: [ master, develop, research/cubecl ]
-    paths:
-      - '**/*.rs'
-      # Shaders are compiled into the crates with include_str!, and the
-      # .npy files are test fixtures; changes to either change results.
-      - '**/*.wgsl'
-      - '**/*.npy'
-      - '**/Cargo.toml'
-      - '**/Cargo.lock'
-      - 'deny.toml'
-      - '.github/workflows/build.yml'
-  pull_request:
-    branches: [ master, develop, research/cubecl ]
-    paths:
-      - '**/*.rs'
-      # Shaders are compiled into the crates with include_str!, and the
-      # .npy files are test fixtures; changes to either change results.
-      - '**/*.wgsl'
-      - '**/*.npy'
-      - '**/Cargo.toml'
-      - '**/Cargo.lock'
-      - 'deny.toml'
-      - '.github/workflows/build.yml'
   workflow_dispatch:
 
-# A newer push to the same branch or PR supersedes the running one.
+# A newer run on the same branch supersedes the running one.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
