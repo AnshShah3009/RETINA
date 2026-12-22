@@ -464,6 +464,14 @@ fn timings() {
         let sync = || futures::executor::block_on(client.sync()).unwrap();
         println!("\nCubeCL {id:?} on {}", client.properties().identity.name);
 
+        let start = std::time::Instant::now();
+        let small = up(&ctx, &IMAGE_5X7, &[1, 1, 5, 7]);
+        let kernel = up(&ctx, &KERNEL_3X3, &[1, 1, 3, 3]);
+        be::conv2d(&ctx, &small, &kernel, 1, 1).unwrap();
+        sync();
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        println!("  first convolution, compilation included: {ms:.3} ms");
+
         for (label, data) in [("1080p", &frame), ("4M f32", &cloud)] {
             let ms = median_ms(|| {
                 std::hint::black_box(up(&ctx, data, &[data.len()]));
@@ -532,6 +540,13 @@ fn timings() {
         _phantom: std::marker::PhantomData,
     };
     println!("\nhand-written WGSL");
+    let start = std::time::Instant::now();
+    let small = tensor(&IMAGE_5X7, 5, 7);
+    let kernel = tensor(&KERNEL_3X3, 3, 3);
+    convolve_2d(&gpu, &small, &kernel, BorderMode::Constant(0.0)).unwrap();
+    wait();
+    let ms = start.elapsed().as_secs_f64() * 1e3;
+    println!("  first convolution, compilation included: {ms:.3} ms");
     for (label, data) in [("1080p", &frame), ("4M f32", &cloud)] {
         let ms = median_ms(|| {
             std::hint::black_box(upload(data));

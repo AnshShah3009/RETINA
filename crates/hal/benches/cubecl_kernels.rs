@@ -5,14 +5,19 @@
 //! excluded by a warm-up launch, allocation of the output is included because
 //! every wrapper allocates one.
 //!
-//! Requires the `cubecl` feature and a GPU adapter:
+//! Requires the `cubecl` feature and a GPU. It runs on the runtime
+//! `cubecl_proto::default_device` picks, which the group names carry: wgpu, or
+//! CUDA when the build has it and the machine can use it:
 //!
 //!   cargo bench -p cv-hal --features cubecl --bench cubecl_kernels
+//!   cargo bench -p cv-hal --features cubecl-cuda --bench cubecl_kernels
+//!
+//! For CUDA, wgpu and the hand-written WGSL kernels side by side, see the
+//! `timings` test in `tests/cubecl_runtime.rs`.
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
-use cubecl_wgpu::WgpuDevice;
 use cv_hal::gpu_kernels::cubecl_advanced as adv;
 use cv_hal::gpu_kernels::cubecl_backend as be;
 use cv_hal::gpu_kernels::cubecl_optimized as opt;
@@ -36,6 +41,10 @@ fn up(c: &Client, v: &[f32], shape: Vec<usize>) -> TensorHandle {
     proto::tensor_from_slice(c, v, shape).expect("upload")
 }
 
+fn client() -> Client {
+    proto::default_device().expect("a GPU").client()
+}
+
 fn sync(c: &Client) {
     futures::executor::block_on(c.sync()).expect("cubecl stream error");
 }
@@ -48,11 +57,11 @@ const CONV_SHAPES: [(&str, usize, usize, usize, usize, usize, usize, usize, usiz
 ];
 
 fn bench_conv2d(c: &mut Criterion) {
-    let client = cubecl::Device::Wgpu(WgpuDevice::default()).client();
+    let client = client();
     let be_ctx = be::CubeCLContext::new(client.clone());
     let opt_ctx = opt::OptimizedContext::new(client.clone(), false);
 
-    let mut group = c.benchmark_group("cubecl_conv2d");
+    let mut group = c.benchmark_group(format!("cubecl_conv2d_{}", client.name()));
     group.measurement_time(Duration::from_secs(5));
     group.sample_size(20);
 
@@ -94,11 +103,11 @@ fn bench_conv2d(c: &mut Criterion) {
 }
 
 fn bench_misc(c: &mut Criterion) {
-    let client = cubecl::Device::Wgpu(WgpuDevice::default()).client();
+    let client = client();
     let be_ctx = be::CubeCLContext::new(client.clone());
     let adv_ctx = adv::AdvancedContext::new(client.clone());
 
-    let mut group = c.benchmark_group("cubecl_misc");
+    let mut group = c.benchmark_group(format!("cubecl_misc_{}", client.name()));
     group.measurement_time(Duration::from_secs(5));
     group.sample_size(20);
 
@@ -151,10 +160,10 @@ const PYRAMID_SHAPES: [(&str, usize, usize, usize); 3] = [
 /// the same plan replaying a captured graph. Every variant computes the same
 /// bits; the input is uploaded once, outside the loop.
 fn bench_pyramid(c: &mut Criterion) {
-    let client = cubecl::Device::Wgpu(WgpuDevice::default()).client();
+    let client = client();
     let adv_ctx = adv::AdvancedContext::new(client.clone());
 
-    let mut group = c.benchmark_group("cubecl_pyramid");
+    let mut group = c.benchmark_group(format!("cubecl_pyramid_{}", client.name()));
     group.measurement_time(Duration::from_secs(5));
     group.sample_size(50);
 
