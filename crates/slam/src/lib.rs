@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 pub mod local_ba;
 pub(crate) mod local_map;
+pub mod loop_closure;
 pub mod mapping;
 pub mod pose_graph;
+pub(crate) mod stereo;
 pub mod tracking;
 pub mod types;
 
@@ -10,15 +12,28 @@ pub use cv_video::kalman;
 pub use cv_video::kalman::{
     DynamicKalmanFilter, ExtendedKalmanFilter, KalmanFilter, KalmanFilterState,
 };
+pub use loop_closure::{LoopCloser, LoopClosure};
+pub use stereo::StereoRig;
 pub use types::{KeyFrame, MapPoint, WorldMap};
 
 use crate::tracking::Tracker;
 use cv_core::{CameraIntrinsics, Pose, Tensor, storage::CpuStorage};
 
+/// Tracking, mapping and loop closure in one: feed it frames, and it returns
+/// the pose of each and keeps the map.
+///
+/// When the camera comes back to a place it has mapped, the drift since then is
+/// taken out of the map and out of the pose that is returned. Earlier poses are
+/// not sent again: read the corrected ones from the keyframes, and see
+/// [`LoopCloser::closures`] for what has been closed.
 pub struct Slam {
     pub map: WorldMap,
     pub tracker: Tracker,
     pub intrinsics: CameraIntrinsics,
+    /// `None` turns loop closure off. Then clear
+    /// [`Tracker::track_local_map`] too, so that a returning camera at least
+    /// finds the old points by their projection.
+    pub loop_closer: Option<LoopCloser>,
 }
 
 impl Slam {
@@ -26,11 +41,45 @@ impl Slam {
         group: std::sync::Arc<cv_runtime::ResourceGroup>,
         intrinsics: CameraIntrinsics,
     ) -> Self {
+        let mut tracker = Tracker::new(group, intrinsics);
+        tracker.track_local_map = true;
         Self {
             map: WorldMap::default(),
-            tracker: Tracker::new(group, intrinsics),
+            tracker,
             intrinsics,
+            loop_closer: Some(LoopCloser::new()),
         }
+    }
+
+    /// Look for a loop if the frame became a keyframe, and correct the pose
+    /// and the tracked points of the frame if one was closed.
+    fn close_loop(&mut self, tracked: (Pose, Vec<usize>)) -> (Pose, Vec<usize>) {
+        let Some(closer) = &mut self.loop_closer else {
+            return tracked;
+        };
+        let (pose, indices) = tracked;
+        // Closing merges points and renumbers the rest; the features they were
+        // tracked by stay.
+        let features = self.map.keyframes.last().map(|kf| {
+            let kf = kf.read().unwrap_or_else(|e| e.into_inner());
+            let seen: std::collections::HashSet<u64> = indices.iter().map(|i| *i as u64).collect();
+            let hit = |p: &Option<u64>| p.is_some_and(|p| seen.contains(&p));
+            (0..kf.map_points.len())
+                .filter(|&f| hit(&kf.map_points[f]))
+                .collect::<Vec<_>>()
+        });
+        let Some(closure) = closer.process_keyframe(&mut self.tracker, &mut self.map) else {
+            return (pose, indices);
+        };
+        let kf = self.map.keyframes[closure.keyframe as usize]
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let indices = features
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|f| kf.map_points[f].map(|p| p as usize))
+            .collect();
+        (closure.correct(&pose), indices)
     }
 
     /// Track one monocular frame. See [`Tracker::process_frame`]: the first
@@ -46,6 +95,7 @@ impl Slam {
 
         // Front-end tracking
         let res = self.tracker.process_frame(&tensor, &mut self.map);
+        let res = res.map(|tracked| self.close_loop(tracked));
 
         // Clear pooled buffers to avoid accumulation
         cv_hal::buffer_utils::global_pool().clear();
@@ -79,6 +129,29 @@ impl Slam {
         let res = self
             .tracker
             .process_frame_with_depth(&tensor, &depth, &mut self.map);
+        let res = res.map(|tracked| self.close_loop(tracked));
+        cv_hal::buffer_utils::global_pool().clear();
+        res
+    }
+
+    /// Track one rectified stereo pair. The first one bootstraps a metric map.
+    /// See [`Tracker::process_stereo_frame`].
+    pub fn process_stereo_images(
+        &mut self,
+        left: &image::GrayImage,
+        right: &image::GrayImage,
+        rig: &StereoRig,
+    ) -> Result<(Pose, Vec<usize>), String> {
+        let tensor = |image: &image::GrayImage| -> Result<Tensor<u8, CpuStorage<u8>>, String> {
+            let (h, w) = (image.height() as usize, image.width() as usize);
+            Tensor::from_vec(image.to_vec(), cv_core::TensorShape::new(1, h, w))
+                .map_err(|e| e.to_string())
+        };
+        let (left, right) = (tensor(left)?, tensor(right)?);
+        let res = self
+            .tracker
+            .process_stereo_frame(&left, &right, rig, &mut self.map);
+        let res = res.map(|tracked| self.close_loop(tracked));
         cv_hal::buffer_utils::global_pool().clear();
         res
     }

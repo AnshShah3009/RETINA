@@ -89,16 +89,12 @@ impl PoseGraph {
         });
     }
 
-    /// Optimize the pose graph using Gauss-Newton optimization.
+    /// Optimize the pose graph with Levenberg-Marquardt.
     ///
     /// Refines all camera poses to minimize the sum of squared errors across
     /// all pose constraints (edges) while maintaining consistency of the trajectory.
-    ///
-    /// # Algorithm
-    /// Uses Gauss-Newton optimization with:
-    /// - Automatic differentiation via numerical derivatives
-    /// - Regularization with small diagonal perturbation (1e-6)
-    /// - Convergence when error is below 1e-9 or iteration limit reached
+    /// The solver is [`cv_optimize::pose_graph::PoseGraph`]; use it directly for
+    /// edges with a robust kernel.
     ///
     /// # Constraints
     /// - First pose (index 0) is fixed as the reference frame
@@ -110,22 +106,21 @@ impl PoseGraph {
     ///
     /// # Returns
     /// - `Ok(final_error)` with sum of weighted squared errors after optimization
-    /// - `Err(msg)` if Cholesky decomposition fails (non-positive-definite Hessian)
+    /// - `Err(msg)` for an edge that names a missing pose or is not finite
     ///
     /// # Example
-    /// ```ignore
-    /// # use cv_optimize::pose_graph::PoseGraph;
-    /// # use nalgebra::{Isometry3, Vector3, Matrix6};
+    /// ```
+    /// use cv_core::Pose;
+    /// use cv_slam::pose_graph::PoseGraph;
+    /// use nalgebra::{Matrix3, Matrix6, Vector3};
+    ///
+    /// let step = Pose::new(Matrix3::identity(), Vector3::new(0.1, 0.0, 0.0));
     /// let mut graph = PoseGraph::new();
-    /// let pose1 = Isometry3::identity();
-    /// let pose2 = Isometry3::translation(0.1, 0.0, 0.0);
-    ///
-    /// graph.add_node(0, pose1);
-    /// graph.add_node(1, pose2);
-    /// graph.add_edge(id1, id2, pose2, Matrix6::identity());
-    ///
-    /// let result = graph.optimize(10);
-    /// assert!(result.is_ok());
+    /// let a = graph.add_pose(Pose::identity());
+    /// let b = graph.add_pose(Pose::identity());
+    /// graph.add_edge(a, b, step, Matrix6::identity());
+    /// assert!(graph.optimize(10).unwrap() < 1e-12);
+    /// assert!((graph.poses[b].translation.x - 0.1).abs() < 1e-9);
     /// ```
     pub fn optimize(&mut self, iterations: usize) -> Result<f64, String> {
         if self.poses.is_empty() {

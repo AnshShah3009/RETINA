@@ -10,6 +10,7 @@ use cv_core::{CameraIntrinsics, Pose, TypedPose};
 use cv_features::Descriptors;
 use nalgebra::{Matrix3, Matrix3x4, Point2, Point3, UnitQuaternion, Vector3};
 use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
 /// Largest Hamming distance (of 256 bits) accepted for a projection match.
 pub(crate) const MAX_PROJECTION_HAMMING: u32 = 64;
@@ -74,6 +75,36 @@ pub(crate) fn keyframe_world_to_camera(p: &TypedPose) -> Pose {
     Pose::new(r_cw, -(r_cw * c))
 }
 
+/// Tracked points a keyframe must observe to belong to the local map. One or
+/// two can be wrong matches, and would connect it to an unrelated place.
+const MIN_LOCAL_VOTES: usize = 3;
+
+/// Indices, in order, of the points observed by the keyframes that observe
+/// `tracked`: the part of the map around the camera.
+pub(crate) fn local_points(map: &WorldMap, tracked: &[Arc<RwLock<MapPoint>>]) -> Vec<usize> {
+    let mut votes = vec![0usize; map.keyframes.len()];
+    for p in tracked {
+        for &(kf, _) in &p.read().unwrap_or_else(|e| e.into_inner()).observations {
+            if let Some(v) = votes.get_mut(kf as usize) {
+                *v += 1;
+            }
+        }
+    }
+    let mut local = vec![false; map.points.len()];
+    for (kf, votes) in map.keyframes.iter().zip(votes) {
+        if votes < MIN_LOCAL_VOTES {
+            continue;
+        }
+        let kf = kf.read().unwrap_or_else(|e| e.into_inner());
+        for &id in kf.map_points.iter().flatten() {
+            if let Some(slot) = local.get_mut(id as usize) {
+                *slot = true;
+            }
+        }
+    }
+    (0..local.len()).filter(|&i| local[i]).collect()
+}
+
 /// Match map points to a frame's descriptors by projecting them with `pose`
 /// and searching a `radius`-pixel window around each projection.
 ///
@@ -84,12 +115,15 @@ pub(crate) fn keyframe_world_to_camera(p: &TypedPose) -> Pose {
 /// near-duplicate anywhere in the map - and a map that grows by keyframes has
 /// many, since neighbouring keyframes see the same surfaces.
 ///
+/// `points` limits the search to those map indices; `None` is the whole map.
+///
 /// Returns `(map index, descriptor index)`; each descriptor is used at most
 /// once (the closest map point keeps it).
 pub(crate) fn match_by_projection(
     k: &CameraIntrinsics,
     descriptors: &Descriptors,
     map: &WorldMap,
+    points: Option<&[usize]>,
     pose: &Pose,
     radius: f64,
 ) -> Vec<(usize, usize)> {
@@ -115,8 +149,9 @@ pub(crate) fn match_by_projection(
         bins
     });
     let mut best_for_query: Vec<Option<(u32, usize)>> = vec![None; kps.len()];
-    for (mi, p) in map.points.iter().enumerate() {
-        let p = p.read().unwrap_or_else(|e| e.into_inner());
+    for i in 0..points.map_or(map.points.len(), <[usize]>::len) {
+        let mi = points.map_or(i, |ids| ids[i]);
+        let p = read_point(map, mi);
         let Some(uv) = project(k, pose, &p.world_pos.coords.cast::<f64>()) else {
             continue;
         };
@@ -242,7 +277,7 @@ pub(crate) fn refine_pose(
 }
 
 /// Median depth of the map points a keyframe observes, in its own camera.
-fn keyframe_median_depth(map: &WorldMap, kf_index: usize) -> Option<f64> {
+pub(crate) fn keyframe_median_depth(map: &WorldMap, kf_index: usize) -> Option<f64> {
     let kf = map.keyframes[kf_index]
         .read()
         .unwrap_or_else(|e| e.into_inner());
@@ -559,7 +594,7 @@ fn write_point(map: &WorldMap, i: usize) -> std::sync::RwLockWriteGuard<'_, MapP
 /// A keyframe that already observes `keep` cannot observe it twice, so
 /// `drop`'s feature there is unlinked instead of transferred. Returns nothing;
 /// the caller culls `drop` once it has no observations.
-fn merge_into(map: &mut WorldMap, keep: usize, drop_at: usize) {
+pub(crate) fn merge_into(map: &mut WorldMap, keep: usize, drop_at: usize) {
     if keep == drop_at || keep >= map.points.len() || drop_at >= map.points.len() {
         return;
     }
@@ -606,6 +641,17 @@ fn merge_into(map: &mut WorldMap, keep: usize, drop_at: usize) {
 /// One point is fused to one feature, the closest acceptable one. Returns how
 /// many features were attached or merged.
 pub(crate) fn fuse_keyframe(k: &CameraIntrinsics, map: &mut WorldMap, kf_index: usize) -> usize {
+    let all: Vec<usize> = (0..map.points.len()).collect();
+    fuse_points(k, map, kf_index, &all)
+}
+
+/// [`fuse_keyframe`] for some of the map points, given by index.
+pub(crate) fn fuse_points(
+    k: &CameraIntrinsics,
+    map: &mut WorldMap,
+    kf_index: usize,
+    points: &[usize],
+) -> usize {
     if kf_index >= map.keyframes.len() || map.points.is_empty() {
         return 0;
     }
@@ -649,7 +695,7 @@ pub(crate) fn fuse_keyframe(k: &CameraIntrinsics, map: &mut WorldMap, kf_index: 
         dist: f64,
     }
     let mut cands = Vec::new();
-    for pi in 0..map.points.len() {
+    for &pi in points {
         let point = read_point(map, pi);
         if point.observations.is_empty() {
             continue;
@@ -925,12 +971,47 @@ mod tests {
         descs.push(Descriptor::new(vec![7; 32], KeyPoint::new(46.5, 50.0)));
         descs.push(Descriptor::new(vec![7; 32], KeyPoint::new(90.0, 50.0)));
         let pose = keyframe_world_to_camera(&identity_pose());
-        let pairs = match_by_projection(&intrinsics(), &descs, &map, &pose, radius);
+        let pairs = match_by_projection(&intrinsics(), &descs, &map, None, &pose, radius);
         assert_eq!(
             pairs,
             vec![(0, 0)],
             "lower index must win an equal Hamming: {pairs:?}"
         );
+    }
+
+    /// Points 0-3 and 4 are seen by keyframe 0, 4-6 by keyframe 1 and 7 by
+    /// keyframe 2. Tracking 0-3 and 7 is three votes or more for keyframe 0,
+    /// and one, which may be a wrong match, for keyframe 2.
+    #[test]
+    fn the_local_map_is_what_the_voted_keyframes_see() {
+        let mut map = WorldMap::new();
+        let seen_by: [&[(u64, usize)]; 8] = [
+            &[(0, 0)],
+            &[(0, 1)],
+            &[(0, 2)],
+            &[(0, 3)],
+            &[(0, 4), (1, 0)],
+            &[(1, 1)],
+            &[(1, 2)],
+            &[(2, 0)],
+        ];
+        for obs in seen_by {
+            add_born(&mut map, Point3::new(0.0, 0.0, 5.0), 1, obs);
+        }
+        let feature = (50.0, 50.0, 1);
+        push_kf(&mut map, 0, &[feature; 5], &[0, 1, 2, 3, 4].map(Some));
+        push_kf(&mut map, 1, &[feature; 3], &[4, 5, 6].map(Some));
+        push_kf(&mut map, 2, &[feature; 1], &[Some(7)]);
+        assert_links(&map);
+
+        let of = |ids: &[usize]| {
+            let tracked: Vec<_> = ids.iter().map(|&i| Arc::clone(&map.points[i])).collect();
+            local_points(&map, &tracked)
+        };
+        assert_eq!(of(&[0, 1, 2, 3, 7]), [0, 1, 2, 3, 4]);
+        assert_eq!(of(&[1, 2, 4, 5, 6]), [0, 1, 2, 3, 4, 5, 6]);
+        assert!(of(&[0, 7]).is_empty());
+        assert!(of(&[]).is_empty());
     }
 
     #[test]

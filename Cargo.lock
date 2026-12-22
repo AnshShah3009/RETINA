@@ -2019,6 +2019,7 @@ dependencies = [
  "cv-math",
  "nalgebra",
  "pollster",
+ "rayon",
 ]
 
 [[package]]
@@ -2157,6 +2158,7 @@ version = "0.2.0"
 dependencies = [
  "cv-calib3d",
  "cv-core",
+ "cv-eval",
  "cv-features",
  "cv-hal",
  "cv-optimize",
