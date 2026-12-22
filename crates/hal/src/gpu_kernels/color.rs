@@ -173,20 +173,12 @@ pub fn color_convert<T: cv_core::float::Float + bytemuck::Pod + bytemuck::Zeroab
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let (x, y, z) = super::dispatch_1d(invocations, 64);
-        pass.dispatch_workgroups(x, y, z);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        super::dispatch_1d(invocations, 64),
+        1,
+    );
 
     let res_gpu = crate::GpuTensor {
         storage: crate::storage::WgpuGpuStorage::from_buffer(Arc::new(output_buffer), out_len),

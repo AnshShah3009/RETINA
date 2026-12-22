@@ -1,6 +1,13 @@
+// The faces are visited in several passes, because one invocation cannot be
+// interrupted: over a million of them it would hold the GPU for a noticeable
+// time (see gpu_kernels::run_in_passes). The sum so far is kept in `normals`.
+
 struct Params {
     num_vertices: u32,
     num_faces: u32,
+    // Faces `first..end` are visited in this pass.
+    first: u32,
+    end: u32,
 }
 
 @group(0) @binding(0) var<storage, read> vertices: array<vec4<f32>>;
@@ -40,10 +47,12 @@ fn main(
     }
 
     var normal = vec3<f32>(0.0, 0.0, 0.0);
-    var count = 0u;
+    if (params.first > 0u) {
+        normal = normals[vertex_idx].xyz;
+    }
 
     // Accumulate face normals for this vertex
-    for (var i = 0u; i < params.num_faces; i++) {
+    for (var i = params.first; i < params.end; i++) {
         let face = faces[i];
         
         // Check if this vertex is part of the face
@@ -63,8 +72,12 @@ fn main(
             let face_normal = cross(edge1, edge2);
 
             normal = normal + face_normal;
-            count = count + 1u;
         }
+    }
+
+    if (params.end < params.num_faces) {
+        normals[vertex_idx] = vec4<f32>(normal, 0.0);
+        return;
     }
 
     // Normalize the accumulated normal

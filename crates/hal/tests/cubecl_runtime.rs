@@ -424,14 +424,7 @@ fn dispatch_wgsl(
         layout: &pipeline.get_bind_group_layout(0),
         entries: &entries,
     });
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(groups.0, groups.1, groups.2);
-    }
-    gpu.submit(encoder);
+    gpu.run_kernel(&pipeline, &[&bind_group], groups, 1);
     out
 }
 

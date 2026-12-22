@@ -82,23 +82,8 @@ pub fn nms_boxes(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("NMS Dispatch"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-
-        let wg = (num_boxes as u32).div_ceil(16);
-        pass.dispatch_workgroups(wg, wg, 1);
-    }
-    ctx.submit(encoder);
+    let wg = (num_boxes as u32).div_ceil(16);
+    ctx.run_kernel(&pipeline, &[&bind_group], (wg, wg, 1), 1);
 
     // Download IOU matrix
     let matrix_data: Vec<u32> = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
@@ -223,23 +208,14 @@ pub fn nms_pixel(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("NMS Pixel Dispatch"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let x = (w as u32).div_ceil(16);
-        let y = (h as u32).div_ceil(16);
-        pass.dispatch_workgroups(x, y, 1);
-    }
-    ctx.submit(encoder);
+    let x = (w as u32).div_ceil(16);
+    let y = (h as u32).div_ceil(16);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        (x, y, 1),
+        (window_size as u64).pow(2),
+    );
 
     use std::marker::PhantomData;
 

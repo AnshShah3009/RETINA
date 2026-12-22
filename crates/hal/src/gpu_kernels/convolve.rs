@@ -115,22 +115,15 @@ pub fn convolve_2d<T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static>(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        // One invocation per pixel, one dispatch layer per CHW plane.
-        let wg_x = (w as u32).div_ceil(16);
-        let wg_y = (h as u32).div_ceil(16);
-        pass.dispatch_workgroups(wg_x, wg_y, planes);
-    }
-    ctx.submit(encoder);
+    // One invocation per pixel, one dispatch layer per CHW plane.
+    let wg_x = (w as u32).div_ceil(16);
+    let wg_y = (h as u32).div_ceil(16);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        (wg_x, wg_y, planes),
+        (kw * kh) as u64,
+    );
 
     Ok(cv_core::Tensor {
         storage: WgpuGpuStorage::from_buffer(Arc::new(output_buffer), output_size),
@@ -302,9 +295,6 @@ pub fn gaussian_blur_with_border<T: Float + bytemuck::Pod + bytemuck::Zeroable +
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     // One invocation per (pixel, channel). Channel is the z axis; the shader
     // indexes planar CHW (`c*(H*W) + y*W + x`).
     let wg_x = (w as u32).div_ceil(16);
@@ -312,24 +302,21 @@ pub fn gaussian_blur_with_border<T: Float + bytemuck::Pod + bytemuck::Zeroable +
     let wg_z = (c as u32).max(1);
 
     {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("HPass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &h_bind_group, &[]);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
+        ctx.run_kernel(
+            &pipeline,
+            &[&h_bind_group],
+            (wg_x, wg_y, wg_z),
+            k_size as u64,
+        );
     }
     {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("VPass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &v_bind_group, &[]);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
+        ctx.run_kernel(
+            &pipeline,
+            &[&v_bind_group],
+            (wg_x, wg_y, wg_z),
+            k_size as u64,
+        );
     }
-    ctx.submit(encoder);
 
     Ok(cv_core::Tensor {
         storage: WgpuGpuStorage::from_buffer(Arc::new(output_buffer), output_size),

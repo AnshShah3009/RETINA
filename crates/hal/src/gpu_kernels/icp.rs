@@ -1,131 +1,298 @@
 use crate::Result;
 use crate::gpu::GpuContext;
+use crate::gpu_kernels::buffer_utils::{create_buffer, read_buffer};
 use crate::storage::GpuStorage;
 use cv_core::Tensor;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-struct ICPParams {
+struct SearchParams {
+    transform: [[f32; 4]; 3],
     num_src: u32,
-    num_tgt: u32,
-    max_dist_sq: f32,
-    _pad: u32, // pad to 16 bytes for WGSL uniform alignment
+    limit: f32,
+    first: u32,
+    end: u32,
 }
 
+/// Points in a cloud. Each is packed as four floats `(x, y, z, 1)` in a
+/// `(1, N, 4)` tensor, so the element count is 4N.
+fn point_count(cloud: &Tensor<f32, GpuStorage<f32>>) -> u32 {
+    (cloud.shape.len() / 4) as u32
+}
+
+/// Start the nearest-target search for every point of `src` moved by
+/// `transform`. The result holds `[target index, bits of the squared distance]`
+/// per source point, with an index of `u32::MAX` where no target is in range.
+///
+/// Both clouds must hold a point.
+fn search(
+    ctx: &GpuContext,
+    src: &Tensor<f32, GpuStorage<f32>>,
+    tgt: &Tensor<f32, GpuStorage<f32>>,
+    transform: &nalgebra::Matrix4<f32>,
+    max_dist: f32,
+) -> wgpu::Buffer {
+    let (num_src, num_tgt) = (point_count(src), point_count(tgt));
+    let output = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ICP Correspondence Output"),
+        size: num_src as u64 * 8,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let row = |r: usize| std::array::from_fn(|c| transform[(r, c)]);
+    // The search compares with `<`, and a target at exactly `max_dist` counts.
+    let max_dist_sq = max_dist * max_dist;
+    let limit = if max_dist_sq.is_nan() {
+        0.0
+    } else {
+        max_dist_sq.next_up().min(f32::MAX)
+    };
+    let kernel = ctx.create_compute_pipeline(
+        include_str!("../../shaders/icp_correspondence.wgsl"),
+        "main",
+    );
+    let groups = super::dispatch_1d(num_src, 64);
+    super::run_in_passes(ctx, &kernel, groups, num_tgt, |targets| {
+        let params = SearchParams {
+            transform: [row(0), row(1), row(2)],
+            num_src,
+            limit,
+            first: targets.start,
+            end: targets.end,
+        };
+        let params = create_buffer(&ctx.device, &[params], wgpu::BufferUsages::UNIFORM);
+        let buffers = [src.storage.buffer(), tgt.storage.buffer(), &output, &params];
+        vec![super::bind_buffers(ctx, &kernel, 0, &buffers)]
+    });
+    output
+}
+
+/// The nearest point of `tgt` within `max_dist` of every point of `src`, as
+/// `(source index, target index, distance)` in the order of the source points.
+/// The smaller target index wins a tie.
+///
+/// Brute force on the device. Points are packed `(x, y, z, 1)`.
 pub fn icp_correspondences(
     ctx: &GpuContext,
     src: &Tensor<f32, GpuStorage<f32>>,
     tgt: &Tensor<f32, GpuStorage<f32>>,
     max_dist: f32,
 ) -> Result<Vec<(usize, usize, f32)>> {
-    // Point count, not a single dimension. `shape.height` happened to equal the
-    // count only because the caller packed points as (3, N, 1); for a (3, H, W)
-    // tensor it is H, so only H of the points were ever searched. Derived from
-    // the element count divided by the three components instead.
-    // Each point is packed as four floats `(x, y, z, 1)` in a `(1, N, 4)`
-    // tensor, so the element count is 4N and the point count is a quarter of
-    // it. Dividing by three - correct for a `(3, N, 1)` packing - searched 33%
-    // more points than exist, so the correspondence search read past the end and
-    // matched against whatever followed in memory.
-    let num_src = (src.shape.len() / 4) as u32;
-    let num_tgt = (tgt.shape.len() / 4) as u32;
-
-    if num_src == 0 || num_tgt == 0 {
+    let num_src = point_count(src);
+    if num_src == 0 || point_count(tgt) == 0 {
         return Ok(Vec::new());
     }
 
-    let byte_size = (num_src * 16) as u64; // [src_idx, tgt_idx, dist_sq, valid]
-    let output_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("ICP Correspondence Output"),
-        size: byte_size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
+    let identity = nalgebra::Matrix4::identity();
+    let output = search(ctx, src, tgt, &identity, max_dist);
 
-    let params = ICPParams {
-        num_src,
-        num_tgt,
-        max_dist_sq: max_dist * max_dist,
-        _pad: 0,
-    };
+    let nearest: Vec<[u32; 2]> = pollster::block_on(read_buffer(
+        ctx.device.clone(),
+        &ctx.queue,
+        &output,
+        0,
+        num_src as usize * 8,
+    ))?;
+    Ok(nearest
+        .iter()
+        .enumerate()
+        .filter(|(_, [target, _])| *target != u32::MAX)
+        .map(|(source, &[target, d2])| (source, target as usize, f32::from_bits(d2).sqrt()))
+        .collect())
+}
 
-    let params_buffer = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ICP Params"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+/// The Gauss-Newton system of a point-to-plane ICP step.
+///
+/// The twist is ordered translation first: the row of a correspondence between
+/// the moved source point `p` and the target point `q` with normal `n` is
+/// `J = [n, p x n]`, and its residual is `r = n . (p - q)`. The step is the
+/// solution of `jtj * x = -jtr`.
+///
+/// The values are `f64` because the `f32` ones cannot always be solved: lever
+/// arms about a distant origin make the rotation and translation columns agree
+/// to more digits than `f32` has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IcpNormalEquations {
+    /// `J^T J`.
+    pub jtj: nalgebra::Matrix6<f64>,
+    /// `J^T r`.
+    pub jtr: nalgebra::Vector6<f64>,
+    /// Sum of the squared residuals.
+    pub squared_error: f64,
+    /// Number of correspondences in the sums.
+    pub correspondences: usize,
+}
 
-    let shader_source = include_str!("../../shaders/icp_correspondence.wgsl");
-    let pipeline = ctx.create_compute_pipeline(shader_source, "main");
+/// Values in the partial sum of one workgroup: 28 products, the row count and
+/// two origins. Same as `PARTIAL_LEN` in `icp_accumulate.wgsl`.
+const PARTIAL_LEN: usize = 35;
 
-    let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("ICP Bind Group"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: src.storage.buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: tgt.storage.buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: output_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: params_buffer.as_entire_binding(),
-            },
-        ],
-    });
+/// Workgroups that reduce the normal equations, at most. Each sums an equal
+/// share, so this bounds the read-back at 35 KiB.
+const MAX_REDUCE_GROUPS: u32 = 256;
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let (x, y, z) = super::dispatch_1d(num_src, 64);
-        pass.dispatch_workgroups(x, y, z);
-    }
-    ctx.submit(encoder);
-
-    let raw_results: Vec<[f32; 4]> =
-        pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
-            ctx.device.clone(),
-            &ctx.queue,
-            &output_buffer,
-            0,
-            byte_size as usize,
-        ))?;
-
-    let mut correspondences = Vec::new();
-    for res in raw_results {
-        if res[3] > 0.5 {
-            correspondences.push((res[0] as usize, res[1] as usize, res[2].sqrt()));
+impl IcpNormalEquations {
+    /// Add up the partials of `icp_accumulate.wgsl`.
+    ///
+    /// A workgroup sums `u = [n, p' x n, r']` with `p' = L (s - s0)` and
+    /// `r' = n . (p' - (q - q0))`, where `L` is the linear part of `transform`
+    /// and `s0`, `q0` are its origins. The row about the world origin is
+    /// `A u` with `c = transform s0` and
+    ///
+    /// ```text
+    ///     | I      0  0 |
+    /// A = | [c]x   I  0 |
+    ///     | (c-q0) 0  1 |
+    /// ```
+    ///
+    /// so the partial becomes `A (sum u u^T) A^T`, evaluated here in `f64`.
+    fn from_partials(partials: &[f32], transform: &nalgebra::Matrix4<f32>) -> Self {
+        let transform = transform.cast::<f64>();
+        let mut total = nalgebra::SMatrix::<f64, 7, 7>::zeros();
+        let mut count = 0.0;
+        for partial in partials.as_chunks::<PARTIAL_LEN>().0 {
+            let rows = f64::from(partial[28]);
+            if rows == 0.0 {
+                continue;
+            }
+            count += rows;
+            let mut local = nalgebra::SMatrix::<f64, 7, 7>::zeros();
+            let mut products = partial.iter();
+            for a in 0..7 {
+                for b in a..7 {
+                    let v = products.next().copied().map_or(0.0, f64::from);
+                    local[(a, b)] = v;
+                    local[(b, a)] = v;
+                }
+            }
+            let origin = |at: usize| nalgebra::Vector3::from_fn(|i, _| f64::from(partial[at + i]));
+            let c = transform.fixed_view::<3, 3>(0, 0) * origin(29)
+                + transform.fixed_view::<3, 1>(0, 3);
+            let mut to_world = nalgebra::SMatrix::<f64, 7, 7>::identity();
+            to_world
+                .fixed_view_mut::<3, 3>(3, 0)
+                .copy_from(&c.cross_matrix());
+            to_world
+                .fixed_view_mut::<1, 3>(6, 0)
+                .copy_from(&(c - origin(32)).transpose());
+            total += to_world * local * to_world.transpose();
+        }
+        Self {
+            jtj: total.fixed_view::<6, 6>(0, 0).into_owned(),
+            jtr: total.fixed_view::<6, 1>(0, 6).into_owned(),
+            squared_error: total[(6, 6)],
+            correspondences: count as usize,
         }
     }
-
-    Ok(correspondences)
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct AccumulateParams {
-    num_points: u32,
+    linear: [[f32; 4]; 3],
+    num_pairs: u32,
+    num_source: u32,
+    num_target: u32,
+    invocations: u32,
+    source_is_implicit: u32,
     _pad: [u32; 3],
-    transform: [[f32; 4]; 4],
 }
 
+/// Reduce the normal equations over the `num_pairs` entries of `pairs` and read
+/// the partial sums back. No cloud leaves the device.
+#[allow(clippy::too_many_arguments)]
+fn reduce(
+    ctx: &GpuContext,
+    source: &Tensor<f32, GpuStorage<f32>>,
+    target: &Tensor<f32, GpuStorage<f32>>,
+    target_normals: &Tensor<f32, GpuStorage<f32>>,
+    pairs: &wgpu::Buffer,
+    num_pairs: u32,
+    source_is_implicit: bool,
+    transform: &nalgebra::Matrix4<f32>,
+) -> Result<IcpNormalEquations> {
+    use wgpu::BufferUsages as Usage;
+    let num_source = point_count(source);
+    // The target's normal is read at the target's index.
+    let num_target = point_count(target).min(point_count(target_normals));
+
+    // The kernel would need five storage buffers and the device limit is four,
+    // so both clouds go into one. This copy stays on the device.
+    let points_usage = Usage::STORAGE | Usage::COPY_DST;
+    let source_bytes = num_source as u64 * 16;
+    let target_bytes = num_target as u64 * 16;
+    let points = ctx.get_buffer(source_bytes + target_bytes, points_usage);
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    encoder.copy_buffer_to_buffer(source.storage.buffer(), 0, &points, 0, source_bytes);
+    encoder.copy_buffer_to_buffer(
+        target.storage.buffer(),
+        0,
+        &points,
+        source_bytes,
+        target_bytes,
+    );
+    ctx.submit(encoder);
+
+    let groups = num_pairs.div_ceil(64).min(MAX_REDUCE_GROUPS);
+    let partials_bytes = groups as usize * PARTIAL_LEN * 4;
+    let partials_usage = Usage::STORAGE | Usage::COPY_SRC;
+    let partials = ctx.get_buffer(partials_bytes as u64, partials_usage);
+
+    let column = |c: usize| [transform[(0, c)], transform[(1, c)], transform[(2, c)], 0.0];
+    let params = AccumulateParams {
+        linear: [column(0), column(1), column(2)],
+        num_pairs,
+        num_source,
+        num_target,
+        invocations: groups * 64,
+        source_is_implicit: source_is_implicit.into(),
+        _pad: [0; 3],
+    };
+    let params = create_buffer(&ctx.device, &[params], Usage::UNIFORM);
+    let kernel =
+        ctx.create_compute_pipeline(include_str!("../../shaders/icp_accumulate.wgsl"), "main");
+    let bind_group = super::bind_buffers(
+        ctx,
+        &kernel,
+        0,
+        &[
+            &points,
+            target_normals.storage.buffer(),
+            pairs,
+            &partials,
+            &params,
+        ],
+    );
+    let pairs_per_invocation = num_pairs.div_ceil(groups * 64);
+    ctx.run_kernel(
+        &kernel,
+        &[&bind_group],
+        (groups, 1, 1),
+        pairs_per_invocation.into(),
+    );
+
+    let sums: Vec<f32> = pollster::block_on(read_buffer(
+        ctx.device.clone(),
+        &ctx.queue,
+        &partials,
+        0,
+        partials_bytes,
+    ))?;
+    ctx.return_buffer(points, points_usage);
+    ctx.return_buffer(partials, partials_usage);
+    Ok(IcpNormalEquations::from_partials(&sums, transform))
+}
+
+/// `J^T J` and `J^T r` of the point-to-plane residuals over given
+/// `(source, target)` index pairs, with the source moved by `transform`.
+///
+/// Points and normals are packed `(x, y, z, _)`. A pair that indexes past the
+/// end of a cloud is dropped, as on the CPU. `transform` must be affine. The
+/// sums are formed on the device and rounded to `f32` only at the end;
+/// [`icp_normal_equations`] keeps them in `f64`.
 pub fn icp_accumulate(
     ctx: &GpuContext,
     source: &Tensor<f32, GpuStorage<f32>>,
@@ -134,173 +301,111 @@ pub fn icp_accumulate(
     correspondences: &[(u32, u32)],
     transform: &nalgebra::Matrix4<f32>,
 ) -> Result<(nalgebra::Matrix6<f32>, nalgebra::Vector6<f32>)> {
-    use crate::gpu_kernels::buffer_utils::create_buffer;
-
-    let num_corr = correspondences.len();
     // No correspondences, or no point or normal for them to index (an empty
     // cloud is a zero-size buffer, which cannot be bound, and one of fewer
     // than four floats holds no point): a zero system, as on the CPU, which
     // skips every out-of-range pair.
-    if num_corr == 0
-        || source.shape.len() < 4
-        || target.shape.len() < 4
-        || target_normals.shape.len() == 0
+    if correspondences.is_empty()
+        || point_count(source) == 0
+        || point_count(target) == 0
+        || point_count(target_normals) == 0
     {
         return Ok((nalgebra::Matrix6::zeros(), nalgebra::Vector6::zeros()));
     }
 
-    // 1. Prepare data
-    let corr_data: Vec<[u32; 2]> = correspondences.iter().map(|&(s, t)| [s, t]).collect();
-    let corr_buffer = create_buffer(&ctx.device, &corr_data, wgpu::BufferUsages::STORAGE);
+    let pairs: Vec<[u32; 2]> = correspondences.iter().map(|&(s, t)| [s, t]).collect();
+    let pairs = create_buffer(&ctx.device, &pairs, wgpu::BufferUsages::STORAGE);
+    let system = reduce(
+        ctx,
+        source,
+        target,
+        target_normals,
+        &pairs,
+        correspondences.len() as u32,
+        false,
+        transform,
+    )?;
+    Ok((system.jtj.cast(), system.jtr.cast()))
+}
 
-    // One accumulator buffer, not two: the shader binds 6 storage buffers and the
-    // device limit here is 4, so the pipeline could not be created at all. Slots
-    // [0, 36) hold JtJ and [36, 42) hold Jtr.
-    let ata_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("AtA/Atb Accumulator"),
-        size: 42 * 4,
-        usage: wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_SRC
-            | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    // Zero out buffers
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    encoder.clear_buffer(&ata_buffer, 0, None);
-
-    let params = AccumulateParams {
-        num_points: num_corr as u32,
-        _pad: [0; 3],
-        transform: (*transform).into(),
-    };
-    let params_buffer = create_buffer(&ctx.device, &[params], wgpu::BufferUsages::UNIFORM);
-
-    // Interleave the source and target point arrays so they share one storage
-    // binding: `[2i]` is source point `i`, `[2i + 1]` is target point `i`. The
-    // device limit is four storage buffers per stage and this kernel needs five
-    // inputs otherwise, so the pipeline could not be created at all.
-    // The caller packs each point as four floats `(x, y, z, 1)` in a
-    // `(1, N, 4)` tensor, so the element count is 4N. Deriving the point count
-    // from the tensor as a whole read four times the buffer.
-    let n = (source.shape.len() / 4).min(target.shape.len() / 4);
-    let mut pairs: Vec<[f32; 4]> = Vec::with_capacity(n * 2);
-    {
-        // The inputs are already resident on the device, so `as_slice` is empty
-        // for them; they have to be read back rather than aliased on the host.
-        // Four f32 per point: the caller packs `(x, y, z, 1)`. Reading three and
-        // striding by three walked through the w-components, so every point after
-        // the first was assembled from the wrong offsets - which is why the pose
-        // overshot by roughly 3x and drifted the wrong way.
-        let stride = 4usize;
-        let bytes = n * stride * std::mem::size_of::<f32>();
-        let read = |t: &crate::GpuTensor<f32>| -> Vec<f32> {
-            pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer::<f32>(
-                ctx.device.clone(),
-                &ctx.queue,
-                t.storage.buffer(),
-                0,
-                bytes,
-            ))
-            .unwrap_or_default()
-        };
-        let s = read(source);
-        let tg = read(target);
-        for i in 0..n {
-            let (Some(&a), Some(&b), Some(&c)) = (
-                s.get(i * stride),
-                s.get(i * stride + 1),
-                s.get(i * stride + 2),
-            ) else {
-                break;
-            };
-            pairs.push([a, b, c, 1.0]);
-            let (Some(&a), Some(&b), Some(&c)) = (
-                tg.get(i * stride),
-                tg.get(i * stride + 1),
-                tg.get(i * stride + 2),
-            ) else {
-                break;
-            };
-            pairs.push([a, b, c, 1.0]);
-        }
+/// One point-to-plane ICP step on the device: move `source` by `transform`,
+/// find the nearest target of every point within `max_dist`, and reduce the
+/// normal equations. Only a few partial sums are read back, so this is much
+/// cheaper than [`icp_correspondences`] followed by [`icp_accumulate`].
+///
+/// All tensors are `(1, N, 4)`, one `(x, y, z, _)` per point, and `target` has
+/// one normal per point. `transform` must be affine. Without any correspondence
+/// the system is zero.
+///
+/// # Errors
+///
+/// `InvalidInput` when the target and its normals differ in number or
+/// `max_dist` is negative or NaN.
+///
+/// # Example
+///
+/// ```
+/// use cv_core::{Tensor, TensorShape};
+/// use cv_hal::gpu_kernels::icp::icp_normal_equations;
+/// use cv_hal::tensor_ext::TensorToGpu;
+///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// // Nothing to run on without a GPU.
+/// let Ok(gpu) = cv_hal::gpu::GpuContext::new() else { return Ok(()) };
+/// let cloud = |p: [f32; 4]| <Tensor<f32>>::from_vec(p.to_vec(), TensorShape::new(1, 1, 4));
+/// let source = cloud([1.0, 2.0, 0.25, 1.0])?.to_gpu_ctx(&gpu)?;
+/// let target = cloud([1.0, 2.0, 0.0, 1.0])?.to_gpu_ctx(&gpu)?;
+/// let normals = cloud([0.0, 0.0, 1.0, 0.0])?.to_gpu_ctx(&gpu)?;
+///
+/// let pose = nalgebra::Matrix4::identity();
+/// let system = icp_normal_equations(&gpu, &source, &target, &normals, &pose, 0.5)?;
+/// assert_eq!(system.correspondences, 1);
+/// // J = [n, p x n] = [0, 0, 1, 2, -1, 0] and r = 0.25.
+/// assert_eq!(system.jtr.as_slice(), [0.0, 0.0, 0.25, 0.5, -0.25, 0.0]);
+/// assert_eq!(system.squared_error, 0.0625);
+/// # Ok(())
+/// # }
+/// ```
+pub fn icp_normal_equations(
+    ctx: &GpuContext,
+    source: &Tensor<f32, GpuStorage<f32>>,
+    target: &Tensor<f32, GpuStorage<f32>>,
+    target_normals: &Tensor<f32, GpuStorage<f32>>,
+    transform: &nalgebra::Matrix4<f32>,
+    max_dist: f32,
+) -> Result<IcpNormalEquations> {
+    if point_count(target) != point_count(target_normals) {
+        return Err(crate::Error::InvalidInput(format!(
+            "icp_normal_equations: {} target points but {} normals",
+            point_count(target),
+            point_count(target_normals)
+        )));
     }
-    let pairs_buffer = create_buffer(&ctx.device, &pairs, wgpu::BufferUsages::STORAGE);
-
-    // 2. Pipeline & Bind Group
-    let shader_source = include_str!("../../shaders/icp_accumulate.wgsl");
-    let pipeline = ctx.create_compute_pipeline(shader_source, "main");
-
-    let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Accumulate Bind Group"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: pairs_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: target_normals.storage.buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: corr_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: ata_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: params_buffer.as_entire_binding(),
-            },
-        ],
-    });
-
-    // 3. Dispatch
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
+    if !(max_dist >= 0.0) {
+        return Err(crate::Error::InvalidInput(format!(
+            "icp_normal_equations: max_dist must be >= 0, got {max_dist}"
+        )));
+    }
+    if point_count(source) == 0 || point_count(target) == 0 {
+        return Ok(IcpNormalEquations {
+            jtj: nalgebra::Matrix6::zeros(),
+            jtr: nalgebra::Vector6::zeros(),
+            squared_error: 0.0,
+            correspondences: 0,
         });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let (x, y, z) = super::dispatch_1d(num_corr as u32, 256);
-        pass.dispatch_workgroups(x, y, z);
-    }
-    ctx.submit(encoder);
-
-    // 4. Read back raw bits and reinterpret as f32 (kernel accumulates in
-    // native f32 via compare-exchange atomics).
-    let ata_raw: Vec<u32> = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
-        ctx.device.clone(),
-        &ctx.queue,
-        &ata_buffer,
-        0,
-        42 * 4,
-    ))?;
-
-    // Jtr occupies the tail of the same buffer: slots [0, 36) are JtJ and
-    // [36, 42) are Jtr. Reading only 36 truncated the vector to six zeroes and
-    // then sliced past the end.
-    let atb_raw: Vec<u32> = ata_raw[36..42].to_vec();
-
-    let mut ata = nalgebra::Matrix6::<f32>::zeros();
-    for i in 0..6 {
-        for j in 0..6 {
-            ata[(i, j)] = f32::from_bits(ata_raw[i * 6 + j]);
-        }
     }
 
-    let mut atb = nalgebra::Vector6::<f32>::zeros();
-    for i in 0..6 {
-        atb[i] = f32::from_bits(atb_raw[i]);
-    }
-
-    Ok((ata, atb))
+    let nearest = search(ctx, source, target, transform, max_dist);
+    reduce(
+        ctx,
+        source,
+        target,
+        target_normals,
+        &nearest,
+        point_count(source),
+        true,
+        transform,
+    )
 }
 
 #[repr(C)]
@@ -419,18 +524,12 @@ pub fn dense_step(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ICP Dense Compute"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups((w as u32).div_ceil(16), (h as u32).div_ceil(16), 1);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        ((w as u32).div_ceil(16), (h as u32).div_ceil(16), 1),
+        1,
+    );
 
     // Reduction
     let reduce_shader = include_str!("../../shaders/icp_reduce.wgsl");
@@ -478,17 +577,12 @@ pub fn dense_step(
             ],
         });
 
-        let mut red_enc = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = red_enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&reduce_pipeline);
-            pass.set_bind_group(0, &reduce_bg, &[]);
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(workgroups);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
-        ctx.submit(red_enc);
+        ctx.run_kernel(
+            &reduce_pipeline,
+            &[&reduce_bg],
+            crate::gpu_kernels::dispatch_groups_1d(workgroups),
+            1,
+        );
 
         current_input = out_buffer;
         current_elements = workgroups;

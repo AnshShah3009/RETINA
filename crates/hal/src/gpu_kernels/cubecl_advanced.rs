@@ -24,6 +24,8 @@
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 
+use crate::gpu_kernels::ITEMS_PER_PASS;
+use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
 use crate::gpu_kernels::cubecl_proto as proto;
 
 use proto::{CUBE_DIM, cubes_for, f32_storage};
@@ -83,14 +85,17 @@ mod icp {
     /// [`crate::gpu_kernels::cubecl_optimized::point_to_plane_icp`].
     #[cube(launch_unchecked)]
     pub fn icp_residual_kernel(
+        grid: Grid,
         source: &Tensor<f32>,
         target: &Tensor<f32>,
         transform: &Tensor<f32>,
         residuals: &mut Tensor<f32>,
         num_points: u32,
+        from: u32,
+        to: u32,
         num_target: u32,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         if idx >= num_points as usize {
             terminate!();
         }
@@ -105,8 +110,13 @@ mod icp {
         let ty = transform[4] * sx + transform[5] * sy + transform[6] * sz + transform[7];
         let tz = transform[8] * sx + transform[9] * sy + transform[10] * sz + transform[11];
 
+        // One launch visits the targets `from..to`, in order, so that no cube
+        // runs for long. Until the last one the output holds the square.
         let mut min_dist = 1e10f32;
-        for t in 0..num_target as usize {
+        if from > 0 {
+            min_dist = residuals[idx];
+        }
+        for t in from as usize..to as usize {
             let dx = tx - target[t * 3];
             let dy = ty - target[t * 3 + 1];
             let dz = tz - target[t * 3 + 2];
@@ -116,7 +126,10 @@ mod icp {
             }
         }
 
-        residuals[idx] = min_dist.sqrt();
+        if to == num_target {
+            min_dist = min_dist.sqrt();
+        }
+        residuals[idx] = min_dist;
     }
 }
 
@@ -156,19 +169,34 @@ pub fn icp_residuals(
 
     let residuals = proto::empty(client, vec![num_points], f32_storage());
 
-    unsafe {
-        icp::icp_residual_kernel::launch_unchecked(
+    let source = proto::packed(client, source);
+    let target = proto::packed(client, target);
+    let transform = proto::packed(client, transform);
+    for from in (0..num_target).step_by(ITEMS_PER_PASS as usize) {
+        let to = num_target.min(from + ITEMS_PER_PASS as usize);
+        launch::run(
             client,
+            Kernel::new("icp::icp_residual_kernel"),
+            to - from,
             cubes_for(num_points),
-            CubeDim::new_1d(CUBE_DIM),
-            proto::packed(client, source).into_arg(),
-            proto::packed(client, target).into_arg(),
-            proto::packed(client, transform).into_arg(),
-            residuals.clone().into_arg(),
-            num_points as u32,
-            num_target as u32,
-        )
-    };
+            |cubes, grid| unsafe {
+                icp::icp_residual_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(CUBE_DIM),
+                    grid,
+                    source.clone().into_arg(),
+                    target.clone().into_arg(),
+                    transform.clone().into_arg(),
+                    residuals.clone().into_arg(),
+                    num_points as u32,
+                    from as u32,
+                    to as u32,
+                    num_target as u32,
+                )
+            },
+        );
+    }
 
     Ok(residuals)
 }
@@ -233,13 +261,14 @@ mod optical_flow {
     /// `idx >= width * height` guard here is new.
     #[cube(launch_unchecked)]
     pub fn gradient_kernel(
+        grid: Grid,
         image: &Tensor<f32>,
         grad_x: &mut Tensor<f32>,
         grad_y: &mut Tensor<f32>,
         width: u32,
         height: u32,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         let w = width as usize;
         let h = height as usize;
         if idx >= w * h {
@@ -275,6 +304,7 @@ mod optical_flow {
     /// range.
     #[cube(launch_unchecked)]
     pub fn lk_flow_kernel(
+        grid: Grid,
         prev: &Tensor<f32>,
         next: &Tensor<f32>,
         grad_x: &Tensor<f32>,
@@ -284,7 +314,7 @@ mod optical_flow {
         height: u32,
         window_size: u32,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         let w = width as usize;
         let h = height as usize;
         if idx >= w * h {
@@ -389,18 +419,26 @@ fn launch_gradients_into(
     grad_y: &TensorHandle,
 ) {
     let (h, w) = (image.shape()[0], image.shape()[1]);
-    unsafe {
-        optical_flow::gradient_kernel::launch_unchecked(
-            client,
-            cubes_for(h * w),
-            CubeDim::new_1d(CUBE_DIM),
-            proto::packed(client, image).into_arg(),
-            grad_x.clone().into_arg(),
-            grad_y.clone().into_arg(),
-            w as u32,
-            h as u32,
-        )
-    };
+    let image = proto::packed(client, image);
+    launch::run(
+        client,
+        Kernel::new("optical_flow::gradient_kernel"),
+        1,
+        cubes_for(h * w),
+        |cubes, grid| unsafe {
+            optical_flow::gradient_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                image.clone().into_arg(),
+                grad_x.clone().into_arg(),
+                grad_y.clone().into_arg(),
+                w as u32,
+                h as u32,
+            )
+        },
+    );
 }
 
 /// One iteration of Lucas-Kanade optical flow.
@@ -436,21 +474,30 @@ pub fn lucas_kanade_flow(
 
     let flow = proto::empty(client, vec![2, h, w], f32_storage());
 
-    unsafe {
-        optical_flow::lk_flow_kernel::launch_unchecked(
-            client,
-            cubes_for(h * w),
-            CubeDim::new_1d(CUBE_DIM),
-            proto::packed(client, prev).into_arg(),
-            proto::packed(client, next).into_arg(),
-            grad_x.clone().into_arg(),
-            grad_y.clone().into_arg(),
-            flow.clone().into_arg(),
-            w as u32,
-            h as u32,
-            window_size as u32,
-        )
-    };
+    let prev = proto::packed(client, prev);
+    let next = proto::packed(client, next);
+    launch::run(
+        client,
+        Kernel::new("optical_flow::lk_flow_kernel"),
+        window_size * window_size,
+        cubes_for(h * w),
+        |cubes, grid| unsafe {
+            optical_flow::lk_flow_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                prev.clone().into_arg(),
+                next.clone().into_arg(),
+                grad_x.clone().into_arg(),
+                grad_y.clone().into_arg(),
+                flow.clone().into_arg(),
+                w as u32,
+                h as u32,
+                window_size as u32,
+            )
+        },
+    );
 
     Ok(flow)
 }
@@ -484,6 +531,7 @@ mod normals {
     /// Invalid depth (`< 0.01`) and degenerate normals produce `(0, 0, 1)`.
     #[cube(launch_unchecked)]
     pub fn depth_to_normal_kernel(
+        grid: Grid,
         depth: &Tensor<f32>,
         normals: &mut Tensor<f32>,
         width: u32,
@@ -491,7 +539,7 @@ mod normals {
         fx: f32,
         fy: f32,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         let w = width as usize;
         let h = height as usize;
         if idx >= w * h {
@@ -584,12 +632,13 @@ mod normals {
     /// as a normal estimator. It is not exposed from Rust.
     #[cube(launch_unchecked)]
     pub fn pca_normal_kernel(
+        grid: Grid,
         points: &Tensor<f32>,
         normals: &mut Tensor<f32>,
         num_points: u32,
         k: u32,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         let self_idx = idx as u32;
         if idx >= num_points as usize {
             terminate!();
@@ -673,19 +722,27 @@ pub fn depth_to_normals(
 
     let normals = proto::empty(client, vec![h, w, 3], f32_storage());
 
-    unsafe {
-        normals::depth_to_normal_kernel::launch_unchecked(
-            client,
-            cubes_for(h * w),
-            CubeDim::new_1d(CUBE_DIM),
-            proto::packed(client, depth).into_arg(),
-            normals.clone().into_arg(),
-            w as u32,
-            h as u32,
-            fx,
-            fy,
-        )
-    };
+    let depth = proto::packed(client, depth);
+    launch::run(
+        client,
+        Kernel::new("normals::depth_to_normal_kernel"),
+        1,
+        cubes_for(h * w),
+        |cubes, grid| unsafe {
+            normals::depth_to_normal_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                depth.clone().into_arg(),
+                normals.clone().into_arg(),
+                w as u32,
+                h as u32,
+                fx,
+                fy,
+            )
+        },
+    );
 
     Ok(normals)
 }
@@ -712,12 +769,13 @@ mod image {
     /// reference by `tests/cubecl_kernels_test.rs`.
     #[cube(launch_unchecked)]
     pub fn gaussian_blur_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         output: &mut Tensor<f32>,
         width: u32,
         height: u32,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         let w = width as usize;
         let h = height as usize;
         if idx >= w * h {
@@ -758,6 +816,7 @@ mod image {
     /// Pixels within 3 of a border are copied through unchanged.
     #[cube(launch_unchecked)]
     pub fn bilateral_filter_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         output: &mut Tensor<f32>,
         width: u32,
@@ -765,7 +824,7 @@ mod image {
         sigma_space: f32,
         sigma_range: f32,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         let w = width as usize;
         let h = height as usize;
         if idx >= w * h {
@@ -829,17 +888,25 @@ pub fn gaussian_blur(ctx: &AdvancedContext, input: &TensorHandle) -> crate::Resu
 /// an already-allocated `[h, w]` output.
 fn launch_gaussian_blur_into(client: &Client, input: &TensorHandle, output: &TensorHandle) {
     let (h, w) = (input.shape()[0], input.shape()[1]);
-    unsafe {
-        image::gaussian_blur_kernel::launch_unchecked(
-            client,
-            cubes_for(h * w),
-            CubeDim::new_1d(CUBE_DIM),
-            proto::packed(client, input).into_arg(),
-            output.clone().into_arg(),
-            w as u32,
-            h as u32,
-        )
-    };
+    let input = proto::packed(client, input);
+    launch::run(
+        client,
+        Kernel::new("image::gaussian_blur_kernel"),
+        1,
+        cubes_for(h * w),
+        |cubes, grid| unsafe {
+            image::gaussian_blur_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                output.clone().into_arg(),
+                w as u32,
+                h as u32,
+            )
+        },
+    );
 }
 
 /// 7x7 bilateral filter over the whole square; pixels within 3 of a border are
@@ -865,19 +932,27 @@ pub fn bilateral_filter(
 
     let output = proto::empty(client, vec![h, w], f32_storage());
 
-    unsafe {
-        image::bilateral_filter_kernel::launch_unchecked(
-            client,
-            cubes_for(h * w),
-            CubeDim::new_1d(CUBE_DIM),
-            proto::packed(client, input).into_arg(),
-            output.clone().into_arg(),
-            w as u32,
-            h as u32,
-            sigma_space,
-            sigma_range,
-        )
-    };
+    let input = proto::packed(client, input);
+    launch::run(
+        client,
+        Kernel::new("image::bilateral_filter_kernel"),
+        1,
+        cubes_for(h * w),
+        |cubes, grid| unsafe {
+            image::bilateral_filter_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                output.clone().into_arg(),
+                w as u32,
+                h as u32,
+                sigma_space,
+                sigma_range,
+            )
+        },
+    );
 
     Ok(output)
 }
@@ -984,6 +1059,7 @@ mod filters {
     /// `reflect_once` says that `radius` is smaller than both extents.
     #[cube(launch_unchecked)]
     pub fn bilateral_tile_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         output: &mut Tensor<f32>,
         width: i32,
@@ -996,8 +1072,8 @@ mod filters {
         let edge = comptime!(TILE + 2 * radius);
         let mut tile = Shared::<[f32]>::new_slice(comptime!(edge * edge));
 
-        let ox = CUBE_POS_X as i32 * comptime!(TILE as i32) - comptime!(radius as i32);
-        let oy = CUBE_POS_Y as i32 * comptime!(TILE as i32) - comptime!(radius as i32);
+        let ox = grid.cube_x() as i32 * comptime!(TILE as i32) - comptime!(radius as i32);
+        let oy = grid.cube_y() as i32 * comptime!(TILE as i32) - comptime!(radius as i32);
         let mut i = UNIT_POS as usize;
         while i < comptime!(edge * edge) {
             let px = ox + (i % edge) as i32;
@@ -1015,8 +1091,8 @@ mod filters {
         }
         sync_cube();
 
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x < width && y < height {
             let base = UNIT_POS_Y as usize * edge + UNIT_POS_X as usize;
             let center = tile[base + comptime!(radius * edge + radius)];
@@ -1069,6 +1145,7 @@ mod filters {
     /// runs.
     #[cube(launch_unchecked)]
     pub fn bilateral_direct_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         output: &mut Tensor<f32>,
         width: i32,
@@ -1077,8 +1154,8 @@ mod filters {
         color_coeff: f32,
         space_coeff: f32,
     ) {
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x >= width || y >= height {
             terminate!();
         }
@@ -1108,6 +1185,7 @@ mod filters {
     /// passes would write and re-read a whole intermediate image instead.
     #[cube(launch_unchecked)]
     pub fn blur_tile_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         weights: &Tensor<f32>,
         output: &mut Tensor<f32>,
@@ -1118,9 +1196,9 @@ mod filters {
         let cells = comptime!((TILE + taps - 1) * TILE);
         let mut rows = Shared::<[f32]>::new_slice(cells);
 
-        let plane = CUBE_POS_Z as i32 * width * height;
-        let ox = CUBE_POS_X as i32 * comptime!(TILE as i32) - comptime!((taps / 2) as i32);
-        let oy = CUBE_POS_Y as i32 * comptime!(TILE as i32) - comptime!((taps / 2) as i32);
+        let plane = grid.cube_z() as i32 * width * height;
+        let ox = grid.cube_x() as i32 * comptime!(TILE as i32) - comptime!((taps / 2) as i32);
+        let oy = grid.cube_y() as i32 * comptime!(TILE as i32) - comptime!((taps / 2) as i32);
 
         let mut kernel = Array::<f32>::new(taps);
         #[unroll]
@@ -1143,8 +1221,8 @@ mod filters {
         }
         sync_cube();
 
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x < width && y < height {
             let base = UNIT_POS_Y as usize * TILE + UNIT_POS_X as usize;
             let mut sum = 0.0f32;
@@ -1159,6 +1237,7 @@ mod filters {
     /// One pass of a separable filter, replicate border.
     #[cube(launch_unchecked)]
     pub fn blur_pass_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         weights: &Tensor<f32>,
         output: &mut Tensor<f32>,
@@ -1167,12 +1246,12 @@ mod filters {
         #[comptime] taps: usize,
         #[comptime] vertical: bool,
     ) {
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x >= width || y >= height {
             terminate!();
         }
-        let plane = ABSOLUTE_POS_Z as i32 * width * height;
+        let plane = grid.cube_z() as i32 * width * height;
         let half = comptime!((taps / 2) as i32);
         let mut sum = 0.0f32;
         #[unroll(taps <= BLUR_MAX_UNROLLED_TAPS)]
@@ -1193,6 +1272,7 @@ mod filters {
     /// then combined down the column. A gradient that is not wanted is zero.
     #[cube(launch_unchecked)]
     pub fn sobel_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         grad_x: &mut Tensor<f32>,
         grad_y: &mut Tensor<f32>,
@@ -1202,12 +1282,12 @@ mod filters {
         #[comptime] want_x: bool,
         #[comptime] want_y: bool,
     ) {
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x >= width || y >= height {
             terminate!();
         }
-        let plane = ABSOLUTE_POS_Z as i32 * width * height;
+        let plane = grid.cube_z() as i32 * width * height;
         let mut gx = 0.0f32;
         let mut gy = 0.0f32;
         #[unroll]
@@ -1302,36 +1382,53 @@ pub fn bilateral_filter_opencv(
     let output = proto::empty(client, vec![h, w], f32_storage());
     let cube = CubeDim::new_2d(TILE as u32, TILE as u32);
     if radius as usize <= BILATERAL_MAX_TILED_RADIUS {
-        unsafe {
-            filters::bilateral_tile_kernel::launch_unchecked(
-                client,
-                tile_cubes(1, h, w),
-                cube,
-                proto::packed(client, input).into_arg(),
-                output.clone().into_arg(),
-                w as i32,
-                h as i32,
-                coeff(sigma_color),
-                coeff(sigma_space),
-                radius as usize,
-                (radius as usize) < h.min(w),
-            )
-        };
+        let input = proto::packed(client, input);
+        launch::run(
+            client,
+            Kernel::new("filters::bilateral_tile_kernel")
+                .variant(((radius as u64) << 1) | u64::from((radius as usize) < h.min(w))),
+            1,
+            tile_cubes(1, h, w),
+            |cubes, grid| unsafe {
+                filters::bilateral_tile_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    cube,
+                    grid,
+                    input.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    coeff(sigma_color),
+                    coeff(sigma_space),
+                    radius as usize,
+                    (radius as usize) < h.min(w),
+                )
+            },
+        );
     } else {
-        unsafe {
-            filters::bilateral_direct_kernel::launch_unchecked(
-                client,
-                tile_cubes(1, h, w),
-                cube,
-                proto::packed(client, input).into_arg(),
-                output.clone().into_arg(),
-                w as i32,
-                h as i32,
-                radius,
-                coeff(sigma_color),
-                coeff(sigma_space),
-            )
-        };
+        let input = proto::packed(client, input);
+        launch::run(
+            client,
+            Kernel::new("filters::bilateral_direct_kernel"),
+            (radius * radius) as usize,
+            tile_cubes(1, h, w),
+            |cubes, grid| unsafe {
+                filters::bilateral_direct_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    cube,
+                    grid,
+                    input.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    radius,
+                    coeff(sigma_color),
+                    coeff(sigma_space),
+                )
+            },
+        );
     }
     Ok(output)
 }
@@ -1361,38 +1458,55 @@ pub fn gaussian_blur_sigma(
     let output = proto::empty(client, input.shape().clone(), f32_storage());
     let cube = CubeDim::new_2d(TILE as u32, TILE as u32);
     if k_size <= BLUR_MAX_ONE_PASS_TAPS {
-        unsafe {
-            filters::blur_tile_kernel::launch_unchecked(
-                client,
-                tile_cubes(c, h, w),
-                cube,
-                proto::packed(client, input).into_arg(),
-                weights.into_arg(),
-                output.clone().into_arg(),
-                w as i32,
-                h as i32,
-                k_size,
-            )
-        };
+        let input = proto::packed(client, input);
+        launch::run(
+            client,
+            Kernel::new("filters::blur_tile_kernel").variant(k_size as u64),
+            1,
+            tile_cubes(c, h, w),
+            |cubes, grid| unsafe {
+                filters::blur_tile_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    cube,
+                    grid,
+                    input.clone().into_arg(),
+                    weights.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    k_size,
+                )
+            },
+        );
         return Ok(output);
     }
 
     let rows = proto::empty(client, input.shape().clone(), f32_storage());
     for (src, dst, vertical) in [(input, &rows, false), (&rows, &output, true)] {
-        unsafe {
-            filters::blur_pass_kernel::launch_unchecked(
-                client,
-                tile_cubes(c, h, w),
-                cube,
-                proto::packed(client, src).into_arg(),
-                weights.clone().into_arg(),
-                dst.clone().into_arg(),
-                w as i32,
-                h as i32,
-                k_size,
-                vertical,
-            )
-        };
+        let src = proto::packed(client, src);
+        launch::run(
+            client,
+            Kernel::new("filters::blur_pass_kernel")
+                .variant(((k_size as u64) << 1) | u64::from(vertical)),
+            1,
+            tile_cubes(c, h, w),
+            |cubes, grid| unsafe {
+                filters::blur_pass_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    cube,
+                    grid,
+                    src.clone().into_arg(),
+                    weights.clone().into_arg(),
+                    dst.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    k_size,
+                    vertical,
+                )
+            },
+        );
     }
     Ok(output)
 }
@@ -1422,21 +1536,30 @@ pub fn sobel(
 
     let grad_x = proto::empty(client, input.shape().clone(), f32_storage());
     let grad_y = proto::empty(client, input.shape().clone(), f32_storage());
-    unsafe {
-        filters::sobel_kernel::launch_unchecked(
-            client,
-            tile_cubes(c, h, w),
-            CubeDim::new_2d(TILE as u32, TILE as u32),
-            proto::packed(client, input).into_arg(),
-            grad_x.clone().into_arg(),
-            grad_y.clone().into_arg(),
-            w as i32,
-            h as i32,
-            ksize,
-            dx > 0,
-            dy > 0,
-        )
-    };
+    let input = proto::packed(client, input);
+    launch::run(
+        client,
+        Kernel::new("filters::sobel_kernel")
+            .variant(((ksize as u64) << 2) | (u64::from(dx > 0) << 1) | u64::from(dy > 0)),
+        1,
+        tile_cubes(c, h, w),
+        |cubes, grid| unsafe {
+            filters::sobel_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_2d(TILE as u32, TILE as u32),
+                grid,
+                input.clone().into_arg(),
+                grad_x.clone().into_arg(),
+                grad_y.clone().into_arg(),
+                w as i32,
+                h as i32,
+                ksize,
+                dx > 0,
+                dy > 0,
+            )
+        },
+    );
     Ok((grad_x, grad_y))
 }
 
@@ -1468,6 +1591,7 @@ mod pooling {
     /// `avg_pool2d_kernel`, which uses plain `+=`, was never affected.
     #[cube(launch_unchecked)]
     pub fn max_pool2d_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         output: &mut Tensor<f32>,
         width: usize,
@@ -1477,7 +1601,7 @@ mod pooling {
     ) {
         let out_w = output.shape(1);
         let out_h = output.shape(0);
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         if idx >= out_w * out_h {
             terminate!();
         }
@@ -1520,6 +1644,7 @@ mod pooling {
     /// Same geometry as [`max_pool2d_kernel`].
     #[cube(launch_unchecked)]
     pub fn avg_pool2d_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         output: &mut Tensor<f32>,
         width: usize,
@@ -1529,7 +1654,7 @@ mod pooling {
     ) {
         let out_w = output.shape(1);
         let out_h = output.shape(0);
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         if idx >= out_w * out_h {
             terminate!();
         }
@@ -1604,19 +1729,27 @@ pub fn max_pool2d(
 
     let output = proto::empty(client, vec![out_h, out_w], f32_storage());
 
-    unsafe {
-        pooling::max_pool2d_kernel::launch_unchecked(
-            client,
-            cubes_for(out_w * out_h),
-            CubeDim::new_1d(CUBE_DIM),
-            proto::packed(client, input).into_arg(),
-            output.clone().into_arg(),
-            w,
-            h,
-            pool_size,
-            stride,
-        )
-    };
+    let input = proto::packed(client, input);
+    launch::run(
+        client,
+        Kernel::new("pooling::max_pool2d_kernel"),
+        pool_size * pool_size,
+        cubes_for(out_w * out_h),
+        |cubes, grid| unsafe {
+            pooling::max_pool2d_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                output.clone().into_arg(),
+                w,
+                h,
+                pool_size,
+                stride,
+            )
+        },
+    );
 
     Ok(output)
 }
@@ -1652,19 +1785,27 @@ fn launch_avg_pool2d_into(
 ) {
     let (h, w) = (input.shape()[0], input.shape()[1]);
     let (out_h, out_w) = (output.shape()[0], output.shape()[1]);
-    unsafe {
-        pooling::avg_pool2d_kernel::launch_unchecked(
-            client,
-            cubes_for(out_w * out_h),
-            CubeDim::new_1d(CUBE_DIM),
-            proto::packed(client, input).into_arg(),
-            output.clone().into_arg(),
-            w,
-            h,
-            pool_size,
-            stride,
-        )
-    };
+    let input = proto::packed(client, input);
+    launch::run(
+        client,
+        Kernel::new("pooling::avg_pool2d_kernel"),
+        pool_size * pool_size,
+        cubes_for(out_w * out_h),
+        |cubes, grid| unsafe {
+            pooling::avg_pool2d_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                output.clone().into_arg(),
+                w,
+                h,
+                pool_size,
+                stride,
+            )
+        },
+    );
 }
 
 /// Upload a `f32` slice as a `[height, width]` image tensor.
@@ -1718,6 +1859,8 @@ pub struct GaussianPyramidPlan {
     // Dropped first: the graph's release is shipped to the device thread
     // before the buffers it replays against are freed.
     graph: Option<cubecl::client::Graph>,
+    /// Time a replay keeps the GPU busy, at most.
+    replay_ns: f64,
     client: Client,
     /// `levels[0]` is the input; `levels[l]` is level `l`.
     levels: Vec<TensorHandle>,
@@ -1773,6 +1916,7 @@ impl GaussianPyramidPlan {
 
         Ok(Self {
             graph: None,
+            replay_ns: 0.0,
             client,
             levels: level_tensors,
             blurred,
@@ -1828,8 +1972,9 @@ impl GaussianPyramidPlan {
 
     /// Build the pyramid and its gradients from the current input.
     ///
-    /// Replays the captured graph if [`capture`](Self::capture) succeeded,
-    /// otherwise issues the launches one by one. Non-blocking either way.
+    /// Replays the captured graph if [`capture`](Self::capture) succeeded and
+    /// the replay fits the [slice budget](launch::slice_budget), as it runs in
+    /// one piece. Otherwise issues the launches one by one.
     pub fn execute(&self) -> crate::Result<()> {
         match &self.graph {
             // SAFETY: every buffer the graph touches is owned by `self` and so
@@ -1837,9 +1982,11 @@ impl GaussianPyramidPlan {
             // pinned stream the graph was captured on (ordering). Concurrent
             // use of the plan's tensors from another stream is excluded by the
             // type's documented contract.
-            Some(graph) => unsafe { graph.replay() }
-                .map_err(|e| crate::Error::RuntimeError(format!("pyramid replay failed: {e:?}"))),
-            None => {
+            Some(graph) if launch::admit_replay(&self.client, self.replay_ns) => unsafe {
+                graph.replay()
+            }
+            .map_err(|e| crate::Error::RuntimeError(format!("pyramid replay failed: {e:?}"))),
+            _ => {
                 self.launch_all();
                 Ok(())
             }
@@ -1861,6 +2008,7 @@ impl GaussianPyramidPlan {
     pub fn capture(&mut self) -> crate::Result<()> {
         let err = |e| crate::Error::RuntimeError(format!("pyramid capture failed: {e:?}"));
         self.graph = None;
+        self.replay_ns = launch::measure(&self.client, || self.launch_all());
         self.client.graph_prepare().map_err(err)?;
         self.launch_all();
         if let Err(e) = self.client.start_capture() {

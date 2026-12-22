@@ -87,21 +87,9 @@ pub fn akaze_diffusion(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let wg_x = (w as u32).div_ceil(16);
-        let wg_y = (h as u32).div_ceil(16);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
-    }
-    ctx.submit(encoder);
+    let wg_x = (w as u32).div_ceil(16);
+    let wg_y = (h as u32).div_ceil(16);
+    ctx.run_kernel(&pipeline, &[&bind_group], (wg_x, wg_y, 1), 1);
 
     Ok(Tensor {
         storage: GpuStorage::from_buffer(Arc::new(output_buffer), size),
@@ -190,21 +178,9 @@ pub fn akaze_derivatives(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let wg_x = (w as u32).div_ceil(16);
-        let wg_y = (h as u32).div_ceil(16);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
-    }
-    ctx.submit(encoder);
+    let wg_x = (w as u32).div_ceil(16);
+    let wg_y = (h as u32).div_ceil(16);
+    ctx.run_kernel(&pipeline, &[&bind_group], (wg_x, wg_y, 1), 1);
 
     Ok((
         Tensor {
@@ -251,6 +227,7 @@ pub fn akaze_contrast_k(ctx: &GpuContext, input: &Tensor<f32, GpuStorage<f32>>) 
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     encoder.clear_buffer(&hist_buffer, 0, None);
+    ctx.submit(encoder);
 
     let params = [w as u32, h as u32, num_bins, bytemuck::cast(max_mag)];
     let params_buffer = ctx
@@ -283,18 +260,9 @@ pub fn akaze_contrast_k(ctx: &GpuContext, input: &Tensor<f32, GpuStorage<f32>>) 
         ],
     });
 
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let wg_x = (w as u32).div_ceil(16);
-        let wg_y = (h as u32).div_ceil(16);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
-    }
-    ctx.submit(encoder);
+    let wg_x = (w as u32).div_ceil(16);
+    let wg_y = (h as u32).div_ceil(16);
+    ctx.run_kernel(&pipeline, &[&bind_group], (wg_x, wg_y, 1), 1);
 
     let hist: Vec<u32> = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
         ctx.device.clone(),

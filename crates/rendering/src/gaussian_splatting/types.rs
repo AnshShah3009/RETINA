@@ -42,8 +42,8 @@
 
 use nalgebra::{Matrix3, Matrix3x4, Point3, Vector2, Vector3, Vector4};
 
-/// Real spherical-harmonics basis constants for bands 1-3, as in the 3DGS
-/// reference implementation.
+/// Normalisation constants of the real spherical harmonics of bands 1-3, with
+/// the sign of the Condon-Shortley phase. See [`SphericalHarmonics::eval`].
 const SH_C1: f32 = 0.488_602_5;
 const SH_C2: [f32; 5] = [
     1.092_548_4,
@@ -118,24 +118,10 @@ impl SphericalHarmonics {
         )
     }
 
-    pub fn eval(&self, view_dir: Vector3<f32>) -> Vector3<f32> {
-        if self.coeffs.is_empty() {
-            return Vector3::zeros();
-        }
-        if self.degree == 0 {
-            return self.dc();
-        }
-
-        let x = view_dir.x;
-        let y = view_dir.y;
-        let z = view_dir.z;
-
-        let mut result = Vector3::zeros();
-
-        result.x += self.coeffs[0];
-        result.y += self.coeffs[1];
-        result.z += self.coeffs[2];
-
+    /// The highest band [`eval`](Self::eval) uses: `degree`, limited to 3 and to
+    /// the bands `coeffs` really holds. Above 0 the colour depends on the
+    /// viewing direction.
+    pub fn evaluated_degree(&self) -> usize {
         // `degree` is a public field and the coefficient buffer is sized
         // separately, so the two can disagree. `from_dc` allocates exactly the
         // 3 DC coefficients; setting `degree = 1` afterwards - a one-line field
@@ -152,34 +138,61 @@ impl SphericalHarmonics {
         // `coeffs.len()`. A caller that declares a degree it did not supply gets
         // the DC term and whatever the buffer really holds, which is the true
         // answer for the data given.
-        let available = if self.coeffs.is_empty() {
-            0
-        } else {
-            ((self.coeffs.len() as f64) / 3.0).sqrt().floor() as usize - 1
+        let available = match self.coeffs.len() {
+            48.. => 3,
+            27.. => 2,
+            12.. => 1,
+            _ => 0,
         };
-        let degree = self.degree.min(available);
+        self.degree.min(available)
+    }
 
-        // Real SH basis in the 3DGS reference's order and sign convention
-        // (`eval_sh` in gaussian-splatting / `forward.cu`), evaluated on the
-        // normalised view direction. Coefficients are interleaved per basis
-        // function ([R_k, G_k, B_k]); the DC term above is already stored as
-        // a colour (0.5 + C0 * f_dc, see `io.rs`), so the higher bands add to
-        // it directly. This used to mix basis functions across channels (the
-        // R channel got y, x*y and 3z^2-1 terms; G and B others), with no
-        // basis constants and no band 3.
-        let n = view_dir.norm();
-        let (x, y, z) = if n > 0.0 && n.is_finite() {
-            (view_dir.x / n, view_dir.y / n, view_dir.z / n)
-        } else {
-            (x, y, z)
-        };
-        let (xx, yy, zz) = (x * x, y * y, z * z);
-        let mut basis: Vec<f32> = Vec::with_capacity(16);
-        if degree >= 1 {
-            basis.extend([-SH_C1 * y, SH_C1 * z, -SH_C1 * x]);
+    /// The colour seen along `view_dir`, which points from the camera to the
+    /// Gaussian in world coordinates and need not be a unit vector.
+    ///
+    /// The basis functions are the real spherical harmonics
+    ///
+    /// ```text
+    /// Y(l, 0),   sqrt(2) Re Y(l, m) for m > 0,   sqrt(2) Im Y(l, |m|) for m < 0
+    /// ```
+    ///
+    /// of the complex `Y` with the Condon-Shortley phase, ordered by `l` and then
+    /// `m = -l..l`, which is the convention of 3DGS files. The result is not
+    /// clamped: strong higher bands can take a channel below 0 or above 1.
+    ///
+    /// ```
+    /// use cv_rendering::gaussian_splatting::SphericalHarmonics;
+    /// use nalgebra::Vector3;
+    ///
+    /// let mut sh = SphericalHarmonics::new(1);
+    /// sh.coeffs[6] = 1.0; // red, l = 1, m = 0: sqrt(3 / (4 pi)) z
+    /// assert!((sh.eval(Vector3::z()).x - 0.4886025).abs() < 1e-6);
+    /// assert!((sh.eval(-Vector3::z()).x + 0.4886025).abs() < 1e-6);
+    /// ```
+    pub fn eval(&self, view_dir: Vector3<f32>) -> Vector3<f32> {
+        let mut result = self.dc();
+        let degree = self.evaluated_degree();
+        if degree == 0 {
+            return result;
         }
+
+        // Coefficients are interleaved per basis function ([R_k, G_k, B_k]);
+        // the DC term above is already stored as a colour (0.5 + C0 * f_dc, see
+        // `io.rs`), so the higher bands add to it directly. This used to mix
+        // basis functions across channels (the R channel got y, x*y and 3z^2-1
+        // terms; G and B others), with no basis constants and no band 3.
+        let n = view_dir.norm();
+        let direction = if n > 0.0 && n.is_finite() {
+            view_dir / n
+        } else {
+            view_dir
+        };
+        let (x, y, z) = (direction.x, direction.y, direction.z);
+        let (xx, yy, zz) = (x * x, y * y, z * z);
+        let mut basis = [0.0f32; 15];
+        basis[..3].copy_from_slice(&[-SH_C1 * y, SH_C1 * z, -SH_C1 * x]);
         if degree >= 2 {
-            basis.extend([
+            basis[3..8].copy_from_slice(&[
                 SH_C2[0] * x * y,
                 SH_C2[1] * y * z,
                 SH_C2[2] * (2.0 * zz - xx - yy),
@@ -188,7 +201,7 @@ impl SphericalHarmonics {
             ]);
         }
         if degree >= 3 {
-            basis.extend([
+            basis[8..].copy_from_slice(&[
                 SH_C3[0] * y * (3.0 * xx - yy),
                 SH_C3[1] * x * y * z,
                 SH_C3[2] * y * (4.0 * zz - xx - yy),
@@ -198,11 +211,11 @@ impl SphericalHarmonics {
                 SH_C3[6] * x * (xx - 3.0 * yy),
             ]);
         }
-        for (k, b) in basis.iter().enumerate() {
-            let i = 3 * (k + 1);
-            result.x += b * self.coeffs[i];
-            result.y += b * self.coeffs[i + 1];
-            result.z += b * self.coeffs[i + 2];
+        let used = (degree + 1) * (degree + 1) - 1;
+        for (b, coeffs) in basis[..used].iter().zip(self.coeffs[3..].chunks_exact(3)) {
+            result.x += b * coeffs[0];
+            result.y += b * coeffs[1];
+            result.z += b * coeffs[2];
         }
 
         result
@@ -334,6 +347,9 @@ impl Gaussian {
         self.covariance().try_inverse()
     }
 
+    /// Project into the image of a pinhole camera with the world-to-camera pose
+    /// `view_matrix`. The colour is that of the direction the camera sees the
+    /// Gaussian from.
     pub fn project(
         &self,
         view_matrix: &Matrix3x4<f32>,
@@ -417,12 +433,16 @@ impl Gaussian {
 
         let screen_cov = jw * cov_camera * jw.transpose();
 
+        // From the camera centre to the Gaussian, in the world frame that the
+        // harmonics are defined in: `R_view^T (R_view p + t) = p - centre`.
+        let view_direction = r_view.tr_mul(&view_pos);
+
         ProjectedGaussian {
             center: Vector2::new(px, py),
             covariance: screen_cov,
             depth,
             opacity: self.opacity,
-            color: self.spherical_harmonics.dc(),
+            color: self.spherical_harmonics.eval(view_direction),
             rotation: self.rotation,
             scale: self.scale,
             features: self.features,

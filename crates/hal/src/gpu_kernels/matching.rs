@@ -8,9 +8,9 @@ use wgpu::util::DeviceExt;
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct MatchingParams {
     query_len: u32,
-    train_len: u32,
     desc_size: u32,
-    ratio_threshold: f32,
+    first: u32,
+    end: u32,
 }
 
 pub fn match_descriptors(
@@ -48,61 +48,31 @@ pub fn match_descriptors(
         mapped_at_creation: false,
     });
 
-    let params = MatchingParams {
-        query_len: q_len as u32,
-        train_len: t_len as u32,
-        desc_size: d_size as u32,
-        ratio_threshold,
-    };
-
-    let params_buffer = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Matching Params"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-
     let shader_source = include_str!("../../shaders/matching.wgsl");
     let pipeline = ctx.create_compute_pipeline(shader_source, "main");
-
-    let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Matching Bind Group"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: query.storage.buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: train.storage.buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: output_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: params_buffer.as_entire_binding(),
-            },
-        ],
+    let groups = super::dispatch_1d(q_len as u32, 64);
+    super::run_in_passes(ctx, &pipeline, groups, t_len as u32, |train_range| {
+        let params = MatchingParams {
+            query_len: q_len as u32,
+            desc_size: d_size as u32,
+            first: train_range.start,
+            end: train_range.end,
+        };
+        let params = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Matching Params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let buffers = [
+            query.storage.buffer(),
+            train.storage.buffer(),
+            &output_buffer,
+            &params,
+        ];
+        vec![super::bind_buffers(ctx, &pipeline, 0, &buffers)]
     });
-
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(q_len as u32, 64);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    ctx.submit(encoder);
 
     // Read back and filter by ratio test on host
     let raw_matches: Vec<[f32; 4]> =

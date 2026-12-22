@@ -9,16 +9,29 @@
 // Eigenvector fix: uses 3-stage deflated power iteration to correctly find the
 // MINIMUM eigenvector of the covariance matrix (= surface normal direction).
 
+//
+// The points are visited in several passes, because one invocation cannot be
+// interrupted: over a million of them it would hold the GPU for a noticeable
+// time (see gpu_kernels::run_in_passes). The neighbours so far are kept in
+// `neighbors`. To bound that buffer the queries are split as well.
+
 struct Params {
-    num_points: f32,
-    k_neighbors: f32,
-    voxel_size: f32,  // kept for API compat, unused
-    padding: f32,
+    num_points: u32,
+    k_neighbors: u32,
+    // Points `first..end` are searched in this pass; `first` is a multiple of
+    // 256.
+    first: u32,
+    end: u32,
+    // Normals `first_query..end_query` are computed.
+    first_query: u32,
+    end_query: u32,
 }
 
 @group(0) @binding(0) var<storage, read> points: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> normals: array<vec4<f32>>;
 @group(0) @binding(2) var<uniform> params: Params;
+// (index, bits of the squared distance), 16 per query
+@group(0) @binding(3) var<storage, read_write> neighbors: array<vec2<u32>>;
 
 // Workgroup-local shared memory: one tile of 256 points.
 var<workgroup> shared_pts: array<vec4<f32>, 256>;
@@ -81,12 +94,13 @@ fn main(
     @builtin(num_workgroups) num_wg: vec3<u32>,
 ) {
     // 1-D range dispatched as a 2-D grid (see gpu_kernels::dispatch_1d).
-    let idx = global_id.x + global_id.y * num_wg.x * 256u;
+    let query = global_id.x + global_id.y * num_wg.x * 256u;
+    let idx = params.first_query + query;
     let lid = local_id.x;
-    let num_points = u32(params.num_points);
+    let num_points = params.num_points;
     // Cap k at 16 to reduce register pressure; still high-quality results.
-    let k = min(u32(params.k_neighbors), 16u);
-    let is_valid = idx < num_points;
+    let k = min(params.k_neighbors, 16u);
+    let is_valid = idx < params.end_query;
 
     // Load this thread's point (or a dummy if out of range).
     let point = select(vec3<f32>(0.0), points[min(idx, num_points - 1u)].xyz, is_valid);
@@ -97,26 +111,31 @@ fn main(
     for (var i = 0u; i < 16u; i++) {
         nb_idx[i]   = 0xFFFFFFFFu;
         nb_dist2[i] = 1e20;
+        if (is_valid && params.first > 0u) {
+            let found = neighbors[query * 16u + i];
+            nb_idx[i]   = found.x;
+            nb_dist2[i] = bitcast<f32>(found.y);
+        }
     }
 
     // --- Tiled brute-force kNN using workgroup shared memory ---
     // Each tile cooperatively loads 256 points, then every thread
     // compares its query point against all 256 loaded points.
-    let tiles = (num_points + 255u) / 256u;
-    for (var tile = 0u; tile < tiles; tile++) {
+    let tiles = (params.end + 255u) / 256u;
+    for (var tile = params.first / 256u; tile < tiles; tile++) {
         // All threads participate in cooperative load (required for barrier).
         let load_idx = tile * 256u + lid;
         let safe_idx = min(load_idx, num_points - 1u);
         shared_pts[lid] = select(
             vec4<f32>(1e20, 1e20, 1e20, 0.0),
             points[safe_idx],
-            load_idx < num_points
+            load_idx < params.end
         );
         workgroupBarrier();
 
         // Threads process every point in this tile.
         if is_valid {
-            let tile_count = min(256u, num_points - tile * 256u);
+            let tile_count = min(256u, params.end - tile * 256u);
             for (var j = 0u; j < tile_count; j++) {
                 let global_j = tile * 256u + j;
                 if global_j == idx { continue; }
@@ -143,6 +162,13 @@ fn main(
 
     // Inactive threads exit here; past all barriers so this is safe.
     if !is_valid { return; }
+
+    if params.end < num_points {
+        for (var i = 0u; i < 16u; i++) {
+            neighbors[query * 16u + i] = vec2<u32>(nb_idx[i], bitcast<u32>(nb_dist2[i]));
+        }
+        return;
+    }
 
     // Count valid neighbours.
     var valid = 0u;

@@ -169,19 +169,12 @@ fn run_pass(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        (w.div_ceil(16), h.div_ceil(16), 1),
+        1,
+    );
 }
 
 /// Uniform of `feature_compact_f32.wgsl`.
@@ -272,21 +265,8 @@ pub fn extract_keypoints<T: cv_core::float::Float + bytemuck::Pod>(
         &[score_buffer, &blocks_buffer, &params_buffer],
     );
     let scan_bg = bind(&scan_pipeline, &[&blocks_buffer, &params_buffer]);
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Count Points"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&count_pipeline);
-        pass.set_bind_group(0, &count_bg, &[]);
-        pass.dispatch_workgroups(gx, gy, gz);
-        pass.set_pipeline(&scan_pipeline);
-        pass.set_bind_group(0, &scan_bg, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(&count_pipeline, &[&count_bg], (gx, gy, gz), 1);
+    ctx.run_kernel(&scan_pipeline, &[&scan_bg], (1, 1, 1), num_blocks.into());
 
     let total: Vec<u32> = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
         ctx.device.clone(),
@@ -323,18 +303,7 @@ pub fn extract_keypoints<T: cv_core::float::Float + bytemuck::Pod>(
         &scatter_pipeline,
         &[score_buffer, &blocks_buffer, &kp_buffer, &params_buffer],
     );
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Collect Points"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&scatter_pipeline);
-        pass.set_bind_group(0, &scatter_bg, &[]);
-        pass.dispatch_workgroups(gx, gy, gz);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(&scatter_pipeline, &[&scatter_bg], (gx, gy, gz), 1);
 
     let kps = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
         ctx.device.clone(),

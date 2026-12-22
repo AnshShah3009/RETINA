@@ -83,21 +83,13 @@ pub fn compute_orientation(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        // One workgroup per keypoint; split over x/y past 65535 keypoints.
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(num_kp);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    ctx.submit(encoder);
+    // One workgroup per keypoint; split over x/y past 65535 keypoints.
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        crate::gpu_kernels::dispatch_groups_1d(num_kp),
+        1,
+    );
 
     // Read back results
     let angles = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(

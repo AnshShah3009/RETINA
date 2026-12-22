@@ -32,6 +32,8 @@ use cubecl::ir::ElemType;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 
+use crate::gpu_kernels::ITEMS_PER_PASS;
+use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
 use crate::gpu_kernels::cubecl_proto as proto;
 
 use proto::{CUBE_DIM, cubes_for, f32_storage, u32_storage};
@@ -211,13 +213,14 @@ mod fused {
     /// Dispatch the fused binary element-wise ops.
     #[cube(launch_unchecked)]
     pub fn fused_binary_kernel(
+        grid: Grid,
         lhs: &Tensor<f32>,
         rhs: &Tensor<f32>,
         output: &mut Tensor<f32>,
         n: usize,
         op: u32,
     ) {
-        let i = ABSOLUTE_POS;
+        let i = grid.unit();
         if i >= n {
             terminate!();
         }
@@ -233,8 +236,14 @@ mod fused {
 
     /// Dispatch the fused unary element-wise ops.
     #[cube(launch_unchecked)]
-    pub fn fused_unary_kernel(input: &Tensor<f32>, output: &mut Tensor<f32>, n: usize, op: u32) {
-        let i = ABSOLUTE_POS;
+    pub fn fused_unary_kernel(
+        grid: Grid,
+        input: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        n: usize,
+        op: u32,
+    ) {
+        let i = grid.unit();
         if i >= n {
             terminate!();
         }
@@ -298,18 +307,25 @@ fn fused_binary(
         FusedOp::AddSigmoid => 1u32,
     };
 
-    unsafe {
-        fused::fused_binary_kernel::launch_unchecked(
-            client,
-            cubes_for(n),
-            CubeDim::new_1d(CUBE_DIM),
-            lhs.clone().into_arg(),
-            rhs.clone().into_arg(),
-            output.clone().into_arg(),
-            n,
-            op_code,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("fused::fused_binary_kernel"),
+        1,
+        cubes_for(n),
+        |cubes, grid| unsafe {
+            fused::fused_binary_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                lhs.clone().into_arg(),
+                rhs.clone().into_arg(),
+                output.clone().into_arg(),
+                n,
+                op_code,
+            )
+        },
+    );
 
     Ok(output)
 }
@@ -323,17 +339,24 @@ fn fused_unary(
     let n: usize = input.shape().iter().product();
     let output = proto::empty(client, input.shape().clone(), f32_storage());
 
-    unsafe {
-        fused::fused_unary_kernel::launch_unchecked(
-            client,
-            cubes_for(n),
-            CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
-            output.clone().into_arg(),
-            n,
-            op,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("fused::fused_unary_kernel"),
+        1,
+        cubes_for(n),
+        |cubes, grid| unsafe {
+            fused::fused_unary_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                output.clone().into_arg(),
+                n,
+                op,
+            )
+        },
+    );
 
     Ok(output)
 }
@@ -436,6 +459,7 @@ mod conv2d_opt {
     /// ky) * k + kx`, matching `cubecl_backend::conv2d`.
     #[cube(launch_unchecked)]
     pub fn conv2d_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         weights: &Tensor<f32>,
         output: &mut Tensor<f32>,
@@ -459,11 +483,11 @@ mod conv2d_opt {
         let ty = UNIT_POS_Y as usize;
         let tid = ty * CONV_THREADS + tx;
 
-        let z = CUBE_POS_Z as usize;
+        let z = grid.cube_z() as usize;
         let b = z / channels_out;
         let c_out = z % channels_out;
-        let oy0 = CUBE_POS_Y as usize * tile;
-        let ox0 = CUBE_POS_X as usize * tile;
+        let oy0 = grid.cube_y() as usize * tile;
+        let ox0 = grid.cube_x() as usize * tile;
 
         let mut acc = Array::new(4usize);
         acc[0] = 0.0f32;
@@ -608,6 +632,7 @@ mod conv2d_opt {
     /// padding exceeds the input extent, which the wrapper now rejects.
     #[cube(launch_unchecked)]
     pub fn depthwise_conv2d_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         weights: &Tensor<f32>,
         output: &mut Tensor<f32>,
@@ -623,7 +648,7 @@ mod conv2d_opt {
         let out_height = output.shape(2);
         let out_width = output.shape(3);
 
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         let plane = channels * out_height * out_width;
         let total = batch * plane;
         if idx >= total {
@@ -690,6 +715,7 @@ mod conv2d_opt {
     /// `tests/cubecl_kernels_test.rs`.
     #[cube(launch_unchecked)]
     pub fn transposed_conv2d_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         weights: &Tensor<f32>,
         output: &mut Tensor<f32>,
@@ -705,7 +731,7 @@ mod conv2d_opt {
         let out_height = output.shape(2);
         let out_width = output.shape(3);
 
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         let plane = channels_out * out_height * out_width;
         let total = batch * plane;
         if idx >= total {
@@ -938,20 +964,27 @@ fn launch_conv2d_tiled_into(
     let cubes_y = (out_h as u32).div_ceil(tile as u32);
     let cubes_z = (batch * c_out) as u32;
 
-    unsafe {
-        conv2d_opt::conv2d_kernel::launch_unchecked(
-            client,
-            CubeCount::new_3d(cubes_x, cubes_y, cubes_z),
-            CubeDim::new_2d(CONV_THREADS as u32, CONV_THREADS as u32),
-            input.clone().into_arg(),
-            weights.clone().into_arg(),
-            output.clone().into_arg(),
-            k,
-            stride,
-            padding,
-            tile,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("conv2d_opt::conv2d_kernel"),
+        1,
+        CubeCount::new_3d(cubes_x, cubes_y, cubes_z),
+        |cubes, grid| unsafe {
+            conv2d_opt::conv2d_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_2d(CONV_THREADS as u32, CONV_THREADS as u32),
+                grid,
+                input.clone().into_arg(),
+                weights.clone().into_arg(),
+                output.clone().into_arg(),
+                k,
+                stride,
+                padding,
+                tile,
+            )
+        },
+    );
 }
 
 /// Depthwise-separable convolution.
@@ -991,19 +1024,26 @@ pub fn depthwise_conv2d(
 
     let output = proto::empty(client, vec![batch, channels, out_h, out_w], f32_storage());
 
-    unsafe {
-        conv2d_opt::depthwise_conv2d_kernel::launch_unchecked(
-            client,
-            cubes_for(batch * channels * out_h * out_w),
-            CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
-            weights.clone().into_arg(),
-            output.clone().into_arg(),
-            k,
-            stride,
-            padding,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("conv2d_opt::depthwise_conv2d_kernel"),
+        k * k,
+        cubes_for(batch * channels * out_h * out_w),
+        |cubes, grid| unsafe {
+            conv2d_opt::depthwise_conv2d_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                weights.clone().into_arg(),
+                output.clone().into_arg(),
+                k,
+                stride,
+                padding,
+            )
+        },
+    );
 
     Ok(output)
 }
@@ -1053,18 +1093,25 @@ pub fn transposed_conv2d(
 
     let output = proto::empty(client, vec![batch, c_out, out_h, out_w], f32_storage());
 
-    unsafe {
-        conv2d_opt::transposed_conv2d_kernel::launch_unchecked(
-            client,
-            cubes_for(batch * c_out * out_h * out_w),
-            CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
-            weights.clone().into_arg(),
-            output.clone().into_arg(),
-            k,
-            padding,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("conv2d_opt::transposed_conv2d_kernel"),
+        k * k,
+        cubes_for(batch * c_out * out_h * out_w),
+        |cubes, grid| unsafe {
+            conv2d_opt::transposed_conv2d_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                weights.clone().into_arg(),
+                output.clone().into_arg(),
+                k,
+                padding,
+            )
+        },
+    );
 
     Ok(output)
 }
@@ -1103,12 +1150,13 @@ mod reduction_opt {
     /// [`partial_block_sum`] for the documented wrapper.
     #[cube(launch_unchecked)]
     pub fn block_sum_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         output: &mut Tensor<f32>,
         len: usize,
         block_size: usize,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         let blocks = (len + block_size - 1) / block_size;
         if idx >= blocks {
             terminate!();
@@ -1139,6 +1187,7 @@ mod reduction_opt {
     /// One unit per input element.
     #[cube(launch_unchecked)]
     pub fn histogram_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         bins: &Tensor<Atomic<u32>>,
         len: usize,
@@ -1146,7 +1195,7 @@ mod reduction_opt {
         min_val: f32,
         max_val: f32,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         if idx >= len {
             terminate!();
         }
@@ -1192,11 +1241,12 @@ mod reduction_opt {
     /// pass that does not exist in this crate.
     #[cube(launch_unchecked)]
     pub fn values_and_indices_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         values: &mut Tensor<f32>,
         indices: &mut Tensor<u32>,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         if idx >= input.len() {
             terminate!();
         }
@@ -1211,13 +1261,14 @@ mod reduction_opt {
     /// `fetch_max`.
     #[cube(launch_unchecked)]
     pub fn block_argmax_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         values: &mut Tensor<f32>,
         indices: &mut Tensor<u32>,
         len: usize,
         block_size: usize,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         let blocks = (len + block_size - 1) / block_size;
         if idx >= blocks {
             terminate!();
@@ -1265,17 +1316,24 @@ pub fn partial_block_sum(
 
     let output = proto::empty(client, vec![blocks], f32_storage());
 
-    unsafe {
-        reduction_opt::block_sum_kernel::launch_unchecked(
-            client,
-            cubes_for(blocks),
-            CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
-            output.clone().into_arg(),
-            len,
-            block_size,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("reduction_opt::block_sum_kernel"),
+        block_size,
+        cubes_for(blocks),
+        |cubes, grid| unsafe {
+            reduction_opt::block_sum_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                output.clone().into_arg(),
+                len,
+                block_size,
+            )
+        },
+    );
 
     Ok(output)
 }
@@ -1326,19 +1384,26 @@ pub fn histogram(
 
     let bins = zeroed_u32(client, num_bins);
 
-    unsafe {
-        reduction_opt::histogram_kernel::launch_unchecked(
-            client,
-            cubes_for(len),
-            CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
-            bins.clone().into_arg(),
-            len,
-            num_bins,
-            min_val,
-            max_val,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("reduction_opt::histogram_kernel"),
+        1,
+        cubes_for(len),
+        |cubes, grid| unsafe {
+            reduction_opt::histogram_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                bins.clone().into_arg(),
+                len,
+                num_bins,
+                min_val,
+                max_val,
+            )
+        },
+    );
 
     Ok(bins)
 }
@@ -1362,18 +1427,25 @@ pub fn argmax(ctx: &OptimizedContext, input: &TensorHandle) -> crate::Result<(f3
     let values = proto::empty(client, vec![blocks], f32_storage());
     let indices = proto::empty(client, vec![blocks], u32_storage());
 
-    unsafe {
-        reduction_opt::block_argmax_kernel::launch_unchecked(
-            client,
-            cubes_for(blocks),
-            CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
-            values.clone().into_arg(),
-            indices.clone().into_arg(),
-            len,
-            block_size,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("reduction_opt::block_argmax_kernel"),
+        block_size,
+        cubes_for(blocks),
+        |cubes, grid| unsafe {
+            reduction_opt::block_argmax_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                values.clone().into_arg(),
+                indices.clone().into_arg(),
+                len,
+                block_size,
+            )
+        },
+    );
 
     let vals = proto::tensor_to_slice(client, &values)?;
     let idxs = proto::tensor_to_slice_u32(client, &indices)?;
@@ -1406,16 +1478,23 @@ pub fn element_values_and_indices(
     let values = proto::empty(client, vec![len], f32_storage());
     let indices = proto::empty(client, vec![len], u32_storage());
 
-    unsafe {
-        reduction_opt::values_and_indices_kernel::launch_unchecked(
-            client,
-            cubes_for(len),
-            CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
-            values.clone().into_arg(),
-            indices.clone().into_arg(),
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("reduction_opt::values_and_indices_kernel"),
+        1,
+        cubes_for(len),
+        |cubes, grid| unsafe {
+            reduction_opt::values_and_indices_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                values.clone().into_arg(),
+                indices.clone().into_arg(),
+            )
+        },
+    );
 
     Ok((values, indices))
 }
@@ -1449,11 +1528,12 @@ mod pointcloud_opt {
     /// Replaced with the straightforward `n^2` mapping, which is correct.
     #[cube(launch_unchecked)]
     pub fn pairwise_distance_kernel(
+        grid: Grid,
         points: &Tensor<f32>,
         output: &mut Tensor<f32>,
         num_points: usize,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         if idx >= num_points * num_points {
             terminate!();
         }
@@ -1495,6 +1575,7 @@ mod pointcloud_opt {
     /// garbage-or-wrapped codes; the check is now on the host.
     #[cube(launch_unchecked)]
     pub fn morton_code_kernel(
+        grid: Grid,
         points: &Tensor<f32>,
         morton_codes: &mut Tensor<u32>,
         num_points: usize,
@@ -1502,7 +1583,7 @@ mod pointcloud_opt {
         max_bound: f32,
         num_bits: u32,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         if idx >= num_points {
             terminate!();
         }
@@ -1601,21 +1682,28 @@ mod pointcloud_opt {
     /// The full `num_points` loop body always ran; only the insertion was
     /// skipped. The first port lost the comparison with `worst` altogether, so
     /// every point was compared with up to `k` slots; it is back.
+    ///
+    /// One launch visits the points `from..to`, so that no cube runs for long
+    /// on a large cloud. `from` has to be a multiple of `4 * CUBE_DIM`, and the
+    /// launches go through the cloud in order: `distances` and `indices` carry
+    /// the list from one to the next.
     #[cube(launch_unchecked)]
     pub fn knn_kernel(
+        grid: Grid,
         points: &Tensor<f32>,
         blocks: &Tensor<Vector<f32, Const<4>>>,
         queries: &Tensor<f32>,
         distances: &mut Tensor<f32>,
         indices: &mut Tensor<u32>,
-        num_points: u32,
+        from: u32,
+        to: u32,
         num_queries: u32,
         limit: f32,
         empty_dist: f32,
         empty_index: u32,
         #[comptime] k: usize,
     ) {
-        let q_idx = ABSOLUTE_POS;
+        let q_idx = grid.unit();
         let live = q_idx < num_queries as usize;
         let mut qx = 0.0f32;
         let mut qy = 0.0f32;
@@ -1633,12 +1721,21 @@ mod pointcloud_opt {
             best_d[t] = limit;
             best_i[t] = empty_index;
         }
-        let mut worst = limit;
+        if live && from > 0 {
+            // Go on from the points before `from`.
+            #[unroll]
+            for t in 0..k {
+                let d = distances[q_idx * k + t];
+                best_d[t] = select(d == empty_dist, limit, d);
+                best_i[t] = indices[q_idx * k + t];
+            }
+        }
+        let mut worst = best_d[k - 1];
 
         // One block per unit: x0 y0 z0 x1 | y1 z1 x2 y2 | z2 x3 y3 z3
         let mut tile = Shared::<[Vector<f32, Const<4>>]>::new_slice(KNN_TILE_VECTORS);
-        let num_blocks = num_points / 4;
-        let mut first = 0u32;
+        let num_blocks = to / 4;
+        let mut first = from / 4;
         while first < num_blocks {
             let own = first + UNIT_POS;
             if own < num_blocks {
@@ -1697,7 +1794,7 @@ mod pointcloud_opt {
         }
 
         if live {
-            for p in num_blocks * 4..num_points {
+            for p in num_blocks * 4..to {
                 let at = p as usize * 3;
                 let d = norm_sq(qx - points[at], qy - points[at + 1], qz - points[at + 2]);
                 insert_neighbour(&mut best_d, &mut best_i, d, p, k);
@@ -1745,24 +1842,41 @@ fn launch_knn(
         points.clone()
     };
 
-    unsafe {
-        pointcloud_opt::knn_kernel::launch_unchecked(
+    let num_points = points.shape()[0];
+    let mut from = 0;
+    loop {
+        let to = num_points.min(from + ITEMS_PER_PASS as usize);
+        launch::run(
             client,
+            Kernel::new("pointcloud_opt::knn_kernel").variant(k as u64),
+            to - from,
             cubes_for(num_queries),
-            CubeDim::new_1d(CUBE_DIM),
-            points.clone().into_arg(),
-            blocks.into_arg(),
-            queries.clone().into_arg(),
-            distances.clone().into_arg(),
-            indices.clone().into_arg(),
-            points.shape()[0] as u32,
-            num_queries as u32,
-            limit,
-            EMPTY_NEIGHBOUR,
-            empty_index,
-            k,
-        )
-    };
+            |cubes, grid| unsafe {
+                pointcloud_opt::knn_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(CUBE_DIM),
+                    grid,
+                    points.clone().into_arg(),
+                    blocks.clone().into_arg(),
+                    queries.clone().into_arg(),
+                    distances.clone().into_arg(),
+                    indices.clone().into_arg(),
+                    from as u32,
+                    to as u32,
+                    num_queries as u32,
+                    limit,
+                    EMPTY_NEIGHBOUR,
+                    empty_index,
+                    k,
+                )
+            },
+        );
+        from = to;
+        if from >= num_points {
+            break;
+        }
+    }
 
     (distances, indices)
 }
@@ -1792,16 +1906,23 @@ pub fn pairwise_squared_distance(
         return Ok(output);
     }
 
-    unsafe {
-        pointcloud_opt::pairwise_distance_kernel::launch_unchecked(
-            client,
-            cubes_for(total),
-            CubeDim::new_1d(CUBE_DIM),
-            points.clone().into_arg(),
-            output.clone().into_arg(),
-            num_points,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("pointcloud_opt::pairwise_distance_kernel"),
+        1,
+        cubes_for(total),
+        |cubes, grid| unsafe {
+            pointcloud_opt::pairwise_distance_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                points.clone().into_arg(),
+                output.clone().into_arg(),
+                num_points,
+            )
+        },
+    );
 
     Ok(output)
 }
@@ -1838,19 +1959,26 @@ pub fn morton_codes(
         return Ok(codes);
     }
 
-    unsafe {
-        pointcloud_opt::morton_code_kernel::launch_unchecked(
-            client,
-            cubes_for(num_points),
-            CubeDim::new_1d(CUBE_DIM),
-            points.clone().into_arg(),
-            codes.clone().into_arg(),
-            num_points,
-            min_bound,
-            max_bound,
-            num_bits,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("pointcloud_opt::morton_code_kernel"),
+        1,
+        cubes_for(num_points),
+        |cubes, grid| unsafe {
+            pointcloud_opt::morton_code_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                points.clone().into_arg(),
+                codes.clone().into_arg(),
+                num_points,
+                min_bound,
+                max_bound,
+                num_bits,
+            )
+        },
+    );
 
     Ok(codes)
 }
@@ -1919,12 +2047,13 @@ mod icp_opt {
     /// row-major rows of four.
     #[cube(launch_unchecked)]
     pub fn transform_kernel(
+        grid: Grid,
         points: &Tensor<f32>,
         transform: &Tensor<f32>,
         output: &mut Tensor<f32>,
         num_points: usize,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         if idx >= num_points {
             terminate!();
         }
@@ -1995,6 +2124,7 @@ mod icp_opt {
     /// entered the normal equations against target 0 with a made-up normal.
     #[cube(launch_unchecked)]
     pub fn icp_rows_kernel(
+        grid: Grid,
         source: &Tensor<f32>,
         target: &Tensor<f32>,
         target_normals: &Tensor<f32>,
@@ -2004,7 +2134,7 @@ mod icp_opt {
         #[comptime] first: usize,
         #[comptime] width: usize,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         if idx >= num_points {
             terminate!();
         }
@@ -2037,10 +2167,10 @@ mod icp_opt {
         sums[28] += 1.0f32;
     }
 
-    /// Add the sums of all units of the cube and write them as row `CUBE_POS`
+    /// Add the sums of all units of the cube and write them as row `cube`
     /// of `partials`. Every unit has to call this.
     #[cube]
-    fn write_partial(sums: &Array<f32>, partials: &mut Tensor<f32>) {
+    fn write_partial(sums: &Array<f32>, partials: &mut Tensor<f32>, cube: usize) {
         let units = CUBE_DIM as usize;
         let mut shared = Shared::<[f32]>::new_slice(ICP_SHARED_LEN);
         let unit = UNIT_POS as usize;
@@ -2055,7 +2185,7 @@ mod icp_opt {
             for u in 0..units {
                 total += shared[unit * units + u];
             }
-            partials[CUBE_POS * ICP_SUMS + unit] = total;
+            partials[cube * ICP_SUMS + unit] = total;
         }
     }
 
@@ -2079,6 +2209,7 @@ mod icp_opt {
     /// the host adds one partial per cube.
     #[cube(launch_unchecked)]
     pub fn icp_sums_kernel(
+        grid: Grid,
         source: &Tensor<f32>,
         target: &Tensor<f32>,
         target_normals: &Tensor<f32>,
@@ -2096,7 +2227,7 @@ mod icp_opt {
             sums[c] = 0.0f32;
         }
         let mut row = Array::<f32>::new(7usize);
-        let mut i = ABSOLUTE_POS;
+        let mut i = grid.unit();
         while i < count {
             let mut s = i as u32;
             if stride == 2usize {
@@ -2116,13 +2247,14 @@ mod icp_opt {
             }
             i += units;
         }
-        write_partial(&sums, partials);
+        write_partial(&sums, partials, grid.cube());
     }
 
     /// Partial sums of the normal equations over given rows `[count, 6]` and
     /// residuals `[count]`.
     #[cube(launch_unchecked)]
     pub fn row_sums_kernel(
+        grid: Grid,
         jacobian: &Tensor<f32>,
         residuals: &Tensor<f32>,
         partials: &mut Tensor<f32>,
@@ -2135,7 +2267,7 @@ mod icp_opt {
             sums[c] = 0.0f32;
         }
         let mut row = Array::<f32>::new(7usize);
-        let mut i = ABSOLUTE_POS;
+        let mut i = grid.unit();
         while i < count {
             #[unroll]
             for c in 0usize..6 {
@@ -2145,7 +2277,7 @@ mod icp_opt {
             add_row(&mut sums, &row);
             i += units;
         }
-        write_partial(&sums, partials);
+        write_partial(&sums, partials, grid.cube());
     }
 }
 
@@ -2235,21 +2367,28 @@ fn icp_rows(
     let width = if first == 6 { 1 } else { 6 };
     let (_, nearest) = launch_knn(client, target, source, 1, f32::INFINITY, NO_CORRESPONDENCE);
 
-    unsafe {
-        icp_opt::icp_rows_kernel::launch_unchecked(
-            client,
-            cubes_for(num_points),
-            CubeDim::new_1d(CUBE_DIM),
-            source.clone().into_arg(),
-            target.clone().into_arg(),
-            target_normals.clone().into_arg(),
-            nearest.into_arg(),
-            output.clone().into_arg(),
-            num_points,
-            first,
-            width,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("icp_opt::icp_rows_kernel").variant(((first as u64) << 32) | width as u64),
+        1,
+        cubes_for(num_points),
+        |cubes, grid| unsafe {
+            icp_opt::icp_rows_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                source.clone().into_arg(),
+                target.clone().into_arg(),
+                target_normals.clone().into_arg(),
+                nearest.clone().into_arg(),
+                output.clone().into_arg(),
+                num_points,
+                first,
+                width,
+            )
+        },
+    );
 
     Ok(output)
 }
@@ -2318,18 +2457,25 @@ pub fn accumulate_normal_equations(
 
     let (cubes, units) = icp_reduction_size(n);
     let partials = proto::empty(client, vec![cubes, ICP_SUMS], f32_storage());
-    unsafe {
-        icp_opt::row_sums_kernel::launch_unchecked(
-            client,
-            CubeCount::new_1d(cubes as u32),
-            CubeDim::new_1d(CUBE_DIM),
-            jacobian.clone().into_arg(),
-            residuals.clone().into_arg(),
-            partials.clone().into_arg(),
-            n,
-            units,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("icp_opt::row_sums_kernel"),
+        n.div_ceil(cubes),
+        CubeCount::new_1d(cubes as u32),
+        |cubes, grid| unsafe {
+            icp_opt::row_sums_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                jacobian.clone().into_arg(),
+                residuals.clone().into_arg(),
+                partials.clone().into_arg(),
+                n,
+                units,
+            )
+        },
+    );
     let sums = IcpNormalEquations::from_partials(&proto::tensor_to_slice(client, &partials)?);
     Ok((sums.jtj, sums.jtr))
 }
@@ -2443,17 +2589,24 @@ fn transform_points(
         client.create_from_slice(bytemuck::cast_slice(&rows)),
         f32_storage(),
     );
-    unsafe {
-        icp_opt::transform_kernel::launch_unchecked(
-            client,
-            cubes_for(num_points),
-            CubeDim::new_1d(CUBE_DIM),
-            points.clone().into_arg(),
-            rows.into_arg(),
-            output.clone().into_arg(),
-            num_points,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("icp_opt::transform_kernel"),
+        1,
+        cubes_for(num_points),
+        |cubes, grid| unsafe {
+            icp_opt::transform_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                points.clone().into_arg(),
+                rows.clone().into_arg(),
+                output.clone().into_arg(),
+                num_points,
+            )
+        },
+    );
     output
 }
 
@@ -2472,23 +2625,30 @@ fn icp_sums(
     }
     let (cubes, units) = icp_reduction_size(count);
     let partials = proto::empty(client, vec![cubes, ICP_SUMS], f32_storage());
-    unsafe {
-        icp_opt::icp_sums_kernel::launch_unchecked(
-            client,
-            CubeCount::new_1d(cubes as u32),
-            CubeDim::new_1d(CUBE_DIM),
-            source.clone().into_arg(),
-            target.clone().into_arg(),
-            target_normals.clone().into_arg(),
-            correspondences.clone().into_arg(),
-            partials.clone().into_arg(),
-            count,
-            num_source as u32,
-            num_target as u32,
-            units,
-            stride,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("icp_opt::icp_sums_kernel").variant(stride as u64),
+        count.div_ceil(cubes),
+        CubeCount::new_1d(cubes as u32),
+        |cubes, grid| unsafe {
+            icp_opt::icp_sums_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                source.clone().into_arg(),
+                target.clone().into_arg(),
+                target_normals.clone().into_arg(),
+                correspondences.clone().into_arg(),
+                partials.clone().into_arg(),
+                count,
+                num_source as u32,
+                num_target as u32,
+                units,
+                stride,
+            )
+        },
+    );
     Ok(IcpNormalEquations::from_partials(&proto::tensor_to_slice(
         client, &partials,
     )?))
