@@ -340,7 +340,10 @@ fn test_png_sequence_writer_continues_uppercase_extension_frames() {
     );
 }
 
-/// Drives the real V4L2 backend when a camera is present. CI has none, and a
+/// Drives the real V4L2 backend on the camera named by
+/// `CV_VIDEOIO_V4L2_DEVICE` (for example `/dev/video0`). Without that variable
+/// the test does nothing: streaming switches the camera and its light on, which
+/// a test run must not do unasked. CI has no camera, and a
 /// machine where the device is busy is not a failure of this crate, so every
 /// environmental failure prints a note and returns instead of failing.
 ///
@@ -353,7 +356,10 @@ fn test_png_sequence_writer_continues_uppercase_extension_frames() {
 fn test_v4l2_capture_honours_the_requested_resolution() {
     use cv_videoio::backends::V4L2Capture;
 
-    let device = std::env::var("CV_VIDEOIO_V4L2_DEVICE").unwrap_or_else(|_| "/dev/video0".into());
+    let Ok(device) = std::env::var("CV_VIDEOIO_V4L2_DEVICE") else {
+        println!("skipping: set CV_VIDEOIO_V4L2_DEVICE to stream from a real camera");
+        return;
+    };
 
     {
         let mut capture = match V4L2Capture::new(&device) {
