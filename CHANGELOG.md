@@ -53,6 +53,15 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   `CV_GPU_SLICE_MS` and `GpuContext::set_slice_budget` change the length. See
   "Sharing the GPU" in `docs/ARCHITECTURE.md`.
 
+- `cv-calib3d`: `HandEyeMethod::Daniilidis`. `estimate_two_view_geometry` tells
+  planar and rotation-only image pairs from general ones and returns the relative
+  pose; `decompose_homography` matches `cv2.decomposeHomographyMat`.
+- `cv-features`: `DescriptorKind` picks Hamming or L2 matching from the descriptor;
+  `Vocabulary` clusters SIFT with k-means; `Sift::upsample` and `Sift::n_features`.
+- `cv-sfm` and `cv-localization` work with SIFT; `View::from_descriptors`.
+- `cv-localization`: several retrieved views are solved together, and landmarks are
+  matched again near their projection (`pooled_views`, `rematch_radius`).
+
 ### Changed
 
 - `cv-plot`: `Plot::save` picks the format from the file extension; it wrote SVG
@@ -106,6 +115,14 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - Dependencies: wgpu 30, CubeCL 0.11, egui 0.38, nalgebra 0.35, rand 0.10,
   rstar 0.14, las 0.11, pollster 1.0, criterion 0.8.
 
+- **Breaking:** SIFT returns OpenCV's keypoints, orientations and descriptors. The
+  octave of a keypoint is -1 for the doubled image, and descriptors made by earlier
+  versions do not match new ones.
+- **Breaking:** `MapperConfig::planar_score_margin` is replaced by
+  `max_homography_ratio`; `PairModelDiagnostic` gains `motion` and `rotation_inliers`.
+- `cv-sfm` verifies and seeds image pairs with the 5-point solver, in parallel.
+- `LocalizationResult::inliers` counts each query keypoint once.
+
 ### Security
 
 - Dependencies updated for RustSec advisories: `serde_json` 1.0.157
@@ -115,6 +132,11 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- `cv-calib3d`: `HandEyeMethod` and `RobotWorldHandEyeMethod` select the solver they
+  name; every variant ran the same one. Motions about a single axis return `None`
+  instead of an arbitrary transform.
+- `cv-features`: SIFT finds the keypoints it missed (3 of 109 on a test image).
+- `cv-sfm`: maps of a flat wall no longer have wrong camera poses.
 - `cv-io`: the PLY and PCD writers round colours to the nearest byte instead of
   truncating them, 16-bit PLY colours are scaled correctly, and `write_las` no
   longer panics on UTM coordinates.
@@ -325,6 +347,8 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Performance
 
+- `cv-features`: matching with a cross-check compares only the descriptors that a
+  surviving match points at, and the L2 distance is vectorised.
 - `cv-hal`: GPU ICP normal equations of a million pairs take 3 ms instead of 7.5 s
   on an RTX 5070 Ti.
 - TV-L1 optical flow −47% (fused primal/dual dispatch); ORB detect+compute 4x and

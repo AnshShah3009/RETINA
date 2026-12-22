@@ -14,14 +14,14 @@
 //!    for every view, its `neighbours` most similar views, which is how a real
 //!    system keeps non-adjacent (loop-closing) pairs in the covisibility graph.
 //!
-//! 2. **Pair verification.** Descriptors are matched with Lowe's ratio test and
-//!    a mutual-consistency (cross) check, the fundamental matrix is estimated
-//!    from the matches with a deterministic RANSAC (see *Determinism* below),
-//!    and a homography is fitted from those same matches. A normalized
-//!    MSAC model-selection score identifies pairs explained significantly better
-//!    by a homography; only the surviving fundamental-matrix inlier
-//!    correspondences are kept. Degenerate pairs still contribute these matches
-//!    to track building, but are excluded from seed selection.
+//! 2. **Pair verification.** Descriptors are matched (binary ones by Hamming
+//!    distance, SIFT by L2) with Lowe's ratio test and a mutual-consistency
+//!    (cross) check, and [`cv_calib3d::estimate_two_view_geometry`] fits an
+//!    essential matrix (5-point solver), a homography and a rotation to the
+//!    matches. A pair that a homography explains nearly as well is planar, or a
+//!    rotation without baseline. Only the correspondences that fit the chosen
+//!    model are kept, and every verified pair contributes them to track
+//!    building.
 //!
 //! 3. **Track building.** A disjoint-set (union-find) over `(view, keypoint)`
 //!    nodes merges the verified correspondences into tracks, enforcing at most
@@ -31,8 +31,9 @@
 //! 4. **Initialization.** A seed pair is chosen from the verified pairs that
 //!    have the most inliers *and* the most points that survive triangulation
 //!    (in front of both cameras, above a parallax floor, reprojecting tightly).
-//!    The relative pose is recovered from the essential matrix
-//!    ([`cv_calib3d::find_essential_mat`] + [`cv_calib3d::recover_pose_from_essential`]).
+//!    The relative pose is the one pair verification found. Pairs with a depth
+//!    relief come before planar ones; a rotation, or a plane that two motions
+//!    explain equally well, never seeds a map.
 //!    The first camera of the seed pair defines the world frame (its
 //!    world-to-camera pose is the identity); the reconstruction is therefore
 //!    monocular and **scale-free**, with the seed baseline fixed to unit length.
@@ -76,9 +77,8 @@
 //!
 //! * pairs, tracks, seed candidates and views are always processed in a fixed
 //!   ascending index order;
-//! * the fundamental-matrix and homography RANSACs use an iteration-indexed,
-//!   seeded linear congruential sampler (the same construction `cv-calib3d`'s PnP
-//!   RANSAC uses), never `rand`;
+//! * [`cv_calib3d::estimate_two_view_geometry`] is seeded with the indices of
+//!   the pair and never uses `rand`;
 //! * [`cv_calib3d::solve_pnp_ransac`] samples by iteration index already, so it
 //!   is deterministic; and
 //! * no `HashMap`/`HashSet` is iterated anywhere in this module.
@@ -97,12 +97,12 @@
 //! ```
 
 use cv_calib3d::{
-    find_essential_mat, find_fundamental_mat, recover_pose_from_essential, solve_dlt_homography,
-    solve_pnp_ransac, triangulate_points,
+    TwoViewConfig, TwoViewModel, estimate_two_view_geometry, solve_pnp_ransac, triangulate_points,
 };
 use cv_core::{CameraIntrinsics, Descriptors, KeyPoint, Pose};
-use cv_features::matcher::{MatchType, Matcher};
+use cv_features::matcher::{DescriptorKind, Matcher};
 use nalgebra::{Matrix3, Matrix3x4, Point2, Point3, Vector3};
+use rayon::prelude::*;
 
 use crate::bundle_adjustment::{BundleAdjustmentConfig, SfMState, bundle_adjust};
 
@@ -137,6 +137,40 @@ impl View {
             width,
             height,
         }
+    }
+
+    /// Build a view from descriptors that carry their keypoints, as every
+    /// detector in `cv-features` returns them.
+    ///
+    /// Binary descriptors (ORB, BRIEF, AKAZE, ...) are matched by Hamming
+    /// distance and 128-byte SIFT descriptors by L2 distance; see
+    /// [`DescriptorKind`]. All views of a map need the same detector.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use cv_core::{CpuTensor, TensorShape};
+    /// use cv_features::Sift;
+    /// use cv_hal::{compute::ComputeDevice, cpu::CpuBackend};
+    /// use cv_sfm::View;
+    ///
+    /// // One bright square on black.
+    /// let (w, h) = (96, 64);
+    /// let inside = |i: usize| (24..40).contains(&(i / w)) && (40..56).contains(&(i % w));
+    /// let pixels = (0..w * h).map(|i| if inside(i) { 220 } else { 0 }).collect();
+    /// let image = CpuTensor::from_vec(pixels, TensorShape::new(1, h, w))?;
+    ///
+    /// let cpu = CpuBackend::new().expect("a CPU");
+    /// let (_, descriptors) = Sift::new()
+    ///     .detect_and_compute(&ComputeDevice::Cpu(&cpu), &image)
+    ///     .expect("features");
+    /// let view = View::from_descriptors(descriptors, w as u32, h as u32);
+    /// assert!(!view.is_empty());
+    /// # Ok::<(), cv_core::Error>(())
+    /// ```
+    pub fn from_descriptors(descriptors: Descriptors, width: u32, height: u32) -> Self {
+        let keypoints = descriptors.iter().map(|d| d.keypoint).collect();
+        Self::new(keypoints, descriptors, width, height)
     }
 
     /// Number of usable features (the minimum of the two parallel lists).
@@ -194,7 +228,7 @@ pub struct MapperConfig {
     pub pair_selection: PairSelection,
     /// Minimum number of ratio-test + cross-check matches for a pair to be tried.
     pub min_pair_matches: usize,
-    /// Inlier threshold of the fundamental-matrix RANSAC, in pixels (Sampson).
+    /// Inlier threshold of the essential-matrix RANSAC, in pixels (Sampson).
     pub f_ransac_threshold_px: f64,
     /// Match a query view's descriptors against the map's landmarks to find
     /// 2D-3D correspondences, instead of relying only on track membership.
@@ -237,19 +271,19 @@ pub struct MapperConfig {
     /// not help (window 3, 6 and 10 all register 7/15). Closing this needs the
     /// map to carry far more landmarks per view, not more candidate matches.
     pub map_ratio: f32,
-    /// Maximum fundamental-matrix RANSAC iterations (an adaptive bound may stop it
+    /// Maximum essential-matrix RANSAC iterations (an adaptive bound may stop it
     /// earlier; that bound is a deterministic function of the data).
     pub f_ransac_iters: usize,
-    /// Homography RANSAC transfer-error threshold, in pixels. It defaults to the
-    /// fundamental threshold because both scores below use the same residual
-    /// scale and the same correspondences.
+    /// Homography RANSAC transfer-error threshold, in pixels. The error has two
+    /// components where the Sampson distance has one, so the default is 1.25
+    /// times `f_ransac_threshold_px`: both then keep the same share of matches.
     pub h_ransac_threshold_px: f64,
     /// Maximum homography RANSAC iterations.
     pub h_ransac_iters: usize,
-    /// Minimum normalized-score advantage required to classify a verified pair
-    /// as planar/degenerate. A pair is rejected as a seed only when its
-    /// homography score exceeds its essential score by at least this margin.
-    pub planar_score_margin: f64,
+    /// Share of the essential matrix's inliers a homography has to explain for
+    /// the pair to be classified as planar (or as a rotation). Such a pair keeps
+    /// its matches, but seeds the map only if no other pair qualifies.
+    pub max_homography_ratio: f64,
     /// Minimum inliers for a pair to count as verified.
     pub min_pair_inliers: usize,
     /// Minimum inliers for a pair to be considered as a seed.
@@ -343,9 +377,9 @@ impl Default for MapperConfig {
             loop_closure_max_px: 2.0,
             map_ratio: 0.75,
             f_ransac_iters: 500,
-            h_ransac_threshold_px: 1.5,
+            h_ransac_threshold_px: 1.9,
             h_ransac_iters: 500,
-            planar_score_margin: 0.05,
+            max_homography_ratio: 0.8,
             min_pair_inliers: 30,
             min_seed_inliers: 20,
             min_seed_points: 30,
@@ -474,17 +508,18 @@ pub struct MappingReport {
     pub registration_rate: f64,
     /// Candidate pairs produced by the pair-selection strategy.
     pub pairs_selected: usize,
-    /// Candidate pairs that passed matching + fundamental-matrix verification.
+    /// Candidate pairs that passed matching and two-view verification.
     pub pairs_verified: usize,
-    /// Verified pairs whose homography significantly outscored the essential
-    /// model. Their correspondences remain in track building, but they are not
-    /// seed candidates.
+    /// Verified pairs that a homography explains nearly as well as an essential
+    /// matrix: planar ones, and rotations without a baseline. Their
+    /// correspondences remain in track building; planar pairs are seed
+    /// candidates of last resort, and rotations are none.
     pub pairs_planar: usize,
     /// Mean RMS Sampson error of the verified pairs' inliers, in pixels (`0.0`
     /// when no pair was verified). A sanity check on the covisibility graph.
     pub mean_pair_epipolar_rmse_px: f64,
-    /// Per verified pair: fundamental and homography RANSAC results, normalized
-    /// scores and whether the pair was classified planar. These diagnostics are
+    /// Per verified pair: essential and homography RANSAC results, normalized
+    /// scores and the motion model that explains the pair. These diagnostics are
     /// populated for every pair that reached both model fits, including pairs
     /// that cannot be used as seeds.
     pub pair_model_diagnostics: Vec<PairModelDiagnostic>,
@@ -549,8 +584,8 @@ fn progress(args: std::fmt::Arguments<'_>) {
 /// could be found.
 ///
 /// Two-view initialization is only as good as the seed pair: with a small
-/// parallax, or a scene that is locally planar, the essential-matrix
-/// decomposition can be badly wrong and no amount of downstream work repairs it.
+/// parallax its relative pose can be badly wrong and no amount of downstream
+/// work repairs it.
 /// The mapper therefore evaluates the best `seed_hypotheses` candidate seeds by
 /// running the whole incremental registration for each and keeping the one that
 /// registers the most views. The run stops early as soon as a hypothesis
@@ -564,28 +599,26 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
     progress(format_args!("pair selection: {} pairs", pairs.len()));
 
     // ---- 2. Pairwise verification ----
-    let mut verified: Vec<VerifiedPair> = Vec::new();
-    let mut pair_diagnostics: Vec<(usize, usize, usize, Option<usize>)> = Vec::new();
-    let mut pair_model_diagnostics: Vec<PairModelDiagnostic> = Vec::new();
-    if n >= 2 {
-        let mut done = 0usize;
-        for &(a, b) in &pairs {
-            let (matches, pair) = verify_pair(a, b, views, intrinsics, config);
-            pair_diagnostics.push((a, b, matches, pair.as_ref().map(|p| p.inliers.len())));
-            if let Some(pair) = pair {
-                pair_model_diagnostics.push(pair.model);
-                verified.push(pair);
-            }
-            done += 1;
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let outcomes: Vec<(usize, Option<VerifiedPair>)> = pairs
+        .par_iter()
+        .map(|&(a, b)| {
+            let outcome = verify_pair(a, b, views, intrinsics, config);
+            let done = 1 + done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if done.is_multiple_of(10) {
-                progress(format_args!(
-                    "verify: {done}/{} pairs, {} verified",
-                    pairs.len(),
-                    verified.len()
-                ));
+                progress(format_args!("verify: {done}/{} pairs", pairs.len()));
             }
-        }
-    }
+            outcome
+        })
+        .collect();
+    let pair_diagnostics: Vec<(usize, usize, usize, Option<usize>)> = pairs
+        .iter()
+        .zip(&outcomes)
+        .map(|(&(a, b), (matches, pair))| (a, b, *matches, pair.as_ref().map(|p| p.inliers.len())))
+        .collect();
+    let verified: Vec<VerifiedPair> = outcomes.into_iter().filter_map(|(_, pair)| pair).collect();
+    let pair_model_diagnostics: Vec<PairModelDiagnostic> =
+        verified.iter().map(|pair| pair.model).collect();
     progress(format_args!("verify done: {} verified", verified.len()));
 
     // ---- 3. Tracks ----
@@ -1108,7 +1141,8 @@ fn gather_correspondences_matching(
         return corr;
     }
 
-    let matcher = Matcher::new(MatchType::BruteForce).with_ratio_test(config.map_ratio);
+    let matcher =
+        Matcher::new(DescriptorKind::of(&map_descs).match_type()).with_ratio_test(config.map_ratio);
     for (view, entry) in corr.iter_mut().enumerate() {
         if est.cam_of_view[view].is_some() {
             continue;
@@ -1236,21 +1270,28 @@ pub struct PairModelDiagnostic {
     pub b: usize,
     /// Number of descriptor matches entering both fits.
     pub matches: usize,
-    /// Number of fundamental-matrix inliers.
+    /// Number of essential-matrix inliers.
     pub fundamental_inliers: usize,
-    /// Number of homography inliers.
+    /// Number of homography inliers. The search ends early once the pair cannot
+    /// be planar, so this is a lower bound for [`TwoViewModel::General`].
     pub homography_inliers: usize,
+    /// Number of inliers of a rotation without translation; 0 when the
+    /// homography already ruled that out.
+    pub rotation_inliers: usize,
     /// Normalized Sampson score of the essential model.
     pub essential_score: f64,
     /// Normalized transfer-error score of the homography model.
     pub homography_score: f64,
     /// `homography_score - essential_score` (zero when a fit was unavailable).
     pub score_margin: f64,
-    /// Whether the pair is marked planar/degenerate and excluded from seeding.
+    /// The motion model that explains the pair.
+    pub motion: TwoViewModel,
+    /// Whether the pair is planar or a rotation, that is `motion` is not
+    /// [`TwoViewModel::General`]. Seeding avoids such pairs.
     pub planar: bool,
 }
 
-/// A candidate pair whose epipolar geometry survived RANSAC.
+/// A candidate pair whose two-view geometry survived RANSAC.
 struct VerifiedPair {
     /// Lower view index.
     a: usize,
@@ -1258,9 +1299,12 @@ struct VerifiedPair {
     b: usize,
     /// Inlier keypoint correspondences as `(keypoint in a, keypoint in b)`.
     inliers: Vec<(usize, usize)>,
-    /// RMS Sampson error of the inliers under the fitted fundamental matrix, in
+    /// RMS Sampson error of the inliers under the fitted essential matrix, in
     /// pixels. Reported as a sanity metric for the covisibility graph.
     epipolar_rmse_px: f64,
+    /// Pose of `b` in the frame of `a` (`x_b = R x_a + t`, `t` of length 1).
+    /// `None` when the pair has no baseline or does not determine it.
+    pose_b: Option<Pose>,
     /// Homography-vs-essential model-selection decision for this pair.
     model: PairModelDiagnostic,
 }
@@ -1282,7 +1326,7 @@ fn verify_pair(
         return (0, None);
     }
 
-    let matcher = Matcher::new(MatchType::BruteForce)
+    let matcher = Matcher::new(DescriptorKind::of(&va.descriptors).match_type())
         .with_ratio_test(config.ratio)
         .with_cross_check();
     let matches = matcher.match_descriptors(&va.descriptors, &vb.descriptors);
@@ -1305,27 +1349,41 @@ fn verify_pair(
         if ai >= lim_a || bi >= lim_b {
             continue;
         }
-        points_a.push(va.keypoints[ai].pt());
-        points_b.push(vb.keypoints[bi].pt());
+        let (point_a, point_b) = (va.keypoints[ai].pt(), vb.keypoints[bi].pt());
+        // One bad keypoint must not cost the pair.
+        if ![point_a.x, point_a.y, point_b.x, point_b.y]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            continue;
+        }
+        points_a.push(point_a);
+        points_b.push(point_b);
         indices.push((ai, bi));
     }
     if points_a.len() < min_required {
         return (match_count, None);
     }
 
-    let Some((f, mask)) = robust_fundamental(
-        &points_a,
-        &points_b,
-        config.f_ransac_threshold_px,
-        config.f_ransac_iters,
-        pair_seed(a, b),
-    ) else {
+    let two_view = TwoViewConfig {
+        epipolar_threshold_px: config.f_ransac_threshold_px,
+        homography_threshold_px: config.h_ransac_threshold_px,
+        essential_iterations: config.f_ransac_iters,
+        homography_iterations: config.h_ransac_iters,
+        min_inliers: config.min_pair_inliers.max(8),
+        max_simpler_model_ratio: config.max_homography_ratio,
+        seed: pair_seed(a, b),
+        ..TwoViewConfig::default()
+    };
+    let Ok(Some(geometry)) =
+        estimate_two_view_geometry(&points_a, &points_b, intrinsics, intrinsics, &two_view)
+    else {
         return (match_count, None);
     };
 
     let inliers: Vec<(usize, usize)> = indices
         .iter()
-        .zip(mask.iter())
+        .zip(geometry.inliers.iter())
         .filter_map(|(&pair, &is_inlier)| if is_inlier { Some(pair) } else { None })
         .collect();
     if inliers.len() < config.min_pair_inliers.max(8) {
@@ -1333,57 +1391,18 @@ fn verify_pair(
     }
 
     // Diagnostic: RMS Sampson error of the inliers under the fitted model.
+    let k_inv = intrinsics.inverse_matrix();
+    let f = k_inv.transpose() * geometry.essential * k_inv;
     let error_sum: f64 = inliers
         .iter()
         .map(|&(ka, kb)| sampson_sq(&f, &va.keypoints[ka].pt(), &vb.keypoints[kb].pt()))
         .sum();
     let epipolar_rmse_px = (error_sum / inliers.len() as f64).max(0.0).sqrt();
 
-    // Fit the competing homography on exactly the same descriptor matches. The
-    // fundamental RANSAC mask is retained for the track filter, but is not used
-    // as the homography input: a planar scene must not lose correspondences that
-    // the epipolar model itself finds ambiguous. The essential hypothesis is
-    // fitted on the F inliers, which are the correspondences already accepted by
-    // the existing pair verification; this keeps both model scores comparable
-    // without introducing a second random sampler.
-    let (h, h_mask) = robust_homography(
-        &points_a,
-        &points_b,
-        config.h_ransac_threshold_px,
-        config.h_ransac_iters,
-        pair_seed(a, b) ^ 0xd1b5_4a32_d192_ed03,
-    )
-    .unwrap_or((Matrix3::identity(), vec![false; points_a.len()]));
-    let inlier_points_a: Vec<Point2<f64>> = mask
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &is_inlier)| is_inlier.then_some(points_a[i]))
-        .collect();
-    let inlier_points_b: Vec<Point2<f64>> = mask
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &is_inlier)| is_inlier.then_some(points_b[i]))
-        .collect();
-    let essential_score = if inlier_points_a.len() >= 8 {
-        find_essential_mat(&inlier_points_a, &inlier_points_b, intrinsics)
-            .map(|essential| {
-                essential_model_score(
-                    &essential,
-                    &points_a,
-                    &points_b,
-                    intrinsics,
-                    config.f_ransac_threshold_px,
-                )
-            })
-            .unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let homography_score =
-        normalized_homography_score(&h, &points_a, &points_b, config.h_ransac_threshold_px);
-    // Model selection compares SUPPORT, not two differently-scaled residuals.
+    // The scores below are diagnostics only. The model was selected on SUPPORT,
+    // not on two differently-scaled residuals.
     //
-    // The previous rule compared the essential score (a mean of
+    // An earlier rule compared the essential score (a mean of
     // 1 - err/threshold^2 computed on SAMPSON distance in NORMALISED camera
     // coordinates, where the threshold is pixels/focal) against the homography
     // score (the same mean on SYMMETRIC TRANSFER error in PIXELS). Different
@@ -1393,31 +1412,29 @@ fn verify_pair(
     // pair, and was rejected because the homography scored 0.42 against the
     // essential's 0.056. Rejecting the best-supported pair in the graph is what
     // split the reconstruction into two disconnected halves.
-    //
-    // Support is directly comparable: both models are fitted by RANSAC and
-    // report how many correspondences they explain. A pair is treated as planar
-    // only when the homography explains substantially MORE of the matches than
-    // the essential model does; otherwise the essential inlier count decides
-    // eligibility on its own.
-    let f_inliers = mask.iter().filter(|&&is_inlier| is_inlier).count();
-    let h_inliers = h_mask.iter().filter(|&&is_inlier| is_inlier).count();
-    let support_ratio = (h_inliers as f64) / (f_inliers.max(1) as f64);
-    let margin = config.planar_score_margin.max(0.0);
-    let planar = margin > 0.0
-        && h_inliers > f_inliers
-        && support_ratio - 1.0 >= margin
-        && f_inliers < config.min_seed_inliers;
+    let essential_score = essential_model_score(
+        &geometry.essential,
+        &points_a,
+        &points_b,
+        intrinsics,
+        config.f_ransac_threshold_px,
+    );
+    let homography_score = geometry.homography.map_or(0.0, |h| {
+        normalized_homography_score(&h, &points_a, &points_b, config.h_ransac_threshold_px)
+    });
     let score_margin = homography_score - essential_score;
     let model = PairModelDiagnostic {
         a,
         b,
         matches: match_count,
-        fundamental_inliers: mask.iter().filter(|&&is_inlier| is_inlier).count(),
-        homography_inliers: h_mask.iter().filter(|&&is_inlier| is_inlier).count(),
+        fundamental_inliers: geometry.essential_inliers,
+        homography_inliers: geometry.homography_inliers,
+        rotation_inliers: geometry.rotation_inliers,
         essential_score,
         homography_score,
         score_margin,
-        planar,
+        motion: geometry.model,
+        planar: geometry.model != TwoViewModel::General,
     };
 
     (
@@ -1427,6 +1444,9 @@ fn verify_pair(
             b,
             inliers,
             epipolar_rmse_px,
+            pose_b: geometry.pose.filter(|pose| {
+                geometry.model != TwoViewModel::PureRotation && pose_is_finite(pose)
+            }),
             model,
         }),
     )
@@ -1437,227 +1457,6 @@ fn pair_seed(a: usize, b: usize) -> u64 {
     (a as u64)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15)
         .wrapping_add((b as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f))
-}
-
-/// Deterministic RANSAC for the fundamental matrix.
-///
-/// Samples are drawn by iteration index from a linear congruential generator
-/// seeded with the pair, so the result is reproducible. The model is scored by
-/// the Sampson distance and, once the best model is found, re-fitted up to three
-/// times on its own inliers (only accepted when the inlier set does not shrink).
-fn robust_fundamental(
-    points_a: &[Point2<f64>],
-    points_b: &[Point2<f64>],
-    threshold_px: f64,
-    max_iters: usize,
-    seed: u64,
-) -> Option<(Matrix3<f64>, Vec<bool>)> {
-    let n = points_a.len();
-    if n < 8 || points_b.len() != n {
-        return None;
-    }
-    let threshold = threshold_px * threshold_px;
-
-    let mut best_model: Option<Matrix3<f64>> = None;
-    let mut best_mask = vec![false; n];
-    let mut best_count = 0usize;
-    let mut best_error = f64::INFINITY;
-
-    // Adaptive bound: a deterministic function of the best inlier ratio so far.
-    let mut adaptive = max_iters as f64;
-
-    for iteration in 0..max_iters {
-        if iteration as f64 >= adaptive {
-            break;
-        }
-        let sample = sample_unique_indices(n, 8, seed ^ (iteration as u64));
-        let s1: Vec<Point2<f64>> = sample.iter().map(|&i| points_a[i]).collect();
-        let s2: Vec<Point2<f64>> = sample.iter().map(|&i| points_b[i]).collect();
-        let Ok(model) = find_fundamental_mat(&s1, &s2) else {
-            continue;
-        };
-
-        let mut mask = vec![false; n];
-        let mut count = 0usize;
-        let mut error_sum = 0.0f64;
-        for i in 0..n {
-            let error = sampson_sq(&model, &points_a[i], &points_b[i]);
-            if error <= threshold {
-                mask[i] = true;
-                count += 1;
-                error_sum += error;
-            }
-        }
-        if count == 0 {
-            continue;
-        }
-        let mean_error = error_sum / count as f64;
-        if count > best_count || (count == best_count && mean_error < best_error) {
-            best_count = count;
-            best_error = mean_error;
-            best_model = Some(model);
-            best_mask = mask;
-            let w = count as f64 / n as f64;
-            let w8 = w.powi(8);
-            if w8 > 0.0 && w8 < 1.0 {
-                let k = (1.0 - 0.99f64).ln() / (1.0 - w8).ln();
-                adaptive = k.min(max_iters as f64);
-            }
-        }
-    }
-
-    let mut model = best_model?;
-    let mut mask = best_mask;
-    let mut count = best_count;
-
-    for _ in 0..3 {
-        let inlier_a: Vec<Point2<f64>> = (0..n).filter(|&i| mask[i]).map(|i| points_a[i]).collect();
-        if inlier_a.len() < 8 {
-            break;
-        }
-        let inlier_b: Vec<Point2<f64>> = (0..n).filter(|&i| mask[i]).map(|i| points_b[i]).collect();
-        let Ok(refined) = find_fundamental_mat(&inlier_a, &inlier_b) else {
-            break;
-        };
-        let mut next_mask = vec![false; n];
-        let mut next_count = 0usize;
-        for i in 0..n {
-            if sampson_sq(&refined, &points_a[i], &points_b[i]) <= threshold {
-                next_mask[i] = true;
-                next_count += 1;
-            }
-        }
-        if next_count >= count {
-            model = refined;
-            mask = next_mask;
-            count = next_count;
-        } else {
-            break;
-        }
-    }
-
-    Some((model, mask))
-}
-
-/// Deterministic RANSAC for a homography.
-///
-/// Minimal samples have four points. Scoring uses symmetric forward/inverse
-/// transfer error, so a model that maps points to the other side of the image
-/// cannot obtain a spuriously good score. Each sampled model is scored on every
-/// correspondence; a final fit is attempted from the best inlier set.
-fn robust_homography(
-    points_a: &[Point2<f64>],
-    points_b: &[Point2<f64>],
-    threshold_px: f64,
-    max_iters: usize,
-    seed: u64,
-) -> Option<(Matrix3<f64>, Vec<bool>)> {
-    let n = points_a.len();
-    if n < 4 || points_b.len() != n || !threshold_px.is_finite() || threshold_px <= 0.0 {
-        return None;
-    }
-    let threshold = threshold_px * threshold_px;
-
-    let mut best_model: Option<Matrix3<f64>> = None;
-    let mut best_mask = vec![false; n];
-    let mut best_count = 0usize;
-    let mut best_error = f64::INFINITY;
-    let mut adaptive = max_iters as f64;
-
-    for iteration in 0..max_iters {
-        if iteration as f64 >= adaptive {
-            break;
-        }
-        let sample = sample_unique_indices(n, 4, seed ^ (iteration as u64));
-        let source: Vec<[f64; 2]> = sample
-            .iter()
-            .map(|&i| [points_a[i].x, points_a[i].y])
-            .collect();
-        let destination: Vec<[f64; 2]> = sample
-            .iter()
-            .map(|&i| [points_b[i].x, points_b[i].y])
-            .collect();
-        let Some(model) = solve_dlt_homography(&source, &destination) else {
-            continue;
-        };
-
-        let Some((mask, count, error_sum)) =
-            homography_inliers(&model, points_a, points_b, threshold)
-        else {
-            continue;
-        };
-        if count == 0 {
-            continue;
-        }
-        let mean_error = error_sum / count as f64;
-        if count > best_count || (count == best_count && mean_error < best_error) {
-            best_count = count;
-            best_error = mean_error;
-            best_model = Some(model);
-            best_mask = mask;
-            let w = count as f64 / n as f64;
-            let w4 = w.powi(4);
-            if w4 > 0.0 && w4 < 1.0 {
-                let k = (1.0 - 0.99f64).ln() / (1.0 - w4).ln();
-                adaptive = k.min(max_iters as f64);
-            }
-        }
-    }
-
-    let mut model = best_model?;
-    let mut mask = best_mask;
-    let mut count = best_count;
-    for _ in 0..3 {
-        let inlier_a: Vec<[f64; 2]> = mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &is_inlier)| is_inlier.then_some([points_a[i].x, points_a[i].y]))
-            .collect();
-        let inlier_b: Vec<[f64; 2]> = mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &is_inlier)| is_inlier.then_some([points_b[i].x, points_b[i].y]))
-            .collect();
-        let Some(refined) = solve_dlt_homography(&inlier_a, &inlier_b) else {
-            break;
-        };
-        let Some((next_mask, next_count, _)) =
-            homography_inliers(&refined, points_a, points_b, threshold)
-        else {
-            break;
-        };
-        if next_count >= count {
-            model = refined;
-            mask = next_mask;
-            count = next_count;
-        } else {
-            break;
-        }
-    }
-    Some((model, mask))
-}
-
-fn homography_inliers(
-    model: &Matrix3<f64>,
-    points_a: &[Point2<f64>],
-    points_b: &[Point2<f64>],
-    threshold_sq: f64,
-) -> Option<(Vec<bool>, usize, f64)> {
-    let inverse = model.try_inverse()?;
-    let mut mask = vec![false; points_a.len()];
-    let mut count = 0usize;
-    let mut error_sum = 0.0;
-    for i in 0..points_a.len() {
-        let forward = transfer_error(model, points_a[i], points_b[i]);
-        let backward = transfer_error(&inverse, points_b[i], points_a[i]);
-        let squared = 0.5 * (forward + backward);
-        if squared.is_finite() && squared <= threshold_sq {
-            mask[i] = true;
-            count += 1;
-            error_sum += squared;
-        }
-    }
-    Some((mask, count, error_sum))
 }
 
 fn transfer_error(model: &Matrix3<f64>, source: Point2<f64>, target: Point2<f64>) -> f64 {
@@ -1746,47 +1545,6 @@ fn sampson_sq(f: &Matrix3<f64>, p1: &Point2<f64>, p2: &Point2<f64>) -> f64 {
     } else {
         numerator * numerator / denominator
     }
-}
-
-/// Deterministic sample of `k` distinct indices in `[0, n)`.
-///
-/// Uses the same linear congruential construction `cv-calib3d`'s PnP RANSAC uses.
-/// If the generator cannot cover the index range quickly enough the remaining
-/// slots are filled by ascending index, so this always terminates.
-fn sample_unique_indices(n: usize, k: usize, seed: u64) -> Vec<usize> {
-    if k >= n {
-        return (0..n).collect();
-    }
-    let mut out = Vec::with_capacity(k);
-    let mut used = vec![false; n];
-    let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
-    let mut attempts = 0usize;
-    let budget = 64 * n + 64;
-    while out.len() < k && attempts < budget {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        // High bits: the low bits of a power-of-two LCG have short periods,
-        // so `state % n` drew only n distinct samples for n = 2^m (the
-        // same defect as calib3d's PnP sampler, g-c3).
-        let idx = ((state >> 33) as usize) % n;
-        if !used[idx] {
-            used[idx] = true;
-            out.push(idx);
-        }
-        attempts += 1;
-    }
-    if out.len() < k {
-        for (idx, taken) in used.iter().enumerate() {
-            if !taken {
-                out.push(idx);
-                if out.len() == k {
-                    break;
-                }
-            }
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1909,7 +1667,8 @@ struct SeedChoice {
 
 /// Rank the verified pairs as seed candidates, best first.
 ///
-/// Every verified pair with at least `min_seed_inliers` inliers is scored by how
+/// Every verified pair with a relative pose and at least `min_seed_inliers`
+/// inliers is scored by how
 /// many of its correspondences triangulate into a finite point that is in front
 /// of both cameras, has at least `min_parallax_deg` parallax and reprojects
 /// within `max_reproj_px` in both. Candidates are ranked by that score and the
@@ -1921,10 +1680,11 @@ struct SeedChoice {
 /// translation direction is only observable through parallax. Ranking by cleanly
 /// triangulating geometry prefers pairs with real baseline. Candidates scoring at
 /// least `min_seed_points` come first; if none reaches that bar the rest are
-/// returned anyway, so the caller can decide.
+/// returned anyway, so the caller can decide. Planar pairs come after all others:
+/// their pose rests on the homography alone.
 ///
 /// Even so, the score is measured *in the candidate's own gauge*, so a wrong
-/// essential-matrix decomposition can look self-consistent. That is why
+/// relative pose can look self-consistent. That is why
 /// [`map_views`] runs the full incremental registration for several candidates
 /// and keeps the one that registers the most views.
 fn seed_candidates(
@@ -1937,11 +1697,6 @@ fn seed_candidates(
     let mut diagnostics: Vec<(usize, usize, usize)> = Vec::new();
     let mut forced: Option<SeedChoice> = None;
     for pair in verified {
-        // A pair may still contribute its robust matches to track building, but
-        // its essential decomposition is not trusted when H significantly beats E.
-        if pair.model.planar {
-            continue;
-        }
         if pair.inliers.len() < config.min_seed_inliers {
             continue;
         }
@@ -1957,39 +1712,12 @@ fn seed_candidates(
         }
     }
 
-    // Fallback: if model selection rejected every pair, the map cannot start at
-    // all. On a shallow capture of a largely planar scene that is the common
-    // case — measured on ETH3D courtyard, 13 of 13 verified pairs were flagged
-    // planar, which excluded the whole pair graph and left a 6-view map out of
-    // 23. Rather than never seed from a planar-flagged pair, fall back to the
-    // best-scoring one only when nothing else is available: the essential
-    // decomposition is checked by triangulation and cheirality downstream, so a
-    // bad one is rejected there, whereas refusing to try means no map at all.
-    if scored.is_empty() {
-        for pair in verified {
-            if pair.inliers.len() < config.min_seed_inliers {
-                continue;
-            }
-            let Some((good, choice)) = seed_from_pair(pair, views, intrinsics, config) else {
-                continue;
-            };
-            diagnostics.push((pair.a, pair.b, good));
-            if good > 0 {
-                scored.push((good, choice));
-            }
-        }
-        if !scored.is_empty() {
-            scored.sort_by(|left, right| right.0.cmp(&left.0));
-            scored.truncate(1);
-        }
-    }
-
     // A forced seed may be a pair below `min_seed_inliers`; build it anyway.
     if let Some(requested) = config.seed_pair
         && forced.is_none()
-        && let Some(pair) = verified.iter().find(|pair| {
-            (pair.a, pair.b) == requested && !pair.model.planar && pair.inliers.len() >= 8
-        })
+        && let Some(pair) = verified
+            .iter()
+            .find(|pair| (pair.a, pair.b) == requested && pair.inliers.len() >= 8)
         && let Some((good, choice)) = seed_from_pair(pair, views, intrinsics, config)
     {
         diagnostics.push((pair.a, pair.b, good));
@@ -2061,6 +1789,15 @@ fn seed_candidates(
             )
         })
         .collect();
+    // Planar pairs last. Demoting them instead of dropping them matters: on a
+    // shallow capture of a largely planar scene there may be no other pair —
+    // measured on ETH3D courtyard, 13 of 13 verified pairs were flagged planar,
+    // and excluding them left a 6-view map out of 23.
+    let planar: std::collections::HashSet<(usize, usize)> = verified
+        .iter()
+        .filter(|pair| pair.model.planar)
+        .map(|pair| (pair.a, pair.b))
+        .collect();
     // Best reach first, then local quality, then the tightest pair, then the
     // lowest view indices so the choice stays deterministic.
     //
@@ -2080,7 +1817,10 @@ fn seed_candidates(
     chosen.sort_by(|left, right| {
         let a = rank_of(left.0, &left.1);
         let b = rank_of(right.0, &right.1);
-        b.0.cmp(&a.0)
+        let is_planar = |choice: &SeedChoice| planar.contains(&(choice.a, choice.b));
+        is_planar(&left.1)
+            .cmp(&is_planar(&right.1))
+            .then_with(|| b.0.cmp(&a.0))
             .then_with(|| b.1.cmp(&a.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
@@ -2100,19 +1840,20 @@ fn seed_candidates(
     (ordered, diagnostics)
 }
 
-/// Score one verified pair as a seed and recover its relative pose.
+/// Score one verified pair as a seed, or `None` when it has no relative pose.
 ///
 /// The score is the number of correspondences that triangulate into a finite
 /// point in front of both cameras, with at least `min_parallax_deg` parallax and
 /// at most `max_reproj_px` reprojection error in both. The score is measured *in
-/// the pair's own gauge*, so a wrong essential-matrix decomposition can still
-/// score highly; see [`map_views`].
+/// the pair's own gauge*, so a wrong relative pose can still score highly; see
+/// [`map_views`].
 fn seed_from_pair(
     pair: &VerifiedPair,
     views: &[View],
     intrinsics: &CameraIntrinsics,
     config: &MapperConfig,
 ) -> Option<(usize, SeedChoice)> {
+    let pose_b = pair.pose_b?;
     let identity = Pose::identity();
     let projection_a = projection_matrix(&identity, intrinsics);
     let centre_a = identity.inverse().translation;
@@ -2129,12 +1870,6 @@ fn seed_from_pair(
         .iter()
         .map(|&(_, kb)| vb.keypoints[kb].pt())
         .collect();
-
-    let essential = find_essential_mat(&points_a, &points_b, intrinsics).ok()?;
-    let pose_b = recover_pose_from_essential(&essential, &points_a, &points_b, intrinsics).ok()?;
-    if !pose_is_finite(&pose_b) {
-        return None;
-    }
 
     let projection_b = projection_matrix(&pose_b, intrinsics);
     let centre_b = pose_b.inverse().translation;
@@ -2178,7 +1913,7 @@ fn seed_from_pair(
 
 /// Decide whether a verified loop is consistent enough to fuse.
 ///
-/// A loop that passes descriptor matching and fundamental-matrix RANSAC can
+/// A loop that passes descriptor matching and essential-matrix RANSAC can
 /// still be wrong: a repetitive facade yields many confident matches along the
 /// wrong epipolar geometry, and fusing one bends the whole reconstruction with
 /// no later stage able to undo it. Measured on TUM fr1_xyz, fusing every
@@ -2274,7 +2009,7 @@ fn loop_is_consistent(
 /// to cover a site rather than a corridor.
 ///
 /// The bar is deliberately the same a temporal pair must clear: descriptors must
-/// match, cross-check, pass ratio, and survive fundamental-matrix verification.
+/// match, cross-check, pass ratio, and survive two-view verification.
 /// A loop that cannot be verified is ignored rather than fused, because fusing a
 /// wrong loop bends the entire reconstruction and no later stage can undo it.
 ///
@@ -3035,9 +2770,8 @@ mod tests {
             min_pair_inliers: 8,
             f_ransac_threshold_px: 1.5,
             f_ransac_iters: 500,
-            h_ransac_threshold_px: 1.5,
+            h_ransac_threshold_px: 1.9,
             h_ransac_iters: 500,
-            planar_score_margin: 0.05,
             ba_every: 0,
             ba_final: false,
             ..MapperConfig::default()
@@ -3064,39 +2798,10 @@ mod tests {
 
         let pair = verify_pair(0, 1, &views, &intrinsics, &config)
             .1
-            .expect("the exact planar pair passes fundamental verification");
-        // The homography does explain this synthetic plane better than the
-        // essential matrix, but the pair is NOT treated as degenerate: it has
-        // enough essential inliers to seed from, and discarding the best
-        // supported pair in the graph is what split the ETH3D courtyard
-        // reconstruction in two. Degeneracy now requires the essential model to
-        // be too weak to use, not merely out-scored.
-        assert!(
-            pair.model.homography_score > pair.model.essential_score,
-            "H should score higher than E on an exact plane: {:?}",
-            pair.model
-        );
-        assert!(
-            !pair.model.planar,
-            "a well-supported pair must stay seed-eligible: {:?}",
-            pair.model
-        );
-
-        // A pair the essential model cannot explain IS degenerate.
-        let weak = verify_pair(
-            0,
-            1,
-            &views,
-            &intrinsics,
-            &MapperConfig {
-                f_ransac_threshold_px: 0.05,
-                ..config.clone()
-            },
-        )
-        .1;
-        if let Some(weak) = weak {
-            println!("weak-support pair: {:?}", weak.model);
-        }
+            .expect("the exact planar pair passes verification");
+        assert_eq!(pair.model.motion, TwoViewModel::Planar, "{:?}", pair.model);
+        assert!(pair.model.planar);
+        assert_eq!(pair.model.homography_inliers, points.len());
 
         // Model selection is seed-only: the same inliers remain in the covisibility
         // graph and can become a multi-view track.
@@ -3108,10 +2813,16 @@ mod tests {
                 .all(|track| track.len() == 2 && track[0].0 == 0 && track[1].0 == 1)
         );
         let (seeds, _) = seed_candidates(std::slice::from_ref(&pair), &views, &intrinsics, &config);
-        assert!(
-            seeds.is_empty(),
-            "a planar pair must not initialize the map"
-        );
+        // Two motions explain the plane alone; a seed is only acceptable with
+        // the right one. (This used to expect no seed: the eight-point solver
+        // has no unique answer here and its pose never triangulated well.)
+        for seed in seeds {
+            let direction = seed.pose_b.translation.normalize();
+            assert!(
+                direction.dot(&Vector3::x()) > 5f64.to_radians().cos(),
+                "{direction:?}"
+            );
+        }
     }
 
     #[test]
@@ -3141,7 +2852,7 @@ mod tests {
 
         let pair = verify_pair(0, 1, &views, &intrinsics, &config)
             .1
-            .expect("the exact volumetric pair passes fundamental verification");
+            .expect("the exact volumetric pair passes verification");
         assert!(
             !pair.model.planar,
             "volumetric diagnostic: {:?}",
@@ -3152,6 +2863,13 @@ mod tests {
             "E should explain the volumetric data better: {:?}",
             pair.model
         );
+
+        let mut views = views;
+        views[1].keypoints[3].x = f64::NAN;
+        let without_one = verify_pair(0, 1, &views, &intrinsics, &config)
+            .1
+            .expect("the other matches still verify the pair");
+        assert_eq!(without_one.inliers.len(), pair.inliers.len() - 1);
     }
 
     #[test]
@@ -3279,15 +2997,18 @@ mod tests {
             b,
             inliers: (0..inliers).map(|i| (i, i)).collect(),
             epipolar_rmse_px: 0.0,
+            pose_b: Some(Pose::new(Matrix3::identity(), -Vector3::x())),
             model: PairModelDiagnostic {
                 a,
                 b,
                 matches: inliers,
                 fundamental_inliers: inliers,
                 homography_inliers: 0,
+                rotation_inliers: 0,
                 essential_score: 0.0,
                 homography_score: 0.0,
                 score_margin: 0.0,
+                motion: TwoViewModel::General,
                 planar: false,
             },
         }
@@ -3367,18 +3088,6 @@ mod tests {
             vec![(5, 6), (0, 11)],
             "the connected, better-supported pair must rank first"
         );
-    }
-
-    #[test]
-    fn sampling_is_deterministic_and_unique() {
-        let a = sample_unique_indices(50, 8, 7);
-        let b = sample_unique_indices(50, 8, 7);
-        assert_eq!(a, b);
-        let mut sorted = a.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), 8);
-        assert_eq!(sample_unique_indices(3, 5, 1), vec![0, 1, 2]);
     }
 
     #[test]
