@@ -735,10 +735,15 @@ impl DifferentiableRasterizer {
     /// Gradients are with respect to the parameters as stored on [`Gaussian`]:
     /// `position`, `scale` (not log-scale), `rotation` (the raw stored
     /// quaternion, through its normalisation), `opacity` (not its logit), and
-    /// the DC colour `spherical_harmonics.coeffs[0..3]`. Higher-order SH
-    /// coefficients get no gradient because the forward pass does not read
-    /// them: `Gaussian::project` colours a splat with `dc()` only, so the loss
-    /// is constant in them and zero is their true derivative.
+    /// the DC colour `spherical_harmonics.coeffs[0..3]`.
+    ///
+    /// **Higher spherical-harmonic bands have no gradient yet.** The forward pass
+    /// renders them, and this pass treats what they add to the colour as fixed.
+    /// For a Gaussian whose
+    /// [`evaluated_degree`](SphericalHarmonics::evaluated_degree) is above 0,
+    /// nothing is returned for `coeffs[3..]`, which is not the same as a zero
+    /// gradient, and `position_grad` leaves out the change of colour that comes
+    /// with the change of viewing direction. All other gradients are exact.
     ///
     /// The loss is piecewise smooth, as in the reference: the depth ordering,
     /// the `ALPHA_CUTOFF` skip, the 0.99 alpha cap and the early stop at
