@@ -191,6 +191,8 @@ pub mod cubecl_advanced;
 #[cfg(feature = "cubecl")]
 pub mod cubecl_backend;
 #[cfg(feature = "cubecl")]
+pub mod cubecl_geometry;
+#[cfg(feature = "cubecl")]
 pub mod cubecl_launch;
 #[cfg(feature = "cubecl")]
 pub mod cubecl_optimized;
