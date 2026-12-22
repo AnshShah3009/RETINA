@@ -16,7 +16,7 @@
 #![cfg(feature = "cubecl")]
 
 use std::hint::black_box;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cubecl::std::tensor::TensorHandle;
 use cubecl_wgpu::WgpuDevice;
@@ -26,6 +26,7 @@ use cv_hal::cpu::CpuBackend;
 use cv_hal::gpu::GpuContext;
 use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
 use cv_hal::gpu_kernels::cubecl_features as feat;
+use cv_hal::gpu_kernels::cubecl_launch as launch;
 use cv_hal::gpu_kernels::cubecl_proto as proto;
 use cv_hal::tensor_ext::TensorToGpu;
 
@@ -262,13 +263,13 @@ fn euclidean_matches_opencv() {
 
 /// Every length around a word and a vector, one that a shared tile holds only
 /// 16 of, one that is read without a tile, and set sizes around the 64 units
-/// and the tile.
+/// and the tile. 700 of the long descriptors take several launches.
 #[test]
 fn hamming_agrees_with_the_cpu() {
     let cpu = CpuBackend::new().unwrap();
     for (rt, ctx) in runtimes() {
         for bytes in [1, 3, 4, 5, 16, 17, 32, 61, 128, 1024, 1030] {
-            for (nq, nt) in [(1, 1), (9, 2), (64, 64), (65, 129)] {
+            for (nq, nt) in [(1, 1), (9, 2), (64, 64), (65, 129), (5, 700)] {
                 let (query, train) = descriptor_sets(bytes, nq, nt);
                 let q = cpu_tensor(query.clone(), nq, bytes);
                 let t = cpu_tensor(train.clone(), nt, bytes);
@@ -830,7 +831,13 @@ fn nms_boxes_keeps_the_boxes_of_opencv() {
         .flat_map(|(i, b)| {
             let (x, y) = (b[0] as f32 * 0.5, b[1] as f32 * 0.5);
             let (w, h) = (20.0 + b[2] as f32 / 8.0, 20.0 + b[3] as f32 / 8.0);
-            [x, y, x + w, y + h, (b[4] as f32 * 256.0 + i as f32) / 65536.0]
+            [
+                x,
+                y,
+                x + w,
+                y + h,
+                (b[4] as f32 * 256.0 + i as f32) / 65536.0,
+            ]
         })
         .collect();
     for (rt, ctx) in runtimes() {
@@ -924,6 +931,54 @@ fn nms_takes_empty_input_and_rejects_bad_input() {
             assert!(feat::nms_boxes(&ctx, &tensor(shape), 0.5).is_err());
         }
         assert!(feat::nms_boxes(&ctx, &words, 0.5).is_err());
+    }
+}
+
+/// A launch cut into short slices gives the results of a whole one.
+#[test]
+fn slices_change_nothing() {
+    let (h, w) = (240, 320);
+    let img = blocks(5, h, w, 5);
+    let noisy: Vec<f32> = noise(6, h * w).iter().map(|&v| v as f32).collect();
+    let (query, train) = descriptor_sets(32, 300, 2000);
+    let boxes = coarse_boxes(8, 1000);
+    let points = scattered_keypoints(h, w, 300);
+    for (rt, ctx) in runtimes() {
+        let run = || {
+            let img = image(&ctx, &img, h, w);
+            let noisy = image(&ctx, &noisy, h, w);
+            let read = |t: TensorHandle| {
+                let values = proto::tensor_to_slice(ctx.client(), &t).unwrap();
+                values.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            let scores = feat::fast_detect(&ctx, &img, 20.0, true).unwrap();
+            let corners = feat::extract_keypoints(&ctx, &scores).unwrap();
+            assert!(!corners.is_empty());
+            let words: Vec<_> = feat::orb_descriptors(&ctx, &img, &points, &orb_pattern(), 31)
+                .unwrap()
+                .descriptors
+                .into_iter()
+                .map(|d| d.data)
+                .collect();
+            (
+                hamming(&ctx, &query, &train, 32, 0.8),
+                read(scores),
+                read(feat::fast_detect(&ctx, &img, 20.0, false).unwrap()),
+                format!("{corners:?}"),
+                feat::orb_orientations(&ctx, &img, &points, 31).unwrap(),
+                words,
+                read(feat::nms(&ctx, &noisy, 10.0, 5).unwrap()),
+                read(feat::nms(&ctx, &noisy, 10.0, 301).unwrap()),
+                feat::nms_boxes(&ctx, &box_set(&ctx, &boxes), 0.5).unwrap(),
+            )
+        };
+        let before = launch::slice_budget(ctx.client());
+        launch::set_slice_budget(ctx.client(), None);
+        let whole = run();
+        launch::set_slice_budget(ctx.client(), Some(Duration::from_micros(20)));
+        let sliced = run();
+        launch::set_slice_budget(ctx.client(), before);
+        assert!(whole == sliced, "{rt}");
     }
 }
 

@@ -10,7 +10,9 @@ use cubecl::std::tensor::TensorHandle;
 use cv_core::{Descriptor, Descriptors, FeatureMatch, KeyPoint, KeyPointF32, Matches};
 use rayon::prelude::*;
 
+use crate::gpu_kernels::ITEMS_PER_PASS;
 use crate::gpu_kernels::cubecl_advanced::AdvancedContext;
+use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
 use crate::gpu_kernels::cubecl_proto as proto;
 
 use proto::{CUBE_DIM, cubes_for, f32_storage, u32_storage};
@@ -102,25 +104,36 @@ mod matching {
     /// `output` is `[queries, 3]`: the index of the nearest descriptor, or
     /// [`NO_MATCH`], and the bits of the nearest and second-nearest distance.
     /// The smaller index wins a tie; a NaN distance is never the nearest.
+    ///
+    /// One launch visits the train descriptors `from..to`, so that no cube runs
+    /// for long on a large set. The launches go through the set in order:
+    /// `output` carries the result from one to the next.
     #[cube(launch_unchecked)]
     pub fn match_kernel(
+        grid: Grid,
         query: &Tensor<u32>,
         train: &Tensor<u32>,
         output: &mut Tensor<u32>,
         num_queries: u32,
-        num_train: u32,
+        from: u32,
+        to: u32,
         infinity: f32,
         #[comptime] words: usize,
         #[comptime] l2: bool,
     ) {
         let vectors = comptime!(words.div_ceil(4));
         let tiled = comptime!(vectors <= MATCH_MAX_TILED_VECTORS);
-        let q_idx = ABSOLUTE_POS;
+        let q_idx = grid.unit();
         let live = q_idx < num_queries as usize;
 
         let mut best = infinity;
         let mut second = infinity;
         let mut index = NO_MATCH.runtime();
+        if live && from > 0 {
+            index = output[q_idx * 3];
+            best = f32::reinterpret(output[q_idx * 3 + 1]);
+            second = f32::reinterpret(output[q_idx * 3 + 2]);
+        }
 
         if comptime!(tiled) {
             let mut own = Array::<Words>::new(vectors);
@@ -134,9 +147,9 @@ mod matching {
             let tile_len = comptime!(match_tile_len(vectors) as u32);
             let mut tile =
                 Shared::<[Words]>::new_slice(comptime!(match_tile_len(vectors) * vectors));
-            let mut first = 0u32;
-            while first < num_train {
-                let staged = min(num_train - first, tile_len);
+            let mut first = from;
+            while first < to {
+                let staged = min(to - first, tile_len);
                 let mut i = UNIT_POS;
                 while i < staged * comptime!(vectors as u32) {
                     let row = i / comptime!(vectors as u32);
@@ -167,7 +180,7 @@ mod matching {
                 first += tile_len;
             }
         } else if live {
-            for t in 0..num_train {
+            for t in from..to {
                 let mut dist = 0.0f32;
                 for v in 0..vectors {
                     dist += distance(
@@ -303,21 +316,42 @@ fn launch_match(
     }
 
     let output = proto::empty(client, vec![num_queries, 3], u32_storage());
-    unsafe {
-        matching::match_kernel::launch_unchecked(
-            client,
-            cubes_for(num_queries),
-            CubeDim::new_1d(CUBE_DIM),
-            proto::packed(client, query).into_arg(),
-            proto::packed(client, train).into_arg(),
-            output.clone().into_arg(),
-            num_queries as u32,
-            num_train as u32,
-            f32::INFINITY,
-            words,
-            l2,
-        )
+    let query = proto::packed(client, query);
+    let train = proto::packed(client, train);
+    // Whole tiles, as long as the descriptors go through one.
+    let vectors = words.div_ceil(4);
+    let tile = if vectors <= MATCH_MAX_TILED_VECTORS {
+        match_tile_len(vectors)
+    } else {
+        1
     };
+    let pass = (ITEMS_PER_PASS as usize / (vectors * tile)).max(1) * tile;
+    for from in (0..num_train).step_by(pass) {
+        let to = num_train.min(from + pass);
+        launch::run(
+            client,
+            Kernel::new("matching::match_kernel").variant(((words as u64) << 1) | u64::from(l2)),
+            to - from,
+            cubes_for(num_queries),
+            |cubes, grid| unsafe {
+                matching::match_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(CUBE_DIM),
+                    grid,
+                    query.clone().into_arg(),
+                    train.clone().into_arg(),
+                    output.clone().into_arg(),
+                    num_queries as u32,
+                    from as u32,
+                    to as u32,
+                    f32::INFINITY,
+                    words,
+                    l2,
+                )
+            },
+        );
+    }
 
     let found = proto::tensor_to_slice_u32(client, &output)?;
     let distance = |bits: u32| {
@@ -499,14 +533,15 @@ mod fast {
     /// FAST-9 scores, one unit per pixel.
     #[cube(launch_unchecked)]
     pub fn fast_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         output: &mut Tensor<f32>,
         width: i32,
         height: i32,
         threshold: f32,
     ) {
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x >= width || y >= height {
             terminate!();
         }
@@ -531,6 +566,7 @@ mod fast {
     /// two.
     #[cube(launch_unchecked)]
     pub fn fast_nms_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         output: &mut Tensor<f32>,
         width: i32,
@@ -542,8 +578,8 @@ mod fast {
         let edge = comptime!(scored + 2 * FAST_RADIUS);
 
         // The first scored pixel, one up and left of the tile.
-        let ox = (CUBE_POS_X * comptime!(FAST_TILE as u32)) as i32 - 1;
-        let oy = (CUBE_POS_Y * comptime!(FAST_TILE as u32)) as i32 - 1;
+        let ox = (grid.cube_x() * comptime!(FAST_TILE as u32)) as i32 - 1;
+        let oy = (grid.cube_y() * comptime!(FAST_TILE as u32)) as i32 - 1;
 
         let mut tile = Shared::<[f32]>::new_slice(comptime!(edge * edge));
         let mut i = UNIT_POS as usize;
@@ -610,6 +646,7 @@ mod fast {
     /// of the run of every cube: the runs themselves come in any order.
     #[cube(launch_unchecked)]
     pub fn compact_kernel(
+        grid: Grid,
         scores: &Tensor<f32>,
         count: &mut Tensor<Atomic<u32>>,
         runs: &mut Tensor<u32>,
@@ -618,7 +655,7 @@ mod fast {
         capacity: u32,
     ) {
         let each = comptime!(COMPACT_BLOCK / CUBE_DIM as usize);
-        let from = ABSOLUTE_POS * each;
+        let from = grid.unit() * each;
         let mut mine = 0u32;
         for i in from..min(from + each, num_pixels) {
             if scores[i] > 0.0f32 {
@@ -641,9 +678,9 @@ mod fast {
                 run = count[0].fetch_add(total);
             }
             start[0] = run;
-            if CUBE_POS * COMPACT_BLOCK < num_pixels {
-                runs[CUBE_POS * 2] = run;
-                runs[CUBE_POS * 2 + 1] = total;
+            if grid.cube() * COMPACT_BLOCK < num_pixels {
+                runs[grid.cube() * 2] = run;
+                runs[grid.cube() * 2 + 1] = total;
             }
         }
         sync_cube();
@@ -687,31 +724,45 @@ pub fn fast_detect(
     }
     let input = proto::packed(client, input);
     if nonmax_suppression {
-        unsafe {
-            fast::fast_nms_kernel::launch_unchecked(
-                client,
-                image_cubes(h, w, FAST_TILE),
-                CubeDim::new_1d(TILE_UNITS as u32),
-                input.into_arg(),
-                output.clone().into_arg(),
-                w as i32,
-                h as i32,
-                threshold,
-            )
-        };
+        launch::run(
+            client,
+            Kernel::new("fast::fast_nms_kernel"),
+            1,
+            image_cubes(h, w, FAST_TILE),
+            |cubes, grid| unsafe {
+                fast::fast_nms_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(TILE_UNITS as u32),
+                    grid,
+                    input.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    threshold,
+                )
+            },
+        );
     } else {
-        unsafe {
-            fast::fast_kernel::launch_unchecked(
-                client,
-                image_cubes(h, w, PIXEL_EDGE),
-                CubeDim::new_2d(PIXEL_EDGE as u32, PIXEL_EDGE as u32),
-                input.into_arg(),
-                output.clone().into_arg(),
-                w as i32,
-                h as i32,
-                threshold,
-            )
-        };
+        launch::run(
+            client,
+            Kernel::new("fast::fast_kernel"),
+            1,
+            image_cubes(h, w, PIXEL_EDGE),
+            |cubes, grid| unsafe {
+                fast::fast_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_2d(PIXEL_EDGE as u32, PIXEL_EDGE as u32),
+                    grid,
+                    input.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    threshold,
+                )
+            },
+        );
     }
     Ok(output)
 }
@@ -735,19 +786,27 @@ pub fn extract_keypoints(
     let count = u32_tensor(client, vec![0], vec![1]);
     let runs = proto::empty(client, vec![blocks, 2], u32_storage());
     let points = proto::empty(client, vec![capacity, 2], u32_storage());
-    unsafe {
-        fast::compact_kernel::launch_unchecked(
-            client,
-            cube_per_item(blocks),
-            CubeDim::new_1d(CUBE_DIM),
-            proto::packed(client, score_map).into_arg(),
-            count.clone().into_arg(),
-            runs.clone().into_arg(),
-            points.clone().into_arg(),
-            num_pixels,
-            capacity as u32,
-        )
-    };
+    let score_map = proto::packed(client, score_map);
+    launch::run(
+        client,
+        Kernel::new("fast::compact_kernel"),
+        1,
+        cube_per_item(blocks),
+        |cubes, grid| unsafe {
+            fast::compact_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                score_map.clone().into_arg(),
+                count.clone().into_arg(),
+                runs.clone().into_arg(),
+                points.clone().into_arg(),
+                num_pixels,
+                capacity as u32,
+            )
+        },
+    );
 
     // Usually one read brings everything back. More keypoints need another.
     let read = |handles| {
@@ -819,6 +878,7 @@ mod orb {
     /// The sums are integers, so the order of the additions does not matter.
     #[cube(launch_unchecked)]
     pub fn moments_kernel(
+        grid: Grid,
         image: &Tensor<f32>,
         centres: &Tensor<i32>,
         taps: &Tensor<i32>,
@@ -828,7 +888,7 @@ mod orb {
         num_keypoints: usize,
         num_taps: usize,
     ) {
-        let kp = CUBE_POS;
+        let kp = grid.cube();
         let mut m10 = 0i32;
         let mut m01 = 0i32;
         if kp < num_keypoints {
@@ -887,6 +947,7 @@ mod orb {
     /// first, where nothing can be fused.
     #[cube(launch_unchecked)]
     pub fn brief_kernel(
+        grid: Grid,
         image: &Tensor<f32>,
         centres: &Tensor<i32>,
         rotations: &Tensor<f32>,
@@ -899,7 +960,7 @@ mod orb {
         #[comptime] num_coordinates: usize,
         #[comptime] num_pairs: usize,
     ) {
-        let kp = CUBE_POS;
+        let kp = grid.cube();
         let live = kp < num_keypoints;
         let words = comptime!(num_pairs.div_ceil(32));
 
@@ -1041,22 +1102,30 @@ pub fn orb_orientations(
     let centres = keypoint_centres(client, &centres);
     let num_taps = taps.len();
     let taps = keypoint_centres(client, &taps);
+    let image = proto::packed(client, image);
     let output = proto::empty(client, vec![keypoints.len(), 2], u32_storage());
-    unsafe {
-        orb::moments_kernel::launch_unchecked(
-            client,
-            cube_per_item(keypoints.len()),
-            CubeDim::new_1d(ORB_UNITS as u32),
-            proto::packed(client, image).into_arg(),
-            centres.into_arg(),
-            taps.into_arg(),
-            output.clone().into_arg(),
-            w as i32,
-            h as i32,
-            keypoints.len(),
-            num_taps,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("orb::moments_kernel"),
+        num_taps,
+        cube_per_item(keypoints.len()),
+        |cubes, grid| unsafe {
+            orb::moments_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(ORB_UNITS as u32),
+                grid,
+                image.clone().into_arg(),
+                centres.clone().into_arg(),
+                taps.clone().into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                keypoints.len(),
+                num_taps,
+            )
+        },
+    );
     Ok(proto::tensor_to_slice_u32(client, &output)?
         .as_chunks::<2>()
         .0
@@ -1144,25 +1213,39 @@ pub fn orb_descriptors(
 
     let words = pattern.len().div_ceil(32);
     let output = proto::empty(client, vec![kept.len(), words], u32_storage());
-    unsafe {
-        orb::brief_kernel::launch_unchecked(
-            client,
-            cube_per_item(kept.len()),
-            CubeDim::new_1d(ORB_UNITS as u32),
-            proto::packed(client, image).into_arg(),
-            keypoint_centres(client, &centres).into_arg(),
-            proto::tensor_from_slice(client, rotations.as_flattened(), vec![kept.len(), 2])?
-                .into_arg(),
-            proto::tensor_from_slice(client, &coordinates, vec![coordinates.len()])?.into_arg(),
-            u32_tensor(client, pairs, vec![pattern.len(), 2]).into_arg(),
-            output.clone().into_arg(),
-            w as i32,
-            h as i32,
-            kept.len(),
-            coordinates.len(),
-            pattern.len(),
-        )
-    };
+    let image = proto::packed(client, image);
+    let centres = keypoint_centres(client, &centres);
+    let rotations =
+        proto::tensor_from_slice(client, rotations.as_flattened(), vec![kept.len(), 2])?;
+    let num_coordinates = coordinates.len();
+    let coordinates = proto::tensor_from_slice(client, &coordinates, vec![num_coordinates])?;
+    let pairs = u32_tensor(client, pairs, vec![pattern.len(), 2]);
+    launch::run(
+        client,
+        Kernel::new("orb::brief_kernel")
+            .variant(((num_coordinates as u64) << 32) | pattern.len() as u64),
+        1,
+        cube_per_item(kept.len()),
+        |cubes, grid| unsafe {
+            orb::brief_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(ORB_UNITS as u32),
+                grid,
+                image.clone().into_arg(),
+                centres.clone().into_arg(),
+                rotations.clone().into_arg(),
+                coordinates.clone().into_arg(),
+                pairs.clone().into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                kept.len(),
+                num_coordinates,
+                pattern.len(),
+            )
+        },
+    );
     let bits: Vec<u32> = proto::tensor_to_slice_u32(client, &output)?
         .into_iter()
         .map(u32::to_le)
@@ -1205,20 +1288,27 @@ mod suppression {
     use super::*;
 
     /// Keep a pixel that is no less than `threshold` and the largest of its
-    /// window, the first in row-major order among equals. `radius_x` and
-    /// `radius_y` reach no further than the image.
+    /// window, the first in row-major order among equals. The window reaches
+    /// `radius_x` columns to both sides, no further than the image is wide.
+    ///
+    /// One launch looks at the rows `from..to` of the window, relative to the
+    /// pixel, so that no cube runs for long on a large window. With `resume`,
+    /// `output` holds the result for the rows before.
     #[cube(launch_unchecked)]
     pub fn nms_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         output: &mut Tensor<f32>,
         width: i32,
         height: i32,
         threshold: f32,
         radius_x: i32,
-        radius_y: i32,
+        from: i32,
+        to: i32,
+        #[comptime] resume: bool,
     ) {
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x >= width || y >= height {
             terminate!();
         }
@@ -1226,10 +1316,13 @@ mod suppression {
         let v = input[at as usize];
         // A NaN is not less than the threshold and nothing beats it.
         let mut beaten = v < threshold;
+        if comptime!(resume) {
+            beaten = output[at as usize] == 0.0f32 && v != 0.0f32;
+        }
         let first_x = max(x - radius_x, 0);
         let last_x = min(x + radius_x, width - 1);
-        let last_y = min(y + radius_y, height - 1);
-        let mut ny = max(y - radius_y, 0);
+        let last_y = min(y + to, height) - 1;
+        let mut ny = max(y + from, 0);
         while ny <= last_y && !beaten {
             let row = ny * width;
             let mut nx = first_x;
@@ -1254,6 +1347,7 @@ mod suppression {
     /// area is negative.
     #[cube(launch_unchecked)]
     pub fn overlap_kernel(
+        grid: Grid,
         boxes: &Tensor<f32>,
         rows: &Tensor<u32>,
         output: &mut Tensor<u32>,
@@ -1263,8 +1357,8 @@ mod suppression {
         threshold: f32,
         margin: f32,
     ) {
-        let word = ABSOLUTE_POS as u32 % words;
-        let row = ABSOLUTE_POS as u32 / words;
+        let word = grid.unit() as u32 % words;
+        let row = grid.unit() as u32 / words;
         if row >= num_rows {
             terminate!();
         }
@@ -1297,7 +1391,7 @@ mod suppression {
                 }
             }
         }
-        output[ABSOLUTE_POS] = bits;
+        output[grid.unit()] = bits;
     }
 }
 
@@ -1320,22 +1414,38 @@ pub fn nms(
     if h * w == 0 {
         return Ok(output);
     }
-    let radius = window_size / 2;
+    // No row or column of the window beyond the image matters.
+    let (radius_x, radius_y) = ((window_size / 2).min(w), (window_size / 2).min(h) as i32);
+    let columns = 2 * radius_x + 1;
+    let rows = (ITEMS_PER_PASS as usize / columns).max(1);
     let input = proto::packed(client, input);
-    unsafe {
-        suppression::nms_kernel::launch_unchecked(
+    for from in (-radius_y..=radius_y).step_by(rows) {
+        let to = (from + rows as i32).min(radius_y + 1);
+        let resume = from > -radius_y;
+        launch::run(
             client,
+            Kernel::new("suppression::nms_kernel").variant(resume.into()),
+            columns * (to - from) as usize,
             image_cubes(h, w, PIXEL_EDGE),
-            CubeDim::new_2d(PIXEL_EDGE as u32, PIXEL_EDGE as u32),
-            input.into_arg(),
-            output.clone().into_arg(),
-            w as i32,
-            h as i32,
-            threshold,
-            radius.min(w) as i32,
-            radius.min(h) as i32,
-        )
-    };
+            |cubes, grid| unsafe {
+                suppression::nms_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_2d(PIXEL_EDGE as u32, PIXEL_EDGE as u32),
+                    grid,
+                    input.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    threshold,
+                    radius_x as i32,
+                    from,
+                    to,
+                    resume,
+                )
+            },
+        );
+    }
     Ok(output)
 }
 
@@ -1417,21 +1527,29 @@ pub fn nms_boxes(
         let overlaps = if let Some(sorted) = &on_device {
             let count = rows.len();
             let overlaps = proto::empty(client, vec![count, words], u32_storage());
-            unsafe {
-                suppression::overlap_kernel::launch_unchecked(
-                    client,
-                    cubes_for(count * words),
-                    CubeDim::new_1d(CUBE_DIM),
-                    sorted.clone().into_arg(),
-                    u32_tensor(client, rows.clone(), vec![count]).into_arg(),
-                    overlaps.clone().into_arg(),
-                    n as u32,
-                    count as u32,
-                    words as u32,
-                    iou_threshold,
-                    1e-5 * iou_threshold.abs().max(1.0),
-                )
-            };
+            let rows = u32_tensor(client, rows.clone(), vec![count]);
+            launch::run(
+                client,
+                Kernel::new("suppression::overlap_kernel"),
+                1,
+                cubes_for(count * words),
+                |cubes, grid| unsafe {
+                    suppression::overlap_kernel::launch_unchecked(
+                        client,
+                        cubes,
+                        CubeDim::new_1d(CUBE_DIM),
+                        grid,
+                        sorted.clone().into_arg(),
+                        rows.clone().into_arg(),
+                        overlaps.clone().into_arg(),
+                        n as u32,
+                        count as u32,
+                        words as u32,
+                        iou_threshold,
+                        1e-5 * iou_threshold.abs().max(1.0),
+                    )
+                },
+            );
             proto::tensor_to_slice_u32(client, &overlaps)?
         } else {
             later_boxes(n, words)
