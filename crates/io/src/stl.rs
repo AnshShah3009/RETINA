@@ -63,7 +63,8 @@ pub fn read_stl<R: BufRead>(mut reader: R) -> Result<TriangleMesh> {
 fn parse_ascii_stl(content: &str) -> Result<TriangleMesh> {
     let mut vertices: Vec<Point3<f32>> = Vec::new();
     let mut faces: Vec<[usize; 3]> = Vec::new();
-    let mut saw_endsolid = false;
+    // A file may hold several solids, each closed by its own `endsolid`.
+    let mut solid_open = true;
     let mut loop_open = false;
     let mut loop_vertices: Vec<Point3<f32>> = Vec::new();
 
@@ -74,11 +75,13 @@ fn parse_ascii_stl(content: &str) -> Result<TriangleMesh> {
         let line = lines[i].trim();
 
         if line.starts_with("solid ") || line == "solid" {
+            solid_open = true;
             i += 1;
             continue;
         }
 
         if line.starts_with("facet normal") {
+            solid_open = true;
             i += 1;
             continue;
         }
@@ -153,8 +156,10 @@ fn parse_ascii_stl(content: &str) -> Result<TriangleMesh> {
         }
 
         if line.starts_with("endsolid") {
-            saw_endsolid = true;
-            break;
+            if loop_open {
+                break;
+            }
+            solid_open = false;
         }
 
         i += 1;
@@ -183,7 +188,7 @@ fn parse_ascii_stl(content: &str) -> Result<TriangleMesh> {
     // A binary STL declaring `triangle_count = 10 000 000` while carrying one
     // triangle reads the same way: declared and actual agree with what was
     // found, and only the terminator's absence says the file is incomplete.
-    if !saw_endsolid {
+    if solid_open {
         return Err(Error::ParseError(format!(
             "STL ASCII: unexpected EOF: no 'endsolid' terminator after {} facets",
             faces.len()
