@@ -69,7 +69,7 @@ impl VoxelBlock {
         let w = self.weights[idx];
         self.tsdf[idx] = (self.tsdf[idx] * w + tsdf) / (w + 1.0);
         let old = self.colors[idx];
-        let mix = |o: u8, c: u8| ((o as f32 * w + c as f32) / (w + 1.0)) as u8;
+        let mix = |o: u8, c: u8| ((o as f32 * w + c as f32) / (w + 1.0)).round() as u8;
         self.colors[idx] = Vector3::new(
             mix(old.x, color.x),
             mix(old.y, color.y),
@@ -1177,6 +1177,19 @@ mod tests {
                 .all(|(_, n, _)| n.iter().all(|c| c.is_finite()))
         );
         assert!(points.iter().any(|(_, n, _)| *n == Vector3::zeros()));
+    }
+
+    /// The colour is a running mean kept in 8 bits. Truncating it lost up to a
+    /// level per frame, so noise pulled the colour down to its darkest value.
+    #[test]
+    fn colour_noise_averages_out_instead_of_darkening() {
+        let mut block = VoxelBlock::new((0, 0, 0));
+        for i in 0..100 {
+            let c = if i % 2 == 0 { 90 } else { 110 };
+            block.fuse(0, 0.0, Vector3::new(c, c, c), 100.0);
+        }
+        let got = block.colors[0].x;
+        assert!((98..=102).contains(&got), "the mean is 100, got {got}");
     }
 
     /// `MC_EDGE_TABLE` must agree with the sign rule that defines it.
