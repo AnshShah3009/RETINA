@@ -1,12 +1,12 @@
-//! GPU descriptor matching against the CPU backend, on the inputs
-//! where the two used to disagree. It is an exact integer computation, so
-//! the results must be identical.
+//! GPU descriptor and stereo matching against the CPU backend, on the inputs
+//! where the two used to disagree. Both are exact integer computations here,
+//! so the results must be identical.
 
-use cv_core::{CpuTensor, DataType, FeatureMatch, Tensor, TensorShape};
-use cv_hal::context::ComputeContext;
+use cv_core::{CpuTensor, DataType, FeatureMatch, Tensor, TensorShape, storage::Storage};
+use cv_hal::context::{ComputeContext, StereoMatchMethod, StereoMatchParams};
 use cv_hal::cpu::CpuBackend;
 use cv_hal::gpu::GpuContext;
-use cv_hal::tensor_ext::TensorToGpu;
+use cv_hal::tensor_ext::{TensorToCpu, TensorToGpu};
 
 fn gpu() -> Option<GpuContext> {
     GpuContext::new().ok()
@@ -91,6 +91,56 @@ fn ambiguous_descriptors_are_dropped_as_on_the_cpu() {
             let [cpu, gpu] = matches(&ctx, &q, train, 4, ratio);
             assert_eq!(gpu, cpu, "train {train:?}, ratio {ratio}");
             assert_eq!(cpu.len(), found, "train {train:?}, ratio {ratio}");
+        }
+    }
+}
+
+/// A pixel for which every candidate falls outside the right image has no
+/// match (-1). The GPU returned `min_disparity` for it, which reads as a
+/// measured disparity, and compared clamped windows for candidates past the
+/// right edge (negative disparities) that the CPU skips.
+#[test]
+fn stereo_reports_untestable_pixels_as_on_the_cpu() {
+    let Some(ctx) = gpu() else { return };
+    let (h, w) = (9usize, 24usize);
+    let left: Vec<f32> = noise(3, h * w).iter().map(|&v| v as f32).collect();
+    for shift in [10i32, 3, -3] {
+        let right: Vec<f32> = (0..h * w)
+            .map(|i| {
+                let x = (i % w) as i32 + shift;
+                if (0..w as i32).contains(&x) {
+                    left[i / w * w + x as usize]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let l = tensor(left.clone(), h, w, DataType::F32);
+        let r = tensor(right, h, w, DataType::F32);
+        for (min_disparity, num_disparities) in [(0, 16), (8, 8), (-6, 12), (-12, 4)] {
+            let params = StereoMatchParams {
+                method: StereoMatchMethod::BlockMatching,
+                min_disparity,
+                num_disparities,
+                block_size: 5,
+            };
+            let cpu: CpuTensor<f32> = CpuBackend::new()
+                .unwrap()
+                .stereo_match(&l, &r, &params)
+                .unwrap();
+            let gpu: cv_hal::GpuTensor<f32> = ctx
+                .stereo_match(
+                    &l.to_gpu_ctx(&ctx).unwrap(),
+                    &r.to_gpu_ctx(&ctx).unwrap(),
+                    &params,
+                )
+                .unwrap();
+            let gpu = gpu.to_cpu_ctx(&ctx).unwrap();
+            assert_eq!(
+                gpu.storage.as_slice().unwrap(),
+                cpu.storage.as_slice().unwrap(),
+                "shift {shift}, disparities from {min_disparity}, {num_disparities} of them"
+            );
         }
     }
 }

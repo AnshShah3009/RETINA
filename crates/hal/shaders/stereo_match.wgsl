@@ -48,18 +48,23 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
-    var best_disparity = f32(params.min_disparity);
-    var min_cost = 1e10;
+    // -1 (no match) unless some disparity can be tested, as on the CPU:
+    // `min_disparity` is a valid value and reads as a measurement.
+    var best_disparity = -1.0;
+    var min_cost = 3.40282346e38;
 
     for (var d = 0u; d < params.num_disparities; d = d + 1u) {
         let cur_d = params.min_disparity + i32(d);
-        if (x - cur_d < half_block) { continue; }
+        // The window must lie inside the right image. A negative disparity can
+        // also move it past the right edge.
+        let rx = x - cur_d;
+        if (rx < half_block || rx + half_block >= i32(params.width)) { continue; }
 
         var cost = 0.0;
         for (var dy = -half_block; dy <= half_block; dy = dy + 1) {
             for (var dx = -half_block; dx <= half_block; dx = dx + 1) {
                 let lv = left_data[index_of(x + dx, y + dy)];
-                let rv = right_data[index_of(x + dx - cur_d, y + dy)];
+                let rv = right_data[index_of(rx + dx, y + dy)];
                 cost = cost + abs(lv - rv);
             }
         }
