@@ -3,7 +3,7 @@
 //! Implementation of the Viola-Jones object detection framework
 //! using Haar-like features and boosted cascades.
 
-use cv_core::{Rect, Result};
+use cv_core::{Error, Rect, Result};
 use image::GrayImage;
 
 /// Squared integral image for variance normalization (uses u64 to avoid overflow).
@@ -100,6 +100,7 @@ impl HaarCascade {
     ///   - Smaller values (1.05) → slower but more detections
     ///   - Larger values (1.4) → faster but may miss detections
     ///   - Typical recommended: 1.1
+    ///   - Must be greater than 1, as in OpenCV
     ///
     /// * `_min_neighbors` - Minimum neighbors for grouping (reserved for future use)
     ///   - Currently unused; kept for API compatibility
@@ -115,6 +116,8 @@ impl HaarCascade {
     /// * `Err(Error)` - If computation fails
     ///
     /// # Errors
+    ///
+    /// Returns `InvalidInput` if `scale_factor` is not greater than 1.
     ///
     /// Returns `MemoryError` if:
     /// - Integral image tensor allocation fails
@@ -140,6 +143,13 @@ impl HaarCascade {
         scale_factor: f32,
         _min_neighbors: u32,
     ) -> Result<Vec<Rect>> {
+        // Any other factor never leaves the first scale.
+        if !(scale_factor > 1.0) {
+            return Err(Error::InvalidInput(format!(
+                "haar cascade scale_factor must be greater than 1, got {scale_factor}"
+            )));
+        }
+
         // 1. Compute integral image and squared integral image
         let integral = compute_integral_image(image)?;
         let sq_integral = compute_squared_integral_image(image);
@@ -148,8 +158,8 @@ impl HaarCascade {
         let (img_w, img_h) = image.dimensions();
 
         let mut scale = 1.0f32;
-        while (scale * self.size.0 as f32) < img_w as f32
-            && (scale * self.size.1 as f32) < img_h as f32
+        while (scale * self.size.0 as f32) <= img_w as f32
+            && (scale * self.size.1 as f32) <= img_h as f32
         {
             let win_w = (self.size.0 as f32 * scale) as u32;
             let win_h = (self.size.1 as f32 * scale) as u32;
@@ -159,7 +169,7 @@ impl HaarCascade {
             // right/bottom edge is flush with the image edge. An exclusive
             // `0..img - win` never evaluates it, so an object ending exactly
             // at the frame border is invisible. The loop condition above
-            // guarantees `win < img`, so the inclusive bound is non-negative.
+            // guarantees `win <= img`, so the inclusive bound is non-negative.
             for y in (0..=img_h - win_h).step_by(step as usize) {
                 for x in (0..=img_w - win_w).step_by(step as usize) {
                     if self.evaluate_window(&integral, &sq_integral, x, y, win_w, win_h, scale)? {
@@ -201,7 +211,8 @@ impl HaarCascade {
                 let normalized = feature_sum / std_dev as f32;
                 // Viola-Jones compares the variance-normalized response
                 // against the trained threshold directly; an extra scale^2
-                // factor made every decision scale-dependent.
+                // factor made every decision scale-dependent. `evaluate`
+                // already gives the response of the unscaled window.
                 stage_sum += if normalized < feature.threshold {
                     feature.left_val
                 } else {
@@ -217,6 +228,14 @@ impl HaarCascade {
 }
 
 impl HaarFeature {
+    /// Response at window `(ox, oy)` in the units of the unscaled window.
+    ///
+    /// The thresholds were trained at scale 1, where a rectangle covers
+    /// `r.w * r.h` pixels. A scaled rectangle covers `scale^2` times as many,
+    /// and not exactly, because its sides are cut to whole pixels. Each sum is
+    /// therefore brought back to the trained area. That is OpenCV's
+    /// `weight / area` scaling, and it keeps a feature whose weights cancel at
+    /// zero on a flat patch at every scale.
     fn evaluate(&self, integral: &IntegralImage, ox: u32, oy: u32, scale: f32) -> Result<f32> {
         let mut sum = 0.0f32;
         for (r, weight) in &self.rects {
@@ -225,7 +244,12 @@ impl HaarFeature {
             let rw = (r.w * scale) as u32;
             let rh = (r.h * scale) as u32;
 
-            sum += get_rect_sum(integral, rx, ry, rw, rh)? as f32 * weight;
+            let area = rw as f32 * rh as f32;
+            if area == 0.0 {
+                continue;
+            }
+            let to_trained_area = (r.w * r.h) / area;
+            sum += get_rect_sum(integral, rx, ry, rw, rh)? as f32 * weight * to_trained_area;
         }
         Ok(sum)
     }
@@ -341,4 +365,5 @@ impl SquaredIntegralImage {
 fn get_rect_sum(integral: &IntegralImage, x: u32, y: u32, w: u32, h: u32) -> Result<u64> {
     integral.get_rect_sum(x, y, w, h)
 }
+#[cfg(test)]
 mod haar_test;
