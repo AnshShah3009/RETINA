@@ -68,3 +68,50 @@ fn the_crossing_is_interpolated_on_the_near_side() {
         assert!((d - wall).abs() < TOL, "wall at {wall}, depth {d}");
     }
 }
+
+/// Depth is the camera-frame Z of the hit, the quantity `tsdf_integrate` reads
+/// and the GPU shader writes, so a wall facing the camera has one depth over
+/// the whole image. The CPU returned the distance along the ray: 1.097 m in
+/// the corner of this image, for a wall at 1.013 m.
+#[test]
+fn a_facing_wall_has_one_depth_over_the_image() {
+    let (w, h) = (32, 24);
+    let depth = depth(
+        &wall_volume(1.013),
+        &FACING,
+        [48.0, 48.0, 16.0, 12.0],
+        (w, h),
+    );
+    for (p, d) in depth.iter().enumerate() {
+        assert!(
+            (d - 1.013).abs() < TOL,
+            "pixel ({}, {}): depth {d}",
+            p % w,
+            p / w
+        );
+    }
+}
+
+/// The same with the camera turned about its Y axis. The ray through pixel
+/// `(u, v)` at depth `Z` is at `x_cam = (u - cx) / fx * Z`, and meets the wall
+/// where `z_world = sin(a) * x_cam + cos(a) * Z = wall` (camera at `z = 0`).
+#[test]
+fn a_slanted_wall_has_the_camera_z_of_each_pixel() {
+    let (w, h) = (32, 24);
+    let (fx, cx) = (48.0f32, 16.0f32);
+    let (sin, cos) = 0.35f32.sin_cos();
+    // Rows are the camera axes in the world; the translation is -R * (1, 1, 0).
+    let pose = [
+        [cos, 0.0, sin, -cos],
+        [0.0, 1.0, 0.0, -1.0],
+        [-sin, 0.0, cos, sin],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let wall = 0.9;
+    let depth = depth(&wall_volume(wall), &pose, [fx, fx, cx, 12.0], (w, h));
+    for (p, d) in depth.iter().enumerate() {
+        let (u, v) = (p % w, p / w);
+        let want = wall / (sin * (u as f32 - cx) / fx + cos);
+        assert!((d - want).abs() < TOL, "pixel ({u}, {v}): {d}, want {want}");
+    }
+}

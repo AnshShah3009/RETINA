@@ -2654,7 +2654,10 @@ impl ComputeContext for CpuBackend {
                         } else {
                             t_cross
                         };
-                        hit_depth = t_cross;
+                        // Depth is camera-frame Z, as `tsdf_integrate` reads
+                        // it and the GPU writes it; `t_cross` is the distance
+                        // along the unit ray `(dx, dy, 1) / dir_len`.
+                        hit_depth = t_cross / dir_len;
                         hit_pos = [
                             cam_origin[0] + dir[0] * t_cross,
                             cam_origin[1] + dir[1] * t_cross,
