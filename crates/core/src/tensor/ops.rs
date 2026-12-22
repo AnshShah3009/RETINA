@@ -334,8 +334,10 @@ impl Tensor<f32, CpuStorage<f32>> {
             let mut res_chunks = res.chunks_exact_mut(8);
 
             for ((a8, b8), r8) in (&mut a_chunks).zip(&mut b_chunks).zip(&mut res_chunks) {
-                let va = wide::f32x8::new(a8.try_into().expect("Chunk size guaranteed to be 8"));
-                let vb = wide::f32x8::new(b8.try_into().expect("Chunk size guaranteed to be 8"));
+                let va =
+                    wide::f32x8::from_array(a8.try_into().expect("Chunk size guaranteed to be 8"));
+                let vb =
+                    wide::f32x8::from_array(b8.try_into().expect("Chunk size guaranteed to be 8"));
                 let vr = va + vb;
                 r8.copy_from_slice(&<[f32; 8]>::from(vr));
             }
@@ -367,8 +369,10 @@ impl Tensor<f32, CpuStorage<f32>> {
             let mut res_chunks = res.chunks_exact_mut(8);
 
             for ((a8, b8), r8) in (&mut a_chunks).zip(&mut b_chunks).zip(&mut res_chunks) {
-                let va = wide::f32x8::new(a8.try_into().expect("Chunk size guaranteed to be 8"));
-                let vb = wide::f32x8::new(b8.try_into().expect("Chunk size guaranteed to be 8"));
+                let va =
+                    wide::f32x8::from_array(a8.try_into().expect("Chunk size guaranteed to be 8"));
+                let vb =
+                    wide::f32x8::from_array(b8.try_into().expect("Chunk size guaranteed to be 8"));
                 let vr = va - vb;
                 r8.copy_from_slice(&<[f32; 8]>::from(vr));
             }
@@ -400,8 +404,10 @@ impl Tensor<f32, CpuStorage<f32>> {
             let mut res_chunks = res.chunks_exact_mut(8);
 
             for ((a8, b8), r8) in (&mut a_chunks).zip(&mut b_chunks).zip(&mut res_chunks) {
-                let va = wide::f32x8::new(a8.try_into().expect("Chunk size guaranteed to be 8"));
-                let vb = wide::f32x8::new(b8.try_into().expect("Chunk size guaranteed to be 8"));
+                let va =
+                    wide::f32x8::from_array(a8.try_into().expect("Chunk size guaranteed to be 8"));
+                let vb =
+                    wide::f32x8::from_array(b8.try_into().expect("Chunk size guaranteed to be 8"));
                 let vr = va * vb;
                 r8.copy_from_slice(&<[f32; 8]>::from(vr));
             }

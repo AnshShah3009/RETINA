@@ -1378,7 +1378,7 @@ impl ComputeContext for CpuBackend {
                     let n = dst_chunk.len();
                     for i in (0..n).step_by(8) {
                         if i + 8 <= n {
-                            let s_v = f32x8::new(src_chunk[i..i + 8].try_into().unwrap());
+                            let s_v = f32x8::from_array(src_chunk[i..i + 8].try_into().unwrap());
                             let res = match typ {
                                 ThresholdType::Binary => s_v.simd_gt(thresh_v).select(max_v, zero_v),
                                 ThresholdType::BinaryInv => {

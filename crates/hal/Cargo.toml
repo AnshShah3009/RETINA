@@ -20,7 +20,7 @@ wgpu = { workspace = true }
 pollster = { workspace = true }
 futures = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
-ndarray-npy = { version = "0.10", default-features = false }
+ndarray-npy = { version = "0.11", default-features = false }
 ndarray = { workspace = true }
 
 [dependencies]
