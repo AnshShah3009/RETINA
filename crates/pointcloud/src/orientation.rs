@@ -2,7 +2,8 @@
 //!
 //! An estimated normal is an axis: PCA cannot tell the two sides of a surface
 //! apart. [`orient_normals`] makes neighbouring normals agree, and
-//! [`orient_normals_to_viewpoint`] turns each one towards a sensor.
+//! [`orient_normals_to_viewpoint`] turns each one towards a sensor. Both follow
+//! OpenCV 5.1's `modules/ptcloud/src/normal_estimation.cpp` (Apache-2.0).
 
 use std::cmp::Ordering;
 

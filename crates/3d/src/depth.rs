@@ -3,6 +3,9 @@
 //! [`DepthRegistration`] lines a depth image up with a colour camera next to
 //! the depth sensor. [`warp_frame`] shows a depth image and its colours as the
 //! same camera would see them from another place.
+//!
+//! The pixel rules are those of OpenCV 5's `depth_registration.cpp` and
+//! `odometry.cpp` in `modules/ptcloud/src` (Apache-2.0).
 
 use cv_core::{Distortion, Error, Result};
 use nalgebra::{Matrix4, RowVector4};

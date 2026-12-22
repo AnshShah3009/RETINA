@@ -1,4 +1,7 @@
 //! Splitting a cloud into smooth regions.
+//!
+//! The rule is that of OpenCV 5's
+//! `modules/geometry/src/ptcloud/region_growing_3d.cpp` (Apache-2.0).
 
 use cv_core::{Error, PointCloud, Result};
 use nalgebra::{Matrix3, Point3, Vector3};
