@@ -152,6 +152,8 @@ Each guard is in the shader, so it also covers the raw-uniform `dispatch` path.
 | `crates/hal/shaders/gaussian_blur_separable.wgsl` | `/` | `2` | 1 | A | literal (kernel centre) |
 | `crates/hal/shaders/hough.wgsl` | `%` | `params.width` | 1 | S | `vote` returns unless `i < width * height`, which is false for width 0 |
 | `crates/hal/shaders/hough.wgsl` | `/` | `params.width` | 1 | S | as above |
+| `crates/hal/shaders/icp_dense.wgsl` | `%` | `params.source_size.x` | 1 | S | `row_of(i)` runs for `i < source_size.x * source_size.y` only, which is false for width 0; the host returns early for an image without pixels |
+| `crates/hal/shaders/icp_dense.wgsl` | `/` | `params.source_size.x` | 1 | S | as above |
 | `crates/hal/shaders/lbvh_build.wgsl` | `/` | `2` | 3 | A | literal |
 | `crates/hal/shaders/matching.wgsl` | `/` | `4u` | 1 | A | literal |
 | `crates/hal/shaders/morphology.wgsl` | `%` | `params.width` | 1 | S | `main` returns when `width == 0` or `height == 0` before any division (guard added when the shader was rewritten) |

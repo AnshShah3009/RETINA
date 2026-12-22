@@ -827,9 +827,10 @@ fn the_whole_shader_corpus_is_covered() {
         // since tvl1_primal.wgsl and tvl1_dual.wgsl were fused into
         // tvl1_primal_dual.wgsl; 106 with farneback_poly_setup.wgsl, the
         // image-independent half of the polynomial expansion; 105 since the
-        // mesh bounds are computed by pointcloud_bounds.wgsl.
-        105,
-        "expected 105 .wgsl files across shaders/ and src/gpu_kernels/"
+        // mesh bounds are computed by pointcloud_bounds.wgsl; 104 since
+        // icp_dense.wgsl reduces its own sums and icp_reduce.wgsl is gone.
+        104,
+        "expected 104 .wgsl files across shaders/ and src/gpu_kernels/"
     );
     let kernels = files
         .iter()

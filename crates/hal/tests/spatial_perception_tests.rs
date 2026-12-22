@@ -178,12 +178,6 @@ fn test_gpu_dense_icp() {
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ];
-    let c2w = [
-        [1.0, 0.0, 0.0, 1.6],
-        [0.0, 1.0, 0.0, 1.6],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
 
     ctx.tsdf_integrate(&depth_img, &w2c, &intrinsics, &mut voxels, 0.05, 0.1)
         .unwrap();
@@ -191,7 +185,7 @@ fn test_gpu_dense_icp() {
     let ray_result = ctx
         .tsdf_raycast(
             &voxels,
-            &c2w,
+            &w2c,
             &intrinsics,
             (w as u32, h as u32),
             (0.1, 5.0),
@@ -240,17 +234,13 @@ fn test_gpu_dense_icp() {
         )
         .unwrap();
 
-    let mut ata_reg = ata;
-    for i in 0..6 {
-        ata_reg[(i, i)] += 1e-4;
-    }
-
-    let update = ata_reg.cholesky().unwrap().solve(&atb);
-    println!("ICP Update: {:?}", update);
-
-    // Check if the result was indeed processed.
-    // If it's still zero, I'll check my shader logic one last time.
-    assert!(update.norm() >= 0.0);
+    // The raycast output is a valid target as it is. The live frame sees the
+    // same wall, so the step takes back the 0.1 that the guess is off; a plane
+    // leaves the other directions of J^T J empty.
+    let pairs = ata.fixed_view::<3, 3>(0, 0).trace();
+    assert!(pairs > 1000.0, "{pairs} pairs");
+    let step_z = -atb[2] / ata[(2, 2)];
+    assert!((step_z + move_z).abs() < 0.005, "step in z: {step_z}");
 }
 
 #[test]

@@ -565,6 +565,7 @@ impl<'a> ComputeDevice<'a> {
         }
     }
 
+    /// See [`ComputeContext::dense_icp_step`].
     pub fn dense_icp_step<
         T: Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,

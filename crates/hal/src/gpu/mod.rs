@@ -227,7 +227,6 @@ impl GpuContext {
             "icp_dense" => include_str!("../../shaders/icp_dense.wgsl"),
             "icp_correspondence" => include_str!("../../shaders/icp_correspondence.wgsl"),
             "icp_accumulate" => include_str!("../../shaders/icp_accumulate.wgsl"),
-            "icp_reduce" => include_str!("../../shaders/icp_reduce.wgsl"),
             "tsdf_raycast" => include_str!("../../shaders/tsdf_raycast.wgsl"),
             "marching_cubes_count" => include_str!("../../shaders/marching_cubes_count.wgsl"),
             "marching_cubes_emit" => include_str!("../../shaders/marching_cubes_emit.wgsl"),
