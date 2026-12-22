@@ -358,19 +358,54 @@ fn cpu_morton(points: &[f32], lo: f32, hi: f32, bits: u32) -> Vec<u32> {
 
 #[test]
 fn morton_codes_match_cpu_on_100k_points_for_every_width() {
+    // The bounds span a power of two, so the division is exact even on a
+    // backend whose f32 division is not correctly rounded.
     let (points, _) = surface(100_000, 21);
     for (name, c) in clients() {
         let p = up_points(&c, &points);
         for bits in 1..=10 {
             let got = down_u32(
                 &c,
-                &opt::morton_codes(&ctx(&c), &p, -3.0, 3.0, bits).unwrap(),
+                &opt::morton_codes(&ctx(&c), &p, -2.0, 2.0, bits).unwrap(),
             );
-            let want = cpu_morton(&points, -3.0, 3.0, bits);
-            // The cell is a truncated f32 product, so a coordinate on a cell
-            // border may land either side of it with fused arithmetic.
-            let differing = got.iter().zip(&want).filter(|(g, w)| g != w).count();
-            assert!(differing <= 10, "{name} bits={bits}: {differing} differ");
+            let want = cpu_morton(&points, -2.0, 2.0, bits);
+            assert_eq!(got, want, "{name} bits={bits}");
+        }
+    }
+}
+
+#[test]
+fn morton_codes_clamp_points_outside_the_bounds() {
+    // Above the bounds the cell index used to exceed `num_bits` bits, and the
+    // interleave kept its low bits: a point just past the maximum corner got a
+    // code near 0.
+    let points = [
+        1.25,
+        2.0,
+        1e9,
+        -0.5,
+        -1e9,
+        0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        1.0,
+        f32::NAN,
+        1.0,
+        0.0,
+    ];
+    let full = cv_hal::gpu_kernels::morton_encode;
+    for (name, c) in clients() {
+        let p = up_points(&c, &points);
+        for (bits, m) in [(1, 1), (4, 15), (10, 1023)] {
+            let got = down_u32(
+                &c,
+                &opt::morton_codes(&ctx(&c), &p, 0.0, 1.0, bits).unwrap(),
+            );
+            assert_eq!(
+                got,
+                [full(m, m, m), 0, full(m, 0, m), full(0, m, 0)],
+                "{name} bits={bits}"
+            );
         }
     }
 }
@@ -390,6 +425,31 @@ fn morton_codes_of_an_empty_cloud_are_empty() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn histogram_counts_out_of_range_values_in_the_end_bins_and_skips_nan() {
+    // The documented contract is a clamp. Values more than one bin width above
+    // the maximum were dropped instead, while those below the minimum were not.
+    let values = [
+        -5.0,
+        -0.01,
+        0.0,
+        0.49,
+        0.5,
+        1.0,
+        1.2,
+        7.0,
+        1e30,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    for (name, c) in clients() {
+        let t = up(&c, &values, vec![values.len()]);
+        let h = down_u32(&c, &opt::histogram(&ctx(&c), &t, 2, 0.0, 1.0).unwrap());
+        assert_eq!(h, [5, 6], "{name}");
+    }
+}
+
+#[test]
 fn histogram_matches_cpu_on_a_million_values() {
     let mut rng = Rng(99);
     let values: Vec<f32> = (0..1_000_000).map(|_| rng.next()).collect();
@@ -402,6 +462,44 @@ fn histogram_matches_cpu_on_a_million_values() {
         let t = up(&c, &values, vec![1000, 1000]);
         let h = down_u32(&c, &opt::histogram(&ctx(&c), &t, 256, -1.0, 1.0).unwrap());
         assert_eq!(h, want, "{name}");
+    }
+}
+
+#[test]
+fn argmax_ignores_nan_wherever_it_sits() {
+    for (name, c) in clients() {
+        for nan_at in [0, 255, 256, 257, 512, 999] {
+            let mut v: Vec<f32> = (0..1000).map(|i| -((i % 300) as f32) - 1.0).collect();
+            v[nan_at] = f32::NAN;
+            let (best, best_i) = v.iter().enumerate().filter(|(_, x)| !x.is_nan()).fold(
+                (f32::NEG_INFINITY, 0),
+                |b, (i, &x)| {
+                    if x > b.0 { (x, i) } else { b }
+                },
+            );
+            let t = up(&c, &v, vec![1000]);
+            assert_eq!(
+                opt::argmax(&ctx(&c), &t).unwrap(),
+                (best, best_i as u32),
+                "{name} NaN at {nan_at}"
+            );
+        }
+        // A block that is NaN throughout, next to one that is not.
+        let mut v = vec![f32::NAN; 600];
+        v[300] = -7.0;
+        let t = up(&c, &v, vec![600]);
+        assert_eq!(opt::argmax(&ctx(&c), &t).unwrap(), (-7.0, 300), "{name}");
+
+        let t = up(&c, &[f32::NAN; 3], vec![3]);
+        let (v, i) = opt::argmax(&ctx(&c), &t).unwrap();
+        assert!(v.is_nan() && i == 0, "{name}: all NaN gives ({v}, {i})");
+
+        let t = up(&c, &[f32::NAN, f32::NEG_INFINITY], vec![2]);
+        assert_eq!(
+            opt::argmax(&ctx(&c), &t).unwrap(),
+            (f32::NEG_INFINITY, 1),
+            "{name}"
+        );
     }
 }
 

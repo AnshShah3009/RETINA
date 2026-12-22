@@ -1172,14 +1172,22 @@ mod reduction_opt {
             terminate!();
         }
 
+        // NaN has no bin. It is dropped here because the result of converting
+        // it to an integer is up to the backend.
+        if val.is_nan() {
+            terminate!();
+        }
+
         let scaled = (val - min_val) / span * num_bins as f32;
         // Values at or above `max_val` belong in the last bin; anything below
-        // `min_val` is clamped into the first.
-        let bin = scaled as usize;
-        if bin < num_bins {
-            bins[bin].fetch_add(1u32);
-        } else if bin == num_bins {
+        // `min_val` is clamped into the first. Clamping before the conversion
+        // keeps the infinities and values far outside the range in their bin.
+        if scaled >= num_bins as f32 {
             bins[num_bins - 1].fetch_add(1u32);
+        } else if scaled > 0.0 {
+            bins[scaled as usize].fetch_add(1u32);
+        } else {
+            bins[0].fetch_add(1u32);
         }
     }
 
@@ -1213,8 +1221,9 @@ mod reduction_opt {
 
     /// Per-block argmax. Each unit owns `block_size` consecutive elements and
     /// writes the largest value and its flat index. Ties keep the smaller
-    /// index. The host finishes the reduction; CubeCL 0.9 has no portable
-    /// float `fetch_max`.
+    /// index, and NaN is written only for a block that holds nothing else. The
+    /// host finishes the reduction; CubeCL 0.9 has no portable float
+    /// `fetch_max`.
     #[cube(launch_unchecked)]
     pub fn block_argmax_kernel(
         input: &Tensor<f32>,
@@ -1235,7 +1244,9 @@ mod reduction_opt {
             let pos = start + i;
             if pos < len {
                 let v = input[pos];
-                if v > best_v {
+                // No comparison with NaN succeeds, so a leading NaN has to be
+                // displaced explicitly or it hides the rest of the block.
+                if v > best_v || (best_v.is_nan() && !v.is_nan()) {
                     best_v = v;
                     best_i = pos;
                 }
@@ -1294,9 +1305,9 @@ fn zeroed_u32(client: &Client, len: usize) -> TensorHandle {
 
 /// Histogram of `input` into `num_bins` equal-width bins over `[min, max]`.
 ///
-/// Values are clamped into range; `max` falls into the last bin. The
-/// accumulator starts zeroed — `u32` counters, because an f32 atomic add would
-/// make the counts inexact past 2^24.
+/// Values are clamped into range; `max` falls into the last bin. NaN is not
+/// counted. The accumulator starts zeroed — `u32` counters, because an f32
+/// atomic add would make the counts inexact past 2^24.
 ///
 /// Requires the device to support `Atomic<u32>` add; otherwise returns
 /// [`crate::Error::NotSupported`] rather than silently producing a racy result.
@@ -1347,12 +1358,11 @@ pub fn histogram(
     Ok(bins)
 }
 
-/// Index and value of the largest finite element.
+/// Value and index of the largest element that is not NaN.
 ///
 /// Each unit reduces a block on the device; the host reduces those partials.
 /// Ties keep the smaller index, which is what a left-to-right scan does.
-/// NaN never wins a `>` comparison, so a NaN does not hide a real maximum
-/// unless every element is NaN.
+/// NaN is skipped; an input that is NaN throughout returns `(NaN, 0)`.
 ///
 /// This is the reduction [`element_values_and_indices`] is not. That function
 /// copies the input and was the original `argmax_kernel`.
@@ -1385,7 +1395,7 @@ pub fn argmax(ctx: &OptimizedContext, input: &TensorHandle) -> crate::Result<(f3
     let mut best_v = vals[0];
     let mut best_i = idxs[0];
     for (&v, &i) in vals.iter().zip(&idxs) {
-        if v > best_v || (v == best_v && i < best_i) {
+        if v > best_v || (v == best_v && i < best_i) || (best_v.is_nan() && !v.is_nan()) {
             best_v = v;
             best_i = i;
         }
@@ -1469,6 +1479,22 @@ mod pointcloud_opt {
         output[idx] = dx * dx + dy * dy + dz * dz;
     }
 
+    /// Truncates a scaled coordinate to a cell in `0..=levels`; NaN goes to 0.
+    ///
+    /// The clamp happens before the conversion. A cell past `levels` has bits
+    /// above `num_bits`, and the interleave drops them: a point just past the
+    /// upper bound was given a code near 0, at the other end of the curve.
+    #[cube]
+    fn morton_cell(scaled: f32, levels: f32) -> u32 {
+        if scaled >= levels {
+            levels as u32
+        } else if scaled > 0.0 {
+            scaled as u32
+        } else {
+            0u32
+        }
+    }
+
     /// Morton (Z-order) code for each point, normalised into `[0, 2^bits)`.
     ///
     /// `bits <= 10` — the interleaved code is `3 * bits` wide and must fit in a
@@ -1499,9 +1525,9 @@ mod pointcloud_opt {
         let range = max_bound - min_bound;
         let levels = ((1u32 << num_bits) - 1) as f32;
 
-        let nx = (((px - min_bound) / range) * levels) as u32;
-        let ny = (((py - min_bound) / range) * levels) as u32;
-        let nz = (((pz - min_bound) / range) * levels) as u32;
+        let nx = morton_cell((px - min_bound) / range * levels, levels);
+        let ny = morton_cell((py - min_bound) / range * levels, levels);
+        let nz = morton_cell((pz - min_bound) / range * levels, levels);
 
         let mut code = 0u32;
         let mut i = 0u32;
@@ -1661,6 +1687,8 @@ pub fn pairwise_squared_distance(
 ///
 /// * `points` — `[num_points, 3]`
 /// * `num_bits` — 1..=10; the code is `3 * num_bits` bits wide
+/// * coordinates outside `[min_bound, max_bound]` are clamped to it, as in
+///   `pointcloud_morton.wgsl`
 /// * returns `[num_points]` u32
 pub fn morton_codes(
     ctx: &OptimizedContext,
