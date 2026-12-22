@@ -17,6 +17,7 @@ impl Drop for JobGuard {
     }
 }
 
+#[derive(Clone)]
 pub struct ExecutorConfig {
     pub num_threads: usize,
     pub name: String,
@@ -37,7 +38,11 @@ impl Default for ExecutorConfig {
 
 pub struct Executor {
     device_id: DeviceId,
-    pool: RwLock<rayon::ThreadPool>,
+    /// Shared rather than borrowed: a job holds the pool it runs on, not the
+    /// lock. A job may submit more work to its own executor, and if it held the
+    /// lock, that inner call would queue behind a resize that is itself waiting
+    /// for the job to end.
+    pool: RwLock<Arc<rayon::ThreadPool>>,
     config: RwLock<ExecutorConfig>,
     inflight_jobs: Arc<AtomicUsize>,
     resizing: AtomicBool,
@@ -70,7 +75,7 @@ impl Executor {
 
         Ok(Self {
             device_id,
-            pool: RwLock::new(pool),
+            pool: RwLock::new(Arc::new(pool)),
             config: RwLock::new(config),
             inflight_jobs: Arc::new(AtomicUsize::new(0)),
             resizing: AtomicBool::new(false),
@@ -118,7 +123,7 @@ impl Executor {
         let inflight = self.inflight_jobs.clone();
         inflight.fetch_add(1, Ordering::SeqCst);
 
-        let pool = self.pool.read();
+        let pool = self.pool.read().clone();
         pool.spawn(move || {
             let _guard = JobGuard(inflight);
             f();
@@ -133,7 +138,7 @@ impl Executor {
         let inflight = self.inflight_jobs.clone();
         inflight.fetch_add(1, Ordering::SeqCst);
         let _guard = JobGuard(inflight);
-        let pool = self.pool.read();
+        let pool = self.pool.read().clone();
         pool.install(f)
     }
 
@@ -163,6 +168,12 @@ impl Executor {
     }
 
     fn do_resize(&self, new_num_threads: usize) -> Result<()> {
+        self.rebuild_pool("resize", |config| config.num_threads = new_num_threads)
+    }
+
+    /// Wait until no job is running, then swap in a pool built from the changed
+    /// configuration. `what` names the operation in a timeout error.
+    fn rebuild_pool(&self, what: &str, change: impl FnOnce(&mut ExecutorConfig)) -> Result<()> {
         let timeout = Duration::from_secs(RESIZE_TIMEOUT_SECS);
         let start = Instant::now();
         let mut sleep_duration = Duration::from_micros(100);
@@ -170,19 +181,21 @@ impl Executor {
 
         while self.load() > 0 {
             if start.elapsed() > timeout {
-                return Err(crate::Error::RuntimeError(
-                    "Timeout waiting for jobs to complete during resize".into(),
-                ));
+                return Err(crate::Error::RuntimeError(format!(
+                    "Timeout waiting for jobs to complete during {what}"
+                )));
             }
             std::thread::sleep(sleep_duration);
             sleep_duration = (sleep_duration * 2).min(max_sleep);
         }
 
-        let mut config = self.config.write();
-        config.num_threads = new_num_threads;
-
-        let new_pool = Self::build_pool(&config)?;
+        // Build from a copy, so that a failed build changes nothing. A job that
+        // starts from here on finishes on the pool it started on.
+        let mut config = self.config.read().clone();
+        change(&mut config);
+        let new_pool = Arc::new(Self::build_pool(&config)?);
         *self.pool.write() = new_pool;
+        *self.config.write() = config;
 
         Ok(())
     }
@@ -205,28 +218,9 @@ impl Executor {
     }
 
     fn do_set_core_affinity(&self, cores: Vec<usize>) -> Result<()> {
-        let timeout = Duration::from_secs(RESIZE_TIMEOUT_SECS);
-        let start = Instant::now();
-        let mut sleep_duration = Duration::from_micros(100);
-        let max_sleep = Duration::from_millis(100);
-
-        while self.load() > 0 {
-            if start.elapsed() > timeout {
-                return Err(crate::Error::RuntimeError(
-                    "Timeout waiting for jobs to complete during core affinity change".into(),
-                ));
-            }
-            std::thread::sleep(sleep_duration);
-            sleep_duration = (sleep_duration * 2).min(max_sleep);
-        }
-
-        let mut config = self.config.write();
-        config.core_affinity = Some(cores);
-
-        let new_pool = Self::build_pool(&config)?;
-        *self.pool.write() = new_pool;
-
-        Ok(())
+        self.rebuild_pool("core affinity change", |config| {
+            config.core_affinity = Some(cores)
+        })
     }
 
     pub fn spawn_async<F, Fut>(&self, f: F) -> Result<()>
@@ -266,7 +260,7 @@ impl Executor {
         inflight.fetch_add(1, Ordering::SeqCst);
         let _guard = JobGuard(inflight);
 
-        let pool = self.pool.read();
+        let pool = self.pool.read().clone();
         pool.install(|| {
             use rayon::prelude::*;
             items.par_iter().for_each(|item| {
@@ -400,5 +394,37 @@ mod tests {
         // ...and it must not leave the in-flight counter incremented, otherwise
         // resize()/set_core_affinity() would spin for 30s and fail forever.
         assert_eq!(executor.load(), 0);
+    }
+
+    /// A job may use the executor it runs on while another thread resizes it.
+    #[test]
+    fn test_nested_calls_during_a_resize_do_not_deadlock() {
+        let executor = Arc::new(Executor::new(cv_hal::DeviceId(0), 2, "nested").unwrap());
+        let (done, finished) = std::sync::mpsc::channel();
+        // Both threads are detached: joining them would hang on a deadlock.
+        let resizing = Arc::downgrade(&executor);
+        std::thread::spawn(move || {
+            for threads in [1, 2].into_iter().cycle() {
+                let Some(executor) = resizing.upgrade() else {
+                    return;
+                };
+                let _ = executor.resize(threads);
+            }
+        });
+        std::thread::spawn(move || {
+            for _ in 0..1000 {
+                executor.install(|| {
+                    // Long enough for a resize that saw no jobs to reach the lock.
+                    std::thread::sleep(Duration::from_micros(500));
+                    executor.install(|| assert!((1..=2).contains(&executor.num_threads())));
+                    executor.spawn_batch(&[1, 2, 3], |_| {});
+                });
+                std::thread::sleep(Duration::from_micros(500));
+            }
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a job deadlocked with a concurrent resize");
     }
 }
