@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod block_cholesky;
 pub mod bundle_adjustment;
+mod damping;
 pub mod factor_graph;
 pub mod factors;
 pub mod general;

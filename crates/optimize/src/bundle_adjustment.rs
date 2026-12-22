@@ -44,6 +44,7 @@
 //! ```
 
 use crate::block_cholesky::{BlockCholesky, BlockSymmetric, dense_cholesky_solve};
+use crate::damping::Damping;
 use crate::robust_kernel::RobustKernel;
 use cv_core::{CameraIntrinsics, Error, Pose, Result};
 use nalgebra::{
@@ -57,8 +58,6 @@ use rayon::prelude::*;
 const POINT_CHUNK: usize = 256;
 /// Depth (camera z) at or below which a point does not project.
 const MIN_DEPTH: f64 = 1e-9;
-/// Bounds on the diagonal used for damping, as in Ceres.
-const DAMPING_DIAGONAL: (f64, f64) = (1e-6, 1e32);
 /// How much longer a block operation of the sparse factorisation takes than one
 /// of the dense factorisation, for `n` cameras. The dense one gains from its
 /// matrix products only as the system grows: 0.2-0.3 was measured at 10 and 20
@@ -576,14 +575,16 @@ impl BundleProblem {
             }
         }
 
-        let (mut lambda, mut growth) = (1e-4, 2.0);
+        let mut damping = Damping::new(1e-4);
         let mut lin = ctx.linearise(&state, refine);
         report.termination = BundleTermination::IterationLimit;
         while report.iterations < options.max_iterations {
             report.iterations += 1;
             let mut accepted = false;
-            if let Some(step) = ctx.solve_step(&lin, lambda, &mut reduced, cholesky.as_mut()) {
-                let predicted = ctx.predicted_decrease(&lin, &step, lambda);
+            if let Some(step) =
+                ctx.solve_step(&lin, damping.lambda, &mut reduced, cholesky.as_mut())
+            {
+                let predicted = ctx.predicted_decrease(&lin, &step, damping.lambda);
                 let (step_norm, size) = ctx.step_size(&state, &step);
                 let trial = ctx.apply(&state, &step);
                 if let Some((trial, new_cost)) = trial {
@@ -594,9 +595,7 @@ impl BundleProblem {
                         let done = decrease <= options.cost_tolerance * cost
                             || step_norm <= options.step_tolerance * size;
                         cost = new_cost;
-                        let ratio = 2.0 * decrease / predicted - 1.0;
-                        lambda = (lambda * (1.0 - ratio.powi(3)).max(1.0 / 3.0)).max(1e-15);
-                        growth = 2.0;
+                        damping.accept(decrease / predicted);
                         if done {
                             report.termination = BundleTermination::Converged;
                             break;
@@ -609,13 +608,9 @@ impl BundleProblem {
                     }
                 }
             }
-            if !accepted {
-                lambda *= growth;
-                growth *= 2.0;
-                if lambda > 1e16 {
-                    report.termination = BundleTermination::Stalled;
-                    break;
-                }
+            if !accepted && !damping.reject() {
+                report.termination = BundleTermination::Stalled;
+                break;
             }
         }
         report.final_cost = cost;
@@ -628,12 +623,6 @@ impl BundleProblem {
         self.intrinsics = state.intrinsics;
         Ok(report)
     }
-}
-
-/// `value` with Marquardt damping.
-#[inline]
-fn damped(value: f64, lambda: f64) -> f64 {
-    value + lambda * value.clamp(DAMPING_DIAGONAL.0, DAMPING_DIAGONAL.1)
 }
 
 struct Context<'a> {
@@ -926,7 +915,7 @@ impl Context<'_> {
             .map(|(v, g)| {
                 let mut v = *v;
                 for d in 0..3 {
-                    v[(d, d)] = damped(v[(d, d)], lambda);
+                    v[(d, d)] = Damping::apply(lambda, v[(d, d)]);
                 }
                 // Not positive definite only for overflow; the point then
                 // takes no part and the step is judged by its cost.
@@ -981,7 +970,8 @@ impl Context<'_> {
                     let diagonal = blocks.last_mut().expect("the diagonal is stored");
                     *diagonal += lin.u[row];
                     for d in 0..6 {
-                        diagonal[(d, d)] += damped(lin.u[row][(d, d)], lambda) - lin.u[row][(d, d)];
+                        diagonal[(d, d)] +=
+                            Damping::apply(lambda, lin.u[row][(d, d)]) - lin.u[row][(d, d)];
                     }
                     if refine {
                         border[layout.group[layout.free[row]]] += lin.border[row];
@@ -1095,7 +1085,7 @@ impl Context<'_> {
             let mut corner = lin.corner[g];
             for d in 0..4 {
                 corner[(d, d)] = if layout.refine[d] {
-                    damped(corner[(d, d)], lambda)
+                    Damping::apply(lambda, corner[(d, d)])
                 } else {
                     1.0
                 };
@@ -1160,7 +1150,7 @@ impl Context<'_> {
         ) -> f64 {
             (0..N)
                 .map(|i| {
-                    let damping = damped(h[(i, i)], lambda) - h[(i, i)];
+                    let damping = Damping::apply(lambda, h[(i, i)]) - h[(i, i)];
                     d[i] * (damping * d[i] - g[i])
                 })
                 .sum()
