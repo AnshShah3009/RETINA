@@ -151,3 +151,79 @@ fn test_gpu_context_availability() {
         }
     }
 }
+
+/// ORB must describe a corner the same way on both devices, up to the GPU
+/// shader's bilinear taps where the CPU (like OpenCV) reads the nearest pixel.
+///
+/// The GPU branch sampled the BRIEF pattern from the unblurred level, so its
+/// descriptors differed from the CPU's in about 45 of 256 bits: features from
+/// one device could not be matched against a map built on the other. It also
+/// returned descriptors for corners whose patch leaves the image, which the
+/// function documents as dropped.
+#[test]
+fn orb_gpu_descriptors_match_the_cpu_ones() {
+    use cv_features::{DescriptorExtractor, KeyPoints, detect_and_compute_ctx};
+    use cv_hal::compute::ComputeDevice;
+
+    let Some(ctx) = try_gpu_ctx() else {
+        return;
+    };
+    let (w, h) = (256u32, 192u32);
+    let mut state = 11u64;
+    let mut next = move |m: u64| {
+        state = (state * 1_103_515_245 + 12_345) & 0x7fff_ffff;
+        ((state >> 16) % m) as u32
+    };
+    let mut img = image::GrayImage::from_pixel(w, h, image::Luma([128]));
+    for _ in 0..150 {
+        let (x, y) = (next(w as u64), next(h as u64));
+        let (rw, rh) = (next(24) + 5, next(24) + 5);
+        let v = next(256) as u8;
+        for py in y..(y + rh).min(h) {
+            for px in x..(x + rw).min(w) {
+                img.put_pixel(px, py, image::Luma([v]));
+            }
+        }
+    }
+    let tensor = Tensor::<u8, CpuStorage<u8>>::from_vec(
+        img.as_raw().clone(),
+        TensorShape::new(1, h as usize, w as usize),
+    )
+    .expect("tensor");
+
+    let orb = Orb::new().with_n_levels(1).with_n_features(5000);
+    let group = cv_runtime::scheduler()
+        .and_then(|s| s.get_default_group())
+        .expect("default group");
+    let (kps, gpu) = detect_and_compute_ctx(&orb, &ComputeDevice::Gpu(ctx), &group, &tensor);
+    assert!(kps.len() > 100, "only {} keypoints", kps.len());
+
+    for k in kps.iter() {
+        assert!(
+            k.x >= 15.0 && k.y >= 15.0 && k.x < (w - 15) as f64 && k.y < (h - 15) as f64,
+            "the patch of ({}, {}) leaves the {w}x{h} image",
+            k.x,
+            k.y
+        );
+    }
+
+    // The same keypoints and angles, described on the CPU.
+    let cpu = orb.extract(
+        &img,
+        &KeyPoints {
+            keypoints: kps.keypoints.clone(),
+        },
+    );
+    assert_eq!(cpu.len(), gpu.len());
+    let bits: u32 = cpu
+        .iter()
+        .zip(gpu.iter())
+        .map(|(a, b)| a.hamming_distance(b))
+        .sum();
+    let mean = bits as f64 / cpu.len() as f64;
+    println!(
+        "mean Hamming distance {mean:.2} over {} keypoints",
+        cpu.len()
+    );
+    assert!(mean < 16.0, "mean Hamming distance {mean:.1} of 256 bits");
+}

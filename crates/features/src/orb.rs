@@ -607,6 +607,16 @@ pub fn detect_and_compute_ctx<S: Storage<u8> + cv_core::StorageFactory<u8> + 'st
             // 3. Extract Keypoints
             let mut kps_f32 =
                 cv_hal::gpu_kernels::fast::extract_keypoints(gpu, &score_map).unwrap();
+            // Same border rule as `compute_orb_descriptor`: a keypoint whose
+            // patch leaves the level has no descriptor and is not returned.
+            let half_patch = (orb.patch_size / 2) as f32;
+            let (level_h, level_w) = scaled_img.shape.hw();
+            kps_f32.retain(|kp| {
+                kp.x >= half_patch
+                    && kp.y >= half_patch
+                    && kp.x < level_w as f32 - half_patch
+                    && kp.y < level_h as f32 - half_patch
+            });
             if kps_f32.is_empty() {
                 continue;
             }
@@ -629,9 +639,14 @@ pub fn detect_and_compute_ctx<S: Storage<u8> + cv_core::StorageFactory<u8> + 'st
                 kps_f32[i].octave = level as i32;
             }
 
-            // 5. Compute BRIEF
+            // 5. Compute BRIEF, on the blurred level as `Orb::extract` does.
+            // The bits compare single pixels, so without the blur they mostly
+            // record noise and do not match descriptors made on the CPU.
+            let smoothed =
+                cv_hal::gpu_kernels::convolve::gaussian_blur(gpu, scaled_img, 2.0, 7).unwrap();
+            let smoothed_u8 = smoothed.to_u8_ctx(gpu).unwrap();
             let descriptors_u8 =
-                brief::compute_brief(gpu, &scaled_img_u8, &kps_f32, &brief_pattern).unwrap();
+                brief::compute_brief(gpu, &smoothed_u8, &kps_f32, &brief_pattern).unwrap();
 
             // Collect
             for (i, kp_f32) in kps_f32.into_iter().enumerate() {
