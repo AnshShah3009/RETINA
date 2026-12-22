@@ -232,6 +232,130 @@ fn kernels_accept_padded_inputs() {
     }
 }
 
+type Reduce = fn(&be::CubeCLContext, &TensorHandle, usize) -> cv_hal::Result<TensorHandle>;
+
+/// `cv2.reduce(IMAGE - 4, dim, REDUCE_SUM / MAX / MIN / AVG)`, OpenCV 4.13.
+/// The offset gives both signs, so an accumulator seeded with zero shows.
+#[test]
+fn reductions_match_opencv_on_every_runtime() {
+    let image = IMAGE_5X7.map(|x| x - 4.0);
+    #[rustfmt::skip]
+    let cases: [(&str, Reduce, usize, &[f32]); 8] = [
+        ("sum", be::sum, 0, &[6.0, 11.0, -6.0, 0.0, 2.0, -5.0, 2.0]),
+        ("max", be::max, 0, &[3.0, 5.0, 3.0, 5.0, 5.0, 5.0, 5.0]),
+        ("min", be::min, 0, &[-1.0, -3.0, -4.0, -4.0, -1.0, -4.0, -3.0]),
+        ("mean", be::mean, 0, &[1.2, 2.2, -1.2, 0.0, 0.4, -1.0, 0.4]),
+        ("sum", be::sum, 1, &[11.0, -1.0, -4.0, -4.0, 8.0]),
+        ("max", be::max, 1, &[5.0, 3.0, 5.0, 5.0, 5.0]),
+        ("min", be::min, 1, &[-4.0, -4.0, -3.0, -3.0, -4.0]),
+        ("mean", be::mean, 1, &[1.5714287, -0.14285715, -0.5714286, -0.5714286, 1.1428572]),
+    ];
+    for (id, ctx) in runtimes() {
+        let t = up(&ctx, &image, &[5, 7]);
+        for (name, reduce, axis, want) in cases {
+            let out = reduce(&ctx, &t, axis).unwrap();
+            assert_eq!(out.shape().to_vec(), [want.len()], "{name} axis {axis}");
+            let got = down(&ctx, &out);
+            for (g, w) in got.iter().zip(want) {
+                // One ulp for the division.
+                assert!(
+                    (g - w).abs() <= w.abs() * f32::EPSILON,
+                    "{name} axis {axis} on {id:?}: {got:?}, OpenCV {want:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Axes long enough to need several passes, with the extrema away from the
+/// ends, on every axis of a rank-3 tensor and on a plain vector.
+#[test]
+fn reductions_of_long_axes_match_integer_arithmetic() {
+    for (id, ctx) in runtimes() {
+        for shape in [
+            vec![100_003],
+            vec![3, 5000, 4],
+            vec![5000, 3, 4],
+            vec![3, 4, 5000],
+        ] {
+            let len: usize = shape.iter().product();
+            // In -6..=6, so the sums are exact in f32 whatever the order.
+            let values: Vec<i64> = (0..len as i64).map(|i| (i * i * 7 + i) % 13 - 6).collect();
+            let t = up(
+                &ctx,
+                &values.iter().map(|&v| v as f32).collect::<Vec<_>>(),
+                &shape,
+            );
+            for axis in 0..shape.len() {
+                let inner: usize = shape[axis + 1..].iter().product();
+                let along = |dst: usize| {
+                    let first = dst / inner * inner * shape[axis] + dst % inner;
+                    let values = &values;
+                    (0..shape[axis]).map(move |i| values[first + i * inner])
+                };
+                let outputs = 0..len / shape[axis];
+                let label = format!("{shape:?} axis {axis} on {id:?}");
+                let want: Vec<f32> = outputs
+                    .clone()
+                    .map(|d| along(d).sum::<i64>() as f32)
+                    .collect();
+                assert_eq!(
+                    down(&ctx, &be::sum(&ctx, &t, axis).unwrap()),
+                    want,
+                    "sum {label}"
+                );
+                let want: Vec<f32> = outputs
+                    .clone()
+                    .map(|d| along(d).max().unwrap() as f32)
+                    .collect();
+                assert_eq!(
+                    down(&ctx, &be::max(&ctx, &t, axis).unwrap()),
+                    want,
+                    "max {label}"
+                );
+                let want: Vec<f32> = outputs.map(|d| along(d).min().unwrap() as f32).collect();
+                assert_eq!(
+                    down(&ctx, &be::min(&ctx, &t, axis).unwrap()),
+                    want,
+                    "min {label}"
+                );
+            }
+        }
+    }
+}
+
+/// `max` and `min` skip NaN as `f32::max` does, wherever in the axis it sits,
+/// and give NaN only when there is nothing else.
+#[test]
+fn max_and_min_skip_nan() {
+    let nan = f32::NAN;
+    for (id, ctx) in runtimes() {
+        #[rustfmt::skip]
+        let t = up(&ctx, &[
+            nan, -2.0, -5.0,
+            -2.0, nan, -5.0,
+            -5.0, -2.0, nan,
+            nan, nan, nan,
+        ], &[4, 3]);
+        let max = down(&ctx, &be::max(&ctx, &t, 1).unwrap());
+        assert_eq!(max[..3], [-2.0; 3], "max on {id:?}");
+        assert!(max[3].is_nan(), "max on {id:?}");
+        let min = down(&ctx, &be::min(&ctx, &t, 1).unwrap());
+        assert_eq!(min[..3], [-5.0, -5.0, -5.0], "min on {id:?}");
+        assert!(min[3].is_nan(), "min on {id:?}");
+    }
+}
+
+#[test]
+fn reductions_reject_an_empty_tensor() {
+    for (_, ctx) in runtimes() {
+        let t = proto::empty(ctx.client(), vec![0, 4], proto::f32_storage());
+        for reduce in [be::sum, be::max, be::min, be::mean] {
+            assert!(reduce(&ctx, &t, 0).is_err());
+        }
+    }
+}
+
 /// CubeCL cannot read back or bind a rank-0 tensor, so reducing a vector has to
 /// give a one-element vector that can be read and passed on to another kernel.
 #[test]

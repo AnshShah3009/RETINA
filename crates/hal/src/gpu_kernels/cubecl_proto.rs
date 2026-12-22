@@ -1,7 +1,7 @@
 //! Shared CubeCL plumbing for the ported `cubecl_*` kernel modules.
 //!
 //! This module holds the pieces that more than one of the ported files needs:
-//! element-wise kernels, a reference matmul, and a host-side reduction.
+//! element-wise kernels, a reference matmul, and a reduction along one axis.
 
 use std::sync::OnceLock;
 
@@ -367,10 +367,10 @@ pub fn launch_matmul(
 }
 
 // ============================================================================
-// Host-side reduction
+// Reduction
 // ============================================================================
 
-/// Which reduction [`host_reduce`] performs.
+/// Which reduction [`reduce`] performs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RedOp {
     Sum,
@@ -379,34 +379,62 @@ pub enum RedOp {
     Mean,
 }
 
-/// Reduce `input` along `axis` on the host, returning a rank-`n-1` tensor.
+/// Values along the axis that one unit folds in one pass of [`reduce`].
+const REDUCE_RUN: usize = 64;
+
+/// One pass of [`reduce`]: `input` is `[outer, axis_len, inner]`, `output` is
+/// `[outer, ceil(axis_len / run), inner]`, and each unit folds one run.
+#[cube(launch_unchecked)]
+fn reduce_kernel(
+    input: &Tensor<f32>,
+    output: &mut Tensor<f32>,
+    outputs: usize,
+    axis_len: usize,
+    inner: usize,
+    run: usize,
+    divisor: f32,
+    op: u32,
+) {
+    let idx = ABSOLUTE_POS;
+    if idx >= outputs {
+        terminate!();
+    }
+    let runs = axis_len.div_ceil(run);
+    let n = idx % inner;
+    let line = idx / inner;
+    let start = line % runs * run;
+    let end = min(start + run, axis_len);
+    let base = line / runs * axis_len * inner + n;
+
+    // The first value of the run is the seed, so no identity is needed and a
+    // reduction of negative values cannot pick up a zero.
+    let mut acc = input[base + start * inner];
+    // 0 = sum, 1 = max, 2 = min
+    for i in start + 1..end {
+        let v = input[base + i * inner];
+        if op == 0 {
+            acc += v;
+        } else if op == 1 {
+            if v > acc || acc.is_nan() {
+                acc = v;
+            }
+        } else if v < acc || acc.is_nan() {
+            acc = v;
+        }
+    }
+    output[idx] = acc / divisor;
+}
+
+/// Reduce `input` along `axis` on the device, returning a rank-`n-1` tensor.
+///
+/// Each pass folds runs of `REDUCE_RUN` values into one, until the axis has
+/// one value left. `Max` and `Min` skip NaN as [`f32::max`] does. A sum is
+/// added up in runs, so it can differ in the last bits from a left-to-right
+/// loop, and is usually the more accurate of the two.
 ///
 /// A vector reduces to shape `[1]`, not to rank 0: CubeCL panics reading a
 /// rank-0 tensor back, and binding one to a kernel is a wgpu validation error.
-///
-/// Correct but slow: this reads the tensor back and reduces on the CPU.
-/// CubeCL 0.9 has no built-in reduction, and a hand-written two-pass parallel
-/// reduction is easy to get subtly wrong, so this is deliberately the simple
-/// version.
-///
-/// BUG(port, found 2026-10-01 — not an original defect): `Max` and `Min` were
-/// **wrong for `axis > 0`**. The initialiser test was
-///
-/// ```text
-/// if o == 0 && i == 0 { v } else { out[dst].max(v) }
-/// ```
-///
-/// which seeds only output element `dst == 0` (`o == 0, i == 0`) from the data.
-/// Every other output element starts at the `vec![0.0]` allocation and therefore
-/// returns `0.0` whenever its true maximum is negative, and `Min` is the mirror
-/// image (returns `0.0` whenever its true minimum is positive). `Sum` and `Mean`
-/// were never affected because `0.0` is their identity.
-///
-/// The seed is now decided by *this output element's own* first contributing
-/// input, `i == 0`, which is correct for every axis and for every shape. Found by
-/// `crates/hal/tests/cubecl_kernels_test.rs`, which is checked against a broken
-/// `host_reduce` on purpose.
-pub fn host_reduce(
+pub fn reduce(
     client: &Client,
     input: &TensorHandle,
     axis: usize,
@@ -419,67 +447,61 @@ pub fn host_reduce(
             shape.len()
         )));
     }
+    if shape.contains(&0) {
+        return Err(crate::Error::InvalidInput(format!(
+            "cannot reduce an empty tensor of shape {shape:?}"
+        )));
+    }
 
-    let data = tensor_to_slice(client, input)?;
-
-    let axis_len = shape[axis];
+    let mut axis_len = shape[axis];
     let inner: usize = shape[axis + 1..].iter().product();
     let outer: usize = shape[..axis].iter().product();
+    let op_code = match op {
+        RedOp::Sum | RedOp::Mean => 0u32,
+        RedOp::Max => 1,
+        RedOp::Min => 2,
+    };
 
-    let mut out_shape: Vec<usize> = shape[..axis]
-        .iter()
-        .chain(shape[axis + 1..].iter())
-        .copied()
-        .collect();
+    let mut current = packed(client, input);
+    loop {
+        let runs = axis_len.div_ceil(REDUCE_RUN);
+        let outputs = outer * runs * inner;
+        let divisor = if runs == 1 && op == RedOp::Mean {
+            shape[axis] as f32
+        } else {
+            1.0
+        };
+        let output = empty(client, vec![outputs], f32_storage());
+        unsafe {
+            reduce_kernel::launch_unchecked(
+                client,
+                cubes_for(outputs),
+                CubeDim::new_1d(CUBE_DIM),
+                current.into_arg(),
+                output.clone().into_arg(),
+                outputs,
+                axis_len,
+                inner,
+                REDUCE_RUN,
+                divisor,
+                op_code,
+            )
+        };
+        current = output;
+        axis_len = runs;
+        if runs == 1 {
+            break;
+        }
+    }
+
+    let mut out_shape = shape.to_vec();
+    out_shape.remove(axis);
     if out_shape.is_empty() {
         out_shape.push(1);
     }
-    let out_len: usize = out_shape.iter().product::<usize>().max(1);
-
-    let mut out = vec![0.0f32; out_len];
-
-    for o in 0..outer {
-        for i in 0..axis_len {
-            for n in 0..inner {
-                let src = (o * axis_len + i) * inner + n;
-                let dst = o * inner + n;
-                let v = data[src];
-                out[dst] = match op {
-                    RedOp::Sum => out[dst] + v,
-                    // `i == 0` is the first input that reaches *this* output
-                    // element, so it is the right seed for every axis.
-                    RedOp::Max => {
-                        if i == 0 {
-                            v
-                        } else {
-                            out[dst].max(v)
-                        }
-                    }
-                    RedOp::Min => {
-                        if i == 0 {
-                            v
-                        } else {
-                            out[dst].min(v)
-                        }
-                    }
-                    RedOp::Mean => out[dst] + v,
-                };
-            }
-        }
-    }
-
-    if matches!(op, RedOp::Mean) {
-        let d = axis_len as f32;
-        for v in out.iter_mut() {
-            *v /= d;
-        }
-    }
-
-    let bytes: Vec<u8> = out.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let handle = client.create_from_slice(&bytes);
     Ok(TensorHandle::new_contiguous(
         out_shape,
-        handle,
+        current.handle,
         f32_storage(),
     ))
 }
