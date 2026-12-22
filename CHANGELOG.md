@@ -12,6 +12,11 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Added
 
+- `cv-io`: binary PLY in both byte orders and PLY meshes with faces; COLMAP binary
+  models; `*_with_offset` readers and writers that keep map coordinates precise
+  in LAS, PCD, OBJ and PLY.
+- `cv-plot`: PNG export, histograms, heatmaps with colour bars, error bars and
+  filled bands.
 - Open-source project files: the MIT license, third-party notices, `CONTRIBUTING.md`,
   `CODE_OF_CONDUCT.md`, `SECURITY.md`, `GOVERNANCE.md`, issue forms, a pull
   request template, CODEOWNERS, Dependabot, `docs/ARCHITECTURE.md`, a docs index,
@@ -27,8 +32,30 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - CI runs on `research/cubecl`, tests CubeCL and f16/bf16 kernels on the macOS
   Metal runner, triggers on shader and fixture changes, and fails on any warning.
 
+- `cv-hal`: `GpuContext::run_kernel` and `kernel_batch` launch compute kernels in
+  slices of a few milliseconds, so the desktop stays usable while the GPU works;
+  `CV_GPU_SLICE_MS` and `GpuContext::set_slice_budget` change the length. See
+  "Sharing the GPU" in `docs/ARCHITECTURE.md`.
+
+- `cv-calib3d`: `HandEyeMethod::Daniilidis`. `estimate_two_view_geometry` tells
+  planar and rotation-only image pairs from general ones and returns the relative
+  pose; `decompose_homography` matches `cv2.decomposeHomographyMat`.
+- `cv-features`: `DescriptorKind` picks Hamming or L2 matching from the descriptor;
+  `Vocabulary` clusters SIFT with k-means; `Sift::upsample` and `Sift::n_features`.
+- `cv-sfm` and `cv-localization` work with SIFT; `View::from_descriptors`.
+- `cv-localization`: several retrieved views are solved together, and landmarks are
+  matched again near their projection (`pooled_views`, `rematch_radius`).
+
 ### Changed
 
+- `cv-plot`: `Plot::save` picks the format from the file extension; it wrote SVG
+  into `.png` files.
+- **Breaking:** `GpuContext::create_compute_pipeline` returns a `ComputeKernel`
+  (it dereferences to `wgpu::ComputePipeline`); launch it with `run_kernel`.
+  `cv_hal::batch::BatchExecutor`, which nothing used and which could not be
+  paced, gives way to `KernelBatch`.
+- `DeviceSelector::Default` picks a discrete GPU if there is one, not the first
+  adapter listed, which could be the one that draws the desktop.
 - **Breaking:** workspace restructure
   ([decision record](docs/superpowers/specs/2026-11-03-workspace-structure-design.md)):
   - New crate `cv-objdetect` holds ArUco, ChArUco, AprilTag (`markers`), HOG and
@@ -72,6 +99,14 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - Dependencies: wgpu 30, CubeCL 0.11, egui 0.38, nalgebra 0.35, rand 0.10,
   rstar 0.14, las 0.11, pollster 1.0, criterion 0.8.
 
+- **Breaking:** SIFT returns OpenCV's keypoints, orientations and descriptors. The
+  octave of a keypoint is -1 for the doubled image, and descriptors made by earlier
+  versions do not match new ones.
+- **Breaking:** `MapperConfig::planar_score_margin` is replaced by
+  `max_homography_ratio`; `PairModelDiagnostic` gains `motion` and `rotation_inliers`.
+- `cv-sfm` verifies and seeds image pairs with the 5-point solver, in parallel.
+- `LocalizationResult::inliers` counts each query keypoint once.
+
 ### Security
 
 - Dependencies updated for RustSec advisories: `serde_json` 1.0.157
@@ -81,6 +116,22 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- `cv-calib3d`: `HandEyeMethod` and `RobotWorldHandEyeMethod` select the solver they
+  name; every variant ran the same one. Motions about a single axis return `None`
+  instead of an arbitrary transform.
+- `cv-features`: SIFT finds the keypoints it missed (3 of 109 on a test image).
+- `cv-sfm`: maps of a flat wall no longer have wrong camera poses.
+- `cv-io`: the PLY and PCD writers round colours to the nearest byte instead of
+  truncating them, 16-bit PLY colours are scaled correctly, and `write_las` no
+  longer panics on UTM coordinates.
+- `cv-rendering`: Gaussian splats are drawn with spherical-harmonic bands 1 to 3;
+  only the constant band was used.
+- A long GPU kernel no longer freezes the desktop. On an integrated GPU a
+  brute-force search held the graphics queue for seconds, until the driver reset
+  the GPU and took the desktop session with it. Every launch is now split, and
+  brute-force kernels also split the list of targets.
+- The GPU buffer pool keeps at most 512 MiB for reuse; it used to keep up to eight
+  buffers of every size ever used.
 - `cv-hal` `bilateral_filter` (CPU, and the f32, f16 and bf16 GPU kernels) now
   uses OpenCV's kernel: the disc within the radius instead of the square, a
   reflect-101 border instead of replicate, and `cvRound(1.5 * sigma_space)` with
@@ -264,6 +315,10 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Performance
 
+- `cv-features`: matching with a cross-check compares only the descriptors that a
+  surviving match points at, and the L2 distance is vectorised.
+- `cv-hal`: GPU ICP normal equations of a million pairs take 3 ms instead of 7.5 s
+  on an RTX 5070 Ti.
 - TV-L1 optical flow −47% (fused primal/dual dispatch); ORB detect+compute 4x and
   FAST suppression 7x at 1080p; brute-force matching 3–4x; k-NN matching 3–6x;
   CubeCL conv2d autotuning −25..−44%; GPU uploads −27..−49% (wgpu 30).

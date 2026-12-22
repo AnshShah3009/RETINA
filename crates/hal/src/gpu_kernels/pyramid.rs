@@ -140,22 +140,17 @@ pub fn pyramid_down<T: cv_core::Float + bytemuck::Pod + bytemuck::Zeroable + 'st
                 },
             ],
         });
-        let mut enc = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("PyrDown"),
-            });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(
+        ctx.run_kernel(
+            &pipeline,
+            &[&bind],
+            (
                 (new_w as u32).div_ceil(16),
                 (new_h as u32).div_ceil(16),
                 c as u32,
-            );
-        }
-        ctx.submit(enc);
+            ),
+            1,
+        );
+
         let scaled = cv_core::Tensor {
             storage: crate::storage::WgpuGpuStorage::<f32>::from_buffer(
                 Arc::new(output_buffer),

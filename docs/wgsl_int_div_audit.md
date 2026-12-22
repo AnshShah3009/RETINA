@@ -179,7 +179,7 @@ Each guard is in the shader, so it also covers the raw-uniform `dispatch` path.
 | `crates/hal/src/gpu_kernels/feature_compact_f32.wgsl` | `/` | `max` | 1 | S | as above |
 | `crates/hal/src/gpu_kernels/orientation.wgsl` | `%` | `u32(2 * r + 1)` | 1 | S | `2r + 1` is odd for every i32 `r`, even when it wraps, so it is never 0. The operation is unsigned, so INT_MIN / -1 cannot occur. |
 | `crates/hal/src/gpu_kernels/orientation.wgsl` | `/` | `u32(2 * r + 1)` | 1 | S | as above |
-| `crates/hal/src/gpu_kernels/pointcloud_normals_fast_gpu.wgsl` | `/` | `256u` | 1 | A | literal |
+| `crates/hal/src/gpu_kernels/pointcloud_normals_fast_gpu.wgsl` | `/` | `256u` | 2 | A | literal |
 | `crates/hal/src/gpu_kernels/pointcloud_normals_morton.wgsl` | `/` | `2u` | 2 | A | literal |
 | `crates/hal/src/gpu_kernels/spatial.rs#build_shader` | `%` | `params.num_buckets` | 1 | B | `spatial_hash_correspondences` is the only writer of `HashParams` and sets `num_buckets = 8192u32`. The shader is inline and has no `dispatch` entry. |
 | `crates/hal/src/gpu_kernels/spatial.rs#correspondence_shader` | `%` | `params.num_buckets` | 1 | B | as above (`CorrParams`) |

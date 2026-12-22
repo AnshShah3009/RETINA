@@ -7,10 +7,16 @@
 //! holding `0..2000` fills its own cell in both cases.
 
 use crate::chart::{Figure, PlotType, Series, SubPlot};
+use crate::colormap::Heatmap;
+use crate::scene::{
+    AXIS, Anchor, GRID, LABEL, LEGEND, LineClass, PANEL_TITLE, Paint, Rect, Scene, Shape, Stroke,
+    TICK_X, TICK_X_LABEL, TICK_Y, TICK_Y_LABEL, TITLE, TextClass,
+};
 use crate::style::COLORS;
-use std::borrow::Cow;
 use std::fs::File;
 use std::io::Write;
+
+pub(crate) use crate::scene::escape_markup;
 
 /// Outer margin of the figure, in pixels.
 const MARGIN_LEFT: f64 = 60.0;
@@ -25,32 +31,14 @@ const CELL_RIGHT: f64 = 20.0;
 const CELL_TOP: f64 = 28.0;
 const CELL_BOTTOM: f64 = 38.0;
 
-/// A screen-space rectangle.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Rect {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-}
+/// Share of a heatmap's panel that its colorbar takes, and the width of the bar
+/// and of the gap before it within the panel. The rest holds the labels.
+const COLORBAR_SHARE: f64 = 0.15;
+const COLORBAR_WIDTH: f64 = 0.04;
+const COLORBAR_GAP: f64 = 0.03;
 
-impl Rect {
-    fn right(&self) -> f64 {
-        self.x + self.w
-    }
-
-    fn bottom(&self) -> f64 {
-        self.y + self.h
-    }
-
-    fn center_x(&self) -> f64 {
-        self.x + self.w / 2.0
-    }
-
-    fn center_y(&self) -> f64 {
-        self.y + self.h / 2.0
-    }
-}
+/// Half the length of an error bar's end cap, in pixels.
+const CAP: f64 = 3.0;
 
 /// Padded data range of one panel.
 /// Matplotlib's default `bar` width, in data units.
@@ -79,6 +67,9 @@ impl Bounds {
     /// Non-finite pairs are skipped rather than folded in: `f64::min`/`f64::max`
     /// return the non-NaN operand, so a NaN mid-series does not poison the
     /// range, but it would still be mapped to a `NaN` screen coordinate.
+    ///
+    /// A panel with a heatmap shows whole cells and counts rows downwards, so
+    /// there `min_y` is the larger one.
     fn of(subplot: &SubPlot) -> Option<Self> {
         let mut min_x = f64::MAX;
         let mut max_x = f64::MIN;
@@ -86,29 +77,65 @@ impl Bounds {
         let mut max_y = f64::MIN;
         let mut any = false;
         let mut has_bars = false;
+        // Right and lower edge of the largest heatmap.
+        let mut image: Option<(f64, f64)> = None;
 
         for series in &subplot.series {
-            let is_bar = matches!(series.plot_type, PlotType::Bar);
-            for (x, y) in series.x.iter().zip(series.y.iter()) {
+            if let PlotType::Image(heatmap) = &series.plot_type {
+                let (rows, cols) = heatmap.shape();
+                let (right, bottom) = (cols as f64 - 0.5, rows as f64 - 0.5);
+                let largest = image.unwrap_or((right, bottom));
+                image = Some((largest.0.max(right), largest.1.max(bottom)));
+                any = true;
+                (min_x, min_y) = (min_x.min(-0.5), min_y.min(-0.5));
+                (max_x, max_y) = (max_x.max(right), max_y.max(bottom));
+                continue;
+            }
+            for (i, (x, y)) in series.x.iter().zip(series.y.iter()).enumerate() {
                 if !x.is_finite() || !y.is_finite() {
                     continue;
                 }
+                // Data limits of this point: its extent, where it has one.
+                let [x0, x1, y0, y1] = match &series.plot_type {
+                    PlotType::Bar => {
+                        // A bar is the rectangle [x ± width/2] x [0, y]: its
+                        // extent, not its centre point, is the data limit
+                        // (Matplotlib's `bar`).
+                        has_bars = true;
+                        [
+                            x - BAR_WIDTH / 2.0,
+                            x + BAR_WIDTH / 2.0,
+                            y.min(0.0),
+                            y.max(0.0),
+                        ]
+                    }
+                    PlotType::Bins(edges) => {
+                        let Some(&[left, right]) = edges.get(i..i + 2) else {
+                            continue;
+                        };
+                        if !left.is_finite() || !right.is_finite() {
+                            continue;
+                        }
+                        has_bars = true;
+                        [left, right, y.min(0.0), y.max(0.0)]
+                    }
+                    PlotType::ErrorBar(errors) => {
+                        let [left, right, below, above] = errors.at(i);
+                        [x - left, x + right, y - below, y + above]
+                    }
+                    PlotType::FillBetween(other) => {
+                        let Some(other) = other.get(i).filter(|v| v.is_finite()) else {
+                            continue;
+                        };
+                        [*x, *x, y.min(*other), y.max(*other)]
+                    }
+                    _ => [*x, *x, *y, *y],
+                };
                 any = true;
-                if is_bar {
-                    // A bar is the rectangle [x ± width/2] x [0, y]: its
-                    // extent, not its centre point, is the data limit
-                    // (Matplotlib's `bar`).
-                    has_bars = true;
-                    min_x = min_x.min(x - BAR_WIDTH / 2.0);
-                    max_x = max_x.max(x + BAR_WIDTH / 2.0);
-                    min_y = min_y.min(y.min(0.0));
-                    max_y = max_y.max(y.max(0.0));
-                } else {
-                    min_x = min_x.min(*x);
-                    max_x = max_x.max(*x);
-                    min_y = min_y.min(*y);
-                    max_y = max_y.max(*y);
-                }
+                min_x = min_x.min(x0);
+                max_x = max_x.max(x1);
+                min_y = min_y.min(y0);
+                max_y = max_y.max(y1);
             }
         }
         if !any {
@@ -128,6 +155,18 @@ impl Bounds {
         };
         let x_pad = pad(min_x, max_x);
         let y_pad = pad(min_y, max_y);
+        if let Some((right, bottom)) = image {
+            // The edges of an image are sticky as well: no margin, unless
+            // another series reaches past them (matplotlib 3.11).
+            let limit =
+                |value: f64, edge: f64, pad: f64| if value == edge { edge } else { value + pad };
+            return Some(Self {
+                min_x: limit(min_x, -0.5, -x_pad),
+                max_x: limit(max_x, right, x_pad),
+                min_y: limit(max_y, bottom, y_pad),
+                max_y: limit(min_y, -0.5, -y_pad),
+            });
+        }
         // Bars make y = 0 a *sticky edge*: when the data limit is exactly 0
         // the margin is not applied past it, so bars stand on the axis
         // (measured, matplotlib 3.x: bar([0,1,2],[10,11,12]) -> ylim (0, 12.6)).
@@ -212,36 +251,20 @@ fn panel_rects(figure: &Figure) -> Vec<Rect> {
         .collect()
 }
 
-/// The colour a series is drawn in: its own style, or the next palette entry.
+/// How a series is painted: its own style, or the next palette entry.
 ///
 /// The legend walks the same function, so a swatch can never disagree with the
 /// series it names.
-///
-/// Escaped, because the colour is a free-form string that ends up in an
-/// attribute.
-fn series_color(series: &Series, panel: usize, index: usize, per_panel: usize) -> Cow<'_, str> {
-    if series.style.color.is_empty() {
-        COLORS[(panel * per_panel + index) % COLORS.len()].into()
+fn series_paint(series: &Series, panel: usize, index: usize, per_panel: usize) -> Paint {
+    let color = if series.style.color.is_empty() {
+        COLORS[(panel * per_panel + index) % COLORS.len()].to_string()
     } else {
-        escape_markup(&series.style.color)
+        series.style.color.clone()
+    };
+    Paint {
+        color,
+        opacity: series.style.fill_alpha,
     }
-}
-
-/// `text` with the characters that mean something to XML and HTML replaced, so
-/// that it can be written as element text or inside a double-quoted attribute.
-///
-/// Every string that comes from the caller has to go through this: a title such
-/// as `a < b & c` otherwise makes the file unreadable, and one holding a tag
-/// adds it to the document.
-pub(crate) fn escape_markup(text: &str) -> Cow<'_, str> {
-    if !text.contains(['&', '<', '>', '"']) {
-        return text.into();
-    }
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .into()
 }
 
 /// Maximal runs of finite `(x, y)` pairs in a series.
@@ -265,110 +288,70 @@ fn finite_runs(series: &Series) -> Vec<Vec<(f64, f64)>> {
     runs
 }
 
-/// Opacity attribute for a style, omitted at full opacity so the common case
-/// stays the bare element.
-fn opacity_attr(alpha: f64) -> String {
-    if alpha >= 1.0 {
-        String::new()
-    } else {
-        format!(r#" opacity="{}""#, alpha.max(0.0))
-    }
-}
-
 /// One marker of a scatter series.
 ///
 /// `Style::marker` selects the shape: `o` (the default) draws a circle, `s` a
 /// square, `^`/`v` a triangle, `+`/`x` a cross. Any other value falls back to
 /// the circle, which is the documented default.
 fn push_marker(
-    svg: &mut String,
+    shapes: &mut Vec<Shape>,
     marker: &str,
-    px: f64,
-    py: f64,
+    (px, py): (f64, f64),
     size: f64,
-    color: &str,
-    alpha: f64,
+    paint: &Paint,
 ) {
     let half = size / 2.0;
-    let opacity = opacity_attr(alpha);
-    match marker {
-        "s" => svg.push_str(&format!(
-            r#"  <rect x="{}" y="{}" width="{}" height="{}" fill="{}"{}/>
-"#,
-            px - half,
-            py - half,
-            size,
-            size,
-            color,
-            opacity
-        )),
-        "^" => svg.push_str(&format!(
-            r#"  <polygon points="{},{} {},{} {},{}" fill="{}"{}/>
-"#,
-            px,
-            py - half,
-            px - half,
-            py + half,
-            px + half,
-            py + half,
-            color,
-            opacity
-        )),
-        "v" => svg.push_str(&format!(
-            r#"  <polygon points="{},{} {},{} {},{}" fill="{}"{}/>
-"#,
-            px - half,
-            py - half,
-            px + half,
-            py - half,
-            px,
-            py + half,
-            color,
-            opacity
-        )),
-        "+" => svg.push_str(&format!(
-            r#"  <line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{}"{}/>
-  <line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{}"{}/>
-"#,
-            px - half,
-            py,
-            px + half,
-            py,
-            color,
-            opacity,
-            px,
-            py - half,
-            px,
-            py + half,
-            color,
-            opacity
-        )),
-        "x" => svg.push_str(&format!(
-            r#"  <line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{}"{}/>
-  <line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{}"{}/>
-"#,
-            px - half,
-            py - half,
-            px + half,
-            py + half,
-            color,
-            opacity,
-            px - half,
-            py + half,
-            px + half,
-            py - half,
-            color,
-            opacity
-        )),
-        _ => svg.push_str(&format!(
-            r#"  <circle cx="{}" cy="{}" r="{}" fill="{}"{}/>
-"#,
-            px, py, half, color, opacity
-        )),
-    }
+    let paint = paint.clone();
+    let mut line = |from: (f64, f64), to: (f64, f64)| {
+        shapes.push(Shape::Line {
+            from: (px + from.0, py + from.1),
+            to: (px + to.0, py + to.1),
+            stroke: Stroke::Paint(paint.clone(), None),
+        })
+    };
+    let shape = match marker {
+        "s" => Shape::Rect {
+            rect: Rect {
+                x: px - half,
+                y: py - half,
+                w: size,
+                h: size,
+            },
+            paint,
+        },
+        "^" => Shape::Polygon {
+            points: vec![
+                (px, py - half),
+                (px - half, py + half),
+                (px + half, py + half),
+            ],
+            paint,
+        },
+        "v" => Shape::Polygon {
+            points: vec![
+                (px - half, py - half),
+                (px + half, py - half),
+                (px, py + half),
+            ],
+            paint,
+        },
+        "+" => {
+            line((-half, 0.0), (half, 0.0));
+            return line((0.0, -half), (0.0, half));
+        }
+        "x" => {
+            line((-half, -half), (half, half));
+            return line((-half, half), (half, -half));
+        }
+        _ => Shape::Circle {
+            center: (px, py),
+            radius: half,
+            paint,
+        },
+    };
+    shapes.push(shape);
 }
 
-/// Convert plot to SVG string
 /// Tick positions on `[lo, hi]`, on a 1/2/5 x 10^k "nice" grid.
 ///
 /// This is the algorithm behind Matplotlib's default `MaxNLocator`, and it is the
@@ -458,8 +441,13 @@ fn tick_step(ticks: &[f64]) -> f64 {
     }
 }
 
-/// Render the tick labels and marks for one axis of a panel.
-fn render_ticks(svg: &mut String, rect: &Rect, bounds: &Bounds, x_label: &str, y_label: &str) {
+/// Coordinates to two decimals, so tick positions stay readable in the SVG.
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Render the tick labels and marks of a panel.
+fn render_ticks(shapes: &mut Vec<Shape>, rect: &Rect, bounds: &Bounds) {
     const TICKS: usize = 5;
     // x axis, along the bottom
     let xticks = nice_ticks(bounds.min_x, bounds.max_x, TICKS);
@@ -469,41 +457,75 @@ fn render_ticks(svg: &mut String, rect: &Rect, bounds: &Bounds, x_label: &str, y
         if px < rect.x - 1.0 || px > rect.x + rect.w + 1.0 {
             continue;
         }
-        svg.push_str(&format!(
-            r#"  <line x1="{px:.2}" y1="{}" x2="{px:.2}" y2="{}" class="tick tick-x"/>
-"#,
-            rect.bottom(),
-            rect.bottom() + 5.0
+        let px = round2(px);
+        shapes.push(class_line(
+            (px, rect.bottom()),
+            (px, rect.bottom() + 5.0),
+            &TICK_X,
         ));
-        svg.push_str(&format!(
-            r#"  <text x="{px:.2}" y="{}" class="tick tick-x" text-anchor="middle">{}</text>
-"#,
-            rect.bottom() + 17.0,
-            format_tick_value(v, xstep)
-        ));
+        shapes.push(Shape::Text {
+            at: (px, rect.bottom() + 17.0),
+            style: &TICK_X_LABEL,
+            anchor: Anchor::Middle,
+            rotated: false,
+            text: format_tick_value(v, xstep),
+        });
     }
     // y axis, up the left side
-    let yticks = nice_ticks(bounds.min_y, bounds.max_y, TICKS);
+    render_y_ticks(shapes, rect, (bounds.min_y, bounds.max_y), rect.x, -1.0);
+}
+
+/// Render the ticks of a vertical axis at `x`, on its left (`side` = -1) or
+/// right (`side` = 1).
+fn render_y_ticks(
+    shapes: &mut Vec<Shape>,
+    rect: &Rect,
+    (bottom, top): (f64, f64),
+    x: f64,
+    side: f64,
+) {
+    const TICKS: usize = 5;
+    let yticks = nice_ticks(bottom, top, TICKS);
     let ystep = tick_step(&yticks);
     for v in yticks {
-        let py = rect.y + rect.h - (v - bounds.min_y) / (bounds.max_y - bounds.min_y) * rect.h;
+        let py = rect.y + rect.h - (v - bottom) / (top - bottom) * rect.h;
         if py < rect.y - 1.0 || py > rect.y + rect.h + 1.0 {
             continue;
         }
-        svg.push_str(&format!(
-            r#"  <line x1="{}" y1="{py:.2}" x2="{}" y2="{py:.2}" class="tick tick-y"/>
-"#,
-            rect.x - 5.0,
-            rect.x
-        ));
-        svg.push_str(&format!(
-            r#"  <text x="{}" y="{py:.2}" class="tick tick-y" text-anchor="end">{}</text>
-"#,
-            rect.x - 8.0,
-            format_tick_value(v, ystep)
-        ));
+        let py = round2(py);
+        let (outer, inner) = (x + side * 5.0, x);
+        shapes.push(class_line((outer, py), (inner, py), &TICK_Y));
+        shapes.push(Shape::Text {
+            // Digits are about 8 pixels high: this centres them on the mark.
+            at: (x + side * 8.0, round2(py + 4.0)),
+            style: &TICK_Y_LABEL,
+            anchor: if side < 0.0 {
+                Anchor::End
+            } else {
+                Anchor::Start
+            },
+            rotated: false,
+            text: format_tick_value(v, ystep),
+        });
     }
-    let _ = (x_label, y_label);
+}
+
+fn class_line(from: (f64, f64), to: (f64, f64), class: &'static LineClass) -> Shape {
+    Shape::Line {
+        from,
+        to,
+        stroke: Stroke::Class(class),
+    }
+}
+
+fn centered(at: (f64, f64), style: &'static TextClass, text: &str) -> Shape {
+    Shape::Text {
+        at,
+        style,
+        anchor: Anchor::Middle,
+        rotated: false,
+        text: text.to_string(),
+    }
 }
 
 /// Format a tick compactly, the way Matplotlib's `ScalarFormatter` does.
@@ -565,23 +587,232 @@ fn step_decimals(step: f64) -> usize {
         .unwrap_or(10)
 }
 
-pub fn to_svg(figure: &Figure) -> String {
-    let mut svg = String::new();
+/// Place the axes of a panel, and its colorbar if it shows a heatmap with one.
+///
+/// The colorbar takes a share of the panel's width, and cells that must be
+/// square shrink the axes around their centre.
+fn axes_layout(panel: Rect, subplot: &SubPlot, bounds: Option<&Bounds>) -> (Rect, Option<Rect>) {
+    let heatmaps = || {
+        subplot.series.iter().filter_map(|s| match &s.plot_type {
+            PlotType::Image(heatmap) => Some(heatmap),
+            _ => None,
+        })
+    };
+    let mut axes = panel;
+    let has_bar = heatmaps().any(|h| h.colorbar);
+    if has_bar {
+        axes.w *= 1.0 - COLORBAR_SHARE;
+    }
+    if let Some(b) = bounds
+        && heatmaps().any(|h| h.equal_aspect)
+    {
+        let (columns, rows) = ((b.max_x - b.min_x).abs(), (b.max_y - b.min_y).abs());
+        let cell = (axes.w / columns).min(axes.h / rows);
+        let (w, h) = (cell * columns, cell * rows);
+        axes = Rect {
+            x: axes.x + (axes.w - w) / 2.0,
+            y: axes.y + (axes.h - h) / 2.0,
+            w,
+            h,
+        };
+    }
+    let bar = Rect {
+        x: axes.right() + panel.w * COLORBAR_GAP,
+        w: panel.w * COLORBAR_WIDTH,
+        ..axes
+    };
+    (axes, has_bar.then_some(bar))
+}
 
-    // SVG header
-    svg.push_str(&format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}">
-  <style>
-    .axis {{ font-family: Arial, sans-serif; font-size: 12px; fill: #333; }}
-    .title {{ font-family: Arial, sans-serif; font-size: 16px; font-weight: bold; fill: #333; }}
-    .panel-title {{ font-family: Arial, sans-serif; font-size: 13px; font-weight: bold; fill: #333; }}
-    .label {{ font-family: Arial, sans-serif; font-size: 12px; fill: #666; }}
-    .legend {{ font-family: Arial, sans-serif; font-size: 11px; fill: #333; }}
-    .grid {{ stroke: #e0e0e0; stroke-width: 0.5; }}
-  </style>
-"#,
-        figure.width, figure.height
-    ));
+/// Draw one series into its panel. `false` if its data cannot be drawn.
+fn render_series(
+    shapes: &mut Vec<Shape>,
+    series: &Series,
+    paint: &Paint,
+    rect: &Rect,
+    bounds: &Bounds,
+) -> bool {
+    let project = |x: f64, y: f64| bounds.project(rect, x, y);
+    let points = || {
+        let finite = |&(_, (x, y)): &(usize, (&f64, &f64))| x.is_finite() && y.is_finite();
+        series
+            .x
+            .iter()
+            .zip(&series.y)
+            .enumerate()
+            .filter(finite)
+            .map(|(i, (x, y))| (i, *x, *y))
+    };
+    // The rectangle between two corners given in data coordinates.
+    let bar = |x0: f64, x1: f64, y: f64| {
+        let (left, top) = project(x0, y.max(0.0));
+        let (right, bottom) = project(x1, y.min(0.0));
+        let rect = Rect {
+            x: left,
+            y: top,
+            w: right - left,
+            h: bottom - top,
+        };
+        Shape::Rect {
+            rect,
+            paint: paint.clone(),
+        }
+    };
+    match &series.plot_type {
+        PlotType::Histogram | PlotType::Heatmap => return false,
+        PlotType::Line => push_lines(shapes, series, paint, project),
+        PlotType::Scatter => {
+            for (_, x, y) in points() {
+                let style = &series.style;
+                push_marker(
+                    shapes,
+                    &style.marker,
+                    project(x, y),
+                    style.marker_size,
+                    paint,
+                );
+            }
+        }
+        // Matplotlib's bar: width 0.8 in *data* units, drawn from y = 0 to the
+        // value. Bars used to be sized in pixels (`rect.w / n * 0.8`) and grown
+        // up from the padded axis minimum, so [10, 11, 12] drew heights in
+        // ratio 1:11:21 and negative values grew upward.
+        PlotType::Bar => shapes
+            .extend(points().map(|(_, x, y)| bar(x - BAR_WIDTH / 2.0, x + BAR_WIDTH / 2.0, y))),
+        PlotType::Bins(edges) => {
+            for (i, _, y) in points() {
+                if let Some(&[left, right]) = edges.get(i..i + 2)
+                    && left.is_finite()
+                    && right.is_finite()
+                    && y != 0.0
+                {
+                    shapes.push(bar(left, right, y));
+                }
+            }
+        }
+        PlotType::ErrorBar(errors) => {
+            push_lines(shapes, series, paint, project);
+            for (i, x, y) in points() {
+                let [left, right, below, above] = errors.at(i);
+                let mut line = |from: (f64, f64), to: (f64, f64)| {
+                    let stroke = Stroke::Paint(paint.clone(), Some(series.style.line_width));
+                    shapes.push(Shape::Line { from, to, stroke });
+                };
+                if below > 0.0 || above > 0.0 {
+                    let (a, b) = (project(x, y - below), project(x, y + above));
+                    line(a, b);
+                    for end in [a, b] {
+                        line((end.0 - CAP, end.1), (end.0 + CAP, end.1));
+                    }
+                }
+                if left > 0.0 || right > 0.0 {
+                    let (a, b) = (project(x - left, y), project(x + right, y));
+                    line(a, b);
+                    for end in [a, b] {
+                        line((end.0, end.1 - CAP), (end.0, end.1 + CAP));
+                    }
+                }
+            }
+        }
+        PlotType::FillBetween(other) => {
+            // One closed band per run of points where both curves are finite.
+            let mut run: Vec<(f64, f64, f64)> = Vec::new();
+            let mut close = |run: &mut Vec<(f64, f64, f64)>| {
+                if run.len() > 1 {
+                    let upper = run.iter().map(|&(x, a, _)| project(x, a));
+                    let lower = run.iter().rev().map(|&(x, _, b)| project(x, b));
+                    let points = upper.chain(lower).collect();
+                    shapes.push(Shape::Polygon {
+                        points,
+                        paint: paint.clone(),
+                    });
+                }
+                run.clear();
+            };
+            for ((&x, &a), &b) in series.x.iter().zip(&series.y).zip(other) {
+                if x.is_finite() && a.is_finite() && b.is_finite() {
+                    run.push((x, a, b));
+                } else {
+                    close(&mut run);
+                }
+            }
+            close(&mut run);
+        }
+        PlotType::Image(heatmap) => {
+            if heatmap.problem().is_some() {
+                return false;
+            }
+            let (rows, cols) = heatmap.shape();
+            let (left, top) = project(-0.5, -0.5);
+            let (right, bottom) = project(cols as f64 - 0.5, rows as f64 - 0.5);
+            let rect = Rect {
+                x: left,
+                y: top,
+                w: right - left,
+                h: bottom - top,
+            };
+            shapes.push(Shape::Image {
+                rect,
+                pixels: heatmap.pixels(),
+            });
+        }
+    }
+    true
+}
+
+/// The polylines of a series, broken where a value is missing.
+fn push_lines(
+    shapes: &mut Vec<Shape>,
+    series: &Series,
+    paint: &Paint,
+    project: impl Fn(f64, f64) -> (f64, f64),
+) {
+    for run in finite_runs(series) {
+        // A single point cannot describe a segment.
+        if run.len() < 2 {
+            continue;
+        }
+        let points = run.iter().map(|&(x, y)| project(x, y)).collect();
+        let width = series.style.line_width;
+        shapes.push(Shape::Polyline {
+            points,
+            paint: paint.clone(),
+            width,
+        });
+    }
+}
+
+/// Draw the colour scale of `heatmap` into `rect`.
+fn render_colorbar(shapes: &mut Vec<Shape>, rect: Rect, heatmap: &Heatmap) {
+    let Some((lo, hi)) = heatmap.limits() else {
+        return;
+    };
+    shapes.push(Shape::Image {
+        rect,
+        pixels: heatmap.colorbar_pixels(),
+    });
+    if lo < hi {
+        render_y_ticks(shapes, &rect, (lo, hi), rect.right(), 1.0);
+    } else {
+        // One value has no scale: label the bar with it.
+        shapes.push(Shape::Text {
+            at: (rect.right() + 8.0, rect.center_y() + 4.0),
+            style: &TICK_Y_LABEL,
+            anchor: Anchor::Start,
+            rotated: false,
+            text: format_tick_value(lo, lo),
+        });
+    }
+}
+
+/// Convert plot to SVG string
+pub fn to_svg(figure: &Figure) -> String {
+    layout(figure).to_svg()
+}
+
+/// Lay the figure out into the shapes it consists of.
+fn layout(figure: &Figure) -> Scene {
+    let mut shapes = Vec::new();
 
     let rects = panel_rects(figure);
     let grid_layout = figure.subplots.len() > 1;
@@ -601,12 +832,10 @@ pub fn to_svg(figure: &Figure) -> String {
         ""
     };
     if !heading.is_empty() {
-        svg.push_str(&format!(
-            r#"  <text x="{}" y="{}" class="title" text-anchor="middle">{}</text>
-"#,
-            figure.width / 2.0,
-            MARGIN_TOP / 2.0 + 8.0,
-            escape_markup(heading)
+        shapes.push(centered(
+            (figure.width / 2.0, MARGIN_TOP / 2.0 + 8.0),
+            &TITLE,
+            heading,
         ));
     }
 
@@ -619,16 +848,13 @@ pub fn to_svg(figure: &Figure) -> String {
         .max(1);
 
     for (panel_idx, subplot) in figure.subplots.iter().enumerate() {
-        let rect = rects[panel_idx];
+        // Every series is scaled against this panel's own range.
+        let bounds = Bounds::of(subplot);
+        let (rect, colorbar) = axes_layout(rects[panel_idx], subplot, bounds.as_ref());
 
         if grid_layout && !subplot.title.is_empty() {
-            svg.push_str(&format!(
-                r#"  <text x="{}" y="{}" class="panel-title" text-anchor="middle">{}</text>
-"#,
-                rect.center_x(),
-                rect.y - 10.0,
-                escape_markup(&subplot.title)
-            ));
+            let at = (rect.center_x(), rect.y - 10.0);
+            shapes.push(centered(at, &PANEL_TITLE, &subplot.title));
         }
 
         if figure.grid {
@@ -636,204 +862,137 @@ pub fn to_svg(figure: &Figure) -> String {
             let num_v_lines = 5;
             for i in 0..=num_v_lines {
                 let x = rect.x + (i as f64 / num_v_lines as f64) * rect.w;
-                svg.push_str(&format!(
-                    r#"  <line x1="{}" y1="{}" x2="{}" y2="{}" class="grid"/>
-"#,
-                    x,
-                    rect.y,
-                    x,
-                    rect.bottom()
-                ));
+                shapes.push(class_line((x, rect.y), (x, rect.bottom()), &GRID));
             }
             // Horizontal grid lines
             let num_h_lines = 5;
             for i in 0..=num_h_lines {
                 let y = rect.y + (i as f64 / num_h_lines as f64) * rect.h;
-                svg.push_str(&format!(
-                    r#"  <line x1="{}" y1="{}" x2="{}" y2="{}" class="grid"/>
-"#,
-                    rect.x,
-                    y,
-                    rect.right(),
-                    y
-                ));
+                shapes.push(class_line((rect.x, y), (rect.right(), y), &GRID));
             }
         }
 
         // Axes
-        svg.push_str(&format!(
-            r#"  <line x1="{}" y1="{}" x2="{}" y2="{}" stroke="black" stroke-width="1"/>
-  <line x1="{}" y1="{}" x2="{}" y2="{}" stroke="black" stroke-width="1"/>
-"#,
-            rect.x,
-            rect.y,
-            rect.x,
-            rect.bottom(),
-            rect.x,
-            rect.bottom(),
-            rect.right(),
-            rect.bottom()
-        ));
+        let corner = (rect.x, rect.bottom());
+        for (from, to) in [
+            ((rect.x, rect.y), corner),
+            (corner, (rect.right(), rect.bottom())),
+        ] {
+            let black = Paint {
+                color: "black".to_string(),
+                opacity: 1.0,
+            };
+            shapes.push(Shape::Line {
+                from,
+                to,
+                stroke: Stroke::Paint(black, Some(1.0)),
+            });
+        }
 
-        // Plot each series of this panel, against this panel's own range.
-        let bounds = Bounds::of(subplot);
+        // Plot each series of this panel.
         let mut unsupported = 0usize;
         for (series_idx, series) in subplot.series.iter().enumerate() {
-            let series_color = series_color(series, panel_idx, series_idx, max_series);
-
-            match series.plot_type {
-                PlotType::Histogram | PlotType::Heatmap => {
-                    // Nothing here draws these, and silently emitting an empty
-                    // plot area looks like a plot whose data is all zero. Say
-                    // so in the output instead; the `save_*` functions turn
-                    // this into an error.
-                    svg.push_str(&format!(
-                        r#"  <text x="{}" y="{}" class="axis" text-anchor="middle">{}: {:?} is not rendered</text>
-"#,
-                        rect.center_x(),
-                        rect.y + 20.0 + unsupported as f64 * 16.0,
-                        escape_markup(&series.label),
-                        series.plot_type
-                    ));
-                    unsupported += 1;
-                }
-                _ => {
-                    let Some(bounds) = bounds else { continue };
-                    for run in finite_runs(series) {
-                        match series.plot_type {
-                            PlotType::Line => {
-                                // A single point cannot describe a segment.
-                                if run.len() < 2 {
-                                    continue;
-                                }
-                                let mut points = String::new();
-                                for (x, y) in &run {
-                                    let (px, py) = bounds.project(&rect, *x, *y);
-                                    points.push_str(&format!("{:.1},{:.1} ", px, py));
-                                }
-                                svg.push_str(&format!(
-                                    r#"  <polyline points="{}" fill="none" stroke="{}" stroke-width="{}"{}/>
-"#,
-                                    points.trim(),
-                                    series_color,
-                                    series.style.line_width,
-                                    opacity_attr(series.style.fill_alpha)
-                                ));
-                            }
-                            PlotType::Scatter => {
-                                for (x, y) in &run {
-                                    let (px, py) = bounds.project(&rect, *x, *y);
-                                    push_marker(
-                                        &mut svg,
-                                        &series.style.marker,
-                                        px,
-                                        py,
-                                        series.style.marker_size,
-                                        &series_color,
-                                        series.style.fill_alpha,
-                                    );
-                                }
-                            }
-                            PlotType::Bar => {
-                                // Matplotlib's bar: width 0.8 in *data* units,
-                                // drawn from y = 0 to the value. Bars used to
-                                // be sized in pixels (`rect.w / n * 0.8`) and
-                                // grown up from the padded axis minimum, so
-                                // [10, 11, 12] drew heights in ratio 1:11:21
-                                // and negative values grew upward.
-                                for (x, y) in &run {
-                                    let (x0, y_top) =
-                                        bounds.project(&rect, x - BAR_WIDTH / 2.0, y.max(0.0));
-                                    let (x1, y_bot) =
-                                        bounds.project(&rect, x + BAR_WIDTH / 2.0, y.min(0.0));
-                                    svg.push_str(&format!(
-                                        r#"  <rect x="{}" y="{}" width="{}" height="{}" fill="{}" opacity="{}"/>
-"#,
-                                        x0,
-                                        y_top,
-                                        x1 - x0,
-                                        y_bot - y_top,
-                                        series_color,
-                                        series.style.fill_alpha
-                                    ));
-                                }
-                            }
-                            // Handled above.
-                            PlotType::Histogram | PlotType::Heatmap => {}
-                        }
-                    }
-                }
+            let paint = series_paint(series, panel_idx, series_idx, max_series);
+            let drawn = match &bounds {
+                Some(bounds) => render_series(&mut shapes, series, &paint, &rect, bounds),
+                None => !matches!(series.plot_type, PlotType::Histogram | PlotType::Heatmap),
+            };
+            if !drawn {
+                // Silently emitting an empty plot area looks like a plot whose
+                // data is all zero. Say so in the output instead; the `save_*`
+                // functions turn this into an error.
+                let at = (rect.center_x(), rect.y + 20.0 + unsupported as f64 * 16.0);
+                let kind = match series.plot_type {
+                    PlotType::Image(_) => "this heatmap".to_string(),
+                    _ => format!("{:?}", series.plot_type),
+                };
+                shapes.push(centered(
+                    at,
+                    &AXIS,
+                    &format!("{}: {kind} is not rendered", series.label),
+                ));
+                unsupported += 1;
+            }
+        }
+        if let Some(bar) = colorbar {
+            let mut heatmaps = subplot.series.iter().filter_map(|s| match &s.plot_type {
+                PlotType::Image(heatmap) if heatmap.colorbar => Some(heatmap),
+                _ => None,
+            });
+            if let Some(heatmap) = heatmaps.next() {
+                render_colorbar(&mut shapes, bar, heatmap);
             }
         }
 
         // Tick labels and marks, before the axis titles so a label can never
         // overlap one.
         if let Some(b) = bounds.as_ref() {
-            render_ticks(&mut svg, &rect, b, &subplot.x_label, &subplot.y_label);
+            render_ticks(&mut shapes, &rect, b);
         }
 
         // Axis labels
-        if grid_layout {
-            svg.push_str(&format!(
-                r#"  <text x="{}" y="{}" class="label" text-anchor="middle">{}</text>
-"#,
-                rect.center_x(),
-                rect.bottom() + 26.0,
-                escape_markup(&subplot.x_label)
-            ));
-            let ly = rect.center_y();
-            let lx = rect.x - 30.0;
-            svg.push_str(&format!(
-                r#"  <text x="{}" y="{}" class="label" text-anchor="middle" transform="rotate(-90, {}, {})">{}</text>
-"#,
-                lx, ly, lx, ly, escape_markup(&subplot.y_label)
-            ));
+        let (x_at, y_at) = if grid_layout {
+            (
+                (rect.center_x(), rect.bottom() + 32.0),
+                (rect.x - 30.0, rect.center_y()),
+            )
         } else {
-            svg.push_str(&format!(
-                r#"  <text x="{}" y="{}" class="label" text-anchor="middle">{}</text>
-"#,
-                figure.width / 2.0,
-                figure.height - 10.0,
-                escape_markup(&subplot.x_label)
-            ));
-            svg.push_str(&format!(
-                r#"  <text x="{}" y="{}" class="label" text-anchor="middle" transform="rotate(-90, 15, {})">{}</text>
-"#,
-                15.0,
-                figure.height / 2.0,
-                figure.height / 2.0,
-                escape_markup(&subplot.y_label)
-            ));
-        }
+            (
+                (figure.width / 2.0, figure.height - 10.0),
+                (15.0, figure.height / 2.0),
+            )
+        };
+        shapes.push(centered(x_at, &LABEL, &subplot.x_label));
+        shapes.push(Shape::Text {
+            at: y_at,
+            style: &LABEL,
+            anchor: Anchor::Middle,
+            rotated: true,
+            text: subplot.y_label.clone(),
+        });
     }
 
     // Legend
     if figure.legend {
         let legend_x = figure.width - MARGIN_RIGHT - 100.0;
-        let legend_y = MARGIN_TOP + 10.0;
+        let mut legend_y = MARGIN_TOP + 10.0;
 
-        let mut legend_idx = 0;
         for (subplot_idx, subplot) in figure.subplots.iter().enumerate() {
             for (series_idx, series) in subplot.series.iter().enumerate() {
-                let color = series_color(series, subplot_idx, series_idx, max_series);
-                svg.push_str(&format!(
-                    r#"  <rect x="{}" y="{}" width="12" height="12" fill="{}"/>
-  <text x="{}" y="{}" class="legend">{}</text>
-"#,
-                    legend_x,
-                    legend_y + legend_idx as f64 * 15.0,
-                    color,
-                    legend_x + 18.0,
-                    legend_y + 10.0 + legend_idx as f64 * 15.0,
-                    escape_markup(&series.label)
-                ));
-                legend_idx += 1;
+                // A heatmap has a colorbar instead of one colour.
+                if matches!(series.plot_type, PlotType::Image(_)) {
+                    continue;
+                }
+                let paint = series_paint(series, subplot_idx, series_idx, max_series);
+                shapes.push(Shape::Rect {
+                    rect: Rect {
+                        x: legend_x,
+                        y: legend_y,
+                        w: 12.0,
+                        h: 12.0,
+                    },
+                    paint: Paint {
+                        opacity: 1.0,
+                        ..paint
+                    },
+                });
+                shapes.push(Shape::Text {
+                    at: (legend_x + 18.0, legend_y + 10.0),
+                    style: &LEGEND,
+                    anchor: Anchor::Start,
+                    rotated: false,
+                    text: series.label.clone(),
+                });
+                legend_y += 15.0;
             }
         }
     }
 
-    svg.push_str("</svg>");
-    svg
+    Scene {
+        width: figure.width,
+        height: figure.height,
+        shapes,
+    }
 }
 
 /// Convert plot to interactive HTML (plotly-like)
@@ -878,9 +1037,10 @@ pub fn to_html(figure: &Figure) -> String {
 ///   the SVG spec defines as "do not render"; a negative or NaN size emits an
 ///   invalid header. Both used to save successfully.
 /// - **Data the renderer cannot draw.** `x` and `y` of different lengths are
-///   silently truncated to the shorter one by the zip in every drawing arm, and
-///   `Histogram`/`Heatmap` series are drawn by no arm at all - a figure holding
-///   only those saved a file with an empty plot area.
+///   silently truncated to the shorter one by the zip in every drawing arm, as
+///   is extra data such as bin edges, and `Histogram`/`Heatmap` series are drawn
+///   by no arm at all - a figure holding only those saved a file with an empty
+///   plot area.
 fn ensure_plottable(figure: &Figure) -> Result<(), crate::PlotError> {
     if !figure.width.is_finite()
         || !figure.height.is_finite()
@@ -903,8 +1063,55 @@ fn ensure_plottable(figure: &Figure) -> Result<(), crate::PlotError> {
                     series.y.len()
                 )));
             }
-            match series.plot_type {
+            let invalid = |problem: &str| {
+                Err(crate::PlotError::InvalidData(format!(
+                    "series `{}`: {problem}",
+                    series.label
+                )))
+            };
+            match &series.plot_type {
                 PlotType::Line | PlotType::Scatter | PlotType::Bar => {}
+                PlotType::Bins(edges) => {
+                    if edges.len() != series.x.len() + 1 {
+                        return invalid(&format!(
+                            "{} bins need {} edges, got {}",
+                            series.x.len(),
+                            series.x.len() + 1,
+                            edges.len()
+                        ));
+                    }
+                    if !edges.iter().all(|e| e.is_finite()) || !edges.is_sorted() {
+                        return invalid("bin edges must be finite and ascending");
+                    }
+                }
+                PlotType::ErrorBar(e) => {
+                    for list in [&e.x_below, &e.x_above, &e.y_below, &e.y_above] {
+                        if !list.is_empty() && list.len() != series.x.len() {
+                            return invalid(&format!(
+                                "{} errors for {} points",
+                                list.len(),
+                                series.x.len()
+                            ));
+                        }
+                        if list.iter().any(|&e| e < 0.0) {
+                            return invalid("an error bar cannot have a negative length");
+                        }
+                    }
+                }
+                PlotType::FillBetween(other) => {
+                    if other.len() != series.x.len() {
+                        return invalid(&format!(
+                            "the second curve has {} values for {} points",
+                            other.len(),
+                            series.x.len()
+                        ));
+                    }
+                }
+                PlotType::Image(heatmap) => {
+                    if let Some(problem) = heatmap.problem() {
+                        return invalid(&format!("the heatmap {problem}"));
+                    }
+                }
                 PlotType::Histogram | PlotType::Heatmap => {
                     return Err(crate::PlotError::InvalidData(format!(
                         "series `{}` is a {:?}, which this renderer does not draw; \
@@ -916,16 +1123,7 @@ fn ensure_plottable(figure: &Figure) -> Result<(), crate::PlotError> {
         }
     }
 
-    let has_points = figure.subplots.iter().any(|s| {
-        s.series.iter().any(|series| {
-            series
-                .x
-                .iter()
-                .zip(series.y.iter())
-                .any(|(x, y)| x.is_finite() && y.is_finite())
-        })
-    });
-    if !has_points {
+    if !figure.subplots.iter().any(|s| Bounds::of(s).is_some()) {
         return Err(crate::PlotError::InvalidData(
             "figure contains no plottable points".to_string(),
         ));
@@ -953,15 +1151,35 @@ pub fn save_html(figure: &Figure, path: &str) -> Result<(), crate::PlotError> {
     Ok(())
 }
 
-/// Save figure to PNG.
+/// Save figure to PNG, one pixel per figure unit: `Figure::size(800.0, 600.0)`
+/// gives an 800x600 image. [`to_png`] renders at other resolutions.
 ///
-/// PNG export is not currently supported. This function returns an error
-/// indicating that PNG format is unavailable. Use `save_svg` or `save_html`
-/// instead.
-pub fn save_png(_figure: &Figure, _path: &str) -> Result<(), crate::PlotError> {
-    Err(crate::PlotError::Export(
-        "PNG export is not supported. Use save_svg() or save_html() instead.".to_string(),
-    ))
+/// Text is drawn with an embedded DejaVu Sans, which covers Latin, Greek and
+/// common symbols; other characters appear as a replacement glyph. Colours must
+/// be `#rrggbb`, `#rgb`, `rgb(r, g, b)` or a common CSS name.
+///
+/// ```
+/// let mut fig = cv_plot::Figure::new("y = x²");
+/// fig.add_series(&[1.0, 2.0, 3.0], &[1.0, 4.0, 9.0], "squares");
+/// let path = std::env::temp_dir().join(format!("cv_plot_doc_{}.png", std::process::id()));
+/// cv_plot::save_png(&fig, path.to_str().unwrap())?;
+/// # std::fs::remove_file(&path).ok();
+/// # Ok::<(), cv_plot::PlotError>(())
+/// ```
+pub fn save_png(figure: &Figure, path: &str) -> Result<(), crate::PlotError> {
+    // Rendered first, so an unusable figure leaves no file behind.
+    let png = to_png(figure, 1.0)?;
+    std::fs::write(path, png)?;
+    Ok(())
+}
+
+/// Render the figure as PNG bytes, with `scale` pixels per figure unit.
+///
+/// A scale of 2 doubles the resolution of everything, text and line widths
+/// included, which suits print and high-density screens.
+pub fn to_png(figure: &Figure, scale: f64) -> Result<Vec<u8>, crate::PlotError> {
+    ensure_plottable(figure)?;
+    crate::raster::png(&layout(figure), scale)
 }
 
 #[cfg(test)]
@@ -1044,5 +1262,64 @@ mod tick_label_tests {
         assert_eq!(step_decimals(0.25), 2);
         assert_eq!(step_decimals(0.2), 1);
         assert_eq!(step_decimals(5.0), 0);
+    }
+}
+
+#[cfg(test)]
+mod limits_tests {
+    use super::Bounds;
+    use crate::chart::{ErrorBars, Figure, Series};
+    use crate::colormap::Heatmap;
+
+    fn assert_limits(figure: &Figure, x: (f64, f64), y: (f64, f64)) {
+        let b = Bounds::of(&figure.subplots[0]).expect("something to draw");
+        for (got, want) in [
+            (b.min_x, x.0),
+            (b.max_x, x.1),
+            (b.min_y, y.0),
+            (b.max_y, y.1),
+        ] {
+            assert!((got - want).abs() < 1e-12, "{b:?} vs x {x:?}, y {y:?}");
+        }
+    }
+
+    /// `ax.get_xlim()` and `ax.get_ylim()` of matplotlib 3.11 for the same data.
+    #[test]
+    fn axis_limits_match_matplotlib() {
+        let mut fig = Figure::new("");
+        let steps: Vec<f64> = (0..31).map(|i| 0.1 * f64::from(i)).collect();
+        fig.hist(&steps, 10, "").unwrap();
+        assert_limits(&fig, (-0.15, 3.15), (0.0, 4.2));
+
+        let mut fig = Figure::new("");
+        fig.hist(&[1.0, f64::NAN, 2.0, 3.0], 3, "").unwrap();
+        assert_limits(&fig, (0.9, 3.1), (0.0, 1.05));
+
+        let (x, y) = ([0.0, 1.0, 2.0], [1.0, 2.0, 3.0]);
+        let mut fig = Figure::new("");
+        fig.errorbar(&x, &y, &[0.5, 1.0, 0.25], "");
+        assert_limits(&fig, (-0.1, 2.1), (0.3625, 3.3875));
+
+        let errors = ErrorBars {
+            x_below: vec![0.5, 1.0, 0.25],
+            x_above: vec![0.0, 0.0, 2.0],
+            ..Default::default()
+        };
+        let mut fig = Figure::new("");
+        fig.add(Series::errorbar(x.to_vec(), y.to_vec(), errors, ""));
+        assert_limits(&fig, (-0.725, 4.225), (0.9, 3.1));
+
+        let mut fig = Figure::new("");
+        fig.fill_between(&x, &y, &[0.0, -1.0, 5.0], "");
+        assert_limits(&fig, (-0.1, 2.1), (-1.3, 5.3));
+
+        let cells: Vec<f64> = (0..12).map(f64::from).collect();
+        let mut fig = Figure::new("");
+        fig.imshow(Heatmap::new(&cells, 3, 4).unwrap());
+        assert_limits(&fig, (-0.5, 3.5), (2.5, -0.5));
+        fig.scatter(&[1.0], &[2.0], "inside");
+        assert_limits(&fig, (-0.5, 3.5), (2.5, -0.5));
+        fig.add_series(&[0.0, 6.0], &[1.0, 1.0], "past the right edge");
+        assert_limits(&fig, (-0.5, 6.325), (2.5, -0.5));
     }
 }

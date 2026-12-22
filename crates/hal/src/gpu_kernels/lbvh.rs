@@ -176,35 +176,23 @@ pub fn build_lbvh(
 
     // Initialize counters
     encoder.clear_buffer(&counters_buffer, 0, None);
-
-    {
-        let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("LBVH Build Pass"),
-            timestamp_writes: None,
-        });
-
-        // 0. Initialize parent pointers to -1
-        compute_pass.set_pipeline(&pipeline_init);
-        compute_pass.set_bind_group(0, &bg_init, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_nodes, 256);
-        compute_pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-
-        // 1. Build tree structure
-        compute_pass.set_pipeline(&pipeline_tree);
-        compute_pass.set_bind_group(0, &bg_tree, &[]);
-        if num_elements > 1 {
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_elements - 1, 256);
-            compute_pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
-
-        // 2. Compute AABBs
-        compute_pass.set_pipeline(&pipeline_aabb);
-        compute_pass.set_bind_group(0, &bg_aabb, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_elements, 256);
-        compute_pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-
     ctx.submit(encoder);
+
+    use crate::gpu_kernels::dispatch_1d;
+    // 0. Initialize parent pointers to -1
+    ctx.run_kernel(&pipeline_init, &[&bg_init], dispatch_1d(num_nodes, 256), 1);
+    // 1. Build tree structure
+    if num_elements > 1 {
+        let groups = dispatch_1d(num_elements - 1, 256);
+        ctx.run_kernel(&pipeline_tree, &[&bg_tree], groups, 1);
+    }
+    // 2. Compute AABBs
+    ctx.run_kernel(
+        &pipeline_aabb,
+        &[&bg_aabb],
+        dispatch_1d(num_elements, 256),
+        1,
+    );
 
     ctx.return_buffer(
         counters_buffer,

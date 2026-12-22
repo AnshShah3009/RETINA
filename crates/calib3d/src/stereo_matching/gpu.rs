@@ -5,7 +5,7 @@
 use super::DisparityMap;
 use crate::Result;
 use cv_core::Error;
-use cv_hal::gpu::GpuContext;
+use cv_hal::gpu::{ComputeKernel, GpuContext};
 use cv_hal::gpu_utils::{estimate_image_buffer_size, fits_in_budget, read_gpu_max_bytes_from_env};
 use image::GrayImage;
 use std::sync::Arc;
@@ -14,8 +14,7 @@ use wgpu::util::DeviceExt;
 /// GPU-accelerated stereo matcher
 pub struct GpuStereoMatcher {
     ctx: Arc<GpuContext>,
-    stereo_pipeline: wgpu::ComputePipeline,
-    params_bind_group_layout: wgpu::BindGroupLayout,
+    stereo_pipeline: ComputeKernel,
     algorithm: GpuStereoAlgorithm,
 }
 
@@ -33,93 +32,12 @@ impl GpuStereoMatcher {
 
         let ctx = Arc::new(global_ctx.clone());
 
-        // Create bind group layout for stereo parameters
-        let params_bind_group_layout =
-            ctx.device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("Stereo Params Bind Group Layout"),
-                    entries: &[
-                        // Left image
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 0,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Texture {
-                                multisampled: false,
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            },
-                            count: None,
-                        },
-                        // Right image
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 1,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Texture {
-                                multisampled: false,
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            },
-                            count: None,
-                        },
-                        // Disparity output
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 2,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::StorageTexture {
-                                access: wgpu::StorageTextureAccess::WriteOnly,
-                                format: wgpu::TextureFormat::R32Float,
-                                view_dimension: wgpu::TextureViewDimension::D2,
-                            },
-                            count: None,
-                        },
-                        // Parameters uniform
-                        wgpu::BindGroupLayoutEntry {
-                            binding: 3,
-                            visibility: wgpu::ShaderStages::COMPUTE,
-                            ty: wgpu::BindingType::Buffer {
-                                ty: wgpu::BufferBindingType::Uniform,
-                                has_dynamic_offset: false,
-                                min_binding_size: None,
-                            },
-                            count: None,
-                        },
-                    ],
-                });
-
-        // Create shader module
-        let shader = ctx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Stereo Shader"),
-                source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
-                    "shaders/stereo.wgsl"
-                ))),
-            });
-
-        // Create compute pipeline
-        let pipeline_layout = ctx
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Stereo Pipeline Layout"),
-                bind_group_layouts: &[Some(&params_bind_group_layout)],
-                immediate_size: 0,
-            });
-
         let stereo_pipeline =
-            ctx.device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("Stereo Pipeline"),
-                    layout: Some(&pipeline_layout),
-                    module: &shader,
-                    entry_point: Some("main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    cache: None,
-                });
+            ctx.create_compute_pipeline(include_str!("shaders/stereo.wgsl"), "main");
 
         Ok(Self {
             ctx,
             stereo_pipeline,
-            params_bind_group_layout,
             algorithm,
         })
     }
@@ -217,7 +135,7 @@ impl GpuStereoMatcher {
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Stereo Bind Group"),
-                layout: &self.params_bind_group_layout,
+                layout: &self.stereo_pipeline.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -244,29 +162,20 @@ impl GpuStereoMatcher {
                 ],
             });
 
-        // Create command encoder and compute pass
+        let disparities = u64::from(max_disparity.abs_diff(min_disparity)) + 1;
+        self.ctx.run_kernel(
+            &self.stereo_pipeline,
+            &[&bind_group],
+            (width.div_ceil(16), height.div_ceil(16), 1),
+            disparities * u64::from(self.block_size()).pow(2),
+        );
+
         let mut encoder = self
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Stereo Encoder"),
+                label: Some("Stereo Readback"),
             });
-
-        {
-            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Stereo Compute Pass"),
-                timestamp_writes: None,
-            });
-
-            compute_pass.set_pipeline(&self.stereo_pipeline);
-            compute_pass.set_bind_group(0, &bind_group, &[]);
-
-            // Dispatch compute shader
-            let workgroup_size = 16;
-            let dispatch_x = (width + workgroup_size - 1) / workgroup_size;
-            let dispatch_y = (height + workgroup_size - 1) / workgroup_size;
-            compute_pass.dispatch_workgroups(dispatch_x, dispatch_y, 1);
-        }
 
         // R32Float rows must be padded to COPY_BYTES_PER_ROW_ALIGNMENT (256).
         let unpadded_bpr = width * 4;
