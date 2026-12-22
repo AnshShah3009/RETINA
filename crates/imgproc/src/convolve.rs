@@ -1,6 +1,7 @@
 use crate::channels::{
     Image8, RowPadding, border_value, from_planes, map_coord, round_to_u8, to_planes,
 };
+use crate::rows::{BOX_LANES, Divisor, round_to_bytes, slide_box, to_f32, weighted_sum};
 use cv_core::{Tensor, TensorShape};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::context::BorderMode as HalBorderMode;
@@ -9,7 +10,6 @@ use cv_hal::tensor_ext::{TensorToCpu, TensorToGpu};
 use cv_runtime::orchestrator::{RuntimeRunner, scheduler};
 use image::Pixel;
 use rayon::prelude::*;
-use wide::*;
 
 #[derive(Debug, Clone)]
 pub struct Kernel {
@@ -408,26 +408,6 @@ fn convolve_gpu<P: Pixel<Subpixel = u8>>(
     )
 }
 
-/// `out[i] = rows[0][i] * weights[0] + rows[1][i] * weights[1] + ...`, added
-/// in that order.
-fn weighted_sum(out: &mut [f32], rows: &[&[f32]], weights: &[f32]) {
-    let len = out.len();
-    let (chunks, tail) = out.as_chunks_mut::<16>();
-    for (i, out) in chunks.iter_mut().enumerate() {
-        let mut sum = [f32x8::ZERO; 2];
-        for (row, &w) in rows.iter().zip(weights) {
-            let (v, _) = row[i * 16..][..16].as_chunks::<8>();
-            sum[0] += f32x8::from(v[0]) * f32x8::splat(w);
-            sum[1] += f32x8::from(v[1]) * f32x8::splat(w);
-        }
-        out[..8].copy_from_slice(&sum[0].to_array());
-        out[8..].copy_from_slice(&sum[1].to_array());
-    }
-    for (i, out) in (len - tail.len()..len).zip(tail) {
-        *out = rows.iter().zip(weights).map(|(row, w)| row[i] * w).sum();
-    }
-}
-
 pub fn convolve_with_border_into_ctx<P: Pixel<Subpixel = u8>>(
     image: &Image8<P>,
     output: &mut Image8<P>,
@@ -463,7 +443,7 @@ pub fn convolve_with_border_into_ctx<P: Pixel<Subpixel = u8>>(
         padded
             .par_chunks_mut(stride)
             .zip(input.par_chunks(row_len))
-            .for_each(|(out, row)| padding.pad(row, out));
+            .for_each(|(out, row)| padding.pad(row, out, to_f32));
         let outside = vec![f32::from(fill); stride];
 
         output.par_chunks_mut(row_len).enumerate().for_each_init(
@@ -478,9 +458,7 @@ pub fn convolve_with_border_into_ctx<P: Pixel<Subpixel = u8>>(
                     taps.extend((0..kernel.width).map(|kx| &row[kx * channels..][..row_len]));
                 }
                 weighted_sum(sum, &taps, &kernel.data);
-                for (out, &sum) in out.iter_mut().zip(&*sum) {
-                    *out = round_to_u8(sum);
-                }
+                round_to_bytes(sum, 1.0, 0.0, out);
             },
         );
     });
@@ -585,7 +563,7 @@ pub(crate) fn separable_convolve_linear_into_ctx<P: Pixel<Subpixel = u8>>(
             .for_each_init(
                 || vec![0.0f32; padding.row_len()],
                 |padded, (out, row)| {
-                    padding.pad(row, padded);
+                    padding.pad(row, padded, to_f32);
                     let taps: Vec<&[f32]> = (0..kx.len())
                         .map(|k| &padded[k * channels..][..row_len])
                         .collect();
@@ -608,9 +586,7 @@ pub(crate) fn separable_convolve_linear_into_ctx<P: Pixel<Subpixel = u8>>(
                     })
                     .collect();
                 weighted_sum(sum, &taps, ky);
-                for (out, &sum) in out.iter_mut().zip(&*sum) {
-                    *out = round_to_u8(sum * scale + delta);
-                }
+                round_to_bytes(sum, scale, delta, out);
             },
         );
     });
@@ -821,7 +797,85 @@ fn box_blur_cpu_on<P: Pixel<Subpixel = u8>>(
     }
     let channels = usize::from(P::CHANNEL_COUNT);
     let (src, out): (&[u8], &mut [u8]) = (image, out);
-    group.run(|| box_blur_rows(src, out, width, height, channels, size, border));
+    match size {
+        1 => out.copy_from_slice(src),
+        2..=BOX_BLUR_MAX_SMALL_SIZE => {
+            group.run(|| box_blur_small(src, out, width, height, channels, size, border));
+        }
+        _ => group.run(|| box_blur_rows(src, out, width, height, channels, size, border)),
+    }
+}
+
+/// Largest box whose window sums, of `u16`, [`Divisor`] divides exactly.
+const BOX_BLUR_MAX_SMALL_SIZE: usize = 11;
+
+/// [`box_blur_rows`] for `size` from 2 to [`BOX_BLUR_MAX_SMALL_SIZE`]. The
+/// means of these sizes are exact ties or at least `1 / (2 n)` from one, far
+/// beyond the error of the dense loop. Only even sizes have ties.
+fn box_blur_small(
+    src: &[u8],
+    out: &mut [u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    size: usize,
+    border: BorderMode,
+) {
+    let row_len = width * channels;
+    let lo = -((size / 2) as isize);
+    let hi = lo + size as isize - 1;
+    let fill = border_value(border);
+    let padding = RowPadding::new(width, channels, size / 2, (size - 1) / 2, border);
+    let n = size * size;
+    let divisor = Divisor::new(n as u32);
+    let sums_len = row_len.next_multiple_of(BOX_LANES);
+
+    // Each band starts with the sums of `size - 1` rows, then slides down.
+    const BAND: usize = 64;
+    out.par_chunks_mut(row_len * BAND)
+        .enumerate()
+        .for_each(|(band, out_band)| {
+            let y0 = band * BAND;
+            // Samples behind the padded row only reach lanes that are cut off.
+            let mut padded = vec![0u8; padding.row_len() + BOX_LANES];
+            let mut last = vec![0u16; sums_len * size];
+            let mut sums = vec![0u16; sums_len];
+            let mut mean = vec![0u8; sums_len];
+            let mut slots = (0..size).cycle();
+            let mut slide_to = |row: isize, sums: &mut [u16]| {
+                match map_coord(row, height, border) {
+                    Some(y) => padding.pad(
+                        &src[y * row_len..][..row_len],
+                        &mut padded[..padding.row_len()],
+                        |row, out| out.copy_from_slice(row),
+                    ),
+                    None => padded.fill(fill),
+                }
+                let slot = slots.next().unwrap_or_default();
+                let last = &mut last[slot * sums_len..][..sums_len];
+                slide_box(&padded, size, channels, last, sums);
+            };
+            for k in lo..hi {
+                slide_to(y0 as isize + k, &mut sums);
+            }
+            for (y, out) in (y0..).zip(out_band.chunks_mut(row_len)) {
+                slide_to(y as isize + hi, &mut sums);
+                divisor.divide(&sums, &mut mean);
+                out.copy_from_slice(&mean[..row_len]);
+                if size % 2 == 1 {
+                    continue;
+                }
+                let w = 1.0 / n as f32;
+                for (i, (out, &sum)) in out.iter_mut().zip(&sums).enumerate() {
+                    // A tie: the quotient was rounded up without remainder.
+                    if usize::from(sum) + n / 2 == usize::from(*out) * n {
+                        *out = box_blur_dense_pixel(
+                            src, width, height, channels, i, y, lo, hi, w, border,
+                        );
+                    }
+                }
+            }
+        });
 }
 
 /// The running sums of [`box_blur_cpu_with_border_into`], which documents
@@ -849,7 +903,11 @@ fn box_blur_rows(
         .for_each_init(
             || vec![0u32; padding.row_len()],
             |padded, (sums, row)| {
-                padding.pad(row, padded);
+                padding.pad(row, padded, |row, out| {
+                    for (out, &v) in out.iter_mut().zip(row) {
+                        *out = u32::from(v);
+                    }
+                });
                 for c in 0..channels {
                     let leaving = padded.iter().skip(c).step_by(channels);
                     let entering = padded[size * channels..].iter().skip(c).step_by(channels);

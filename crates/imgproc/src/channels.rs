@@ -61,57 +61,36 @@ pub(crate) fn round_to_u8(v: f32) -> u8 {
 
 /// Source index of the coordinate `coord` on an axis of `len` pixels, `None`
 /// where a constant border supplies the value.
+#[inline]
 pub(crate) fn map_coord(coord: isize, len: usize, mode: BorderMode) -> Option<usize> {
     let n = len as isize;
+    if 0 <= coord && coord < n {
+        return Some(coord as usize);
+    }
     if n <= 0 {
         return None;
     }
-
-    match mode {
-        BorderMode::Constant(_) => {
-            if coord < 0 || coord >= n {
-                None
-            } else {
-                Some(coord as usize)
-            }
-        }
-        BorderMode::Replicate => Some(coord.clamp(0, n - 1) as usize),
-        BorderMode::Wrap => {
-            let mut c = coord % n;
-            if c < 0 {
-                c += n;
-            }
-            Some(c as usize)
-        }
+    // `coord` modulo `period`, without a division next to the image.
+    let wrap = |period: isize| match coord {
+        c if -period <= c && c < 0 => c + period,
+        c if 0 <= c && c < period => c,
+        c => c.rem_euclid(period),
+    };
+    let c = match mode {
+        BorderMode::Constant(_) => return None,
+        BorderMode::Replicate => coord.clamp(0, n - 1),
+        BorderMode::Wrap => wrap(n),
         BorderMode::Reflect => {
-            if n == 1 {
-                return Some(0);
-            }
-            let period = 2 * n;
-            let mut c = coord % period;
-            if c < 0 {
-                c += period;
-            }
-            if c >= n {
-                c = period - c - 1;
-            }
-            Some(c as usize)
+            let c = wrap(2 * n);
+            if c < n { c } else { 2 * n - 1 - c }
         }
+        BorderMode::Reflect101 if n == 1 => 0,
         BorderMode::Reflect101 => {
-            if n == 1 {
-                return Some(0);
-            }
-            let period = 2 * n - 2;
-            let mut c = coord % period;
-            if c < 0 {
-                c += period;
-            }
-            if c >= n {
-                c = period - c;
-            }
-            Some(c as usize)
+            let c = wrap(2 * n - 2);
+            if c < n { c } else { 2 * n - 2 - c }
         }
-    }
+    };
+    Some(c as usize)
 }
 
 /// Value of the pixels [`map_coord`] has no index for.
@@ -156,13 +135,16 @@ impl RowPadding {
         self.columns.len() * self.channels
     }
 
-    /// Fill `out`, of [`Self::row_len`] samples.
-    pub(crate) fn pad<T: From<u8>>(&self, row: &[u8], out: &mut [T]) {
+    /// Fill `out`, of [`Self::row_len`] samples. `convert` copies the row.
+    pub(crate) fn pad<T: From<u8>>(
+        &self,
+        row: &[u8],
+        out: &mut [T],
+        convert: impl Fn(&[u8], &mut [T]),
+    ) {
         let (before, rest) = out.split_at_mut(self.before * self.channels);
         let (inside, after) = rest.split_at_mut(self.width * self.channels);
-        for (out, &v) in inside.iter_mut().zip(row) {
-            *out = T::from(v);
-        }
+        convert(row, inside);
         self.pad_ends(row, before, &self.columns[..self.before]);
         self.pad_ends(row, after, &self.columns[self.before + self.width..]);
     }
@@ -182,6 +164,40 @@ impl RowPadding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The definitions in `cv::BorderTypes`, extended periodically.
+    #[test]
+    fn coordinates_outside_the_image() {
+        let indices = |len: usize, mode: BorderMode| -> Vec<_> {
+            (-7..8).map(|x| map_coord(x, len, mode)).collect()
+        };
+        let some = |v: [usize; 15]| v.map(Some).to_vec();
+        for (mode, want) in [
+            (
+                BorderMode::Replicate,
+                [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 2, 2, 2],
+            ),
+            (
+                BorderMode::Wrap,
+                [2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1],
+            ),
+            (
+                BorderMode::Reflect,
+                [0, 0, 1, 2, 2, 1, 0, 0, 1, 2, 2, 1, 0, 0, 1],
+            ),
+            (
+                BorderMode::Reflect101,
+                [1, 2, 1, 0, 1, 2, 1, 0, 1, 2, 1, 0, 1, 2, 1],
+            ),
+        ] {
+            assert_eq!(indices(3, mode), some(want), "{mode:?}");
+            assert_eq!(indices(1, mode), some([0; 15]), "{mode:?}");
+            assert_eq!(indices(0, mode), [None; 15], "{mode:?}");
+        }
+        let constant = indices(1, BorderMode::Constant(3));
+        assert_eq!(constant.iter().position(Option::is_some), Some(7));
+        assert_eq!(constant.iter().flatten().count(), 1);
+    }
 
     #[test]
     fn round_to_u8_is_round_ties_even() {
