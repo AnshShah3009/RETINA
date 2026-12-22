@@ -1,0 +1,747 @@
+//! USAC estimators of the homography, the fundamental and essential matrices
+//! and the camera pose.
+
+use crate::Result;
+use crate::essential::EssentialSolver;
+use crate::pnp::{PnpSolver, solve_pnp_refine_lens};
+use crate::robust_fit::{Problem, UsacOptions, search};
+use crate::two_view::{Pair, motion_from_essential};
+use crate::usac::UsacResult;
+use cv_core::{CameraIntrinsics, Error, LensModel, PinholeModel, Pose};
+use nalgebra::{Matrix3, Point2, Point3, SMatrix, SVector, Vector2, Vector3};
+
+/// The homography that maps most of `src` onto `dst`, as `cv::findHomography`
+/// finds it with a `USAC_*` method. Needs four points, no three on a line.
+///
+/// An inlier lies within `options.threshold` pixels of its place in the second
+/// image. The model minimises the squared distances of the inliers, and has a
+/// Frobenius norm of 1, or a last element of 1 where that is not close to zero.
+///
+/// # Errors
+/// Fewer than four points, lists of different lengths, values that are not
+/// finite, or only degenerate samples.
+///
+/// ```
+/// use cv_calib3d::{ScoreMethod, UsacOptions, find_homography_usac};
+/// use nalgebra::{Matrix3, Point2, Vector3};
+///
+/// let truth = Matrix3::new(1.1, 0.1, 20.0, -0.05, 0.95, 8.0, 1e-4, 2e-4, 1.0);
+/// let src: Vec<_> =
+///     (0..30).map(|i| Point2::new((i % 6) as f64 * 50.0, (i / 6) as f64 * 40.0)).collect();
+/// let mut dst: Vec<_> = src
+///     .iter()
+///     .map(|p| Point2::from_homogeneous(truth * p.to_homogeneous()).unwrap())
+///     .collect();
+/// for i in [2, 11, 17, 23] {
+///     dst[i].y -= 60.0;
+/// }
+/// let options = UsacOptions { scoring: ScoreMethod::Magsac, ..UsacOptions::new(2.0) };
+/// let fit = find_homography_usac(&src, &dst, &options).unwrap();
+/// assert!((fit.model - truth).norm() < 1e-8);
+/// assert_eq!(fit.inliers, 26);
+/// ```
+pub fn find_homography_usac(
+    src: &[Point2<f64>],
+    dst: &[Point2<f64>],
+    options: &UsacOptions,
+) -> Result<UsacResult<Matrix3<f64>>> {
+    let mut fit = search(&HomographyProblem(Images::new(src, dst)?), options)?;
+    let h = &mut fit.model;
+    *h /= h.norm();
+    if h[(2, 2)].abs() > 1e-9 {
+        *h /= h[(2, 2)];
+    }
+    Ok(fit)
+}
+
+/// The fundamental matrix that most of the matches agree on, as
+/// `cv::findFundamentalMat` finds it with a `USAC_*` method. Needs seven
+/// matches, not all in one plane.
+///
+/// Inliers have a Sampson distance of at most `options.threshold` pixels. The
+/// model minimises those distances and has a Frobenius norm of 1.
+///
+/// # Errors
+/// Fewer than seven points, lists of different lengths, values that are not
+/// finite, or only degenerate samples.
+///
+/// ```
+/// use cv_calib3d::{UsacOptions, find_fundamental_mat_usac};
+/// use nalgebra::{Point2, Point3, Vector3};
+///
+/// // A camera with a focal length of 500 that moves sideways.
+/// let project = |p: &Point3<f64>, x: f64| {
+///     Point2::new((p.x - x) / p.z * 500.0 + 320.0, p.y / p.z * 500.0 + 240.0)
+/// };
+/// let scene: Vec<_> = (0..40)
+///     .map(|i| {
+///         let depth = 3.0 + (i * 7 % 11) as f64 * 0.3;
+///         Point3::new((i % 8) as f64 * 0.4 - 1.4, (i / 8) as f64 * 0.4 - 0.8, depth)
+///     })
+///     .collect();
+/// let a: Vec<_> = scene.iter().map(|p| project(p, 0.0)).collect();
+/// let mut b: Vec<_> = scene.iter().map(|p| project(p, 0.3)).collect();
+/// b[9].y += 30.0;
+/// let fit = find_fundamental_mat_usac(&a, &b, &UsacOptions::new(1.0)).unwrap();
+/// // Every match stays on its row.
+/// assert!((fit.model[(1, 2)] + fit.model[(2, 1)]).abs() < 1e-9);
+/// assert_eq!((fit.inliers, fit.mask[9]), (39, false));
+/// ```
+pub fn find_fundamental_mat_usac(
+    pts1: &[Point2<f64>],
+    pts2: &[Point2<f64>],
+    options: &UsacOptions,
+) -> Result<UsacResult<Matrix3<f64>>> {
+    let mut fit = search(&FundamentalProblem(Images::new(pts1, pts2)?), options)?;
+    fit.model /= fit.model.norm();
+    Ok(fit)
+}
+
+/// The essential matrix that most of the matches agree on, as
+/// `cv::findEssentialMat` finds it with a `USAC_*` method. Needs five matches.
+///
+/// Both images come from the camera `intrinsics`, without distortion. Inliers
+/// have a Sampson distance of at most `options.threshold` pixels, which the
+/// model minimises over all valid essential matrices.
+/// [`recover_pose_from_essential`](crate::recover_pose_from_essential) gives
+/// the motion.
+///
+/// # Errors
+/// Fewer than five points, lists of different lengths, values that are not
+/// finite, a camera without a focal length, or only degenerate samples.
+pub fn find_essential_mat_usac(
+    pts1: &[Point2<f64>],
+    pts2: &[Point2<f64>],
+    intrinsics: &CameraIntrinsics,
+    options: &UsacOptions,
+) -> Result<UsacResult<Matrix3<f64>>> {
+    // Checks the lengths and the values.
+    Images::new(pts1, pts2)?;
+    let k = intrinsics;
+    let focal = 0.5 * (k.fx + k.fy);
+    if intrinsics.try_inverse_matrix().is_none() || !(focal > 0.0 && focal.is_finite()) {
+        return Err(Error::InvalidInput(format!(
+            "the focal lengths must be positive, got {} and {}",
+            k.fx, k.fy
+        )));
+    }
+    let ray = |p: &Point2<f64>| Vector2::new((p.x - k.cx) / k.fx, (p.y - k.cy) / k.fy);
+    let problem = EssentialProblem {
+        rays: pts1
+            .iter()
+            .zip(pts2)
+            .map(|(a, b)| (ray(a), ray(b)))
+            .collect(),
+        focal,
+    };
+    search(&problem, options)
+}
+
+/// The camera pose that most of the points agree on, for any [`LensModel`], as
+/// `cv::solvePnPRansac` finds it with a `USAC_*` method. Needs four points.
+///
+/// Errors are distances in the distorted image, in pixels.
+///
+/// # Errors
+/// Fewer than four points, lists of different lengths, values that are not
+/// finite, a camera without a focal length, or only degenerate samples.
+///
+/// ```
+/// use cv_calib3d::{UsacOptions, project_points_with_distortion, solve_pnp_usac};
+/// use cv_core::{CameraIntrinsics, Distortion, Pose};
+/// use nalgebra::{Matrix3, Point3, Vector3};
+///
+/// let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+/// let lens = Distortion::new(-0.1, 0.01, 0.0, 0.0, 0.0);
+/// let pose = Pose::new(Matrix3::identity(), Vector3::new(0.1, -0.2, 4.0));
+/// let object: Vec<_> = (0..16)
+///     .map(|i| Point3::new((i % 4) as f64 - 1.5, (i / 4) as f64 - 1.0, (i % 3) as f64 * 0.4))
+///     .collect();
+/// let mut pixels = project_points_with_distortion(&object, &k, &pose, &lens).unwrap();
+/// pixels[5].x += 40.0;
+/// let fit = solve_pnp_usac(&object, &pixels, &k, &lens, &UsacOptions::new(2.0)).unwrap();
+/// assert!((fit.model.translation - pose.translation).norm() < 1e-8);
+/// assert_eq!(fit.inliers, 15);
+/// ```
+pub fn solve_pnp_usac<L: LensModel>(
+    object_points: &[Point3<f64>],
+    image_points: &[Point2<f64>],
+    intrinsics: &CameraIntrinsics,
+    lens: &L,
+    options: &UsacOptions,
+) -> Result<UsacResult<Pose>> {
+    if object_points.len() != image_points.len() || object_points.len() < 4 {
+        return Err(Error::InvalidInput(format!(
+            "solve_pnp_usac needs >=4 paired points, got {} and {}",
+            object_points.len(),
+            image_points.len()
+        )));
+    }
+    let finite = object_points.iter().flat_map(|p| p.coords.iter());
+    if !finite
+        .chain(image_points.iter().flat_map(|p| p.coords.iter()))
+        .all(|v| v.is_finite())
+    {
+        return Err(Error::InvalidInput("the points must be finite".into()));
+    }
+    if intrinsics.try_inverse_matrix().is_none() {
+        return Err(Error::InvalidInput(
+            "the focal lengths must not be zero".into(),
+        ));
+    }
+    let problem = PoseProblem {
+        object: object_points,
+        image: image_points,
+        model: PinholeModel::new(*intrinsics, *lens),
+    };
+    search(&problem, options)
+}
+
+/// Matches between two images, in pixels and in coordinates with zero mean and
+/// a spread near one.
+struct Images {
+    pixels: [Vec<Point2<f64>>; 2],
+    scaled: [Vec<Vector3<f64>>; 2],
+    /// Pixels to scaled coordinates.
+    scaling: [Matrix3<f64>; 2],
+}
+
+impl Images {
+    fn new(a: &[Point2<f64>], b: &[Point2<f64>]) -> Result<Self> {
+        if a.len() != b.len() {
+            return Err(Error::InvalidInput(format!(
+                "{} points in the first image and {} in the second",
+                a.len(),
+                b.len()
+            )));
+        }
+        if !a
+            .iter()
+            .chain(b)
+            .all(|p| p.x.is_finite() && p.y.is_finite())
+        {
+            return Err(Error::InvalidInput("the points must be finite".into()));
+        }
+        let scaling = [a, b].map(|points| {
+            let per = 1.0 / points.len().max(1) as f64;
+            let mean = points.iter().map(|p| p.coords * per).sum::<Vector2<f64>>();
+            let spread = points
+                .iter()
+                .map(|p| (p.coords - mean).norm() * per)
+                .sum::<f64>();
+            let s = if spread > 0.0 {
+                std::f64::consts::SQRT_2 / spread
+            } else {
+                1.0
+            };
+            Matrix3::new(s, 0.0, -s * mean.x, 0.0, s, -s * mean.y, 0.0, 0.0, 1.0)
+        });
+        let scale = |points: &[Point2<f64>], m: &Matrix3<f64>| {
+            points.iter().map(|p| m * p.to_homogeneous()).collect()
+        };
+        Ok(Self {
+            scaled: [scale(a, &scaling[0]), scale(b, &scaling[1])],
+            pixels: [a.to_vec(), b.to_vec()],
+            scaling,
+        })
+    }
+}
+
+struct HomographyProblem(Images);
+
+/// The matrix that maps the first three unit points and `(1, 1, 1)` to `p`,
+/// and the coordinates of the fourth point in the first three. `None` when
+/// three of the points are on a line.
+fn projective_basis(p: [Vector3<f64>; 4]) -> Option<(Matrix3<f64>, Vector3<f64>)> {
+    let m = Matrix3::from_columns(&p[..3]);
+    let weights = m.try_inverse()? * p[3];
+    if !weights.iter().all(|w| w.abs() > 1e-6 && w.abs() < 1e6) {
+        return None;
+    }
+    Some((m * Matrix3::from_diagonal(&weights), weights))
+}
+
+impl Problem for HomographyProblem {
+    type Model = Matrix3<f64>;
+    const SAMPLE: usize = 4;
+
+    fn len(&self) -> usize {
+        self.0.pixels[0].len()
+    }
+
+    fn solve(&self, sample: &[usize], models: &mut Vec<Self::Model>) {
+        let corners = |image: usize| [0, 1, 2, 3].map(|i| self.0.scaled[image][sample[i]]);
+        let Some((from, w1)) = projective_basis(corners(0)) else {
+            return;
+        };
+        let Some((to, w2)) = projective_basis(corners(1)) else {
+            return;
+        };
+        // Each weight has the sign of a triangle's area. They change together,
+        // or the four points are not seen from one side of the plane.
+        let signs = w1.component_mul(&w2);
+        if signs.min() < 0.0 && signs.max() > 0.0 {
+            return;
+        }
+        let Some(inverse) = from.try_inverse() else {
+            return;
+        };
+        let Some(back) = self.0.scaling[1].try_inverse() else {
+            return;
+        };
+        models.push(back * to * inverse * self.0.scaling[0]);
+    }
+
+    /// Gauss-Newton on the distances in the second image.
+    fn refit(&self, inliers: &[usize], start: &Self::Model) -> Option<Self::Model> {
+        let back = self.0.scaling[1].try_inverse()?;
+        let mut h = self.0.scaling[1] * start * self.0.scaling[0].try_inverse()?;
+        for _ in 0..3 {
+            h /= h.norm();
+            // The normal matrix consists of sums of weights times `a a'`: the
+            // weights of its blocks [0,0] = [1,1], [2,0], [2,1] and [2,2].
+            let mut sums = [Matrix3::<f64>::zeros(); 4];
+            let mut right = Matrix3::<f64>::zeros();
+            for &i in inliers {
+                let (a, b) = (&self.0.scaled[0][i], &self.0.scaled[1][i]);
+                let p = h * a;
+                let w = 1.0 / p.z;
+                if !w.is_finite() {
+                    return None;
+                }
+                let (x, y) = (p.x * w, p.y * w);
+                let (rx, ry) = (x - b.x, y - b.y);
+                let ww = w * w;
+                for (sum, weight) in sums.iter_mut().zip([1.0, -x, -y, x * x + y * y]) {
+                    let q = a * (ww * weight);
+                    for column in 0..3 {
+                        for row in column..3 {
+                            sum[(row, column)] += q[row] * a[column];
+                        }
+                    }
+                }
+                for (row, r) in [rx, ry, -(x * rx + y * ry)].into_iter().enumerate() {
+                    for column in 0..3 {
+                        right[(row, column)] += w * r * a[column];
+                    }
+                }
+            }
+            let mut jtj = SMatrix::<f64, 9, 9>::zeros();
+            for (row, column, sum) in [(0, 0, 0), (1, 1, 0), (2, 0, 1), (2, 1, 2), (2, 2, 3)] {
+                sums[sum].fill_upper_triangle_with_lower_triangle();
+                jtj.fixed_view_mut::<3, 3>(3 * row, 3 * column)
+                    .copy_from(&sums[sum]);
+            }
+            let jtr = SVector::<f64, 9>::from_fn(|i, _| right[(i / 3, i % 3)]);
+            // The scale of h changes nothing. Hold it, which also makes the
+            // system definite.
+            let direction = SVector::<f64, 9>::from_fn(|i, _| h[(i / 3, i % 3)]);
+            jtj.syger(jtj.trace(), &direction, &direction, 1.0);
+            let step = jtj.cholesky()?.solve(&jtr);
+            h -= Matrix3::from_row_slice(step.as_slice());
+            if step.norm() < 1e-12 {
+                break;
+            }
+        }
+        Some(back * h * self.0.scaling[0])
+    }
+
+    fn squared_errors(
+        &self,
+        h: &Self::Model,
+        points: impl Iterator<Item = usize>,
+        out: &mut [f64],
+    ) {
+        let [a, b] = &self.0.pixels;
+        for (i, e) in points.zip(out) {
+            let (a, b) = (&a[i], &b[i]);
+            let w = 1.0 / (h[(2, 0)] * a.x + h[(2, 1)] * a.y + h[(2, 2)]);
+            let x = (h[(0, 0)] * a.x + h[(0, 1)] * a.y + h[(0, 2)]) * w - b.x;
+            let y = (h[(1, 0)] * a.x + h[(1, 1)] * a.y + h[(1, 2)]) * w - b.y;
+            *e = x * x + y * y;
+        }
+    }
+
+    fn positions(&self) -> Vec<Point2<f64>> {
+        self.0.pixels[0].clone()
+    }
+}
+
+struct FundamentalProblem(Images);
+
+impl FundamentalProblem {
+    /// From scaled coordinates to pixels.
+    fn to_pixels(&self, f: &Matrix3<f64>) -> Matrix3<f64> {
+        let f = self.0.scaling[1].transpose() * f * self.0.scaling[0];
+        f / f.norm()
+    }
+}
+
+/// The two matrices that span the solutions of `x2' F x1 = 0` for seven
+/// matches, by elimination with full pivoting. `None` when there are more.
+fn seven_point_basis(rows: [[f64; 9]; 7]) -> Option<[Matrix3<f64>; 2]> {
+    let mut m = rows;
+    let mut order: [usize; 9] = std::array::from_fn(|i| i);
+    for k in 0..7 {
+        let (mut row, mut column) = (k, k);
+        for i in k..7 {
+            for j in k..9 {
+                if m[i][j].abs() > m[row][column].abs() {
+                    (row, column) = (i, j);
+                }
+            }
+        }
+        if !(m[row][column].abs() > 1e-9) {
+            return None;
+        }
+        m.swap(k, row);
+        order.swap(k, column);
+        for r in &mut m {
+            r.swap(k, column);
+        }
+        let pivot = m[k];
+        for (i, r) in m.iter_mut().enumerate() {
+            if i != k {
+                let factor = r[k] / pivot[k];
+                for j in k..9 {
+                    r[j] -= factor * pivot[j];
+                }
+            }
+        }
+    }
+    Some([7, 8].map(|free| {
+        let mut f = [0.0; 9];
+        f[order[free]] = 1.0;
+        for k in 0..7 {
+            f[order[k]] = -m[k][free] / m[k][k];
+        }
+        let f = Matrix3::from_row_slice(&f);
+        f / f.norm()
+    }))
+}
+
+fn adjugate(m: &Matrix3<f64>) -> Matrix3<f64> {
+    let [a, b, c] = [0, 1, 2].map(|i| m.column(i).into_owned());
+    Matrix3::from_rows(&[
+        b.cross(&c).transpose(),
+        c.cross(&a).transpose(),
+        a.cross(&b).transpose(),
+    ])
+}
+
+/// The real roots of `c[3] x^3 + c[2] x^2 + c[1] x + c[0]`.
+fn real_roots(c: [f64; 4]) -> Vec<f64> {
+    let scale = c.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    if c[3].abs() <= 1e-12 * scale {
+        if c[2].abs() <= 1e-12 * scale {
+            return if c[1] != 0.0 {
+                vec![-c[0] / c[1]]
+            } else {
+                Vec::new()
+            };
+        }
+        let discriminant = c[1] * c[1] - 4.0 * c[2] * c[0];
+        if discriminant < 0.0 {
+            return Vec::new();
+        }
+        let q = -0.5 * (c[1] + discriminant.sqrt().copysign(c[1]));
+        let mut roots = vec![q / c[2]];
+        if q != 0.0 {
+            roots.push(c[0] / q);
+        }
+        return roots;
+    }
+    let (a, b, d) = (c[2] / c[3], c[1] / c[3], c[0] / c[3]);
+    let q = (a * a - 3.0 * b) / 9.0;
+    let r = (2.0 * a * a * a - 9.0 * a * b + 27.0 * d) / 54.0;
+    let mut roots = if r * r < q * q * q {
+        let theta = (r / (q * q * q).sqrt()).clamp(-1.0, 1.0).acos();
+        [0.0, 1.0, -1.0]
+            .map(|turn| {
+                -2.0 * q.sqrt() * ((theta + turn * std::f64::consts::TAU) / 3.0).cos() - a / 3.0
+            })
+            .to_vec()
+    } else {
+        let s = -(r.abs() + (r * r - q * q * q).sqrt()).cbrt().copysign(r);
+        let t = if s != 0.0 { q / s } else { 0.0 };
+        vec![s + t - a / 3.0]
+    };
+    // The closed form loses digits to cancellation; a Newton step returns them.
+    for x in &mut roots {
+        for _ in 0..2 {
+            let value = ((*x + a) * *x + b) * *x + d;
+            let slope = (3.0 * *x + 2.0 * a) * *x + b;
+            if slope != 0.0 {
+                *x -= value / slope;
+            }
+        }
+    }
+    roots
+}
+
+impl Problem for FundamentalProblem {
+    type Model = Matrix3<f64>;
+    const SAMPLE: usize = 7;
+
+    fn len(&self) -> usize {
+        self.0.pixels[0].len()
+    }
+
+    fn solve(&self, sample: &[usize], models: &mut Vec<Self::Model>) {
+        let rows = std::array::from_fn(|i| {
+            let (a, b) = (self.0.scaled[0][sample[i]], self.0.scaled[1][sample[i]]);
+            std::array::from_fn(|j| b[j / 3] * a[j % 3])
+        });
+        let Some([f, g]) = seven_point_basis(rows) else {
+            return;
+        };
+        // det(g + x d) = 0.
+        let d = f - g;
+        let cubic = [
+            g.determinant(),
+            (adjugate(&g) * d).trace(),
+            (adjugate(&d) * g).trace(),
+            d.determinant(),
+        ];
+        for x in real_roots(cubic) {
+            let f = self.to_pixels(&(g + d * x));
+            if f.iter().all(|v| v.is_finite()) {
+                models.push(f);
+            }
+        }
+    }
+
+    /// Gauss-Newton on the Sampson distances, over matrices of norm 1 and
+    /// determinant 0.
+    fn refit(&self, inliers: &[usize], start: &Self::Model) -> Option<Self::Model> {
+        if inliers.len() < 8 {
+            return None;
+        }
+        let first = self.0.scaling[0].try_inverse()?;
+        let second = self.0.scaling[1].try_inverse()?;
+        let mut f = second.transpose() * start * first;
+        f /= f.norm();
+        // Distances are in pixels of either image.
+        let units = [self.0.scaling[0][(0, 0)], self.0.scaling[1][(0, 0)]].map(|s| s * s);
+        for _ in 0..5 {
+            let mut jtj = SMatrix::<f64, 9, 9>::zeros();
+            let mut jtr = SVector::<f64, 9>::zeros();
+            for &i in inliers {
+                let (a, b) = (&self.0.scaled[0][i], &self.0.scaled[1][i]);
+                let (l2, l1) = (f * a, f.tr_mul(b));
+                let norm = units[1] * l2.xy().norm_squared() + units[0] * l1.xy().norm_squared();
+                if !(norm > 0.0) {
+                    continue;
+                }
+                let per = 1.0 / norm.sqrt();
+                let r = b.dot(&l2) * per;
+                let (g2, g1) = (l2 * (units[1] * r * per), l1 * (units[0] * r * per));
+                let row = SVector::<f64, 9>::from_fn(|j, _| {
+                    let (y, x) = (j / 3, j % 3);
+                    let of_second = if y < 2 { g2[y] * a[x] } else { 0.0 };
+                    let of_first = if x < 2 { g1[x] * b[y] } else { 0.0 };
+                    per * (b[y] * a[x] - of_second - of_first)
+                });
+                jtj.syger(1.0, &row, &row, 1.0);
+                jtr.axpy(r, &row, 1.0);
+            }
+            jtj.fill_upper_triangle_with_lower_triangle();
+            let scale = jtj.trace();
+            // The step that keeps both constraints to first order.
+            let cofactors = adjugate(&f).transpose();
+            let mut system = SMatrix::<f64, 11, 11>::zeros();
+            let mut right = SVector::<f64, 11>::zeros();
+            system
+                .fixed_view_mut::<9, 9>(0, 0)
+                .copy_from(&(jtj / scale));
+            right.fixed_rows_mut::<9>(0).copy_from(&(-jtr / scale));
+            for j in 0..9 {
+                let at = (j / 3, j % 3);
+                for (k, constraint) in [&f, &cofactors].into_iter().enumerate() {
+                    system[(j, 9 + k)] = constraint[at];
+                    system[(9 + k, j)] = constraint[at];
+                }
+            }
+            right[10] = -f.determinant();
+            let step = system.lu().solve(&right)?;
+            let step = step.fixed_rows::<9>(0);
+            if !step.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            f += Matrix3::from_fn(|y, x| step[3 * y + x]);
+            f /= f.norm();
+            if step.norm() < 1e-12 {
+                break;
+            }
+        }
+        Some(self.to_pixels(&crate::dlt::enforce_rank2(&f)?))
+    }
+
+    fn squared_errors(
+        &self,
+        f: &Self::Model,
+        points: impl Iterator<Item = usize>,
+        out: &mut [f64],
+    ) {
+        let [a, b] = &self.0.pixels;
+        for (i, e) in points.zip(out) {
+            let (a, b) = (&a[i], &b[i]);
+            *e = sampson(f, a.x, a.y, b.x, b.y);
+        }
+    }
+
+    fn positions(&self) -> Vec<Point2<f64>> {
+        self.0.pixels[0].clone()
+    }
+}
+
+/// The squared Sampson distance.
+#[inline]
+fn sampson(f: &Matrix3<f64>, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let u2 = f[(0, 0)] * x1 + f[(0, 1)] * y1 + f[(0, 2)];
+    let v2 = f[(1, 0)] * x1 + f[(1, 1)] * y1 + f[(1, 2)];
+    let w2 = f[(2, 0)] * x1 + f[(2, 1)] * y1 + f[(2, 2)];
+    let u1 = f[(0, 0)] * x2 + f[(1, 0)] * y2 + f[(2, 0)];
+    let v1 = f[(0, 1)] * x2 + f[(1, 1)] * y2 + f[(2, 1)];
+    let value = x2 * u2 + y2 * v2 + w2;
+    value * value / (u2 * u2 + v2 * v2 + u1 * u1 + v1 * v1)
+}
+
+struct EssentialProblem {
+    rays: Vec<Pair>,
+    /// Pixels per unit of the rays.
+    focal: f64,
+}
+
+impl Problem for EssentialProblem {
+    type Model = Matrix3<f64>;
+    const SAMPLE: usize = 5;
+
+    fn len(&self) -> usize {
+        self.rays.len()
+    }
+
+    fn solve(&self, sample: &[usize], models: &mut Vec<Self::Model>) {
+        // A repeated match leaves a family of solutions.
+        let repeated = |i: usize| {
+            let same = |&j: &usize| self.rays[j] == self.rays[sample[i]];
+            sample[..i].iter().any(same)
+        };
+        if (1..Self::SAMPLE).any(repeated) {
+            return;
+        }
+        let a = [0, 1, 2, 3, 4].map(|i| self.rays[sample[i]].0.into());
+        let b = [0, 1, 2, 3, 4].map(|i| self.rays[sample[i]].1.into());
+        if let Ok(candidates) = EssentialSolver::estimate_5point(&a, &b) {
+            models.extend(
+                candidates
+                    .into_iter()
+                    .filter(|e| e.iter().all(|v| v.is_finite())),
+            );
+        }
+    }
+
+    fn refit(&self, inliers: &[usize], start: &Self::Model) -> Option<Self::Model> {
+        let chosen: Vec<Pair> = inliers.iter().map(|&i| self.rays[i]).collect();
+        let motion = motion_from_essential(start)?;
+        Some(motion.refine(&chosen, f64::INFINITY).essential())
+    }
+
+    fn squared_errors(
+        &self,
+        e: &Self::Model,
+        points: impl Iterator<Item = usize>,
+        out: &mut [f64],
+    ) {
+        let scale = self.focal * self.focal;
+        for (i, out) in points.zip(out) {
+            let (a, b) = &self.rays[i];
+            *out = scale * sampson(e, a.x, a.y, b.x, b.y);
+        }
+    }
+
+    fn positions(&self) -> Vec<Point2<f64>> {
+        self.rays.iter().map(|(a, _)| Point2::from(*a)).collect()
+    }
+}
+
+struct PoseProblem<'a, L> {
+    object: &'a [Point3<f64>],
+    image: &'a [Point2<f64>],
+    model: PinholeModel<L>,
+}
+
+impl<L: LensModel> Problem for PoseProblem<'_, L> {
+    type Model = Pose;
+    const SAMPLE: usize = 3;
+
+    fn len(&self) -> usize {
+        self.object.len()
+    }
+
+    fn solve(&self, sample: &[usize], models: &mut Vec<Self::Model>) {
+        let object = [0, 1, 2].map(|i| self.object[sample[i]].coords);
+        let image = [0, 1, 2].map(|i| self.image[sample[i]].into());
+        if let Ok(poses) = PnpSolver::estimate_p3p(&object, &image, &self.model) {
+            models.extend(poses);
+        }
+    }
+
+    fn refit(&self, inliers: &[usize], start: &Self::Model) -> Option<Self::Model> {
+        let object: Vec<_> = inliers.iter().map(|&i| self.object[i]).collect();
+        let image: Vec<_> = inliers.iter().map(|&i| self.image[i]).collect();
+        let (k, lens) = (&self.model.intrinsics, &self.model.distortion);
+        solve_pnp_refine_lens(start, &object, &image, k, lens, 10).ok()
+    }
+
+    fn squared_errors(
+        &self,
+        pose: &Self::Model,
+        points: impl Iterator<Item = usize>,
+        out: &mut [f64],
+    ) {
+        let k = &self.model.intrinsics;
+        let rotation = pose.rotation_matrix();
+        for (i, e) in points.zip(out) {
+            let (p, q) = (&self.object[i], &self.image[i]);
+            let pc = rotation * p.coords + pose.translation;
+            // A point behind the camera has no pixel.
+            *e = if pc.z > 0.0 {
+                let (xd, yd) = self.model.distortion.distort(pc.x / pc.z, pc.y / pc.z);
+                (k.fx * xd + k.cx - q.x).powi(2) + (k.fy * yd + k.cy - q.y).powi(2)
+            } else {
+                f64::INFINITY
+            };
+        }
+    }
+
+    fn positions(&self) -> Vec<Point2<f64>> {
+        self.image.to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cubic_roots() {
+        let check = |coefficients: [f64; 4], expected: &[f64]| {
+            let mut roots = real_roots(coefficients);
+            roots.sort_by(f64::total_cmp);
+            assert_eq!(roots.len(), expected.len(), "{coefficients:?}: {roots:?}");
+            for (a, b) in roots.iter().zip(expected) {
+                assert!((a - b).abs() < 1e-12, "{coefficients:?}: {roots:?}");
+            }
+        };
+        // (x - 1)(x - 2)(x + 3), and its negative.
+        check([6.0, -7.0, 0.0, 1.0], &[-3.0, 1.0, 2.0]);
+        check([-6.0, 7.0, 0.0, -1.0], &[-3.0, 1.0, 2.0]);
+        // (x - 2)(x^2 + 1), x^2 - 4, 2x - 1, a constant.
+        check([-2.0, 1.0, -2.0, 1.0], &[2.0]);
+        check([-4.0, 0.0, 1.0, 0.0], &[-2.0, 2.0]);
+        check([-1.0, 2.0, 0.0, 0.0], &[0.5]);
+        check([1.0, 0.0, 0.0, 0.0], &[]);
+        check([1.0, 0.0, 1.0, 0.0], &[]);
+    }
+}

@@ -45,6 +45,23 @@ pub use ransac::{
 pub mod usac;
 pub use usac::*;
 
+mod robust_fit;
+pub use robust_fit::UsacOptions;
+
+/// Homography, fundamental and essential matrix and pose with a choice of
+/// sampling, scoring and local optimisation.
+pub mod usac_models;
+pub use usac_models::{
+    find_essential_mat_usac, find_fundamental_mat_usac, find_homography_usac, solve_pnp_usac,
+};
+
+/// Robust 2-D and 3-D affine and similarity transforms.
+pub mod affine;
+pub use affine::{
+    estimate_affine_2d, estimate_affine_3d, estimate_affine_partial_2d, estimate_similarity_3d,
+    fit_similarity_3d,
+};
+
 pub mod pnp;
 pub use pnp::{
     solve_pnp_dlt, solve_pnp_lens, solve_pnp_ransac, solve_pnp_ransac_lens, solve_pnp_refine,
