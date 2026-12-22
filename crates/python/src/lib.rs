@@ -14,6 +14,7 @@ mod optimize;
 mod photo;
 mod runtime;
 mod signal;
+mod slam;
 mod video;
 
 use pyo3::prelude::*;
@@ -32,6 +33,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     submodule(m, "imgproc", imgproc::register)?;
     submodule(m, "features", features::register)?;
     submodule(m, "geometry", geometry::register)?;
+    submodule(m, "slam", slam::register)?;
     submodule(m, "optimize", optimize::register)?;
     submodule(m, "signal", signal::register)?;
     submodule(m, "photo", photo::register)?;

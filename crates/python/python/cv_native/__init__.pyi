@@ -6,6 +6,7 @@ from . import optimize as optimize
 from . import photo as photo
 from . import runtime as runtime
 from . import signal as signal
+from . import slam as slam
 from . import video as video
 
 __all__ = [
@@ -18,6 +19,7 @@ __all__ = [
     "photo",
     "runtime",
     "signal",
+    "slam",
     "video",
 ]
 

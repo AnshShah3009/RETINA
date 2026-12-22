@@ -87,9 +87,14 @@ pub fn runner_if(gpu_supported: bool) -> Result<RuntimeRunner> {
 pub fn group() -> Result<Arc<ResourceGroup>> {
     Ok(match device() {
         Device::Auto => scheduler()?.best_gpu_or_cpu()?,
-        Device::Cpu => scheduler()?.get_default_group()?,
+        Device::Cpu => cpu_group()?,
         Device::Gpu => gpu_group()?,
     })
+}
+
+/// The CPU group, for functions whose GPU version does not work.
+pub fn cpu_group() -> Result<Arc<ResourceGroup>> {
+    Ok(scheduler()?.get_default_group()?)
 }
 
 /// Like [`runner`], for functions that take a [`ComputeDevice`].
