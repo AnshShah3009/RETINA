@@ -69,7 +69,7 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   size returns `InvalidInput`.
 - GPU Farneback and TV-L1 are ports of OpenCV's algorithms (`Tvl1Config` gained
   `num_scales`, `scale_step`, `median_filtering`; defaults are OpenCV's).
-- Dependencies: wgpu 30, CubeCL 0.11, egui 0.37, nalgebra 0.35, rand 0.10,
+- Dependencies: wgpu 30, CubeCL 0.11, egui 0.38, nalgebra 0.35, rand 0.10,
   rstar 0.14, las 0.11, pollster 1.0, criterion 0.8.
 
 ### Security

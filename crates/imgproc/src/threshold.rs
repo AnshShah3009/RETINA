@@ -46,7 +46,7 @@ pub fn threshold_cpu(src: &GrayImage, thresh: u8, max_value: u8, typ: ThresholdT
             let mut src_chunks = row_src.chunks_exact(32);
             let mut dst_chunks = row_dst.chunks_exact_mut(32);
             for (s, d) in (&mut src_chunks).zip(&mut dst_chunks) {
-                let s_v = u8x32::new(s.try_into().expect("chunk is 32 bytes"));
+                let s_v = u8x32::from_array(s.try_into().expect("chunk is 32 bytes"));
                 let res = match typ {
                     ThresholdType::Binary => s_v.simd_gt(thresh_v).select(max_v, zero_v),
                     ThresholdType::BinaryInv => s_v.simd_gt(thresh_v).select(zero_v, max_v),
