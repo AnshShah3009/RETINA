@@ -1556,20 +1556,26 @@ pub fn cwt(signal: &[f64], scales: &[f64], wavelet: CwtWavelet) -> Vec<Vec<f64>>
     scales
         .iter()
         .map(|&scale| {
+            // The wavelet depends on k - t only, so its 2n - 1 values are
+            // evaluated once per scale; entry i holds the offset i - (n - 1).
+            let kernel: Vec<f64> = (0..(2 * n).saturating_sub(1))
+                .map(|i| {
+                    let x = (i as f64 - (n - 1) as f64) / scale;
+                    match wavelet {
+                        CwtWavelet::Morlet => (-0.5 * x * x).exp() * (5.0 * x).cos(),
+                        CwtWavelet::MexicanHat => {
+                            let x2 = x * x;
+                            (2.0 / (3.0_f64.sqrt() * std::f64::consts::PI.powf(0.25)))
+                                * (1.0 - x2)
+                                * (-0.5 * x2).exp()
+                        }
+                    }
+                })
+                .collect();
             (0..n)
                 .map(|t| {
                     let mut sum = 0.0;
-                    for (k, &s) in signal.iter().enumerate() {
-                        let x = (k as f64 - t as f64) / scale;
-                        let psi = match wavelet {
-                            CwtWavelet::Morlet => (-0.5 * x * x).exp() * (5.0 * x).cos(),
-                            CwtWavelet::MexicanHat => {
-                                let x2 = x * x;
-                                (2.0 / (3.0_f64.sqrt() * std::f64::consts::PI.powf(0.25)))
-                                    * (1.0 - x2)
-                                    * (-0.5 * x2).exp()
-                            }
-                        };
+                    for (&s, &psi) in signal.iter().zip(&kernel[n - 1 - t..]) {
                         sum += s * psi;
                     }
                     sum / scale.sqrt()
