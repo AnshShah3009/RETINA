@@ -324,17 +324,13 @@ verify it:
 
 - **GPU parity:** the GPU Gaussian blur and Sobel paths in `cv-hal` ignore the
   border-mode argument (the CPU paths now default to OpenCV's reflect-101).
-- **Colour:** `rgb_to_gray_simd` in `cv-hal` still uses float weights; OpenCV and
-  `cv-imgproc` use 15-bit fixed point (`(9798 R + 19235 G + 3735 B + 2^14) >> 15`).
-- **Features:** ORB suppresses FAST corners with its own 5-pixel rule rather than
-  OpenCV's 3x3 non-maximum suppression (`fast_detect_opencv` already implements
-  OpenCV's); USAC's local refinement keeps a refit model even when it scores worse.
-- **Joint bilateral filter:** uses an L2 colour distance; OpenCV's colour
-  bilateral uses L1.
-- **Bilateral, sigma <= 0:** OpenCV 4.13's `bilateralFilter` returns a copy of
-  the input when either sigma is not positive; `cv-imgproc` and `cv-hal` replace it with 1
-  (as the inner `bilateralFilter_8u` does). Matching OpenCV touches the gray,
-  RGB and depth paths.
+- **GPU stereo:** the GPU stereo kernel in `cv-hal` ignores the requested method
+  and always does per-pixel winner-take-all; the CPU backend is the reference.
+- **Object detection:** `HaarCascade::detect` accepts `min_neighbors` but does not
+  group detections. OpenCV's `groupRectangles` is the reference.
+- **SIFT:** `compute_sift_descriptors` on the CPU lacks the Gaussian weighting and
+  trilinear interpolation that the GPU shader has, so descriptors from the two
+  do not match each other.
 - **Performance:** GPU `fast::extract_keypoints` waits on the GPU twice (count,
   then keypoints); readback staging buffers are allocated per call.
 - **Docs:** examples for crates that have none (`crates/*/examples/`).

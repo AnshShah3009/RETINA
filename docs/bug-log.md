@@ -406,8 +406,8 @@ stored in the tests, so CI needs no OpenCV.
   mismatches). `convert_rgb_to_gray` now uses it, and `rgb_to_gray_u8` /
   `bgr_to_gray_u8` expose it on slices.
   `tests/rgb_to_gray_opencv_parity.rs` (exhaustive, via a checksum of OpenCV's
-  output). *Not fixed:* `cv_hal::cpu::simd::rgb_to_gray_simd` itself still
-  uses the float weights; it lives in `cv-hal`.
+  output). `cv_hal::cpu::simd::rgb_to_gray_simd` has the same weights since
+  December 2026.
 
 - **`hit_or_miss` treated out-of-image pixels as background**, so a `1` that
   reached off the frame always failed and a `-1` always passed.
@@ -1332,11 +1332,120 @@ instead, allocating a buffer of the wrong size.
 - **ORB's GPU path never ran non-max suppression**, and truncated to the
   candidate budget before it could.
 
+## Eight-area review, December 2026
+
+Eight reviews, one per group of crates. Each fix has a test that failed before
+it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
+
+### cv-hal, CPU
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| CPU TSDF integration divided the running mean by the capped weight, so a static scene grew without bound after 50 frames (20.0 for 1 at frame 1000) | 1000-frame static scene compared with Open3D UniformTSDFVolume | divide by old weight + 1, cap only the stored weight |
+| NaN depth passed the CPU TSDF range check and turned voxels NaN permanently | test with NaN depth pixels; Open3D requires d > 0 | accept only depth in (0, 10] |
+| rgb_to_gray_simd used float weights and was one level off cv2 for 21,247 of 2^24 colours | all 2^24 colours compared with cv2 4.13 | OpenCV 15-bit fixed-point weights |
+| Gaussian kernels with sigma <= 0 used sigma 1 at every size | kernels compared with cv2.getGaussianKernel(k, 0) | derive sigma from the kernel size and use OpenCV's small-kernel tables |
+| A NaN-scored box could be kept by CPU NMS and suppress the best valid box | scores [NaN, 0.9, 0.95] compared with cv2.dnn.NMSBoxes | drop NaN scores before sorting |
+| CPU TSDF raycasting interpolated the zero crossing with the wrong sign, up to one voxel too deep | raycast of an exact plane: 1.05 for a wall at 1.0 | correct the sign, matching the GPU shader |
+| CPU TSDF raycasting returned distance along the ray while the GPU returned camera Z, 9.3% apart at worst together with the crossing error | CPU/GPU comparison and exact planes | divide by the ray direction's length and document the convention |
+
+### cv-hal, GPU
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| GPU remap and undistort declared their f32 tensors as packed u8 words, so every output pixel was garbage; bicubic used a = -0.5 and Lanczos silently ran as bilinear | Comparing the kernels with cv2 4.13 references | Bind `array<f32>`, one invocation per pixel, a = -0.75, `NotSupported` for Lanczos (`crates/hal/tests/gpu_remap_undistort.rs`) |
+| GPU ray casting, vertex normals, depth normal maps and tiled normals compared areas and squared distances with constants, so mm-scale geometry in metres missed or got a fixed fallback normal; an empty mesh panicked | Checking the scale-invariance fixes of cv-3d against the GPU shaders, with Open3D 0.20 as reference | Relative parallel test, `len > 0`, skip only coincident points, empty mesh is a miss (`crates/hal/tests/mesh_gpu_tests.rs`) |
+| `matching.wgsl` stepped through descriptors in `size / 4` words, so 61-byte AKAZE descriptors lost bytes and were read from the wrong offset; the ratio test kept ties at distance 0 | Comparing the GPU kernel with the CPU backend | Read words at the byte offset with a masked tail, and drop a second-best distance of 0 (`crates/hal/tests/gpu_matching_vs_cpu.rs`) |
+| `stereo_match.wgsl` returned `min_disparity` for pixels with no testable candidate and compared clamped windows past the right edge | Comparing the GPU kernel with the CPU backend for positive and negative disparity ranges | Start from -1 and skip windows outside the right image (`crates/hal/tests/gpu_matching_vs_cpu.rs`) |
+| GPU `tsdf_extract_mesh` read back as many vertices as were counted, past the end of the buffer, when the mesh exceeded `max_triangles`; the last triangle that fits was never written | Reading the shader's atomic counter against the host readback | Limit the count to the buffer, `<=` in the shader, early return for 0 (`crates/hal/tests/tsdf_extract_mesh_surface.rs`) |
+| `spatial_gpu::batch_radius_search` searched the 1024 nearest points only, so larger neighbourhoods were cut without an error | Reading the kernel for silent limits | Filter the whole cloud by radius, then sort (`crates/hal/tests/spatial_gpu_tests.rs`) |
+
+### cv-imgproc, cv-photo, cv-video
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| `sobel_ex` / `scharr_ex` saturated the gradient to u8 before applying `scale` and `delta`, losing every negative gradient (36 of 63 pixels off for scale 0.25, delta 128), and used the first-derivative kernel for any order above 1 (39 of 63 pixels off for dx = 2) | comparison with `cv2.Sobel` / `cv2.Scharr` 4.13 | The transform is applied to the signed sum before the single rounding step, on CPU and GPU; kernels follow `getSobelKernels`; invalid orders return `InvalidInput`. `tests/sobel_scale_delta_opencv_parity.rs` |
+| `tonemap_drago` clamped mapped values to 1 before dividing by their maximum, so radiances from 0.35 to 1.0 all came out as 1.0 | comparison with `cv2.createTonemapDrago` 4.13 | Mapped values are kept unclamped until normalisation. `crates/photo/tests/drago_opencv_parity.rs` |
+| `inpaint_ns` seeded only the outermost layer of a hole; deeper masked pixels kept their damaged value, which diffused into the fill and stayed for good on the image edge (0.0 or 1.0 at the same pixel for a black or white hole) | filling the same hole with different content; `cv2.inpaint(..., INPAINT_NS)` 4.13 ignores it | The hole is seeded layer by layer from its rim, never reading a masked value. `crates/photo/tests/inpaint_ns_ignores_hole_content.rs` |
+| The gray, RGB, depth and joint bilateral filters replaced a sigma `<= 0` by 1 where OpenCV returns a copy, and `joint_bilateral_filter` weighted guidance colour by the L2 distance where OpenCV uses L1 (1.602 instead of 1.370 on a two-pixel case) | `cv2.bilateralFilter` 4.13 for the sigmas; the closed-form L1 weight for the joint filter | All four return the input for a non-positive sigma; the joint filter shares the RGB filter's L1 table. `tests/bilateral_sigma_and_guidance.rs`, `tests/bilateral_gray_opencv_parity.rs` |
+
+### cv-features, cv-objdetect
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| ORB suppressed FAST corners with a greedy 5-pixel radius and scored them with central differences over 3x3 | comparison with cv2.ORB 4.13 on one pyramid level | 3x3 non-maximum suppression on the FAST score and OpenCV's HarrisResponses |
+| CPU ORB described every keypoint on the full-resolution image, with a 13-tap blur and truncated centroid rows, so descriptors were not scale invariant | matching warped photo pairs against cv2.ORB | describe on the level image, 7x7 sigma-2 blur, OpenCV's umax patch |
+| The GPU ORB path sampled BRIEF from the unblurred level and kept border corners it documents as dropped | comparing GPU and CPU descriptors on the same keypoints | blur the level (7x7, sigma 2) first and drop border keypoints |
+| AKAZE diffused with steps up to 2.4 (stable to 0.25), compared 0..255 responses with a 0..1 threshold, and always failed on a GPU | noise image against cv2.AKAZE_create, stability test, GPU run | FED steps, grey levels scaled by 1/255, image uploaded before the first blur |
+| Sift::detect and compute failed on any machine with a GPU, and panicked on images with a side below 8 pixels | GPU parity test; sweep of tiny image sizes | host scale space runs on the CPU backend; the pyramid stops when an octave is empty |
+| estimate_marker_pose refused whole-pixel corners, so detected markers generally could not be posed, and gave a wrong rotation for upside-down markers | posing rounded and detected corners against cv2.solvePnP | homography plus Levenberg-Marquardt shared with ChArUco; rotation vector taken from the quaternion |
+| Haar feature sums at larger scales were compared with unscaled thresholds, and scale_factor <= 1 looped for ever | enlarged-image and flat-image tests | each rectangle sum is brought back to its trained area; scale_factor must exceed 1 |
+| The range of a float image was guessed per pixel, so value 1 in a 0-to-255 image became white | comparing detect with detect_u8 on the same image | one decision per image from its brightest pixel |
+| FLANN's ratio test kept 0/0 matches, and LineMatcher compared only the shared prefix of unequal descriptors | reading the code beside the already fixed brute-force matcher | reject when the second distance is 0; unequal lengths never match |
+
+### cv-calib3d, cv-sfm
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| Hand-eye and robot-world solves ignored that q and -q are one rotation; 50/200 noise-free problems with +-3.1 rad rotations were off by up to pi | comparison with cv2.calibrateHandEye 4.13 on random ground truth | match quaternion signs per motion pair; `tests/hand_eye_large_rotations.rs` |
+| EPnP rejected any noisy input as a degenerate system: 0/100 poses at 0.5 px noise | comparison with cv2 SOLVEPNP_EPNP 4.13 | full EPnP null-space combination with Gauss-Newton, coplanar points through the planar DLT; `tests/epnp_noisy_input.rs` |
+| P3P used absolute thresholds on object lengths: 0/200 poses at object scale 1e-3, and solve_pnp_ransac failed with it | scale sweep against cv2.solveP3P 4.13 | thresholds made relative to the object's size; `tests/p3p_object_units.rs` |
+| `estimate_usac` took the local refit even when it scored worse; 6 to 11 of 50 fits returned a model up to 4 inliers worse than one already scored | review lead, then recording every score the scorer returned | keep the refit only when its score is lower; `tests/usac_local_refinement.rs` |
+| `stereo_rectify_matrices` returned Ok with NaN matrices for 103/500 parallel rigs; `Rotation3::scaled_axis()` is NaN when the trace rounds above 3 | searching for the pattern already fixed in solve_pnp_refine, then cv2.stereoRectify | read the axis-angle through a unit quaternion; `tests/stereo_rectify_near_identity.rs` |
+| SfM bundle adjustment read camera axis-angles through a rotation matrix: NaN near the identity (21/100 scenes not improved), axis lost at a half turn (0.088 rad error) | searching for the same `scaled_axis` pattern | read the pose's own unit quaternion; `tests/ba_near_identity_rotation.rs` |
+| SGM gave out-of-image disparities zero cost, so columns within `max_disparity` of the left border held invented matches (1798 on a 160x60 pair) | random-texture pair compared with cv2.StereoSGBM 4.13 | columns that cannot test the whole range are NaN and paths start inside them; `tests/sgm_disparity_beyond_border.rs` |
+
+### 3D: cv-3d, cv-pointcloud, cv-registration, cv-rendering
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| `cv-3d` BVH slab test computed `0 * inf = NaN` for a ray in the plane of a box face, so 193 of 289 grid-aligned rays missed a plane | comparison with brute force and Open3D `RaycastingScene` | NaN-safe slab test with a rounding margin on the far bound; `tests/bvh_ray_on_box_face.rs` |
+| `compute_normals_hybrid` and the GPU path of `compute_normals` had their own copy of the voxel kNN without the KD-tree fallback: 0 of 25 normals right on a sparse wall beside a dense floor, 25 of 25 on the CPU; NaN points were used as neighbours | comparing the normal paths with each other | one shared `map_nearest`; `tests/hybrid_normals_match_cpu.rs` |
+| `TSDFVolume::extract_point_cloud` returned voxels with small values instead of zero crossings: 0 points for a wall at z = 1, 665 instead of 1685 for a tilted one, normals up to 103 degrees off at 8-voxel block borders | comparison with Open3D 0.20.0 | interpolated crossings and gradients across blocks from observed voxels only; `tests/tsdf_point_cloud.rs` |
+| TSDF colour is a running mean in `u8` and each update truncated, so noise pulled it to the darkest value seen (90 for a 90/110 alternation) | reading `VoxelBlock::fuse`, confirmed by a 100-frame test | `.round()`; `colour_noise_averages_out_instead_of_darkening` |
+| `depth <= 0.0` let NaN through in RGB-D odometry (`inlier_rmse` NaN, fitness above 1) and in `gpu::tsdf::integrate_depth` (voxels NaN for good) | probing with one NaN pixel | non-finite depth is handled as 0; `tests/non_finite_depth.rs` |
+| `gpu::tsdf::integrate_depth` truncated the projection, reading a pixel up to one off and giving pixel 0 to voxels outside the image | comparison with `TSDFVolume` and the WGSL kernel, which round | `.round()`; `tests/tsdf_nearest_pixel.rs` |
+| Point-to-plane ICP summed `J^T J` in f32 about the world origin (error 0.041 only fell to 0.019 at offset 500, with fitness 1.0) and detected only exactly singular systems, so a cloud above a tilted plane never moved; GPU and colored loops shared the second defect | sweeping the offset and the plane normal against the known transform | `SolveFrame`: f64, centred on the source, eigenvalue threshold; `tests/icp_conditioning.rs` |
+
+### cv-core, cv-math, cv-optimize, cv-signal
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| `rotated_iou` / `polygon_iou` clipped in absolute f32 coordinates and treated edges as parallel below an absolute `det < 1e-6`: IoU 0.328 instead of 0.535 for boxes of size 1e-3 | probe against shapely and `cv2.rotatedRectangleIntersection` over scales and offsets | rings taken relative to the first vertex in f64; crossings interpolated from signed edge distances, with no parallel threshold |
+| `ring_signed_area` / `ring_centroid` summed over absolute coordinates: centroid 138 m off for a 1.3 m2 polygon at UTM coordinates, and a small ring's area wrong by 500 times | comparison with shapely at a map offset | sums taken relative to the first vertex, as GEOS does |
+| `eigsh` dropped copies of repeated eigenvalues (diag(3,3,1), k=2 gave 3, 1), used an absolute breakdown test, and panicked on NaN (previously logged as read, not measured); `eigs_inverse_power` kept the all-ones start and gave 1 for a shift of 2.9 where 3 is nearest | probes with repeated spectra and scaled matrices against numpy | restart in the orthogonal complement with zero coupling; breakdown relative to the matrix norm; finite-input check; pseudo-random start |
+| `minimize` without a gradient stepped by 1e-8*abs(x), so a start at 1e-10 had gradient 0 and came back unchanged with `converged = true` | probe with starts near 0 against `scipy.optimize.minimize` | SciPy's 3-point step, `eps^(1/3) * max(1, abs(x))` |
+| `math::spatial::KDTree::new` sorted with `partial_cmp().unwrap_or(Equal)`: with NaN points it panicked, or built a tree that gave wrong neighbours for 176 of 200 queries | probe with NaN points against brute force | non-finite points stay out of the tree |
+
+### cv-io, cv-runtime, cv-distributed, cv-plot, cv-eval
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| `ExecutionGraph::build` had only read-after-write edges, so a node rewriting a buffer could run before the nodes still reading the old value, and a barrier (no edges) ran first | reading the topological sort, then a CPU-only pipeline that writes, reads, writes and reads one buffer | write-after-read and write-after-write edges; a barrier waits for every earlier node and blocks every later one |
+| `UnifiedBuffer` drop, device switch and failed upload called `release_device`, which zeroes the process's whole budget on that device, so other live buffers became unreserved and the device could be overcommitted | reading the reservation accounting, then a test with an explicit reservation next to a failing upload | `release_device_memory(device, mb)` with the amount the buffer reserved; `used + needed` saturates |
+| `Executor::install` and `spawn_batch` held the pool read lock while the job ran, so a nested call queued behind a resize that was waiting for that job | reading the lock order, then a stress test with a 20 s limit | the pool is an `Arc` cloned out of the lock; the new pool is built from a copy of the config before any write lock is taken |
+| PCD `COUNT 0` indexed past an ASCII row and read as 0.0 in binary; huge `COUNT`s and two PLY vertex blocks overflowed; compressed PCD with `SIZE 0 0 0` looped over `POINTS` | reading the header arithmetic, then hostile headers in `parser_robustness` | the header check refuses them, both binary readers refuse a zero stride, and an out-of-record field is an error |
+| ASCII STL parsing stopped at the first `endsolid`, silently dropping later solids and missing a truncated one | comparing with Open3D 0.20 on a two-solid file | keep reading, and require an `endsolid` for the last solid opened |
+| `write_stl_ascii` and `write_stl_binary` normalised a zero cross product and wrote NaN normals | writing a collinear triangle and comparing with Open3D 0.20 | `try_normalize`, falling back to a zero normal |
+| `cv-plot` pasted titles, labels and colours raw into SVG and HTML: `a < b & c` gave malformed XML and a label could add a `<script>` | reading the exporters and comparing with Matplotlib's SVG output | every caller string goes through `escape_markup` |
+| The heartbeat thread slept a whole interval before checking its stop flag, and `Drop` joins it, so closing a coordinator blocked for up to that long | reading the shutdown path, then timing a stop with a 5 s interval (4.9 s) | `park_timeout` in the thread, `unpark` on stop |
+
+### CPU and GPU disagreeing, found while merging the above
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| The GPU TSDF shader kept both defects fixed on the CPU: the mean divided by the capped weight, and NaN depth (1.56 for 1.0 after 80 frames of a static wall) | `gpu_cpu_agreement.rs`, 80 frames on both backends | the CPU's rule in `tsdf_integrate.wgsl` |
+| The GPU context's `nms_boxes`, `nms_rotated_boxes` and `nms_polygons` kept a NaN box and let it suppress a real one | the CPU test's inputs on the GPU | all use the CPU's `nms_order` |
+| `bilateral_filter` in `cv-hal` smoothed with a sigma of 1 when a sigma was not positive | `cv2.bilateralFilter` 4.13 returns the input | returns a copy on both backends |
+| `match_descriptors` read past the end when the train descriptors were narrower, and compared at wrong offsets for any width mismatch | mixed 16, 32 and 61-byte sets | `InvalidInput` on both backends |
+| `pointcloud_transform` read rows of three values four at a time | a (1, 5, 3) cloud | `InvalidInput` on both backends |
+| `cast_rays_mesh_ctx` with a GPU runner returned triangle 0 and barycentric weights (0, 0, 0) for every hit | comparison with `cast_ray_mesh` on a grid mesh | always uses the CPU BVH, which reports both |
+
 ## Counted
 
 | | |
 | --- | ---: |
-| Defects fixed | **121+** |
+| Defects fixed | **180+** |
 | Commits | 460+ |
 | Tests | 1,824 (from 1,267) |
 | Duplicate implementations removed | 12 |

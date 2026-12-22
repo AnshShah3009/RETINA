@@ -52,9 +52,8 @@ fn gray_fixed(r: u8, g: u8, b: u8) -> u8 {
 ///
 /// OpenCV 4.13 uses these 15-bit weights; on all 2^24 colours this matches it
 /// with no mismatch. The f32 `0.299 R + 0.587 G + 0.114 B` with half-away
-/// rounding that `convert_rgb_to_gray` used before (via
-/// `cv_hal::cpu::simd::rgb_to_gray_simd`) was one grey level off on 21,247 of
-/// them (0.127%). See `tests/rgb_to_gray_opencv_parity.rs`.
+/// rounding that `convert_rgb_to_gray` used before was one grey level off on
+/// 21,247 of them (0.127%). See `tests/rgb_to_gray_opencv_parity.rs`.
 ///
 /// # Panics
 ///

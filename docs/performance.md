@@ -8,6 +8,10 @@ Reproduce with the commands in each section.
 
 ## ORB and the localization pipeline
 
+> The ORB timings and match counts in this file predate December 2026, when ORB
+> began to describe each keypoint on its own pyramid level, as OpenCV does. They
+> have not been measured again.
+
 Before any optimisation, per frame on a 640x480 TUM image with 1000 keypoints:
 
 | stage | before | after | note |
