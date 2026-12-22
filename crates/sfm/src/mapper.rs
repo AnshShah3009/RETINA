@@ -346,9 +346,6 @@ pub struct MapperConfig {
     pub ba_final: bool,
     /// Bundle-adjustment iterations per call.
     pub ba_max_iterations: usize,
-    /// Bundle-adjustment sparsity flag (passed through to
-    /// [`BundleAdjustmentConfig::use_sparsity`]).
-    pub ba_use_sparsity: bool,
     /// Bundle-adjustment robust-kernel flag (passed through to
     /// [`BundleAdjustmentConfig::robust_kernel`]).
     pub ba_robust_kernel: bool,
@@ -400,7 +397,6 @@ impl Default for MapperConfig {
             local_ba_max_points: 800,
             ba_final: true,
             ba_max_iterations: 10,
-            ba_use_sparsity: true,
             ba_robust_kernel: false,
         }
     }
@@ -2535,8 +2531,8 @@ fn refine_local(
         state.add_landmark(est.points[landmark], observations);
     }
 
-    bundle_adjust(&mut state, &mapper_ba_config(config));
-    if state.cameras.len() != problem.cameras.len()
+    if bundle_adjust(&mut state, &mapper_ba_config(config)).is_err()
+        || state.cameras.len() != problem.cameras.len()
         || state.landmarks.len() != problem.landmarks.len()
         || !state.cameras.iter().all(pose_is_finite)
         || state
@@ -2560,8 +2556,6 @@ fn mapper_ba_config(config: &MapperConfig) -> BundleAdjustmentConfig {
     BundleAdjustmentConfig {
         max_iterations: config.ba_max_iterations,
         convergence_threshold: 1e-6,
-        lambda: 0.001,
-        use_sparsity: config.ba_use_sparsity,
         robust_kernel: config.ba_robust_kernel,
     }
 }
@@ -2594,7 +2588,9 @@ fn refine(
         state.add_landmark(est.points[landmark], observations);
     }
 
-    bundle_adjust(&mut state, &mapper_ba_config(config));
+    if bundle_adjust(&mut state, &mapper_ba_config(config)).is_err() {
+        return false;
+    }
 
     let poses_ok = state.cameras.iter().all(pose_is_finite)
         && state
@@ -3161,7 +3157,6 @@ mod tests {
             local_ba_window: 3,
             local_ba_min_overlap: 2,
             ba_max_iterations: 1,
-            ba_use_sparsity: false,
             ba_robust_kernel: false,
             ba_every: 0,
             ba_final: false,
