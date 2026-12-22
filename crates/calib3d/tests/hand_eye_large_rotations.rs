@@ -88,7 +88,7 @@ fn hand_eye_tolerates_noise_near_half_a_turn() {
     assert!(r < 0.02 && t < 0.05, "worst error {r} rad, {t} m");
 }
 
-/// `calibrate_robot_world_hand_eye` runs the same solver.
+/// `calibrate_robot_world_hand_eye` stays exact there too.
 #[test]
 fn robot_world_is_exact_with_large_rotations() {
     let mut rng = Lcg(7);

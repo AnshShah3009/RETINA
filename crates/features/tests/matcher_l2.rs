@@ -72,3 +72,64 @@ fn l2_prefix_lookalike_does_not_beat_equal_length_neighbor() {
     assert_eq!(m.matches[0].train_idx, 1);
     assert!(m.matches[0].distance.abs() < 1e-6);
 }
+
+/// The kind decides the distance for a whole pipeline, so the lengths the
+/// workspace's own extractors produce are pinned here.
+#[test]
+fn descriptor_kind_follows_the_extractor() {
+    use cv_features::matcher::DescriptorKind;
+    let of = |len: usize| DescriptorKind::of(&descs_raw(&[&vec![0u8; len]]));
+    assert_eq!(of(128), DescriptorKind::Float); // SIFT
+    for binary in [16, 32, 61, 64] {
+        assert_eq!(of(binary), DescriptorKind::Binary, "{binary} bytes");
+    }
+    assert_eq!(DescriptorKind::of(&descs_raw(&[])), DescriptorKind::Binary);
+}
+
+/// The cross-check asks for the reverse winner of surviving matches only. That
+/// has to give what the definition gives, ties included: small random values
+/// produce many equal distances.
+#[test]
+fn cross_check_equals_its_definition() {
+    let mut state = 7u64;
+    let mut set = |n: usize| {
+        let mut d = Descriptors::new();
+        for _ in 0..n {
+            let row = (0..4)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (state >> 60) as u8 % 5
+                })
+                .collect();
+            d.push(Descriptor::new(row, KeyPoint::new(0.0, 0.0)));
+        }
+        d
+    };
+    let (query, train) = (set(61), set(47));
+    let pairs = |m: Matcher, a: &Descriptors, b: &Descriptors| -> Vec<(i32, i32)> {
+        m.match_descriptors(a, b)
+            .matches
+            .iter()
+            .map(|m| (m.query_idx, m.train_idx))
+            .collect()
+    };
+    let l2 = || Matcher::new(MatchType::BruteForceL2);
+    for ratio in [None, Some(0.9f32)] {
+        let with = |m: Matcher| match ratio {
+            Some(r) => m.with_ratio_test(r),
+            None => m,
+        };
+        let reverse = pairs(l2(), &train, &query);
+        let expected: Vec<_> = pairs(with(l2()), &query, &train)
+            .into_iter()
+            .filter(|&(q, t)| reverse.contains(&(t, q)))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(
+            pairs(with(l2()).with_cross_check(), &query, &train),
+            expected
+        );
+    }
+}
