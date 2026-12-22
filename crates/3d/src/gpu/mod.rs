@@ -75,8 +75,8 @@ pub mod point_cloud {
         k: usize,
         gpu: &cv_hal::gpu::GpuContext,
     ) -> Vec<Vector3<f32>> {
-        eprintln!(
-            "[GPU] compute_normals_gpu_with_ctx: {} points - using hybrid path (CPU kNN + GPU PCA)",
+        info!(
+            "compute_normals_gpu_with_ctx: {} points - using hybrid path (CPU kNN + GPU PCA)",
             points.len()
         );
         // The hybrid path is used rather than Morton + LBVH: CPU voxel-hash kNN,
@@ -157,11 +157,37 @@ pub mod point_cloud {
             compute_adaptive_voxel_size(points, k)
         };
 
+        map_nearest(points, k, vs, |neighbors| {
+            compute_pca_normal(neighbors, points)
+        })
+        .into_iter()
+        .map(|n| n.unwrap_or_else(Vector3::z))
+        .collect()
+    }
+
+    /// Whether a point has a position; NaN and infinite coordinates do not.
+    fn is_finite(p: &Point3<f32>) -> bool {
+        p.coords.iter().all(|c| c.is_finite())
+    }
+
+    /// Call `f(neighbours)` with the exact `k` nearest neighbours of every
+    /// point, itself excluded, as `(squared distance, index)` in no particular
+    /// order; fewer than `k` only if the cloud has fewer. A point with a
+    /// non-finite coordinate is nobody's neighbour and yields `None`.
+    ///
+    /// `vs` is the edge of the hash grid the search starts from. It changes the
+    /// speed, not the answer. `k` must be at least 1.
+    fn map_nearest<R: Send>(
+        points: &[Point3<f32>],
+        k: usize,
+        vs: f32,
+        f: impl Fn(&[(f32, usize)]) -> R + Sync,
+    ) -> Vec<Option<R>> {
         // hashbrown::HashMap uses aHash — 3-5× faster than std SipHash for integer keys.
         let mut voxel_grid: hashbrown::HashMap<(i32, i32, i32), Vec<usize>> =
             hashbrown::HashMap::with_capacity(points.len() / 8);
 
-        for (i, p) in points.iter().enumerate() {
+        for (i, p) in points.iter().enumerate().filter(|(_, p)| is_finite(p)) {
             let vx = (p.x / vs).floor() as i32;
             let vy = (p.y / vs).floor() as i32;
             let vz = (p.z / vs).floor() as i32;
@@ -183,6 +209,7 @@ pub mod point_cloud {
                     .iter()
                     .copied()
                     .enumerate()
+                    .filter(|(_, p)| is_finite(p))
                     .map(|(i, p)| (p, i))
                     .collect();
                 crate::spatial::KDTree::build(&mut items)
@@ -197,6 +224,9 @@ pub mod point_cloud {
             .par_iter()
             .enumerate()
             .map(|(i, center)| {
+                if !is_finite(center) {
+                    return None;
+                }
                 let (vx, vy, vz) = (
                     (center.x / vs).floor() as i32,
                     (center.y / vs).floor() as i32,
@@ -207,7 +237,16 @@ pub mod point_cloud {
                 for dx in -1..=1i32 {
                     for dy in -1..=1i32 {
                         for dz in -1..=1i32 {
-                            if let Some(bucket) = voxel_grid.get(&(vx + dx, vy + dy, vz + dz)) {
+                            // `None` past the ends of i32, where a coordinate
+                            // that is huge next to the voxel size saturates.
+                            let key = (|| {
+                                Some((
+                                    vx.checked_add(dx)?,
+                                    vy.checked_add(dy)?,
+                                    vz.checked_add(dz)?,
+                                ))
+                            })();
+                            if let Some(bucket) = key.and_then(|key| voxel_grid.get(&key)) {
                                 for &idx in bucket {
                                     if idx != i {
                                         let p = points[idx];
@@ -238,19 +277,15 @@ pub mod point_cloud {
                         .filter(|&(_, idx)| idx != i)
                         .take(k)
                         .collect();
-                    return compute_pca_normal(center, &exact, points);
+                    return Some(f(&exact));
                 }
 
-                compute_pca_normal(center, &candidates, points)
+                Some(f(&candidates))
             })
             .collect()
     }
 
-    fn compute_pca_normal(
-        _center: &Point3<f32>,
-        neighbors: &[(f32, usize)],
-        points: &[Point3<f32>],
-    ) -> Vector3<f32> {
+    fn compute_pca_normal(neighbors: &[(f32, usize)], points: &[Point3<f32>]) -> Vector3<f32> {
         if neighbors.len() < 3 {
             return Vector3::z();
         }
@@ -322,7 +357,7 @@ pub mod point_cloud {
                     .map(|(idx, dist)| (dist as f32, idx))
                     .collect();
 
-                compute_pca_normal(center, &filtered, points)
+                compute_pca_normal(&filtered, points)
             })
             .collect()
     }
@@ -333,14 +368,17 @@ pub mod point_cloud {
     /// the appropriate density formula for each case. This handles degenerate
     /// inputs (flat planes, single-axis lines) without numerical issues.
     fn compute_adaptive_voxel_size(points: &[Point3<f32>], k: usize) -> f32 {
-        if points.len() < 2 {
+        // One infinite coordinate would make the voxel as large as the cloud.
+        let finite = || points.iter().filter(|p| is_finite(p));
+        let count = finite().count();
+        if count < 2 {
             return 0.1;
         }
-        let n = points.len() as f32;
+        let n = count as f32;
 
         let (mut min_x, mut min_y, mut min_z) = (f32::MAX, f32::MAX, f32::MAX);
         let (mut max_x, mut max_y, mut max_z) = (f32::MIN, f32::MIN, f32::MIN);
-        for p in points {
+        for p in finite() {
             min_x = min_x.min(p.x);
             max_x = max_x.max(p.x);
             min_y = min_y.min(p.y);
@@ -673,98 +711,62 @@ pub mod point_cloud {
     }
 
     /// Phase 1 of the hybrid pipeline: parallel voxel-hash kNN → covariance matrices.
-    /// Returns one `[cxx, cxy, cxz, cyy, cyz, czz]` per point.
+    /// Returns one `[cxx, cxy, cxz, cyy, cyz, czz]` per point, from the same
+    /// neighbours as [`compute_normals_cpu`]; all zero for a point with fewer
+    /// than 3 of them or without a position.
     fn compute_covariances_parallel(points: &[Point3<f32>], k: usize) -> Vec<[f32; 6]> {
+        let k = k.min(points.len().saturating_sub(1)).max(3);
         let vs = compute_adaptive_voxel_size(points, k);
 
-        let mut voxel_grid: hashbrown::HashMap<(i32, i32, i32), Vec<usize>> =
-            hashbrown::HashMap::with_capacity(points.len() / 8);
-        for (i, p) in points.iter().enumerate() {
-            let vx = (p.x / vs).floor() as i32;
-            let vy = (p.y / vs).floor() as i32;
-            let vz = (p.z / vs).floor() as i32;
-            voxel_grid.entry((vx, vy, vz)).or_default().push(i);
-        }
+        map_nearest(points, k, vs, |cands| {
+            if cands.len() < 3 {
+                return [0.0f32; 6];
+            }
 
-        points
-            .par_iter()
-            .enumerate()
-            .map(|(i, center)| {
-                let vx = (center.x / vs).floor() as i32;
-                let vy = (center.y / vs).floor() as i32;
-                let vz = (center.z / vs).floor() as i32;
+            let mut cx = 0.0f32;
+            let mut cy = 0.0f32;
+            let mut cz = 0.0f32;
+            for &(_, idx) in cands {
+                let p = points[idx];
+                cx += p.x;
+                cy += p.y;
+                cz += p.z;
+            }
+            let inv_n = 1.0 / cands.len() as f32;
+            cx *= inv_n;
+            cy *= inv_n;
+            cz *= inv_n;
 
-                let mut cands: Vec<(f32, usize)> = Vec::with_capacity(27 * k);
-                for dx in -1..=1i32 {
-                    for dy in -1..=1i32 {
-                        for dz in -1..=1i32 {
-                            if let Some(bucket) = voxel_grid.get(&(vx + dx, vy + dy, vz + dz)) {
-                                for &idx in bucket {
-                                    if idx != i {
-                                        let p = points[idx];
-                                        let d = (center.x - p.x) * (center.x - p.x)
-                                            + (center.y - p.y) * (center.y - p.y)
-                                            + (center.z - p.z) * (center.z - p.z);
-                                        cands.push((d, idx));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if cands.len() > k {
-                    cands.select_nth_unstable_by(k - 1, |a, b| {
-                        a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    cands.truncate(k);
-                }
-
-                if cands.len() < 3 {
-                    return [0.0f32; 6];
-                }
-
-                let mut cx = 0.0f32;
-                let mut cy = 0.0f32;
-                let mut cz = 0.0f32;
-                for &(_, idx) in &cands {
-                    let p = points[idx];
-                    cx += p.x;
-                    cy += p.y;
-                    cz += p.z;
-                }
-                let inv_n = 1.0 / cands.len() as f32;
-                cx *= inv_n;
-                cy *= inv_n;
-                cz *= inv_n;
-
-                let mut cxx = 0.0f32;
-                let mut cxy = 0.0f32;
-                let mut cxz = 0.0f32;
-                let mut cyy = 0.0f32;
-                let mut cyz = 0.0f32;
-                let mut czz = 0.0f32;
-                for &(_, idx) in &cands {
-                    let p = points[idx];
-                    let dx = p.x - cx;
-                    let dy = p.y - cy;
-                    let dz = p.z - cz;
-                    cxx += dx * dx;
-                    cxy += dx * dy;
-                    cxz += dx * dz;
-                    cyy += dy * dy;
-                    cyz += dy * dz;
-                    czz += dz * dz;
-                }
-                [
-                    cxx * inv_n,
-                    cxy * inv_n,
-                    cxz * inv_n,
-                    cyy * inv_n,
-                    cyz * inv_n,
-                    czz * inv_n,
-                ]
-            })
-            .collect()
+            let mut cxx = 0.0f32;
+            let mut cxy = 0.0f32;
+            let mut cxz = 0.0f32;
+            let mut cyy = 0.0f32;
+            let mut cyz = 0.0f32;
+            let mut czz = 0.0f32;
+            for &(_, idx) in cands {
+                let p = points[idx];
+                let dx = p.x - cx;
+                let dy = p.y - cy;
+                let dz = p.z - cz;
+                cxx += dx * dx;
+                cxy += dx * dy;
+                cxz += dx * dz;
+                cyy += dy * dy;
+                cyz += dy * dz;
+                czz += dz * dz;
+            }
+            [
+                cxx * inv_n,
+                cxy * inv_n,
+                cxz * inv_n,
+                cyy * inv_n,
+                cyz * inv_n,
+                czz * inv_n,
+            ]
+        })
+        .into_iter()
+        .map(|c| c.unwrap_or_default())
+        .collect()
     }
 
     /// **Honest contract:** `_voxel_size` is currently **ignored** and the result is
