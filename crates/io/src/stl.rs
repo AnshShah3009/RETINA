@@ -5,7 +5,7 @@
 use crate::Result;
 use crate::mesh::TriangleMesh;
 use cv_core::Error;
-use nalgebra::Point3;
+use nalgebra::{Point3, Vector3};
 use std::io::{BufRead, Read, Write};
 
 /// Read an STL file (ASCII or Binary)
@@ -282,6 +282,15 @@ fn parse_binary_stl<R: BufRead>(mut reader: R) -> Result<TriangleMesh> {
     Ok(TriangleMesh::with_vertices_and_faces(vertices, faces))
 }
 
+/// The unit normal of a facet, or zero for a facet with no area. Zero is how
+/// STL says "not given"; normalising it would write NaN into the file.
+fn facet_normal(v0: Point3<f32>, v1: Point3<f32>, v2: Point3<f32>) -> Vector3<f32> {
+    (v1 - v0)
+        .cross(&(v2 - v0))
+        .try_normalize(0.0)
+        .unwrap_or_else(Vector3::zeros)
+}
+
 /// Write mesh to ASCII STL format
 pub fn write_stl_ascii<W: Write>(writer: &mut W, mesh: &TriangleMesh) -> Result<()> {
     writeln!(writer, "solid model")?;
@@ -291,10 +300,7 @@ pub fn write_stl_ascii<W: Write>(writer: &mut W, mesh: &TriangleMesh) -> Result<
         let v1 = mesh.vertices[face[1]];
         let v2 = mesh.vertices[face[2]];
 
-        // Compute face normal
-        let e1 = v1 - v0;
-        let e2 = v2 - v0;
-        let normal = e1.cross(&e2).normalize();
+        let normal = facet_normal(v0, v1, v2);
 
         writeln!(
             writer,
@@ -330,10 +336,7 @@ pub fn write_stl_binary<W: Write>(writer: &mut W, mesh: &TriangleMesh) -> Result
         let v1 = mesh.vertices[face[1]];
         let v2 = mesh.vertices[face[2]];
 
-        // Compute face normal
-        let e1 = v1 - v0;
-        let e2 = v2 - v0;
-        let normal = e1.cross(&e2).normalize();
+        let normal = facet_normal(v0, v1, v2);
 
         // Write normal (3 floats)
         writer.write_all(&normal.x.to_le_bytes())?;

@@ -436,3 +436,27 @@ fn stl_ascii_truncated_second_solid_is_reported() {
     let err = stl_expect_err(file.as_bytes(), "second solid without endsolid");
     assert!(err.contains("endsolid"), "got: {err}");
 }
+
+/// A triangle with no area has no normal. Both writers divided by its zero
+/// length and wrote NaN; Open3D 0.20 writes `0 0 0`.
+#[test]
+fn stl_degenerate_triangle_is_written_with_a_zero_normal() {
+    use nalgebra::Point3;
+    let mesh = cv_io::mesh::TriangleMesh::with_vertices_and_faces(
+        vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+        ],
+        vec![[0, 1, 2]],
+    );
+
+    let mut ascii = Vec::new();
+    cv_io::stl::write_stl_ascii(&mut ascii, &mesh).unwrap();
+    let text = String::from_utf8(ascii).unwrap();
+    assert!(text.contains("facet normal 0 0 0\n"), "got: {text}");
+
+    let mut binary = Vec::new();
+    cv_io::stl::write_stl_binary(&mut binary, &mesh).unwrap();
+    assert_eq!(binary[84..96], [0u8; 12]);
+}
