@@ -1485,7 +1485,8 @@ fn shader_storage_element_types_match_their_hosts() {
         // hough: binding 1 is the vec2 angle table (a layout view, not asserted);
         // 2 is the accumulator and 3 the host-checked ambiguous-vote list.
         ("hough.wgsl", &[(0, "f32"), (2, "u32"), (3, "u32")]),
-        ("hough_circles.wgsl", &[(0, "f32"), (1, "u32")]),
+        // hough_circles: the first of its passes; the others reuse the numbers.
+        ("hough_circles.wgsl", &[(0, "u32"), (1, "u32")]),
         ("icp_reduce.wgsl", &[(0, "f32"), (1, "f32")]),
         ("lbvh_build.wgsl", &[(0, "u32"), (1, "u32")]),
         ("lucas_kanade.wgsl", &[(0, "f32"), (1, "f32")]),
