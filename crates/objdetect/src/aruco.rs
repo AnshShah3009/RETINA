@@ -275,6 +275,8 @@ pub(crate) struct Identity {
     rotation: usize,
     /// Payload cells that differ from the marker's code.
     pub(crate) errors: u32,
+    /// OpenCV's marker confidence, see [`ArucoDetector::detect_with_confidence`].
+    confidence: f32,
 }
 
 // ---------------------------------------------------------------------------
@@ -549,14 +551,8 @@ impl ArucoDetector {
     ///
     /// The image tensor must have shape (1, H, W) with values in [0, 255].
     pub fn detect_u8(&self, image: &CpuTensor<u8>) -> Result<Vec<DetectedMarker>> {
-        let (h, w) = (image.shape.height, image.shape.width);
-        if image.shape.channels != 1 || h == 0 || w == 0 {
-            return Err(Error::InvalidInput(
-                "aruco detect requires single-channel (1, H, W) image".into(),
-            ));
-        }
-        let gray = image.as_slice()?.to_vec();
-        self.detect_gray(&gray, w, h)
+        let (w, h) = gray_u8_size(image)?;
+        self.detect_gray(image.as_slice()?, w, h)
     }
 
     /// [`ArucoDetector::detect`] that also returns the corners of the
@@ -570,6 +566,60 @@ impl ArucoDetector {
         let (gray, w, h) = tensor_to_gray(image)?;
         let (markers, rejected) = self.detect_gray_with_rejected(&gray, w, h)?;
         Ok((markers, rejected.into_iter().map(|r| r.corners).collect()))
+    }
+
+    /// [`ArucoDetector::detect`] with the confidence of each marker: OpenCV
+    /// 5's `detectMarkersWithConfidence`.
+    ///
+    /// The confidence is 1 minus the fraction of the marker's area (black
+    /// border included) whose pixels have the wrong colour, in `[0, 1]`. A
+    /// clean, sharp marker has nearly 1; blur, noise, wrong cells and
+    /// misplaced corners lower it.
+    ///
+    /// ```
+    /// use cv_core::{CpuTensor, TensorShape};
+    /// use cv_objdetect::aruco::{ArucoDetector, ArucoDictionary, draw_marker};
+    ///
+    /// let dict = ArucoDictionary::AprilTag36h11;
+    /// let marker = draw_marker(dict, 5, 80).unwrap();
+    /// let mut canvas = vec![1.0f32; 120 * 120];
+    /// for (y, row) in marker.as_slice().unwrap().chunks(80).enumerate() {
+    ///     for (x, &v) in row.iter().enumerate() {
+    ///         canvas[(y + 20) * 120 + x + 20] = f32::from(v) / 255.0;
+    ///     }
+    /// }
+    /// let image = CpuTensor::from_vec(canvas, TensorShape::new(1, 120, 120)).unwrap();
+    /// let found = ArucoDetector::new(dict).detect_with_confidence(&image).unwrap();
+    /// let (marker, confidence) = &found[0];
+    /// assert_eq!((marker.id, *confidence), (5, 1.0));
+    /// ```
+    pub fn detect_with_confidence<T: Float>(
+        &self,
+        image: &CpuTensor<T>,
+    ) -> Result<Vec<(DetectedMarker, f32)>> {
+        let (gray, w, h) = tensor_to_gray(image)?;
+        self.detect_gray_with_confidence(&gray, w, h)
+    }
+
+    /// [`ArucoDetector::detect_with_confidence`] on a `u8` image, as
+    /// [`ArucoDetector::detect_u8`].
+    pub fn detect_u8_with_confidence(
+        &self,
+        image: &CpuTensor<u8>,
+    ) -> Result<Vec<(DetectedMarker, f32)>> {
+        let (w, h) = gray_u8_size(image)?;
+        self.detect_gray_with_confidence(image.as_slice()?, w, h)
+    }
+
+    fn detect_gray_with_confidence(
+        &self,
+        gray: &[u8],
+        w: usize,
+        h: usize,
+    ) -> Result<Vec<(DetectedMarker, f32)>> {
+        let (markers, identities, _) = self.detect_gray_identified(gray, w, h)?;
+        let confidences = identities.iter().map(|i| i.confidence);
+        Ok(markers.into_iter().zip(confidences).collect())
     }
 
     /// Internal: run detection on raw grayscale u8 buffer.
@@ -839,7 +889,17 @@ impl ArucoDetector {
         }
         let max_correction =
             (self.dictionary.max_correction_bits() as f64 * p.error_correction_rate) as u32;
-        identify_payload(self.payload(&cells), codes, side, max_correction)
+        let (id, rotation, errors) =
+            identify_payload(self.payload(&cells), codes, side, max_correction)?;
+        // The code as the image shows it: `rotate_90` turns clockwise, the
+        // marker appears turned counter-clockwise.
+        let seen = rotate_variants(codes[id], side)[(4 - rotation) % 4];
+        Some(Identity {
+            id,
+            rotation,
+            errors,
+            confidence: marker_confidence(&cells, seen, side, p.marker_border_bits),
+        })
     }
 
     /// OpenCV's `_extractCellPixelRatio`: warp the candidate onto a grid of
@@ -1135,6 +1195,17 @@ pub fn draw_marker(dictionary: ArucoDictionary, id: usize, size: usize) -> Resul
 // Internal helpers
 // ===========================================================================
 
+/// `(width, height)` of a non-empty single-channel tensor.
+fn gray_u8_size(image: &CpuTensor<u8>) -> Result<(usize, usize)> {
+    let (h, w) = (image.shape.height, image.shape.width);
+    if image.shape.channels != 1 || h == 0 || w == 0 {
+        return Err(Error::InvalidInput(
+            "aruco detect requires single-channel (1, H, W) image".into(),
+        ));
+    }
+    Ok((w, h))
+}
+
 /// Validate a `(1, H, W)` tensor and convert it to a grayscale `u8` buffer,
 /// returning `(pixels, width, height)`.
 pub(crate) fn tensor_to_gray<T: Float>(image: &CpuTensor<T>) -> Result<(Vec<u8>, usize, usize)> {
@@ -1357,16 +1428,34 @@ fn border_errors(ratios: &[f32], side: usize, border: usize, threshold: f32) -> 
     errors
 }
 
+/// OpenCV 5.1's `_getMarkerConfidence` (aruco_detector.cpp): 1 minus the mean
+/// over all cells of the fraction of their pixels with the wrong colour.
+/// `code` is the marker as the image shows it.
+fn marker_confidence(ratios: &[f32], code: u64, side: usize, border: usize) -> f32 {
+    let cells = side + 2 * border;
+    let mut wrong = 0f32;
+    for y in 0..cells {
+        for x in 0..cells {
+            let payload =
+                (border..side + border).contains(&y) && (border..side + border).contains(&x);
+            let white = payload && (code >> ((y - border) * side + x - border)) & 1 != 0;
+            let ratio = ratios[y * cells + x];
+            wrong += if white { 1.0 - ratio } else { ratio };
+        }
+    }
+    (1.0 - wrong / (cells * cells) as f32).clamp(0.0, 1.0)
+}
+
 /// OpenCV's `Dictionary::identify`: the first marker id (in dictionary
 /// order) whose closest rotation is within `max_correction` cells of the
 /// payload, with that rotation as quarter turns counter-clockwise of the
-/// marker in the image.
+/// marker in the image, and the number of wrong cells.
 fn identify_payload(
     payload: PayloadCells,
     codes: &[u64],
     side: usize,
     max_correction: u32,
-) -> Option<Identity> {
+) -> Option<(usize, usize, u32)> {
     // `rotate_90` turns clockwise: if the payload turned clockwise `r` times
     // equals the code, the image shows the marker turned counter-clockwise
     // `r` times, which is OpenCV's rotation `r`.
@@ -1380,11 +1469,7 @@ fn identify_payload(
                 (u32::MAX, 0),
                 |best, cur| if cur.0 < best.0 { cur } else { best },
             );
-        (dist <= max_correction).then_some(Identity {
-            id,
-            rotation: rot,
-            errors: dist,
-        })
+        (dist <= max_correction).then_some((id, rot, dist))
     })
 }
 

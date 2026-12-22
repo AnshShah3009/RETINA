@@ -159,6 +159,237 @@ fn damaged_marker(dict: ArucoDictionary, id: usize, flips: usize) -> GrayImage {
     img
 }
 
+/// `(id, corners, confidence)` of `detect_u8_with_confidence`, by id.
+fn with_confidence(img: &GrayImage, dict: ArucoDictionary) -> Vec<(usize, [(f64, f64); 4], f32)> {
+    let shape = TensorShape::new(1, img.height() as usize, img.width() as usize);
+    let tensor = CpuTensor::from_vec(img.as_raw().clone(), shape).unwrap();
+    let mut found: Vec<_> = ArucoDetector::new(dict)
+        .detect_u8_with_confidence(&tensor)
+        .unwrap()
+        .into_iter()
+        .map(|(m, confidence)| (m.id, m.corners, confidence))
+        .collect();
+    found.sort_by_key(|m| m.0);
+    found
+}
+
+/// `(dictionary, id, corners, confidence)` of a marker.
+type Read = (ArucoDictionary, usize, [(f64, f64); 4], f32);
+
+/// Ids, corners and confidences of OpenCV 5.1's `detectMarkersWithConfidence`
+/// in three scenes, with every dictionary: a perspective view, blurred, of
+/// markers with flipped cells, and the two undamaged scenes of `generate.py`.
+/// One marker of the first scene (36h11 with 4 flipped cells) must not be
+/// read.
+#[test]
+fn marker_confidence_matches_opencv() {
+    let damaged: Vec<Read> = vec![
+        (
+            ArucoDictionary::Dict4x4_1000,
+            999,
+            [
+                (199.0, 402.0),
+                (202.0, 313.0),
+                (294.0, 317.0),
+                (292.0, 405.0),
+            ],
+            0.956597,
+        ),
+        (
+            ArucoDictionary::Dict5x5_1000,
+            512,
+            [(56.0, 308.0), (144.0, 312.0), (140.0, 396.0), (51.0, 392.0)],
+            0.940051,
+        ),
+        (
+            ArucoDictionary::Dict6x6_1000,
+            640,
+            [
+                (436.0, 277.0),
+                (346.0, 272.0),
+                (348.0, 187.0),
+                (437.0, 192.0),
+            ],
+            0.896484,
+        ),
+        (
+            ArucoDictionary::Dict7x7_50,
+            49,
+            [
+                (431.0, 404.0),
+                (345.0, 400.0),
+                (347.0, 318.0),
+                (432.0, 322.0),
+            ],
+            0.876543,
+        ),
+        (
+            ArucoDictionary::Dict7x7_1000,
+            777,
+            [
+                (202.0, 261.0),
+                (205.0, 182.0),
+                (290.0, 185.0),
+                (288.0, 266.0),
+            ],
+            0.869599,
+        ),
+        (
+            ArucoDictionary::ArucoOriginal,
+            1023,
+            [
+                (489.0, 274.0),
+                (487.0, 194.0),
+                (571.0, 196.0),
+                (573.0, 277.0),
+            ],
+            0.940051,
+        ),
+        (
+            ArucoDictionary::ArucoMip36h12,
+            200,
+            [(61.0, 176.0), (153.0, 180.0), (150.0, 266.0), (57.0, 262.0)],
+            0.916016,
+        ),
+        (
+            ArucoDictionary::AprilTag16h5,
+            21,
+            [(573.0, 71.0), (575.0, 153.0), (488.0, 150.0), (486.0, 68.0)],
+            0.918403,
+        ),
+        (
+            ArucoDictionary::AprilTag25h9,
+            8,
+            [(432.0, 143.0), (349.0, 140.0), (348.0, 61.0), (432.0, 65.0)],
+            0.871174,
+        ),
+        (
+            ArucoDictionary::AprilTag36h10,
+            2000,
+            [(206.0, 138.0), (209.0, 54.0), (298.0, 60.0), (296.0, 142.0)],
+            0.895508,
+        ),
+        (
+            ArucoDictionary::AprilTag36h11,
+            17,
+            [(67.0, 48.0), (157.0, 53.0), (154.0, 136.0), (62.0, 131.0)],
+            0.896484,
+        ),
+    ];
+    let aruco: Vec<Read> = vec![
+        (
+            ArucoDictionary::Dict4x4_50,
+            3,
+            [(35.0, 38.0), (91.0, 37.0), (93.0, 92.0), (37.0, 94.0)],
+            0.977431,
+        ),
+        (
+            ArucoDictionary::Dict4x4_50,
+            17,
+            [(151.0, 113.0), (149.0, 45.0), (217.0, 44.0), (218.0, 111.0)],
+            0.960069,
+        ),
+        (
+            ArucoDictionary::Dict4x4_50,
+            42,
+            [(334.0, 102.0), (284.0, 103.0), (282.0, 53.0), (333.0, 52.0)],
+            0.975694,
+        ),
+        (
+            ArucoDictionary::Dict6x6_250,
+            0,
+            [(123.0, 159.0), (124.0, 234.0), (49.0, 235.0), (47.0, 160.0)],
+            0.954102,
+        ),
+        (
+            ArucoDictionary::Dict6x6_250,
+            123,
+            [
+                (171.0, 168.0),
+                (231.0, 167.0),
+                (233.0, 226.0),
+                (172.0, 227.0),
+            ],
+            0.974609,
+        ),
+        (
+            ArucoDictionary::Dict6x6_250,
+            249,
+            [
+                (287.0, 224.0),
+                (285.0, 156.0),
+                (352.0, 155.0),
+                (354.0, 222.0),
+            ],
+            0.972656,
+        ),
+    ];
+    let apriltag: Vec<Read> = vec![
+        (
+            ArucoDictionary::AprilTag16h5,
+            4,
+            [(21.0, 92.0), (22.0, 36.0), (80.0, 34.0), (79.0, 92.0)],
+            0.953125,
+        ),
+        (
+            ArucoDictionary::AprilTag25h9,
+            20,
+            [(141.0, 33.0), (206.0, 31.0), (205.0, 94.0), (140.0, 94.0)],
+            0.971939,
+        ),
+        (
+            ArucoDictionary::AprilTag36h10,
+            1500,
+            [(81.0, 213.0), (20.0, 211.0), (21.0, 151.0), (82.0, 151.0)],
+            0.991211,
+        ),
+        (
+            ArucoDictionary::AprilTag36h11,
+            300,
+            [
+                (214.0, 152.0),
+                (213.0, 224.0),
+                (138.0, 222.0),
+                (139.0, 152.0),
+            ],
+            0.966797,
+        ),
+        (
+            ArucoDictionary::AprilTag36h11,
+            586,
+            [(267.0, 91.0), (329.0, 91.0), (328.0, 148.0), (267.0, 148.0)],
+            0.993164,
+        ),
+    ];
+    for (scene, want) in [
+        ("damaged_scene.png", damaged),
+        ("aruco_scene.png", aruco),
+        ("apriltag_scene.png", apriltag),
+    ] {
+        let img = fixture(scene);
+        for (dict, ..) in DICTIONARIES {
+            let want: Vec<&Read> = want.iter().filter(|r| r.0 == dict).collect();
+            // The smaller and larger sets of the same grid hold some of the
+            // markers of `aruco_scene.png` too.
+            if want.is_empty() && scene == "aruco_scene.png" {
+                continue;
+            }
+            let got = with_confidence(&img, dict);
+            assert_eq!(got.len(), want.len(), "{scene} {dict:?}: {got:?}");
+            for (got, want) in got.iter().zip(want) {
+                assert_eq!((got.0, got.1), (want.1, want.2), "{scene} {dict:?}");
+                assert!(
+                    (got.2 - want.3).abs() < 1e-6,
+                    "{scene} {dict:?} {}: confidence {} vs {}",
+                    got.0,
+                    got.2,
+                    want.3
+                );
+            }
+        }
+    }
+}
+
 /// Markers with 0 to `maxCorrectionBits + 2` flipped payload cells: OpenCV
 /// 5.1 and this detector read the same ids, for three markers of each
 /// dictionary. An AprilTag 36h11 marker is read with up to 3 flipped cells,
@@ -183,6 +414,16 @@ fn reads_damaged_markers_like_opencv() {
         let want: Vec<u16> = f[3].parse().into_iter().collect();
         if found != want {
             wrong.push(format!("{row}: found {found:?}"));
+        }
+        let confidences: Vec<f32> = with_confidence(&img, dict).iter().map(|m| m.2).collect();
+        let want: Vec<f32> = want.iter().map(|_| f[4].parse().unwrap()).collect();
+        if confidences.len() != want.len()
+            || confidences
+                .iter()
+                .zip(&want)
+                .any(|(a, b)| (a - b).abs() > 1e-6)
+        {
+            wrong.push(format!("{row}: confidence {confidences:?}"));
         }
     }
     assert!(wrong.is_empty(), "{} rows: {wrong:#?}", wrong.len());
