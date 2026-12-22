@@ -16,7 +16,8 @@ use tracing::{info, warn};
 pub mod point_cloud {
     use super::*;
 
-    /// Transform point cloud using the best available runner
+    /// Transform every point, as [`Matrix4::transform_point`] does. Runs on the
+    /// CPU: see [`transform_ctx`].
     pub fn transform(points: &[Point3<f32>], transform: &Matrix4<f32>) -> Vec<Point3<f32>> {
         let runner = cv_runtime::best_runner()
             .map(|(r, _)| r)
@@ -27,17 +28,22 @@ pub mod point_cloud {
         transform_ctx(points, transform, &runner)
     }
 
+    /// [`transform`] with an explicit runner, which is not used.
+    ///
+    /// The points start and end in host memory, and moving them costs more than
+    /// the handful of multiplications each needs. Measured on an RTX 5070 against 24
+    /// cores, `cv_hal::gpu_kernels::pointcloud_transform` with upload and
+    /// readback took 2.3 ms for 100 000 points and 21 ms for a million; this
+    /// takes 0.5 ms and 4.6 ms. That kernel is for points already on the GPU.
     pub fn transform_ctx(
         points: &[Point3<f32>],
         transform: &Matrix4<f32>,
-        runner: &RuntimeRunner,
+        _runner: &RuntimeRunner,
     ) -> Vec<Point3<f32>> {
-        if let Ok(cv_hal::compute::ComputeDevice::Gpu(_gpu)) = runner.device() {
-            // TODO: Actual GPU implementation in hal
-        }
-
         points
-            .iter()
+            .par_iter()
+            // Below this a second thread costs more than it saves.
+            .with_min_len(16 * 1024)
             .map(|p| transform.transform_point(p))
             .collect()
     }
