@@ -137,7 +137,7 @@ def main():
     corners, ids, _, _ = A.CharucoDetector(b).detectBoard(img)
     print("// charuco corners, board in a 20 px frame")
     for c, i in sorted(zip(corners.reshape(-1, 2).tolist(), ids.ravel().tolist()), key=lambda t: t[1]):
-        print(f"({i}, ({c[0]:.5f}, {c[1]:.5f})),")
+        print(f"({i}, ({c[0]:.4f}, {c[1]:.4f})),")
 
     # Another board seen in perspective, blurred, with a marker covered.
     b = A.CharucoBoard((7, 5), 0.035, 0.021, A.getPredefinedDictionary(A.DICT_6X6_250))
@@ -150,7 +150,7 @@ def main():
     corners, ids, _, _ = A.CharucoDetector(b).detectBoard(cv2.imread("charuco_view.png", 0))
     print("// charuco_view.png")
     for c, i in sorted(zip(corners.reshape(-1, 2).tolist(), ids.ravel().tolist()), key=lambda t: t[1]):
-        print(f"({i}, ({c[0]:.5f}, {c[1]:.5f})),")
+        print(f"({i}, ({c[0]:.4f}, {c[1]:.4f})),")
 
 
 if __name__ == "__main__":

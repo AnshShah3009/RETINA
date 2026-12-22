@@ -179,7 +179,8 @@ fn read_symbol(modules: &[bool], version: usize) -> Option<QrCode> {
     let places = symbol::data_modules(version);
     formats.into_iter().find_map(|(level, mask, _)| {
         let codewords: Vec<u8> = places
-            .chunks_exact(8)
+            .chunks(8)
+            .filter(|byte| byte.len() == 8)
             .map(|byte| {
                 byte.iter().fold(0, |value, &(x, y)| {
                     let dark = modules[y * side + x] != symbol::masked(mask, x, y);

@@ -210,7 +210,7 @@ fn read_kanji(bits: &mut BitReader, count: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     for _ in 0..count {
         let value = bits.read(13)?;
-        let packed = value / 0xc0 << 8 | value % 0xc0;
+        let packed = ((value / 0xc0) << 8) | (value % 0xc0);
         let code = packed + if packed < 0x1f00 { 0x8140 } else { 0xc140 };
         out.extend([(code >> 8) as u8, code as u8]);
     }
@@ -365,15 +365,15 @@ pub(super) fn best_segments(data: &[u8], version: usize) -> Vec<QrSegment> {
             let Some(price) = per_character[to] else {
                 continue;
             };
-            for before in 0..3 {
-                if cost[before] == usize::MAX || (i == 0 && before != to) {
+            for (before, &so_far) in cost.iter().enumerate() {
+                if so_far == usize::MAX || (i == 0 && before != to) {
                     continue;
                 }
                 // A new segment starts on a whole bit.
                 let total = if before == to {
-                    cost[before] + price
+                    so_far + price
                 } else {
-                    cost[before].div_ceil(6) * 6 + header[to] + price
+                    so_far.div_ceil(6) * 6 + header[to] + price
                 };
                 if total < next[to] {
                     next[to] = total;

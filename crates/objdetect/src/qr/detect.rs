@@ -183,6 +183,10 @@ fn view(f: &Finder, axes: Option<&Matrix3<f64>>, target: Point) -> Option<View> 
 /// a flat symbol.
 const MOST_SLOPE: f64 = 0.6;
 
+/// A finder pattern next to another: index, own turn, distance in modules,
+/// slope.
+type Neighbour = (usize, usize, f64, f64);
+
 /// Patterns considered in each direction from one.
 const MOST_NEIGHBOURS: usize = 12;
 
@@ -192,9 +196,8 @@ fn triples(finders: &[Finder]) -> Vec<Triple> {
     let mut out = Vec::new();
     for (a, corner_a) in finders.iter().enumerate() {
         // Patterns to the right of (index 0) and below (1) each of the four
-        // ways to see `a` upright: index, own turn, distance in modules,
-        // slope.
-        let mut sides: [[Vec<(usize, usize, f64, f64)>; 2]; 4] = Default::default();
+        // ways to see `a` upright.
+        let mut sides: [[Vec<Neighbour>; 2]; 4] = Default::default();
         for (b, other) in finders.iter().enumerate() {
             let sizes = corner_a.module / other.module;
             if a == b || !(0.3..3.3).contains(&sizes) {
@@ -221,7 +224,7 @@ fn triples(finders: &[Finder]) -> Vec<Triple> {
         // The nearest and straightest: a sheet of a thousand codes would
         // otherwise give a hundred million triples.
         for near in sides.iter_mut().flatten() {
-            let far = |p: &(usize, usize, f64, f64)| p.2 * (1.0 + p.3);
+            let far = |p: &Neighbour| p.2 * (1.0 + p.3);
             near.sort_by(|p, q| far(p).total_cmp(&far(q)));
             near.truncate(MOST_NEIGHBOURS);
         }

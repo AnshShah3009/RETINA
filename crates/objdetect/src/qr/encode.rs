@@ -292,7 +292,7 @@ fn function_patterns(version: usize) -> Vec<bool> {
 /// The standard's penalty of a masked symbol: runs of one colour, 2x2 blocks
 /// of one colour, patterns like a finder's, and an uneven share of dark.
 fn penalty(modules: &[bool], side: usize) -> usize {
-    const FINDER_LIKE: [u32; 2] = [0b1011101_0000, 0b0000_1011101];
+    const FINDER_LIKE: [u32; 2] = [0b101_1101_0000, 0b000_0101_1101];
     let mut total = 0;
     for line in 0..2 * side {
         let at = |i: usize| match line.checked_sub(side) {

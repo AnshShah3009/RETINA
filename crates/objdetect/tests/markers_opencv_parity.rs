@@ -159,8 +159,10 @@ fn damaged_marker(dict: ArucoDictionary, id: usize, flips: usize) -> GrayImage {
     img
 }
 
+type Confident = (usize, [(f64, f64); 4], f32);
+
 /// `(id, corners, confidence)` of `detect_u8_with_confidence`, by id.
-fn with_confidence(img: &GrayImage, dict: ArucoDictionary) -> Vec<(usize, [(f64, f64); 4], f32)> {
+fn with_confidence(img: &GrayImage, dict: ArucoDictionary) -> Vec<Confident> {
     let shape = TensorShape::new(1, img.height() as usize, img.width() as usize);
     let tensor = CpuTensor::from_vec(img.as_raw().clone(), shape).unwrap();
     let mut found: Vec<_> = ArucoDetector::new(dict)
@@ -699,26 +701,26 @@ fn charuco_detector_reads_drawn_boards() {
 #[test]
 fn charuco_corners_match_opencv_in_perspective() {
     let opencv: [(i32, (f32, f32)); 20] = [
-        (0, (156.15677, 133.95084)),
-        (1, (227.35190, 139.34535)),
-        (2, (298.11740, 144.71080)),
-        (3, (368.37921, 150.03754)),
-        (4, (438.19757, 155.32755)),
-        (5, (507.62100, 160.57991)),
-        (6, (149.01875, 201.56686)),
-        (7, (220.43634, 206.75238)),
-        (10, (431.90973, 222.12091)),
-        (11, (501.46652, 227.18257)),
-        (12, (141.83052, 269.54620)),
-        (13, (213.45941, 274.53375)),
-        (16, (425.56729, 289.28262)),
-        (17, (495.30124, 294.13480)),
-        (18, (134.61165, 337.88364)),
-        (19, (206.44885, 342.64844)),
-        (20, (277.83661, 347.40378)),
-        (21, (348.75214, 352.10529)),
-        (22, (419.16998, 356.74469)),
-        (23, (489.13486, 361.42279)),
+        (0, (156.1568, 133.9508)),
+        (1, (227.3519, 139.3453)),
+        (2, (298.1174, 144.7108)),
+        (3, (368.3792, 150.0375)),
+        (4, (438.1976, 155.3276)),
+        (5, (507.621, 160.5799)),
+        (6, (149.0188, 201.5669)),
+        (7, (220.4363, 206.7524)),
+        (10, (431.9097, 222.1209)),
+        (11, (501.4665, 227.1826)),
+        (12, (141.8305, 269.5462)),
+        (13, (213.4594, 274.5337)),
+        (16, (425.5673, 289.2826)),
+        (17, (495.3012, 294.1348)),
+        (18, (134.6116, 337.8836)),
+        (19, (206.4488, 342.6484)),
+        (20, (277.8366, 347.4038)),
+        (21, (348.7521, 352.1053)),
+        (22, (419.17, 356.7447)),
+        (23, (489.1349, 361.4228)),
     ];
     let board = create_charuco_board(7, 5, 0.035, 0.021, ArucoDictionary::Dict6x6_250).unwrap();
     let got = charuco_corners(&board, &fixture("charuco_view.png"));
