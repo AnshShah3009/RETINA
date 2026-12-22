@@ -280,37 +280,25 @@ impl DnnNet {
         Ok(outputs)
     }
 
-    /// Preprocess an image for network inference
+    /// Turn an image into this network's input with the plainest recipe:
+    /// stretch it to the input size and scale the pixels to 0..1.
     ///
-    /// Performs standard image preprocessing:
-    /// 1. Convert to grayscale
-    /// 2. Resize to network input dimensions
-    /// 3. Normalize pixel values to [0, 1] range
+    /// A model with three input channels gets the red, green and blue planes in
+    /// that order; a grey image fills all three. A model with one channel gets
+    /// luma with OpenCV's BT.601 weights. Most published models want something
+    /// more specific (a mean and standard deviation, BGR, padding instead of
+    /// stretching): use [`blob_from_images`] and [`BlobParams`] for those.
     ///
     /// # Arguments
     ///
     /// * `img` - Input image (any format supported by `image` crate)
-    /// * `runner` - Resource group for scheduling compute operations
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(Tensor<f32>)` - Preprocessed image tensor with shape (C, H, W)
-    /// * `Err(DnnError)` - If preprocessing fails
+    /// * `runner` - Resource group whose threads do the work
     ///
     /// # Errors
     ///
-    /// May fail if:
-    /// - Image resize operation fails
-    /// - Tensor creation fails
-    /// - Invalid resource group
-    ///
-    /// # Output Format
-    ///
-    /// Returns f32 tensor with:
-    /// - Shape: (channels, height, width) where channels/height/width are the
-    ///   model's own input dims (read from the model, not assumed)
-    /// - Values: Normalized to [0.0, 1.0] range
-    /// - The single luma plane is replicated across `channels`
+    /// `InvalidInput` when the image is empty, or when the model has neither
+    /// one nor three input channels: nothing says what the planes of such a
+    /// model hold.
     pub fn preprocess(&self, img: &DynamicImage, runner: &ResourceGroup) -> Result<Tensor<f32>> {
         let (channels, target_h, target_w) = self.input_chw().ok_or_else(|| {
             Error::InvalidInput(format!(
@@ -318,7 +306,7 @@ impl DnnNet {
                 self.input_shape
             ))
         })?;
-        preprocess_grayscale(img, channels, target_h, target_w, runner)
+        preprocess_unit_range(img, channels, target_h, target_w, runner)
     }
 
     /// The model's `[channels, height, width]` input dims, or `None` if the
@@ -359,43 +347,39 @@ fn tensor_from_model_output(dims: &[usize], data: Vec<f32>) -> Result<Tensor<f32
     Tensor::from_vec(data, tensor_shape).map_err(|e| Error::RuntimeError(e.to_string()))
 }
 
-/// Convert an image to a normalized `(channels, height, width)` f32 tensor.
-///
-/// The image is converted to a single luma plane and that plane is replicated
-/// across `channels` so the tensor's element count matches the model's input
-/// shape. Previously the luma plane was wrapped in a 3-channel shape, which made
-/// `Tensor::from_vec` fail with a `DimensionMismatch` for the standard
-/// `[1, 3, H, W]` input shape.
-fn preprocess_grayscale(
+/// The image stretched to `target_w x target_h` as a planar `(channels, height,
+/// width)` tensor of values from 0 to 1.
+fn preprocess_unit_range(
     img: &DynamicImage,
     channels: usize,
     target_h: usize,
     target_w: usize,
     runner: &ResourceGroup,
 ) -> Result<Tensor<f32>> {
-    let channels = channels.max(1);
-
-    let gray = img.to_luma8();
-    let resized = cv_imgproc::resize_ctx(
-        &gray,
-        target_w as u32,
-        target_h as u32,
-        cv_imgproc::Interpolation::Linear,
-        runner,
-    );
-
-    // Planar (CHW): the tensor is labelled `TensorShape::new(channels, h, w)`
-    // and handed to tract as NCHW, so the luma plane is repeated once per
-    // channel. Repeating each *pixel* `channels` times wrote interleaved HWC
-    // data under a CHW label: plane 0 held the first third of the image with
-    // every pixel tripled, and every multi-channel model saw a scrambled
-    // input. Single-channel models were unaffected, which hid it.
-    let plane: Vec<f32> = resized.as_raw().iter().map(|&v| v as f32 / 255.0).collect();
-    let mut data: Vec<f32> = Vec::with_capacity(plane.len() * channels);
-    for _ in 0..channels {
-        data.extend_from_slice(&plane);
-    }
-
+    let order = match channels {
+        1 => PlaneOrder::Gray,
+        3 => PlaneOrder::Rgb,
+        _ => {
+            return Err(Error::InvalidInput(format!(
+                "the model's input has {channels} channels; an image only defines one (luma) or \
+                 three (RGB), so build this input yourself and pass it to `run`"
+            )));
+        }
+    };
+    let side = |len: usize| {
+        u32::try_from(len)
+            .map_err(|_| Error::InvalidInput(format!("input side {len} is too large")))
+    };
+    let params = BlobParams {
+        order,
+        ..BlobParams::new(side(target_w)?, side(target_h)?)
+    };
+    let unit = std::array::from_fn(|v| v as f32 / 255.0);
+    let images = std::slice::from_ref(img);
+    let blob = runner.run(|| preprocess::blob_with(images, &params, &[unit; 3]))?;
+    let TensorData::F32(data) = blob.into_data() else {
+        unreachable!("a blob holds f32 values");
+    };
     Tensor::from_vec(
         data,
         cv_core::TensorShape::new(channels, target_h, target_w),
@@ -418,7 +402,7 @@ mod tests {
             .expect("default group");
         let img = DynamicImage::ImageLuma8(GrayImage::from_pixel(8, 8, image::Luma([128u8])));
 
-        let tensor = preprocess_grayscale(&img, 3, 4, 4, &group).expect("preprocess failed");
+        let tensor = preprocess_unit_range(&img, 3, 4, 4, &group).expect("preprocess failed");
         assert_eq!(tensor.shape.channels, 3);
         assert_eq!(tensor.shape.height, 4);
         assert_eq!(tensor.shape.width, 4);
@@ -436,7 +420,7 @@ mod tests {
         let src = GrayImage::from_fn(4, 4, |x, y| image::Luma([(16 * (y * 4 + x)) as u8]));
         let img = DynamicImage::ImageLuma8(src.clone());
 
-        let tensor = preprocess_grayscale(&img, 3, 4, 4, &group).expect("preprocess failed");
+        let tensor = preprocess_unit_range(&img, 3, 4, 4, &group).expect("preprocess failed");
         let data = tensor.as_slice().expect("slice");
         let plane: Vec<f32> = src.as_raw().iter().map(|&v| v as f32 / 255.0).collect();
         for c in 0..3 {
