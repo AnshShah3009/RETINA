@@ -452,12 +452,7 @@ impl VideoCapture for FfmpegProgramCapture {
 
     fn seek_frame(&mut self, index: u64) -> Result<()> {
         let count = self.index_for_seeking()?.len();
-        if index > count as u64 {
-            return Err(VideoError::InvalidParameters(format!(
-                "Frame {index} is past the end of a video of {count} frames"
-            )));
-        }
-        self.jump_to(index as usize, count)
+        self.jump_to(super::checked_position(index, count)?, count)
     }
 
     fn seek_time(&mut self, time: Duration) -> Result<()> {

@@ -31,3 +31,15 @@ pub(crate) fn rgb_to_gray(rgb: &image::RgbImage) -> image::GrayImage {
     }
     gray
 }
+
+/// `index` as a position in `count` frames, where the end is allowed.
+pub(crate) fn checked_position(index: u64, count: usize) -> crate::Result<usize> {
+    usize::try_from(index)
+        .ok()
+        .filter(|&i| i <= count)
+        .ok_or_else(|| {
+            crate::VideoError::InvalidParameters(format!(
+                "Frame {index} is past the end of a video of {count} frames"
+            ))
+        })
+}

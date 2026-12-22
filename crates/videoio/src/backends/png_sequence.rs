@@ -1,5 +1,5 @@
 use crate::{Result, VideoCapture, VideoError, VideoWriter};
-use image::GrayImage;
+use image::{DynamicImage, GrayImage, RgbImage};
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -140,8 +140,13 @@ impl PngSequenceWriter {
     }
 }
 
-impl VideoWriter for PngSequenceWriter {
-    fn write(&mut self, frame: &GrayImage) -> Result<()> {
+impl PngSequenceWriter {
+    fn save<P, C>(&mut self, frame: &image::ImageBuffer<P, C>) -> Result<()>
+    where
+        P: image::PixelWithColorType,
+        [P::Subpixel]: image::EncodableLayout,
+        C: std::ops::Deref<Target = [P::Subpixel]>,
+    {
         let filename = format!(
             "{}_{:0width$}.png",
             self.prefix,
@@ -158,6 +163,16 @@ impl VideoWriter for PngSequenceWriter {
     }
 }
 
+impl VideoWriter for PngSequenceWriter {
+    fn write(&mut self, frame: &GrayImage) -> Result<()> {
+        self.save(frame)
+    }
+
+    fn write_color(&mut self, frame: &RgbImage) -> Result<()> {
+        self.save(frame)
+    }
+}
+
 #[derive(Debug)]
 pub struct PngSequenceCapture {
     files: Vec<PathBuf>,
@@ -165,7 +180,7 @@ pub struct PngSequenceCapture {
     next_index: usize,
     /// Frame produced by the last successful grab. `retrieve` returns it and
     /// does not advance.
-    grabbed: Option<GrayImage>,
+    grabbed: Option<DynamicImage>,
 }
 
 impl PngSequenceCapture {
@@ -199,13 +214,17 @@ impl PngSequenceCapture {
         })
     }
 
-    fn load_frame(&self, index: usize) -> Result<GrayImage> {
+    fn load_frame(&self, index: usize) -> Result<DynamicImage> {
         let path = &self.files[index];
-        image::open(path)
-            .map_err(|e| {
-                VideoError::Backend(format!("Failed to open image {}: {}", path.display(), e))
-            })
-            .map(|img| img.to_luma8())
+        image::open(path).map_err(|e| {
+            VideoError::Backend(format!("Failed to open image {}: {}", path.display(), e))
+        })
+    }
+
+    fn grabbed(&self) -> Result<&DynamicImage> {
+        self.grabbed
+            .as_ref()
+            .ok_or_else(|| VideoError::CaptureFailed("No frame grabbed".to_string()))
     }
 }
 
@@ -229,9 +248,30 @@ impl VideoCapture for PngSequenceCapture {
 
     /// Return the frame from the last successful `grab`. Does not advance.
     fn retrieve(&mut self) -> Result<GrayImage> {
-        self.grabbed
-            .clone()
-            .ok_or_else(|| VideoError::CaptureFailed("No frame grabbed".to_string()))
+        Ok(self.grabbed()?.to_luma8())
+    }
+
+    fn retrieve_color(&mut self) -> Result<RgbImage> {
+        Ok(self.grabbed()?.to_rgb8())
+    }
+
+    /// The size of the first image. The others may differ.
+    fn frame_size(&self) -> Option<(u32, u32)> {
+        image::image_dimensions(self.files.first()?).ok()
+    }
+
+    fn frame_count(&self) -> Option<u64> {
+        Some(self.files.len() as u64)
+    }
+
+    fn position(&self) -> Option<u64> {
+        Some(self.next_index as u64)
+    }
+
+    fn seek_frame(&mut self, index: u64) -> Result<()> {
+        self.next_index = super::checked_position(index, self.files.len())?;
+        self.grabbed = None;
+        Ok(())
     }
 }
 
