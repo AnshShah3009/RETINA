@@ -300,7 +300,7 @@ def test_find_contours(cv2, method):
         contours, hierarchy = imgproc.find_contours(MASK, mode, method)
         want, want_hierarchy = cv2.findContours(MASK, code, 1 if method == "none" else 2)
         assert len(contours) == len(want) > 3
-        for got_contour, want_contour in zip(contours, want):
+        for got_contour, want_contour in zip(contours, want, strict=True):
             assert np.array_equal(got_contour, want_contour.reshape(-1, 2))
         assert np.array_equal(hierarchy, want_hierarchy.reshape(-1, 4))
 
