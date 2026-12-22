@@ -407,6 +407,7 @@ pub fn solve_pnp_ransac(
             .cloned()
             .unwrap_or_else(cv_core::Distortion::none),
     );
+    let mut inliers = vec![false; n];
     for i in 0..iters {
         let idx = sample_unique_indices(n, sample_k, i as u64 + 11);
         let sample_obj: [nalgebra::Vector3<f64>; 3] = [
@@ -426,10 +427,15 @@ pub fn solve_pnp_ransac(
         };
 
         for pose in poses {
-            let mut inliers = vec![false; n];
+            inliers.fill(false);
             let mut count = 0usize;
             let mut sum_err = 0.0f64;
             for j in 0..n {
+                // Too few points left to reach the best count: this pose can
+                // neither beat nor tie it.
+                if count + (n - j) < best_count {
+                    break;
+                }
                 let err = reprojection_error_px_dist(
                     &pose,
                     intrinsics,
@@ -443,13 +449,13 @@ pub fn solve_pnp_ransac(
                     sum_err += err;
                 }
             }
-            if count == 0 {
+            if count == 0 || count < best_count {
                 continue;
             }
             let mean_err = sum_err / count as f64;
             if count > best_count || (count == best_count && mean_err < best_error) {
                 best_pose = Some(pose);
-                best_inliers = inliers.clone();
+                std::mem::swap(&mut best_inliers, &mut inliers);
                 best_count = count;
                 best_error = mean_err;
             }
@@ -513,11 +519,11 @@ fn reprojection_error_px_dist(
     // mirror to. `project_point_dist` maps such points to (0, 0), so an
     // observation near the image origin used to score a behind-camera pose
     // as a good fit.
-    let z = (extrinsics.rotation * object_point.coords + extrinsics.translation).z;
-    if z <= 0.0 {
+    let pc = extrinsics.rotation * object_point.coords + extrinsics.translation;
+    if pc.z <= 0.0 {
         return f64::INFINITY;
     }
-    let pred = project_point_dist(intrinsics, distortion, extrinsics, object_point);
+    let pred = project_camera_point(intrinsics, distortion, &pc);
     ((pred.x - image_point.x).powi(2) + (pred.y - image_point.y).powi(2)).sqrt()
 }
 
@@ -544,6 +550,9 @@ pub fn solve_pnp_refine(
     )
 }
 
+/// Points per unit of work in [`solve_pnp_refine_ctx`].
+const REFINE_CHUNK: usize = 1024;
+
 /// Context-aware PnP refinement using Levenberg-Marquardt
 pub fn solve_pnp_refine_ctx(
     initial: &Pose,
@@ -565,74 +574,80 @@ pub fn solve_pnp_refine_ctx(
 
     let mut params = extrinsics_to_params(initial);
     let mut lambda = 0.001;
-    let n_pts = object_points.len();
 
-    let mut current_err = group.run(|| {
-        let base = params_to_extrinsics(&params);
-        object_points
-            .par_iter()
-            .zip(image_points.par_iter())
-            .map(|(p3, p2)| {
-                let pred = project_point_dist(intrinsics, distortion, &base, p3);
-                (pred.x - p2.x).powi(2) + (pred.y - p2.y).powi(2)
-            })
-            .sum::<f64>()
-    });
+    // Points are processed in fixed chunks whose sums are added in order, so
+    // the result does not depend on how the pool splits the work. A single
+    // chunk runs here: a hand-off to the pool costs more than its work.
+    let sum_error = |pose: &Pose| -> f64 {
+        let chunk = |(o, i): (&[Point3<f64>], &[Point2<f64>])| {
+            o.iter()
+                .zip(i)
+                .map(|(p3, p2)| {
+                    let pred = project_point_dist(intrinsics, distortion, pose, p3);
+                    (pred.x - p2.x).powi(2) + (pred.y - p2.y).powi(2)
+                })
+                .sum::<f64>()
+        };
+        if object_points.len() <= REFINE_CHUNK {
+            return chunk((object_points, image_points));
+        }
+        let parts: Vec<f64> = group.run(|| {
+            object_points
+                .par_chunks(REFINE_CHUNK)
+                .zip(image_points.par_chunks(REFINE_CHUNK))
+                .map(chunk)
+                .collect()
+        });
+        parts.iter().sum()
+    };
+
+    // `J^T J` and `J^T r` by forward differences. The perturbed poses are the
+    // same for every point, so they are built once; building them per point
+    // evaluated a sine and cosine six times for each.
+    let normal_equations = |params: &[f64; 6]| {
+        let eps = 1e-7;
+        let base = params_to_extrinsics(params);
+        let perturbed: [Pose; 6] = std::array::from_fn(|k| {
+            let mut p = *params;
+            p[k] += eps;
+            params_to_extrinsics(&p)
+        });
+        let chunk = |(o, i): (&[Point3<f64>], &[Point2<f64>])| {
+            let mut ata = nalgebra::Matrix6::<f64>::zeros();
+            let mut atb = nalgebra::Vector6::<f64>::zeros();
+            for (p3, p2) in o.iter().zip(i) {
+                let pred0 = project_point_dist(intrinsics, distortion, &base, p3);
+                let mut j = nalgebra::Matrix2x6::<f64>::zeros();
+                for (k, pose) in perturbed.iter().enumerate() {
+                    let pred1 = project_point_dist(intrinsics, distortion, pose, p3);
+                    j[(0, k)] = (pred1.x - pred0.x) / eps;
+                    j[(1, k)] = (pred1.y - pred0.y) / eps;
+                }
+                let r = nalgebra::Vector2::new(pred0.x - p2.x, pred0.y - p2.y);
+                ata += j.transpose() * j;
+                atb += j.transpose() * r;
+            }
+            (ata, atb)
+        };
+        if object_points.len() <= REFINE_CHUNK {
+            return chunk((object_points, image_points));
+        }
+        let parts: Vec<_> = group.run(|| {
+            object_points
+                .par_chunks(REFINE_CHUNK)
+                .zip(image_points.par_chunks(REFINE_CHUNK))
+                .map(chunk)
+                .collect()
+        });
+        parts
+            .iter()
+            .fold(Default::default(), |(a, b), (pa, pb)| (a + pa, b + pb))
+    };
+
+    let mut current_err = sum_error(&params_to_extrinsics(&params));
+    let (mut jtj, mut jtr) = normal_equations(&params);
 
     for _ in 0..max_iters {
-        let base = params_to_extrinsics(&params);
-
-        // Parallel Jacobian and Residual calculation
-        let (jtj, jtr) = group.run(|| {
-            let eps = 1e-7;
-
-            // Compute Jacobians point-wise
-            let results: Vec<(nalgebra::Matrix6<f64>, nalgebra::Vector6<f64>)> = (0..n_pts)
-                .into_par_iter()
-                .map(|i| {
-                    let p3 = &object_points[i];
-                    let p2 = &image_points[i];
-                    let pred0 = project_point_dist(intrinsics, distortion, &base, p3);
-
-                    let mut j_point = [[0.0f64; 6]; 2];
-                    for k in 0..6 {
-                        let mut p_perturbed = params;
-                        p_perturbed[k] += eps;
-                        let ext_p = params_to_extrinsics(&p_perturbed);
-                        let pred1 = project_point_dist(intrinsics, distortion, &ext_p, p3);
-                        j_point[0][k] = (pred1.x - pred0.x) / eps;
-                        j_point[1][k] = (pred1.y - pred0.y) / eps;
-                    }
-
-                    let j = nalgebra::Matrix2x6::from_row_slice(&[
-                        j_point[0][0],
-                        j_point[0][1],
-                        j_point[0][2],
-                        j_point[0][3],
-                        j_point[0][4],
-                        j_point[0][5],
-                        j_point[1][0],
-                        j_point[1][1],
-                        j_point[1][2],
-                        j_point[1][3],
-                        j_point[1][4],
-                        j_point[1][5],
-                    ]);
-                    let r = nalgebra::Vector2::new(pred0.x - p2.x, pred0.y - p2.y);
-
-                    (j.transpose() * j, j.transpose() * r)
-                })
-                .collect();
-
-            let mut local_ata = nalgebra::Matrix6::<f64>::zeros();
-            let mut local_atb = nalgebra::Vector6::<f64>::zeros();
-            for (a, b) in results {
-                local_ata += a;
-                local_atb += b;
-            }
-            (local_ata, local_atb)
-        });
-
         // Levenberg-Marquardt
         let mut lhs = jtj;
         for i in 0..6 {
@@ -645,17 +660,7 @@ pub fn solve_pnp_refine_ctx(
                 next_params[k] -= delta[k];
             }
 
-            let next_err = group.run(|| {
-                let next_ext = params_to_extrinsics(&next_params);
-                object_points
-                    .par_iter()
-                    .zip(image_points.par_iter())
-                    .map(|(p3, p2)| {
-                        let pred = project_point_dist(intrinsics, distortion, &next_ext, p3);
-                        (pred.x - p2.x).powi(2) + (pred.y - p2.y).powi(2)
-                    })
-                    .sum::<f64>()
-            });
+            let next_err = sum_error(&params_to_extrinsics(&next_params));
 
             if next_err < current_err {
                 params = next_params;
@@ -664,6 +669,8 @@ pub fn solve_pnp_refine_ctx(
                 if delta.norm() < 1e-8 {
                     break;
                 }
+                // A rejected step leaves the pose, and so these, unchanged.
+                (jtj, jtr) = normal_equations(&params);
             } else {
                 lambda *= 10.0;
             }
@@ -712,6 +719,14 @@ fn project_point_dist(
     p: &Point3<f64>,
 ) -> Point2<f64> {
     let pc = ext.rotation * p.coords + ext.translation;
+    project_camera_point(intrinsics, distortion, &pc)
+}
+
+fn project_camera_point(
+    intrinsics: &CameraIntrinsics,
+    distortion: Option<&cv_core::Distortion>,
+    pc: &Vector3<f64>,
+) -> Point2<f64> {
     if pc[2].abs() <= 1e-12 {
         return Point2::new(0.0, 0.0);
     }
