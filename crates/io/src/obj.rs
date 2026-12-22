@@ -328,14 +328,14 @@ impl Default for ObjMesh {
     }
 }
 
-/// Triangulate one OBJ face into `[usize; 3]` triangles of `vertices`.
+/// Triangulate one OBJ or PLY face into `[usize; 3]` triangles of `vertices`.
 ///
 /// Ear clipping, as described on [`ObjMesh::to_triangle_mesh`]. Returns the
 /// fan of the face whenever it cannot do better - a degenerate face, a repeated
 /// index, an out-of-range index, or a polygon for which no ear exists within a
 /// bounded number of passes - so the result is never worse than the fan that
 /// was the only triangulation before, and never an infinite loop.
-fn triangulate_face(vertices: &[Point3<f32>], face: &[usize]) -> Vec<[usize; 3]> {
+pub(crate) fn triangulate_face(vertices: &[Point3<f32>], face: &[usize]) -> Vec<[usize; 3]> {
     let fan = |face: &[usize]| -> Vec<[usize; 3]> {
         (1..face.len().saturating_sub(1))
             .map(|i| [face[0], face[i], face[i + 1]])

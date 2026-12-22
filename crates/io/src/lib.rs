@@ -32,7 +32,10 @@ pub use pcd::{
     PcdData, read_pcd, read_pcd_with_offset, write_pcd, write_pcd_binary,
     write_pcd_binary_compressed,
 };
-pub use ply::{read_ply, write_ply};
+pub use ply::{
+    PlyFormat, PlyOptions, read_ply, read_ply_mesh, read_ply_mesh_with_offset,
+    read_ply_with_offset, write_ply, write_ply_mesh, write_ply_with,
+};
 pub use stl::{read_stl, write_stl, write_stl_ascii, write_stl_binary};
 // TriangleMesh is now the authoritative definition from cv-3d, re-exported here for convenience
 pub use mesh::TriangleMesh;
