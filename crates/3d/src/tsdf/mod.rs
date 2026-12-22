@@ -5,7 +5,7 @@
 
 use nalgebra::{Matrix4, Point3, Vector3};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use cv_core::CameraIntrinsicsF32;
 use cv_runtime::orchestrator::RuntimeRunner;
@@ -254,10 +254,14 @@ impl TSDFVolume {
         // Written to reject NaN as well as out-of-range depths.
         let valid_depth = |d: f32| d > 0.0 && d <= MAX_INTEGRATION_DEPTH;
 
-        let touched: HashSet<(i32, i32, i32)> = group.run(|| {
+        let touched: hashbrown::HashSet<(i32, i32, i32)> = group.run(|| {
             (0..height)
                 .into_par_iter()
-                .fold(HashSet::new, |mut set, v| {
+                .fold(hashbrown::HashSet::new, |mut set, v| {
+                    // The blocks of the previous pixel's ray, in order. This
+                    // ray almost always meets the same ones, and comparing with
+                    // them saves nearly every hash insertion.
+                    let mut previous: Vec<(i32, i32, i32)> = Vec::new();
                     for u in 0..width {
                         // Lengths were validated above, before the parallel
                         // region, so every index is in range.
@@ -274,21 +278,32 @@ impl TSDFVolume {
                         // Samples at most half a voxel apart in 3D.
                         let len = (rx * rx + ry * ry + 1.0).sqrt();
                         let steps = ((z1 - z0) * len / (0.5 * vs)).ceil().max(1.0) as usize;
+                        let mut met = 0;
                         for i in 0..=steps {
                             let z = z0 + (z1 - z0) * i as f32 / steps as f32;
                             let p = extrinsics.transform_point(&Point3::new(rx * z, ry * z, z));
-                            set.insert((
+                            let block = (
                                 ((p.x / vs).floor() as i32).div_euclid(bs),
                                 ((p.y / vs).floor() as i32).div_euclid(bs),
                                 ((p.z / vs).floor() as i32).div_euclid(bs),
-                            ));
+                            );
+                            if met > 0 && previous[met - 1] == block {
+                                continue;
+                            }
+                            if previous.get(met) != Some(&block) {
+                                previous.truncate(met);
+                                previous.push(block);
+                                set.insert(block);
+                            }
+                            met += 1;
                         }
                     }
                     set
                 })
-                .reduce(HashSet::new, |mut a, b| {
-                    a.extend(b);
-                    a
+                .reduce(hashbrown::HashSet::new, |a, b| {
+                    let (mut large, small) = if a.len() < b.len() { (b, a) } else { (a, b) };
+                    large.extend(small);
+                    large
                 })
         });
 
@@ -298,7 +313,7 @@ impl TSDFVolume {
         let mut targets: Vec<&mut VoxelBlock> = self
             .blocks
             .iter_mut()
-            .filter(|(c, _)| touched.contains(c))
+            .filter(|(c, _)| touched.contains(*c))
             .map(|(_, b)| b)
             .collect();
 
@@ -367,6 +382,8 @@ impl TSDFVolume {
     /// cells straddling a block seam are meshed. They used to be skipped -
     /// cells ran `0..BLOCK_SIZE - 1` within each block - which left a
     /// one-voxel crack every eight voxels.
+    ///
+    /// Triangles are ordered by block, then by cell.
     pub fn extract_mesh(&self) -> Vec<Triangle> {
         const CORNERS: [(usize, usize, usize); 8] = [
             (0, 0, 0),
@@ -379,9 +396,10 @@ impl TSDFVolume {
             (0, 1, 1),
         ];
         let n = VoxelBlock::BLOCK_SIZE;
-        let mut triangles = Vec::new();
 
-        for (&(bx, by, bz), block) in &self.blocks {
+        let mesh_block = |&(bx, by, bz): &(i32, i32, i32)| {
+            let mut triangles = Vec::new();
+            let block = &self.blocks[&(bx, by, bz)];
             // This block and its +x / +y / +z neighbours, indexed by
             // `dx | dy << 1 | dz << 2`.
             let neighbours: [Option<&VoxelBlock>; 8] = core::array::from_fn(|i| {
@@ -427,9 +445,21 @@ impl TSDFVolume {
                     }
                 }
             }
-        }
+            triangles
+        };
 
-        triangles
+        self.sorted_blocks()
+            .par_iter()
+            .flat_map_iter(mesh_block)
+            .collect()
+    }
+
+    /// The coordinates of every block, in order: the blocks live in a `HashMap`,
+    /// whose order changes from run to run.
+    fn sorted_blocks(&self) -> Vec<(i32, i32, i32)> {
+        let mut coords: Vec<(i32, i32, i32)> = self.blocks.keys().copied().collect();
+        coords.sort_unstable();
+        coords
     }
 
     /// Extract the surface points: `(position, normal, colour)` of every zero
@@ -442,10 +472,7 @@ impl TSDFVolume {
     ///
     /// Points are ordered by block, then by voxel.
     pub fn extract_point_cloud(&self) -> Vec<(Point3<f32>, Vector3<f32>, Vector3<u8>)> {
-        let mut coords: Vec<(i32, i32, i32)> = self.blocks.keys().copied().collect();
-        coords.sort_unstable();
-
-        coords
+        self.sorted_blocks()
             .par_iter()
             .flat_map_iter(|&block| self.block_surface_points(block))
             .collect()

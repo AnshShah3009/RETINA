@@ -14,12 +14,8 @@ const VOXEL: f32 = 0.02;
 const SIZE: usize = 64;
 const COLOR: [u8; 3] = [200, 100, 50];
 
-/// The surface points of the plane `normal . p = d` seen from the origin.
-fn plane_points(
-    normal: Vector3<f32>,
-    d: f32,
-    trunc: f32,
-) -> Vec<(Point3<f32>, Vector3<f32>, Vector3<u8>)> {
+/// The plane `normal . p = d`, seen from the origin.
+fn plane_volume(normal: Vector3<f32>, d: f32, trunc: f32) -> TSDFVolume {
     let mut depth = Vec::with_capacity(SIZE * SIZE);
     for v in 0..SIZE {
         for u in 0..SIZE {
@@ -32,7 +28,16 @@ fn plane_points(
     let colors = vec![Vector3::from(COLOR); SIZE * SIZE];
     vol.integrate(&depth, Some(&colors), &k, &Matrix4::identity(), SIZE, SIZE)
         .unwrap();
-    vol.extract_point_cloud()
+    vol
+}
+
+/// The surface points of that plane.
+fn plane_points(
+    normal: Vector3<f32>,
+    d: f32,
+    trunc: f32,
+) -> Vec<(Point3<f32>, Vector3<f32>, Vector3<u8>)> {
+    plane_volume(normal, d, trunc).extract_point_cloud()
 }
 
 /// A wall halfway between two voxel centres (z = 1) has no voxel near zero and
@@ -77,11 +82,18 @@ fn a_tilted_wall_matches_open3d() {
     }
 }
 
-/// The blocks live in a `HashMap`; its order used to be the output order.
+/// The blocks live in a `HashMap`; its order used to be the output order, of
+/// the points and of the mesh.
 #[test]
 fn the_order_is_the_same_every_time() {
-    let run = || plane_points(Vector3::new(0.5, 0.0, 0.75f32.sqrt()), 0.8, 0.06);
+    let run = || {
+        let volume = plane_volume(Vector3::new(0.5, 0.0, 0.75f32.sqrt()), 0.8, 0.06);
+        let mesh = volume.extract_mesh();
+        let vertices: Vec<_> = mesh.iter().map(|t| t.vertices).collect();
+        (volume.extract_point_cloud(), vertices)
+    };
     let first = run();
+    assert!(!first.0.is_empty() && !first.1.is_empty());
     for _ in 0..3 {
         assert!(run() == first);
     }
