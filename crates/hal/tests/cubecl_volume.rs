@@ -22,7 +22,7 @@ use std::time::Instant;
 use cubecl::std::tensor::TensorHandle;
 use cubecl_wgpu::WgpuDevice;
 use cv_core::{CpuTensor, Tensor, TensorShape};
-use cv_hal::context::ComputeContext;
+use cv_hal::context::{ComputeContext, Mog2Params};
 use cv_hal::cpu::CpuBackend;
 use cv_hal::gpu::GpuContext;
 use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
@@ -1176,6 +1176,134 @@ fn triangulate_points_checks_its_arguments() {
     assert!(run(points(3, 3), points(3, 3)).is_err());
 }
 
+// ============================================================================
+// Background subtraction
+// ============================================================================
+
+fn mog2_params(w: usize, h: usize, mixtures: u32, adaptive: bool) -> Mog2Params<f32> {
+    Mog2Params {
+        width: w as u32,
+        height: h as u32,
+        n_mixtures: mixtures,
+        alpha: 0.1,
+        var_threshold: 16.0,
+        background_ratio: 0.6,
+        var_init: 15.0,
+        var_min: 4.0,
+        var_max: 75.0,
+        adaptive_k: adaptive as u32,
+        max_components: mixtures,
+        _padding: [0],
+    }
+}
+
+/// One update worked out by hand for three pixels: one that fits the first
+/// mixture, one that fits none, and one that fits the second, which the first
+/// already outweighs as background.
+#[test]
+fn mog2_update_by_hand() {
+    let start = [0.7, 100.0, 20.0, 0.3, 50.0, 10.0].repeat(3);
+    let want = [
+        0.73, 100.571_43, 19.428_572, 0.27, 50.0, 10.0, //
+        0.875, 100.0, 20.0, 0.125, 200.0, 15.0, //
+        0.63, 100.0, 20.0, 0.37, 51.0, 9.666_667,
+    ];
+    for (rt, ctx) in runtimes() {
+        let frame = upload(&ctx, &[104.0, 200.0, 53.0], &[1, 3]);
+        let mut model = upload(&ctx, &start, &[1, 3, 6]);
+        let mut mask = upload_u32(&ctx, &[7; 3], &[1, 3]);
+        let params = mog2_params(3, 1, 2, false);
+        vol::mog2_update(&ctx, &frame, &mut model, &mut mask, &params).unwrap();
+        assert_eq!(download_u32(&ctx, &mask), [0, 255, 255], "{rt}");
+        // The third pixel's second mixture is the more certain one now.
+        let mut got = download(&ctx, &model);
+        got[12..].rotate_left(3);
+        assert_close(rt, &got, &want, 1e-5);
+    }
+}
+
+/// Thirty frames of a flickering scene with a passing object, so that mixtures
+/// start, merge into the background and are dropped.
+#[test]
+fn mog2_update_matches_the_cpu_backend() {
+    let cpu = CpuBackend::new().unwrap();
+    for (rt, ctx) in runtimes() {
+        for (w, h, k, adaptive) in [
+            (1, 1, 1, false),
+            (33, 17, 3, false),
+            (40, 9, 5, true),
+            (13, 5, 1, true),
+        ] {
+            let n = w * h;
+            let stride = 3 * k as usize + adaptive as usize;
+            let params = mog2_params(w, h, k, adaptive);
+            let mut cpu_model = cpu_tensor(&vec![0.0; n * stride], stride, h, w);
+            let mut cpu_mask: CpuTensor<u32> =
+                Tensor::from_vec(vec![0; n], TensorShape::new(1, h, w)).unwrap();
+            let mut model = upload(&ctx, &vec![0.0; n * stride], &[h, w, stride]);
+            let mut mask = upload_u32(&ctx, &vec![0; n], &[h, w]);
+            let noise = random_u32(30 * n);
+            let mut seen = [false; 2];
+            for t in 0..30 {
+                let pixel = |i: usize| {
+                    let flicker = (noise[t * n + i] % 9) as f32;
+                    let state = noise[t * n + i] >> 28;
+                    let object = (i + 100 * n - t * 3) % n < n / 5;
+                    let level = if state < 5 {
+                        90.0
+                    } else {
+                        40.0 + (i % 7) as f32
+                    };
+                    if object {
+                        200.0 + flicker
+                    } else {
+                        level + flicker
+                    }
+                };
+                let mut frame: Vec<f32> = (0..n).map(pixel).collect();
+                if n > 1 && t == 12 {
+                    frame[1] = f32::NAN;
+                }
+                let gpu_frame = upload_padded(&ctx, &frame, &[h, w]);
+                vol::mog2_update(&ctx, &gpu_frame, &mut model, &mut mask, &params).unwrap();
+                cpu.mog2_update(
+                    &cpu_tensor(&frame, 1, h, w),
+                    &mut cpu_model,
+                    &mut cpu_mask,
+                    &params,
+                )
+                .unwrap();
+                let label = format!("{rt} {w}x{h} k {k} adaptive {adaptive} frame {t}");
+                let want = cpu_mask.as_slice().unwrap();
+                assert_eq!(download_u32(&ctx, &mask), want, "{label}");
+                want.iter().for_each(|&v| seen[(v > 0) as usize] = true);
+                let want = cpu_model.as_slice().unwrap();
+                assert_close(&label, &download(&ctx, &model), want, 1e-3);
+            }
+            assert!(n == 1 || seen == [true; 2], "one class only");
+        }
+    }
+}
+
+#[test]
+fn mog2_update_checks_its_arguments() {
+    let (_, ctx) = runtimes().remove(0);
+    let frame = upload(&ctx, &[0.0; 6], &[2, 3]);
+    let run = |w, h, k, adaptive, model: usize, mask: usize| {
+        let mut model = upload(&ctx, &vec![0.0; model], &[model]);
+        let mut mask = upload_u32(&ctx, &vec![0; mask], &[mask]);
+        let params = mog2_params(w, h, k, adaptive);
+        vol::mog2_update(&ctx, &frame, &mut model, &mut mask, &params)
+    };
+    run(3, 2, 2, false, 36, 6).unwrap();
+    assert!(run(2, 3, 2, false, 36, 6).is_err());
+    assert!(run(3, 2, 2, false, 35, 6).is_err());
+    assert!(run(3, 2, 2, true, 36, 6).is_err());
+    assert!(run(3, 2, 2, false, 36, 5).is_err());
+    assert!(run(3, 2, 0, false, 36, 6).is_err());
+    assert!(run(3, 2, 65, false, 6 * 195, 6).is_err());
+}
+
 /// A 256^3 volume and a VGA camera, the setting of KinectFusion.
 #[test]
 #[ignore = "prints timings, asserts nothing"]
@@ -1535,4 +1663,53 @@ fn timings_triangulate() {
         }),
     ));
     race("triangulate_points, 100000", 20, &mut contenders);
+}
+
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_mog2() {
+    let wgsl = wgsl_context();
+    let runtimes = runtimes();
+    let (w, h, k) = (1920usize, 1080usize, 5u32);
+    let noise = random_u32(w * h);
+    let frame: Vec<f32> = noise.iter().map(|v| (v % 160) as f32).collect();
+    let wgsl_frame = cpu_tensor(&frame, 1, h, w).to_gpu_ctx(wgsl).unwrap();
+    for adaptive in [false, true] {
+        let stride = 3 * k as usize + adaptive as usize;
+        let params = mog2_params(w, h, k, adaptive);
+        let empty = vec![0.0; w * h * stride];
+        let mut contenders: Vec<Contender> = Vec::new();
+        for (rt, ctx) in &runtimes {
+            let frame = upload(ctx, &frame, &[h, w]);
+            let mut model = upload(ctx, &empty, &[h, w, stride]);
+            let mut mask = upload_u32(ctx, &vec![0; w * h], &[h, w]);
+            let run = move |calls| {
+                for _ in 0..calls {
+                    vol::mog2_update(ctx, &frame, &mut model, &mut mask, &params).unwrap();
+                }
+                wait(ctx);
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        let mut model = cpu_tensor(&empty, stride, h, w).to_gpu_ctx(wgsl).unwrap();
+        let mask: CpuTensor<u32> =
+            Tensor::from_vec(vec![0; w * h], TensorShape::new(1, h, w)).unwrap();
+        let mut mask = mask.to_gpu_ctx(wgsl).unwrap();
+        let wgsl_frame = &wgsl_frame;
+        contenders.push((
+            "WGSL".into(),
+            Box::new(move |calls| {
+                for _ in 0..calls {
+                    wgsl.mog2_update(wgsl_frame, &mut model, &mut mask, &params)
+                        .unwrap();
+                }
+                wait_wgsl(wgsl);
+            }),
+        ));
+        race(
+            &format!("mog2_update at 1080p, 5 mixtures, adaptive {adaptive}"),
+            20,
+            &mut contenders,
+        );
+    }
 }

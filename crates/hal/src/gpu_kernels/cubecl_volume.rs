@@ -10,6 +10,7 @@ use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 
+use crate::context::Mog2Params;
 use crate::gpu_kernels::cubecl_advanced::AdvancedContext;
 use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
 use crate::gpu_kernels::cubecl_proto as proto;
@@ -2973,4 +2974,288 @@ pub fn triangulate_points(
         },
     );
     Ok(output)
+}
+
+// ============================================================================
+// Background subtraction
+// ============================================================================
+
+/// Most mixtures per pixel [`mog2_update`] takes; each number compiles a kernel.
+const MAX_MIXTURES: usize = 64;
+
+/// The rates and limits of [`Mog2Params`], as kernel scalars.
+#[derive(CubeType, CubeLaunch, Clone, Copy)]
+struct Mixing {
+    alpha: f32,
+    var_threshold: f32,
+    background_ratio: f32,
+    var_init: f32,
+    var_min: f32,
+    var_max: f32,
+}
+
+mod mog2 {
+    use super::*;
+
+    /// The mixtures of one pixel.
+    #[derive(CubeType)]
+    struct Mixtures {
+        weight: Array<f32>,
+        mean: Array<f32>,
+        variance: Array<f32>,
+    }
+
+    #[cube]
+    fn copy(mix: &mut Mixtures, from: usize, to: usize) {
+        mix.weight[to] = mix.weight[from];
+        mix.mean[to] = mix.mean[from];
+        mix.variance[to] = mix.variance[from];
+    }
+
+    /// Start a mixture at `at` for a pixel that fits none.
+    #[cube]
+    fn start(mix: &mut Mixtures, at: usize, pixel: f32, rates: &Mixing) {
+        mix.weight[at] = rates.alpha;
+        mix.mean[at] = pixel;
+        mix.variance[at] = rates.var_init;
+    }
+
+    #[cube]
+    fn certainty(weight: f32, variance: f32) -> f32 {
+        weight / max(variance, 1.0e-10f32)
+    }
+
+    /// Classify one pixel per unit and update its mixtures.
+    ///
+    /// A pixel has weight, mean and variance of `k` mixtures in `model`. If
+    /// `adaptive`, only some of them are in use, and their number follows.
+    #[cube(launch_unchecked)]
+    pub fn update_kernel(
+        grid: Grid,
+        frame: &Tensor<f32>,
+        model: &mut Tensor<f32>,
+        mask: &mut Tensor<u32>,
+        num_pixels: usize,
+        rates: Mixing,
+        #[comptime] k: usize,
+        #[comptime] adaptive: bool,
+    ) {
+        let i = grid.unit();
+        if i >= num_pixels {
+            terminate!();
+        }
+        let stride = comptime!(if adaptive { 3 * k + 1 } else { 3 * k });
+        let base = i * stride;
+        let pixel = frame[i];
+        let mut mix = Mixtures {
+            weight: Array::new(k),
+            mean: Array::new(k),
+            variance: Array::new(k),
+        };
+        let mut used = k.runtime();
+        if comptime!(adaptive) {
+            let stored = model[base + 3 * k];
+            used = 1;
+            // False for NaN, and clamped before the conversion.
+            if stored >= 1.0f32 {
+                used = min(stored, k as f32) as usize;
+            }
+        }
+        for m in 0..used {
+            mix.weight[m] = model[base + 3 * m];
+            mix.mean[m] = model[base + 3 * m + 1];
+            mix.variance[m] = model[base + 3 * m + 2];
+        }
+        let before = used;
+
+        // The first mixture that the pixel fits; background if those before it
+        // do not make up the background yet.
+        let mut fit = k.runtime();
+        let mut foreground = true;
+        let mut heavier = 0.0f32;
+        for m in 0..used {
+            if fit == k && !(mix.weight[m] < 1.0e-5f32) {
+                let diff = pixel - mix.mean[m];
+                if diff * diff < rates.var_threshold * mix.variance[m] {
+                    fit = m;
+                    foreground = !(heavier < rates.background_ratio);
+                } else {
+                    heavier += mix.weight[m];
+                }
+            }
+        }
+        mask[i] = select(foreground, 255u32, 0u32);
+
+        let keep = 1.0f32 - rates.alpha;
+        if fit < k {
+            for m in 0..used {
+                let weight = mix.weight[m];
+                if m == fit {
+                    let rate = rates.alpha / max(weight, 1.0e-5f32);
+                    mix.weight[m] = weight + rates.alpha * (1.0f32 - weight);
+                    let diff = pixel - mix.mean[m];
+                    mix.mean[m] = mix.mean[m] + rate * diff;
+                    let variance = mix.variance[m];
+                    mix.variance[m] = clamp(
+                        variance + rate * (diff * diff - variance),
+                        rates.var_min,
+                        rates.var_max,
+                    );
+                } else {
+                    mix.weight[m] = weight * keep;
+                }
+            }
+            if comptime!(adaptive) {
+                // Drop the mixtures that have become light.
+                let mut kept = 0usize;
+                for m in 0..used {
+                    if mix.weight[m] >= 0.01f32 || m == fit {
+                        if kept != m {
+                            copy(&mut mix, m, kept);
+                        }
+                        kept += 1;
+                    }
+                }
+                for m in kept..used {
+                    mix.weight[m] = 0.0f32;
+                    mix.mean[m] = 0.0f32;
+                    mix.variance[m] = 0.0f32;
+                }
+                used = kept;
+            }
+        } else if comptime!(adaptive) && used < k {
+            for m in 0..used {
+                mix.weight[m] = mix.weight[m] * keep;
+            }
+            start(&mut mix, used, pixel, &rates);
+            used += 1;
+        } else {
+            // Replace the lightest.
+            let mut lightest = 0usize;
+            let mut least = 2.0f32;
+            for m in 0..used {
+                if mix.weight[m] < least {
+                    least = mix.weight[m];
+                    lightest = m;
+                }
+            }
+            if comptime!(adaptive) {
+                for m in 0..used {
+                    mix.weight[m] = mix.weight[m] * keep;
+                }
+            }
+            start(&mut mix, lightest, pixel, &rates);
+        }
+
+        let mut total = 0.0f32;
+        for m in 0..used {
+            total += mix.weight[m];
+        }
+        if total > 1.0e-5f32 {
+            for m in 0..used {
+                mix.weight[m] = mix.weight[m] / total;
+            }
+        }
+
+        // The most certain mixture first. Insertion sort, stable.
+        for m in 1..used {
+            let weight = mix.weight[m];
+            let mean = mix.mean[m];
+            let variance = mix.variance[m];
+            let own = certainty(weight, variance);
+            let mut at = m;
+            while at > 0 && !(certainty(mix.weight[at - 1], mix.variance[at - 1]) >= own) {
+                copy(&mut mix, at - 1, at);
+                at -= 1;
+            }
+            mix.weight[at] = weight;
+            mix.mean[at] = mean;
+            mix.variance[at] = variance;
+        }
+
+        // Those not in use stay as they are, except the ones just dropped.
+        for m in 0..max(before, used) {
+            model[base + 3 * m] = mix.weight[m];
+            model[base + 3 * m + 1] = mix.mean[m];
+            model[base + 3 * m + 2] = mix.variance[m];
+        }
+        if comptime!(adaptive) {
+            model[base + 3 * k] = used as f32;
+        }
+    }
+}
+
+/// Classify a frame against a background model of Gaussian mixtures and update
+/// the model, as the CPU backend's `mog2_update`.
+///
+/// * `frame`: `[height, width]`
+/// * `model`: at least `height * width * stride` values, updated. A pixel holds
+///   weight, mean and variance of each of `n_mixtures` mixtures; in adaptive
+///   mode of `max_components`, then the number in use. All zero is an empty
+///   model
+/// * `mask`: at least `height * width` `u32`, set to 255 in the foreground and
+///   to 0 elsewhere
+///
+/// `model` and `mask` are updated in place: other handles on their buffers see
+/// the change, except that a tensor with padded rows is replaced by a packed
+/// one. At most 64 mixtures.
+pub fn mog2_update(
+    ctx: &AdvancedContext,
+    frame: &TensorHandle,
+    model: &mut TensorHandle,
+    mask: &mut TensorHandle,
+    params: &Mog2Params<f32>,
+) -> crate::Result<()> {
+    let client = ctx.client();
+    let (h, w) = expect_image(frame, "mog2_update frame")?;
+    let model_len = model.shape().iter().product();
+    let mask_len = expect_u32(mask, "mog2_update mask")?;
+    let shape = cv_core::TensorShape::new(1, h, w);
+    if !crate::context::validate_mog2(&shape, model_len, mask_len, params)? {
+        return Ok(());
+    }
+    let adaptive = params.adaptive_k != 0;
+    let k = if adaptive {
+        params.max_components
+    } else {
+        params.n_mixtures
+    } as usize;
+    if k > MAX_MIXTURES {
+        return Err(crate::Error::NotSupported(format!(
+            "mog2_update takes at most {MAX_MIXTURES} mixtures, got {k}"
+        )));
+    }
+
+    let frame = proto::packed(client, frame);
+    *model = proto::packed(client, model);
+    *mask = proto::packed(client, mask);
+    launch::run(
+        client,
+        Kernel::new("mog2::update_kernel").variant((2 * k + adaptive as usize) as u64),
+        1,
+        proto::cubes_for(h * w),
+        |cubes, grid| unsafe {
+            mog2::update_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(proto::CUBE_DIM),
+                grid,
+                frame.clone().into_arg(),
+                model.clone().into_arg(),
+                mask.clone().into_arg(),
+                h * w,
+                MixingLaunch::new(
+                    params.alpha,
+                    params.var_threshold,
+                    params.background_ratio,
+                    params.var_init,
+                    params.var_min,
+                    params.var_max,
+                ),
+                k,
+                adaptive,
+            )
+        },
+    );
+    Ok(())
 }
