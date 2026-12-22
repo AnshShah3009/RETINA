@@ -59,6 +59,19 @@ fn gaussian_blur_borders_equal_the_cpu() {
 }
 
 #[test]
+fn sobel_borders_equal_the_cpu() {
+    let Some(gpu) = gpu() else { return };
+    let gpu = RuntimeRunner::Sync(gpu.device_id());
+    let cpu = RuntimeRunner::Sync(cv_runtime::registry().unwrap().default_cpu().id());
+    for border in BORDERS {
+        for (dx, dy) in [(1, 0), (0, 1)] {
+            let sobel = |on| sobel_ex_ctx(&image(), dx, dy, 3, 0.5, 100.0, border, on).unwrap();
+            assert_eq!(sobel(&gpu), sobel(&cpu), "{dx} {dy}, {border:?}");
+        }
+    }
+}
+
+#[test]
 fn morphology_borders_equal_the_cpu() {
     let Some(gpu) = gpu() else { return };
     let group = cv_runtime::scheduler()
