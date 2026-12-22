@@ -60,6 +60,11 @@ pub fn extract_mesh(
         (vol_shape.channels / 2) as u32,
     );
 
+    // Nothing may be returned, and a zero-size buffer cannot be bound.
+    if max_triangles == 0 {
+        return Ok(Vec::new());
+    }
+
     let params = McParams {
         vol_x: vx,
         vol_y: vy,
@@ -247,7 +252,8 @@ pub fn extract_mesh(
         0,
         4,
     ))?;
-    let num_verts = count_bytes[0] as u64;
+    // The counter also counts the triangles that did not fit.
+    let num_verts = (count_bytes[0] as u64).min(max_triangles as u64 * 3);
 
     if num_verts == 0 {
         return Ok(Vec::new());
