@@ -1,3 +1,4 @@
+use crate::loop_closure::LoopClosure;
 use crate::mapping::MapExt;
 use crate::types::{KeyFrame, MapPoint, WorldMap};
 use crate::{local_ba, local_map};
@@ -108,7 +109,7 @@ pub struct Tracker {
     /// the points seen by the keyframes that see what the last frame tracked.
     /// Off by default, so that the whole map is searched.
     ///
-    /// Loop closure needs it. A camera that returns to where it
+    /// [`crate::LoopCloser`] needs it. A camera that returns to where it
     /// started otherwise picks up the old points as soon as their projection,
     /// off by the drift, lands near enough. The pose jumps back, and nothing
     /// is left to tell that the keyframes in between are wrong. After tracking
@@ -318,6 +319,29 @@ impl Tracker {
         self.tracked_points.clear();
         self.tracked_points
             .extend(indices.iter().filter_map(|&i| map.points.get(i).cloned()));
+    }
+
+    /// Follow the newest keyframe, which is the current frame, after a loop
+    /// has moved it.
+    pub(crate) fn apply_correction(&mut self, closure: &LoopClosure, map: &WorldMap) {
+        for frame in [&mut self.current_frame, &mut self.last_frame] {
+            if let Some(f) = frame {
+                f.pose = closure.correct(&f.pose);
+            }
+        }
+        if let Some(v) = &mut self.velocity {
+            v.translation *= closure.correction.scaling();
+        }
+        if let Some(kf) = map.keyframes.last() {
+            let kf = kf.read().unwrap_or_else(|e| e.into_inner());
+            let seen: Vec<usize> = kf
+                .map_points
+                .iter()
+                .flatten()
+                .map(|i| *i as usize)
+                .collect();
+            self.remember_points(map, &seen);
+        }
     }
 
     fn push_frame(&mut self, frame: TrackingFrame<CpuStorage<u8>>) {
@@ -763,7 +787,7 @@ fn descriptor_tensor(descriptors: &Descriptors) -> Result<Tensor<u8, CpuStorage<
 
 /// Keyframe pose as stored on [`KeyFrame`]: camera -> world (`position` is the
 /// camera centre), from the tracker's world -> camera `pose`.
-fn keyframe_pose(pose: &Pose) -> cv_core::TypedPose {
+pub(crate) fn keyframe_pose(pose: &Pose) -> cv_core::TypedPose {
     let c2w = pose.inverse();
     cv_core::TypedPose::new(
         Point3::from(c2w.translation.cast::<f32>()),

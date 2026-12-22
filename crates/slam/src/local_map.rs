@@ -277,7 +277,7 @@ pub(crate) fn refine_pose(
 }
 
 /// Median depth of the map points a keyframe observes, in its own camera.
-fn keyframe_median_depth(map: &WorldMap, kf_index: usize) -> Option<f64> {
+pub(crate) fn keyframe_median_depth(map: &WorldMap, kf_index: usize) -> Option<f64> {
     let kf = map.keyframes[kf_index]
         .read()
         .unwrap_or_else(|e| e.into_inner());
@@ -594,7 +594,7 @@ fn write_point(map: &WorldMap, i: usize) -> std::sync::RwLockWriteGuard<'_, MapP
 /// A keyframe that already observes `keep` cannot observe it twice, so
 /// `drop`'s feature there is unlinked instead of transferred. Returns nothing;
 /// the caller culls `drop` once it has no observations.
-fn merge_into(map: &mut WorldMap, keep: usize, drop_at: usize) {
+pub(crate) fn merge_into(map: &mut WorldMap, keep: usize, drop_at: usize) {
     if keep == drop_at || keep >= map.points.len() || drop_at >= map.points.len() {
         return;
     }
