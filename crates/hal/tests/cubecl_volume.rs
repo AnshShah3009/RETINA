@@ -1008,6 +1008,174 @@ fn voxel_downsample_checks_its_arguments() {
     assert!(vol::voxel_downsample(&ctx, &upload(&ctx, &[0.0; 8], &[2, 4]), 1.0).is_err());
 }
 
+// ============================================================================
+// Sparse matrix times vector, triangulation
+// ============================================================================
+
+#[test]
+fn spmv_matches_the_dense_product_and_the_cpu_backend() {
+    let cpu = CpuBackend::new().unwrap();
+    for (rt, ctx) in runtimes() {
+        // [[1, 0, 2], [0, 0, 0], [0, 3 + 4, 0], [5, 0, -1]]
+        let (rows, cols) = ([0, 2, 2, 4, 6], [0, 2, 1, 1, 2, 0]);
+        let values = [1.0, 2.0, 3.0, 4.0, -1.0, 5.0];
+        let x = upload(&ctx, &[2.0, 10.0, 0.5], &[3]);
+        let y = vol::spmv(&ctx, &rows, &cols, &values, &x).unwrap();
+        assert_eq!(download(&ctx, &y), [3.0, 0.0, 70.0, 9.5], "{rt}");
+
+        // Rows of 0 to 9 entries, one longer than two launches sum.
+        let random = random_u32(60_000);
+        let (mut row_ptr, mut columns) = (vec![0], Vec::new());
+        for row in 0..2000 {
+            let len = if row == 700 { 9000 } else { random[row] % 10 };
+            for _ in 0..len {
+                columns.push(random[2000 + columns.len()] % 777);
+            }
+            row_ptr.push(columns.len() as u32);
+        }
+        let values: Vec<f32> = (0..columns.len())
+            .map(|i| random[i] as f32 / u32::MAX as f32 - 0.5)
+            .collect();
+        let x: Vec<f32> = (0..777).map(|i| (i as f32 * 0.7).sin()).collect();
+        let want = cpu
+            .spmv(&row_ptr, &columns, &values, &cpu_tensor(&x, 1, 777, 1))
+            .unwrap();
+        for x in [upload(&ctx, &x, &[777]), upload_padded(&ctx, &x, &[21, 37])] {
+            let y = vol::spmv(&ctx, &row_ptr, &columns, &values, &x).unwrap();
+            assert_eq!(y.shape()[..], [2000]);
+            // The long row sums 9000 terms of either sign.
+            assert_close(rt, &download(&ctx, &y), want.as_slice().unwrap(), 2e-5);
+        }
+    }
+}
+
+#[test]
+fn spmv_checks_its_arguments() {
+    let (_, ctx) = runtimes().remove(0);
+    let x = upload(&ctx, &[1.0, 2.0], &[2]);
+    let run = |rows: &[u32], cols: &[u32], values: &[f32]| {
+        vol::spmv(&ctx, rows, cols, values, &x).map(|y| download(&ctx, &y))
+    };
+    assert!(run(&[0], &[], &[]).unwrap().is_empty());
+    assert_eq!(run(&[0, 0, 0], &[], &[]).unwrap(), [0.0, 0.0]);
+    assert!(run(&[], &[], &[]).is_err());
+    assert!(run(&[0, 1], &[0], &[]).is_err());
+    assert!(run(&[1, 1], &[0], &[1.0]).is_err());
+    assert!(run(&[0, 2], &[0], &[1.0]).is_err());
+    assert!(run(&[0, 2, 1, 2], &[0, 1], &[1.0; 2]).is_err());
+    assert!(run(&[0, 1], &[2], &[1.0]).is_err());
+}
+
+/// Two cameras 0.35 apart, turned towards each other a little.
+const LEFT: [[f32; 4]; 3] = [
+    [720.0, 0.0, 316.5, 0.0],
+    [0.0, 715.0, 243.25, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+];
+const RIGHT: [[f32; 4]; 3] = [
+    [750.157_35, -16.548_677, 235.716_6, -239.34],
+    [47.387_18, 718.989, 226.284_87, 24.030_001],
+    [0.110_054_165, 0.018_307_205, 0.993_756_95, 0.04],
+];
+
+/// `cv2.triangulatePoints` of OpenCV 5.1 in f64. The points are up to 0.4
+/// pixels off, so that the rays do not meet and the answer depends on what is
+/// minimised.
+#[test]
+fn triangulate_points_matches_opencv() {
+    let left = [
+        -43.8, -42.75, 248.79, 76.55, 402.92, 139.04, 190.86, 177.92, 304.81, 203.96, 387.29,
+        223.14,
+    ];
+    let right = [
+        -265.3, -76.47, 87.02, 62.73, 261.02, 131.29, 56.68, 160.48, 182.05, 190.66, 269.96, 211.79,
+    ];
+    let want = [
+        -1.003_227_1,
+        -0.801_573_7,
+        2.004_948_4,
+        -0.272_549_6,
+        -0.675_964_2,
+        2.897_54,
+        0.454_143_9,
+        -0.552_334,
+        3.784_417,
+        -0.823_583_3,
+        -0.431_007_34,
+        4.719_839,
+        -0.090_917_92,
+        -0.307_707_14,
+        5.599_773_4,
+        0.632_838_9,
+        -0.183_283_9,
+        6.438_670_6,
+    ];
+    for (rt, ctx) in runtimes() {
+        let (l, r) = (upload(&ctx, &left, &[6, 2]), upload(&ctx, &right, &[6, 2]));
+        let got = vol::triangulate_points(&ctx, &LEFT, &RIGHT, &l, &r).unwrap();
+        assert_eq!(got.shape()[..], [6, 3]);
+        assert_close(rt, &download(&ctx, &got), &want, 1e-5);
+    }
+}
+
+#[test]
+fn triangulate_points_matches_the_cpu_backend() {
+    let cpu = CpuBackend::new().unwrap();
+    let project = |m: &[[f32; 4]; 3], p: &[f32]| {
+        let at = |r: usize| -> f64 { (0..4).map(|c| m[r][c] as f64 * p[c] as f64).sum() };
+        [(at(0) / at(2)) as f32, (at(1) / at(2)) as f32]
+    };
+    for (rt, ctx) in runtimes() {
+        for n in [1, 65, 3000] {
+            let cloud = random_cloud(n);
+            let left: Vec<f32> = cloud.chunks(4).flat_map(|p| project(&LEFT, p)).collect();
+            let right: Vec<f32> = cloud.chunks(4).flat_map(|p| project(&RIGHT, p)).collect();
+            let want: CpuTensor<f32> = cpu
+                .triangulate_points(
+                    &LEFT,
+                    &RIGHT,
+                    &cpu_tensor(&left, 1, n, 2),
+                    &cpu_tensor(&right, 1, n, 2),
+                )
+                .unwrap();
+            let l = upload_padded(&ctx, &left, &[n, 2]);
+            let r = upload(&ctx, &right, &[n, 2]);
+            let got = vol::triangulate_points(&ctx, &LEFT, &RIGHT, &l, &r).unwrap();
+            let got = download(&ctx, &got);
+            assert_close(&format!("{rt} {n}"), &got, want.as_slice().unwrap(), 5e-5);
+            assert_close(&format!("{rt} {n} scene"), &got, &triples(&cloud), 1e-4);
+        }
+
+        // Parallel rays of two cameras side by side meet at infinity: straight
+        // ahead, or nearly so.
+        let unit = |shift: f32| {
+            let mut m = [
+                [1.0, 0.0, 0.0, shift],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ];
+            m[0][3] = shift;
+            m
+        };
+        let points = upload(&ctx, &[0.0, 0.0, f32::NAN, 0.0], &[2, 2]);
+        let got = vol::triangulate_points(&ctx, &unit(0.0), &unit(-1.0), &points, &points);
+        let got = download(&ctx, &got.unwrap());
+        assert!(got[2].abs() >= 1.0, "{rt} {got:?}");
+        assert!(got[0].abs() <= 1e-6 * got[2].abs(), "{rt} {got:?}");
+        assert!(got[3..].iter().all(|v| v.is_nan()), "{rt} {got:?}");
+    }
+}
+
+#[test]
+fn triangulate_points_checks_its_arguments() {
+    let (_, ctx) = runtimes().remove(0);
+    let points = |n: usize, c: usize| proto::empty(ctx.client(), vec![n, c], proto::f32_storage());
+    let run = |l, r| vol::triangulate_points(&ctx, &LEFT, &RIGHT, &l, &r);
+    assert!(run(points(0, 2), points(0, 2)).is_err());
+    assert!(run(points(3, 2), points(4, 2)).is_err());
+    assert!(run(points(3, 3), points(3, 3)).is_err());
+}
+
 /// A 256^3 volume and a VGA camera, the setting of KinectFusion.
 #[test]
 #[ignore = "prints timings, asserts nothing"]
@@ -1279,4 +1447,92 @@ fn timings_voxel_downsample() {
         }),
     ));
     race("voxel_downsample of 100000", 20, &mut contenders);
+}
+
+/// A 5-point Laplacian of 1000x1000 unknowns; the matrix is uploaded each time.
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_spmv() {
+    let wgsl = wgsl_context();
+    let runtimes = runtimes();
+    let side = 1000usize;
+    let (mut rows, mut columns, mut values) = (vec![0u32], Vec::new(), Vec::new());
+    for i in 0..side * side {
+        let (r, c) = (i / side, i % side);
+        let mut push = |inside: bool, column: usize, value: f32| {
+            if inside {
+                columns.push(column as u32);
+                values.push(value);
+            }
+        };
+        push(r > 0, i.wrapping_sub(side), -1.0);
+        push(c > 0, i.wrapping_sub(1), -1.0);
+        push(true, i, 4.0);
+        push(c + 1 < side, i + 1, -1.0);
+        push(r + 1 < side, i + side, -1.0);
+        rows.push(columns.len() as u32);
+    }
+    let x: Vec<f32> = (0..side * side).map(|i| i as f32).collect();
+    let wgsl_x = cpu_tensor(&x, 1, side * side, 1).to_gpu_ctx(wgsl).unwrap();
+    let mut contenders: Vec<Contender> = Vec::new();
+    let (rows, columns, values) = (&rows, &columns, &values);
+    for (rt, ctx) in &runtimes {
+        let x = upload(ctx, &x, &[side * side]);
+        let run = move |calls| {
+            for _ in 0..calls {
+                black_box(vol::spmv(ctx, rows, columns, values, &x).unwrap());
+            }
+            wait(ctx);
+        };
+        contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+    }
+    contenders.push((
+        "WGSL".into(),
+        Box::new(|calls| {
+            for _ in 0..calls {
+                black_box(wgsl.spmv(rows, columns, values, &wgsl_x).unwrap());
+            }
+            wait_wgsl(wgsl);
+        }),
+    ));
+    race(
+        "spmv, 5 entries in each of 1000000 rows",
+        20,
+        &mut contenders,
+    );
+}
+
+/// There is no WGSL kernel.
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_triangulate() {
+    let cpu = CpuBackend::new().unwrap();
+    let runtimes = runtimes();
+    let n = 100_000;
+    let image: Vec<f32> = random_u32(2 * n).iter().map(|v| (v % 640) as f32).collect();
+    let cpu_points = cpu_tensor(&image, 1, n, 2);
+    let mut contenders: Vec<Contender> = Vec::new();
+    for (rt, ctx) in &runtimes {
+        let points = upload(ctx, &image, &[n, 2]);
+        let run = move |calls| {
+            for _ in 0..calls {
+                let out = vol::triangulate_points(ctx, &LEFT, &RIGHT, &points, &points);
+                black_box(out.unwrap());
+            }
+            wait(ctx);
+        };
+        contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+    }
+    contenders.push((
+        "CPU backend".into(),
+        Box::new(|calls| {
+            for _ in 0..calls {
+                let out: CpuTensor<f32> = cpu
+                    .triangulate_points(&LEFT, &RIGHT, &cpu_points, &cpu_points)
+                    .unwrap();
+                black_box(out);
+            }
+        }),
+    ));
+    race("triangulate_points, 100000", 20, &mut contenders);
 }

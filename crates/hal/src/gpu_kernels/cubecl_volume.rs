@@ -6,6 +6,7 @@
 //! row-major `f32` unless a function says otherwise; padded inputs are packed
 //! first.
 
+use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 
@@ -62,6 +63,19 @@ fn pinhole_arg([fx, fy, cx, cy]: [f32; 4]) -> PinholeLaunch {
     PinholeLaunch::new(fx, fy, cx, cy)
 }
 
+/// One row of a matrix with four columns, as kernel scalars.
+#[derive(CubeType, CubeLaunch, Clone, Copy)]
+struct Row {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+fn row_arg([x, y, z, w]: [f32; 4]) -> RowLaunch {
+    RowLaunch::new(x, y, z, w)
+}
+
 /// Zero-filled `f32` tensor.
 fn zeros(client: &Client, shape: Vec<usize>) -> crate::Result<TensorHandle> {
     let len = shape.iter().product();
@@ -79,7 +93,8 @@ fn cube_grid(n: usize) -> CubeCount {
 }
 
 fn tensor_u32(client: &Client, data: &[u32]) -> TensorHandle {
-    let handle = client.create_from_slice(bytemuck::cast_slice(data));
+    // Not `create_from_slice`, which copies the slice twice on the host.
+    let handle = client.create(Bytes::from_elems(data.to_vec()));
     TensorHandle::new_contiguous(vec![data.len()], handle, u32_storage())
 }
 
@@ -1369,15 +1384,6 @@ const TREE_WIDTH: u32 = 8;
 /// Most neighbours [`pointcloud_normals`] takes; each number compiles a kernel.
 const MAX_NEIGHBOURS: u32 = 64;
 
-/// One row of a 4x4 matrix, as kernel scalars.
-#[derive(CubeType, CubeLaunch, Clone, Copy)]
-struct Row {
-    x: f32,
-    y: f32,
-    z: f32,
-    w: f32,
-}
-
 mod cloud {
     use super::*;
 
@@ -1876,10 +1882,6 @@ pub fn pointcloud_transform(
         return Ok(output);
     }
     let points = proto::packed(client, points);
-    let row = |i: usize| {
-        let [x, y, z, w] = transform[i];
-        RowLaunch::new(x, y, z, w)
-    };
     launch::run(
         client,
         Kernel::new("cloud::transform_kernel"),
@@ -1894,10 +1896,10 @@ pub fn pointcloud_transform(
                 points.clone().into_arg(),
                 output.clone().into_arg(),
                 n,
-                row(0),
-                row(1),
-                row(2),
-                row(3),
+                row_arg(transform[0]),
+                row_arg(transform[1]),
+                row_arg(transform[2]),
+                row_arg(transform[3]),
             )
         },
     );
@@ -2655,5 +2657,320 @@ pub fn voxel_downsample(
             },
         );
     }
+    Ok(output)
+}
+
+// ============================================================================
+// Sparse matrix times vector
+// ============================================================================
+
+/// Entries of a row that one launch sums.
+const SPMV_PASS: usize = 4096;
+
+mod sparse {
+    use super::*;
+
+    /// `y = A * x` for a CSR matrix, one unit per row, over the entries
+    /// `from..from + SPMV_PASS` of each row. Launches after the first add to
+    /// `y`.
+    #[cube(launch_unchecked)]
+    pub fn spmv_kernel(
+        grid: Grid,
+        row_ptr: &Tensor<u32>,
+        columns: &Tensor<u32>,
+        values: &Tensor<f32>,
+        x: &Tensor<f32>,
+        y: &mut Tensor<f32>,
+        num_rows: usize,
+        from: u32,
+    ) {
+        let row = grid.unit();
+        if row >= num_rows {
+            terminate!();
+        }
+        let end = row_ptr[row + 1];
+        // Not `row_ptr[row] + from`, which could wrap.
+        let first = row_ptr[row] + min(from, end - row_ptr[row]);
+        let last = first + min(SPMV_PASS as u32, end - first);
+        let mut sum = 0.0f32;
+        if from > 0u32 {
+            sum = y[row];
+        }
+        for i in first..last {
+            sum += values[i as usize] * x[columns[i as usize] as usize];
+        }
+        y[row] = sum;
+    }
+}
+
+/// `y = A * x` for a sparse matrix in CSR form, as the CPU backend's `spmv`.
+///
+/// Row `i` has the entries `row_ptr[i]..row_ptr[i + 1]` of `col_indices` and
+/// `values`; an entry that occurs twice counts twice. The elements of `x`, of
+/// any shape, are the vector. Returns `[num_rows]`.
+pub fn spmv(
+    ctx: &AdvancedContext,
+    row_ptr: &[u32],
+    col_indices: &[u32],
+    values: &[f32],
+    x: &TensorHandle,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    if row_ptr.is_empty() {
+        return invalid("spmv: row_ptr must contain at least one element".into());
+    }
+    if col_indices.len() != values.len() {
+        return invalid(format!(
+            "spmv: col_indices ({}) and values ({}) must have equal length",
+            col_indices.len(),
+            values.len()
+        ));
+    }
+    if row_ptr[0] != 0 || row_ptr[row_ptr.len() - 1] as usize != col_indices.len() {
+        return invalid("spmv: row_ptr must start at 0 and end at the number of entries".into());
+    }
+    if row_ptr.windows(2).any(|p| p[0] > p[1]) {
+        return invalid("spmv: row_ptr must be non-decreasing".into());
+    }
+    let num_columns = x.shape().iter().product::<usize>();
+    if col_indices.iter().any(|&c| c as usize >= num_columns) {
+        return invalid(format!(
+            "spmv: column index out of range (columns = {num_columns})"
+        ));
+    }
+    let num_rows = row_ptr.len() - 1;
+    if num_rows == 0 || values.is_empty() {
+        return zeros(client, vec![num_rows]);
+    }
+
+    let x = proto::packed(client, x);
+    let longest = row_ptr.windows(2).map(|p| p[1] - p[0]).max().unwrap_or(0);
+    let starts = tensor_u32(client, row_ptr);
+    let columns = tensor_u32(client, col_indices);
+    let entries = proto::tensor_from_slice(client, values, vec![values.len()])?;
+    let y = proto::empty(client, vec![num_rows], f32_storage());
+    for from in (0..longest).step_by(SPMV_PASS) {
+        launch::run(
+            client,
+            Kernel::new("sparse::spmv_kernel"),
+            values.len().div_ceil(num_rows).min(SPMV_PASS),
+            proto::cubes_for(num_rows),
+            |cubes, grid| unsafe {
+                sparse::spmv_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(proto::CUBE_DIM),
+                    grid,
+                    starts.clone().into_arg(),
+                    columns.clone().into_arg(),
+                    entries.clone().into_arg(),
+                    x.clone().into_arg(),
+                    y.clone().into_arg(),
+                    num_rows,
+                    from,
+                )
+            },
+        );
+    }
+    Ok(y)
+}
+
+// ============================================================================
+// Triangulation
+// ============================================================================
+
+mod triangulation {
+    use super::*;
+
+    /// Sweeps over the six pairs of columns. `f32` is exhausted after five.
+    const SWEEPS: u32 = 7;
+
+    /// One equation of the linear system: `x * last - row`.
+    #[cube]
+    fn equation(system: &mut Array<f32>, #[comptime] at: usize, x: f32, last: &Row, row: &Row) {
+        system[at] = x * last.x - row.x;
+        system[at + 1] = x * last.y - row.y;
+        system[at + 2] = x * last.z - row.z;
+        system[at + 3] = x * last.w - row.w;
+    }
+
+    /// Turn columns `p` and `q` of `system` so that they are orthogonal, and
+    /// `basis` with them.
+    #[cube]
+    fn rotate(
+        system: &mut Array<f32>,
+        basis: &mut Array<f32>,
+        #[comptime] p: usize,
+        #[comptime] q: usize,
+    ) {
+        let mut pp = 0.0f32;
+        let mut qq = 0.0f32;
+        let mut pq = 0.0f32;
+        #[unroll]
+        for r in 0usize..4 {
+            let a = system[4 * r + p];
+            let b = system[4 * r + q];
+            pp += a * a;
+            qq += b * b;
+            pq += a * b;
+        }
+        if pq != 0.0f32 {
+            let zeta = (qq - pp) / (2.0f32 * pq);
+            let size = 1.0f32 / (zeta.abs() + (1.0f32 + zeta * zeta).sqrt());
+            let t = select(zeta < 0.0f32, -size, size);
+            let c = 1.0f32 / (1.0f32 + t * t).sqrt();
+            let s = c * t;
+            #[unroll]
+            for r in 0usize..4 {
+                let a = system[4 * r + p];
+                let b = system[4 * r + q];
+                system[4 * r + p] = c * a - s * b;
+                system[4 * r + q] = s * a + c * b;
+                let a = basis[4 * r + p];
+                let b = basis[4 * r + q];
+                basis[4 * r + p] = c * a - s * b;
+                basis[4 * r + q] = s * a + c * b;
+            }
+        }
+    }
+
+    /// The direct linear transform: the right singular vector of the smallest
+    /// singular value of four equations, one per image coordinate.
+    ///
+    /// By one-sided Jacobi rotations. They work on the equations themselves;
+    /// the eigenvectors of their normal matrix, which the CPU backend takes in
+    /// `f64`, would lose half the digits of an `f32`.
+    #[cube(launch_unchecked)]
+    pub fn triangulate_kernel(
+        grid: Grid,
+        left: &Tensor<f32>,
+        right: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        num_points: usize,
+        l0: Row,
+        l1: Row,
+        l2: Row,
+        r0: Row,
+        r1: Row,
+        r2: Row,
+    ) {
+        let i = grid.unit();
+        if i >= num_points {
+            terminate!();
+        }
+        let mut system = Array::<f32>::new(16usize);
+        equation(&mut system, 0usize, left[2 * i], &l2, &l0);
+        equation(&mut system, 4usize, left[2 * i + 1], &l2, &l1);
+        equation(&mut system, 8usize, right[2 * i], &r2, &r0);
+        equation(&mut system, 12usize, right[2 * i + 1], &r2, &r1);
+        let mut basis = Array::<f32>::new(16usize);
+        #[unroll]
+        for e in 0usize..16 {
+            basis[e] = comptime!(if e % 5 == 0 { 1.0f32 } else { 0.0f32 }).runtime();
+        }
+        for _ in 0..SWEEPS {
+            rotate(&mut system, &mut basis, 0usize, 1usize);
+            rotate(&mut system, &mut basis, 0usize, 2usize);
+            rotate(&mut system, &mut basis, 0usize, 3usize);
+            rotate(&mut system, &mut basis, 1usize, 2usize);
+            rotate(&mut system, &mut basis, 1usize, 3usize);
+            rotate(&mut system, &mut basis, 2usize, 3usize);
+        }
+
+        // The length of a column is its singular value.
+        let mut least = 0.0f32;
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        let mut z = 0.0f32;
+        let mut w = 0.0f32;
+        #[unroll]
+        for c in 0usize..4 {
+            let mut length = 0.0f32;
+            #[unroll]
+            for r in 0usize..4 {
+                length += system[4 * r + c] * system[4 * r + c];
+            }
+            if comptime!(c == 0) || length < least {
+                least = length;
+                x = basis[c];
+                y = basis[4 + c];
+                z = basis[8 + c];
+                w = basis[12 + c];
+            }
+        }
+        if w.abs() < 1.0e-12f32 {
+            w = 1.0f32;
+        }
+        // Whether NaN gets through the comparisons is up to the runtime.
+        let sum = left[2 * i] + left[2 * i + 1] + right[2 * i] + right[2 * i + 1];
+        if sum.is_nan() {
+            x = sum;
+            y = sum;
+            z = sum;
+        }
+        output[3 * i] = x / w;
+        output[3 * i + 1] = y / w;
+        output[3 * i + 2] = z / w;
+    }
+}
+
+/// Triangulate points from two views, as the CPU backend's
+/// `triangulate_points` and OpenCV's `triangulatePoints`: the point that
+/// minimises the algebraic error of the four projection equations.
+///
+/// * `proj_left`, `proj_right`: 3x4 projection matrices
+/// * `points_left`, `points_right`: `[num_points, 2]`, at least one point
+///
+/// Returns `[num_points, 3]`. It is computed in `f32`, so a point far away in
+/// terms of the baseline has fewer digits than on the CPU. A point at infinity
+/// is its direction, or lies very far along it. NaN in a coordinate gives NaN.
+pub fn triangulate_points(
+    ctx: &AdvancedContext,
+    proj_left: &[[f32; 4]; 3],
+    proj_right: &[[f32; 4]; 3],
+    points_left: &TensorHandle,
+    points_right: &TensorHandle,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let ([n, 2], [m, 2]) = (&points_left.shape()[..], &points_right.shape()[..]) else {
+        return invalid(format!(
+            "triangulate_points needs [num_points, 2] twice, got {:?} and {:?}",
+            points_left.shape(),
+            points_right.shape()
+        ));
+    };
+    if n != m || *n == 0 || *n > i32::MAX as usize / 3 {
+        return invalid(format!(
+            "triangulate_points: point counts must match and be > 0, got {n} and {m}"
+        ));
+    }
+    let n = *n;
+    let left = proto::packed(client, points_left);
+    let right = proto::packed(client, points_right);
+    let output = proto::empty(client, vec![n, 3], f32_storage());
+    launch::run(
+        client,
+        Kernel::new("triangulation::triangulate_kernel"),
+        1,
+        proto::cubes_for(n),
+        |cubes, grid| unsafe {
+            triangulation::triangulate_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(proto::CUBE_DIM),
+                grid,
+                left.clone().into_arg(),
+                right.clone().into_arg(),
+                output.clone().into_arg(),
+                n,
+                row_arg(proj_left[0]),
+                row_arg(proj_left[1]),
+                row_arg(proj_left[2]),
+                row_arg(proj_right[0]),
+                row_arg(proj_right[1]),
+                row_arg(proj_right[2]),
+            )
+        },
+    );
     Ok(output)
 }
