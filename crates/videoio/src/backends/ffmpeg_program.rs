@@ -142,6 +142,10 @@ struct StreamInfo {
     frame_rate: Option<f64>,
     frames: Option<u64>,
     time_base: (i32, i32),
+    /// Frames may be shown in another order than decoded.
+    has_b_frames: bool,
+    /// The container lists its key frames by display time.
+    has_key_frame_list: bool,
     /// Seconds; `-ss` counts from here.
     container_start: f64,
 }
@@ -182,6 +186,11 @@ impl StreamInfo {
                 .and_then(|n| n.parse().ok())
                 .filter(|&n| n > 0),
             time_base: ratio(".time_base").unwrap_or((0, 1)),
+            has_b_frames: field(".has_b_frames").is_some_and(|n| n != "0"),
+            has_key_frame_list: field("format.format_name").is_some_and(|f| {
+                f.split(',')
+                    .any(|f| matches!(f, "mp4" | "matroska" | "avi"))
+            }),
             container_start: field("format.start_time")
                 .and_then(|t| t.parse().ok())
                 .unwrap_or(0.0),
@@ -201,6 +210,10 @@ impl StreamInfo {
 /// [`seek_time`](VideoCapture::seek_time) lets `ffprobe` list the frames of the
 /// file. It has to read all of it for that. A network stream (`path` with
 /// `://`) has no such list, and these are not available.
+///
+/// A seek starts at the key frame before the target in MP4, MOV, MKV, WebM and
+/// most AVI files. In other containers, such as MPEG-TS, `ffmpeg` cannot be
+/// relied on to hit the frame, so everything before it is decoded.
 ///
 /// # Examples
 ///
@@ -252,8 +265,8 @@ impl FfmpegProgramCapture {
                 "The programs ffmpeg and ffprobe are not in the search path".to_string(),
             ));
         }
-        let entries = "stream=width,height,avg_frame_rate,r_frame_rate,time_base,nb_frames\
-                       :stream_side_data=rotation:format=start_time";
+        let entries = "stream=width,height,avg_frame_rate,r_frame_rate,time_base,nb_frames,has_b_frames\
+                       :stream_side_data=rotation:format=start_time,format_name";
         let text = probe(&source, entries, "flat")?;
         let info = StreamInfo::parse(&text).ok_or_else(|| {
             VideoError::Backend(format!("No video stream found in '{}'", path.display()))
@@ -295,6 +308,19 @@ impl FfmpegProgramCapture {
             .ok_or_else(|| not_supported("Seeking in a source without frame times"))
     }
 
+    /// Whether `ffmpeg` finds a frame by its time. If not, the frames before
+    /// the wanted one are decoded as well.
+    ///
+    /// In a container without a list of key frames, such as MPEG-TS, it may
+    /// start after the wanted frame without saying so. In an AVI with B-frames
+    /// it guesses times that are off by a frame or more.
+    fn can_start_anywhere(&self) -> Result<bool> {
+        let index = self.index_for_seeking()?;
+        let guesses_times = index.uses_decoding_times() && self.info.has_b_frames;
+        Ok(self.info.has_key_frame_list && !guesses_times)
+    }
+
+    /// Start `ffmpeg` so that its first frame is `self.next`.
     fn start_decoder(&self) -> Result<(Program, ChildStdout)> {
         let mut command = Command::new("ffmpeg");
         command.args(["-nostdin", "-v", "error"]);
@@ -336,17 +362,21 @@ impl FfmpegProgramCapture {
     fn jump_to(&mut self, index: usize, count: usize) -> Result<()> {
         let index = index as u64;
         self.grabbed = false;
-        let near = self.next..=self.next + MAX_FRAMES_TO_SKIP;
-        if self.decoder.is_some() && near.contains(&index) {
-            while self.next < index {
-                self.grab()?;
-            }
-            self.grabbed = false;
-        } else {
+        self.ended = index >= count as u64;
+        if self.ended {
             self.decoder = None;
             self.next = index;
+            return Ok(());
         }
-        self.ended = index >= count as u64;
+        let near = self.next..=self.next + MAX_FRAMES_TO_SKIP;
+        if self.decoder.is_none() || !near.contains(&index) {
+            self.decoder = None;
+            self.next = if self.can_start_anywhere()? { index } else { 0 };
+        }
+        while self.next < index {
+            self.grab()?;
+        }
+        self.grabbed = false;
         Ok(())
     }
 }
@@ -659,7 +689,9 @@ mod tests {
                     streams.stream.0.avg_frame_rate=\"30000/1001\"\n\
                     streams.stream.0.time_base=\"1/90000\"\n\
                     streams.stream.0.nb_frames=\"N/A\"\n\
+                    streams.stream.0.has_b_frames=2\n\
                     streams.stream.0.side_data_list.side_data.0.rotation=-90\n\
+                    format.format_name=\"mov,mp4,m4a,3gp,3g2,mj2\"\n\
                     format.start_time=\"1.400000\"\n";
         let info = StreamInfo::parse(text).unwrap();
         assert_eq!((info.width, info.height), (1080, 1920));
@@ -667,6 +699,8 @@ mod tests {
         assert_eq!(info.frames, None);
         assert_eq!(info.time_base, (1, 90000));
         assert_eq!(info.container_start, 1.4);
+        assert!(info.has_b_frames);
+        assert!(info.has_key_frame_list);
         assert_eq!(StreamInfo::parse(""), None);
     }
 

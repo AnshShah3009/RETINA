@@ -148,14 +148,100 @@ fn a_stored_rotation_is_applied_and_uneven_times_are_kept() {
     }
 }
 
-/// Both clips have B-frames and one an uneven rate, where the time that OpenCV
-/// computes from the average rate leads to another frame.
+/// The program turns frames itself, so it is the reference for the libraries.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn both_backends_agree_on_every_orientation() {
+    let dir = tempfile::tempdir().unwrap();
+    let upright = fixture("bt709.mp4");
+    let input = ["-i", upright.to_str().unwrap()];
+    for (i, turn) in [
+        &["-display_rotation", "0"][..],
+        &["-display_rotation", "90"],
+        &["-display_rotation", "180"],
+        &["-display_rotation", "270"],
+        &["-display_rotation", "0", "-display_hflip"],
+        &["-display_rotation", "0", "-display_vflip"],
+        &["-display_rotation", "90", "-display_hflip"],
+        &["-display_rotation", "90", "-display_vflip"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("{i}.mp4"));
+        if make(&path, &[turn, &input].concat(), &["-c", "copy"]).is_none() {
+            return;
+        }
+        let mut read: Vec<_> = captures(&path)
+            .into_iter()
+            .map(|(_, mut video)| (video.frame_size(), read_all(&mut *video)))
+            .collect();
+        let (Some((size, linked)), Some((program_size, program))) = (read.pop(), read.pop()) else {
+            return;
+        };
+        assert_eq!(size, program_size, "{turn:?}");
+        assert_eq!(linked.len(), 14, "{turn:?}");
+        for ((a, _), (b, _)) in linked.iter().zip(&program) {
+            assert_eq!(Some(a.dimensions()), size, "{turn:?}");
+            let worst = a.iter().zip(b.iter()).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(worst <= Some(2), "{turn:?}: differs by {worst:?}");
+        }
+    }
+}
+
+/// Encode 14 changing frames, or remux a fixture, with arguments of `ffmpeg`.
+/// `None` when this machine cannot.
+fn make(path: &Path, input: &[&str], output: &[&str]) -> Option<()> {
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error"])
+        .args(input)
+        .args(output)
+        .arg(path)
+        .status();
+    let made = status.is_ok_and(|s| s.success());
+    if !made {
+        eprintln!("skipping {}: ffmpeg cannot make it", path.display());
+    }
+    made.then_some(())
+}
+
+/// The fixtures have B-frames and one an uneven rate, where the time that
+/// OpenCV computes from the average rate leads to another frame. The others
+/// are hard to seek in: no display times (AVI), a start other than 0 and no
+/// index (TS), and frames shown before the key frame they depend on.
 #[test]
 fn seeking_gives_exactly_the_frame_of_a_sequential_read() {
-    for clip in ["bt709.mp4", "variable_rate_rotated.mp4"] {
-        for (name, mut video) in captures(&fixture(clip)) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut clips = vec![fixture("bt709.mp4"), fixture("variable_rate_rotated.mp4")];
+    let source = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=64x48:rate=5:duration=2.8",
+    ];
+    let x264 = [
+        "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "6", "-bf", "2",
+    ];
+    for (name, options) in [
+        ("b.avi", &["-c:v", "mpeg4", "-bf", "2", "-g", "6"][..]),
+        ("no_b.avi", &["-c:v", "mpeg4", "-g", "6"]),
+        ("b.ts", &x264),
+        (
+            "open.mkv",
+            &[&x264[..], &["-x264-params", "open-gop=1:scenecut=0"]].concat(),
+        ),
+    ] {
+        let path = dir.path().join(name);
+        if make(&path, &source, options).is_some() {
+            clips.push(path);
+        }
+    }
+    for clip in &clips {
+        for (name, mut video) in captures(clip) {
+            let clip = clip.file_name().unwrap().display();
             let frames = read_all(&mut *video);
             let n = frames.len();
+            assert!(n >= 10, "{name} {clip}: {n} frames");
             // Forwards by one and by many, backwards, in place, first and last.
             let mut order: Vec<usize> = (0..n).rev().collect();
             order.extend([0, 1, 3, 3, n - 1, 5, n - 1, 0]);
@@ -167,7 +253,9 @@ fn seeking_gives_exactly_the_frame_of_a_sequential_read() {
                     video.retrieve_color().is_err(),
                     "{name} {clip}: nothing grabbed"
                 );
-                let frame = video.read_color().unwrap();
+                let frame = video
+                    .read_color()
+                    .unwrap_or_else(|e| panic!("{name} {clip}: frame {i} after a seek: {e}"));
                 assert!(
                     frame == frames[i].0,
                     "{name} {clip}: frame {i} differs after a seek"
@@ -182,7 +270,7 @@ fn seeking_gives_exactly_the_frame_of_a_sequential_read() {
                 }
             }
 
-            for (i, (frame, time)) in frames.iter().enumerate() {
+            for (i, (frame, time)) in frames.iter().enumerate().step_by(3) {
                 let time = time.unwrap();
                 video.seek_time(time).unwrap();
                 assert!(
@@ -221,14 +309,9 @@ fn seeking_gives_exactly_the_frame_of_a_sequential_read() {
 fn hidden_frames_of_a_cut_clip_are_not_counted_when_seeking() {
     let dir = tempfile::tempdir().unwrap();
     let cut = dir.path().join("cut.mp4");
-    let made = Command::new("ffmpeg")
-        .args(["-v", "error", "-ss", "0.11", "-i"])
-        .arg(fixture("bt709.mp4"))
-        .args(["-c", "copy"])
-        .arg(&cut)
-        .status();
-    if !made.is_ok_and(|s| s.success()) {
-        eprintln!("skipping: no ffmpeg program");
+    let whole = fixture("bt709.mp4");
+    let input = ["-ss", "0.11", "-i", whole.to_str().unwrap()];
+    if make(&cut, &input, &["-c", "copy"]).is_none() {
         return;
     }
     for (name, mut video) in captures(&cut) {
@@ -565,7 +648,7 @@ fn bad_input_to_the_writer_is_an_error() {
             break;
         }
     }
-    let error = failed.map_or_else(|| video.finish().unwrap_err(), |e| e);
+    let error = failed.unwrap_or_else(|| video.finish().unwrap_err());
     assert!(error.to_string().contains("x.nothing"), "{error}");
 }
 

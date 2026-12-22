@@ -7,6 +7,8 @@ pub(crate) struct FrameIndex {
     /// Ascending, in units of `time_base` seconds.
     ticks: Vec<i64>,
     time_base: (i32, i32),
+    /// The file states when a frame is decoded, not when it is shown.
+    uses_decoding_times: bool,
 }
 
 /// `ticks * time_base` seconds, `None` when negative or out of range.
@@ -16,6 +18,16 @@ pub(crate) fn ticks_to_duration(ticks: i64, (num, den): (i32, i32)) -> Option<Du
     }
     let nanos = i128::from(ticks) * i128::from(num) * 1_000_000_000 / i128::from(den);
     u64::try_from(nanos).ok().map(Duration::from_nanos)
+}
+
+/// The first tick whose [`ticks_to_duration`] is `time` or later.
+pub(crate) fn duration_to_ticks(time: Duration, (num, den): (i32, i32)) -> Option<i64> {
+    if num <= 0 || den <= 0 {
+        return None;
+    }
+    let scaled = time.as_nanos() * u128::from(den.unsigned_abs());
+    let ticks = scaled.div_ceil(u128::from(num.unsigned_abs()) * 1_000_000_000);
+    Some(i64::try_from(ticks).unwrap_or(i64::MAX))
 }
 
 impl FrameIndex {
@@ -37,8 +49,16 @@ impl FrameIndex {
             .map(|&(pts, dts)| if has_pts { pts } else { dts })
             .collect::<Option<Vec<i64>>>()?;
         ticks.sort_unstable();
-        (!ticks.is_empty() && time_base.0 > 0 && time_base.1 > 0)
-            .then_some(Self { ticks, time_base })
+        (!ticks.is_empty() && time_base.0 > 0 && time_base.1 > 0).then_some(Self {
+            ticks,
+            time_base,
+            uses_decoding_times: !has_pts,
+        })
+    }
+
+    /// Whether the times are only right as a sequence, not frame by frame.
+    pub(crate) fn uses_decoding_times(&self) -> bool {
+        self.uses_decoding_times
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -58,12 +78,14 @@ impl FrameIndex {
 
     /// Index of the first frame shown at `time` or later, or `len()`.
     pub(crate) fn at_or_after(&self, time: Duration) -> usize {
-        let first = self.ticks[0];
-        self.ticks.partition_point(|&t| {
-            t.checked_sub(first)
-                .and_then(|t| ticks_to_duration(t, self.time_base))
-                .is_some_and(|t| t < time)
+        duration_to_ticks(time, self.time_base).map_or(0, |ticks| {
+            self.at_or_after_ticks(ticks.saturating_add(self.ticks[0]))
         })
+    }
+
+    /// Index of the first frame shown at `ticks` or later, or `len()`.
+    pub(crate) fn at_or_after_ticks(&self, ticks: i64) -> usize {
+        self.ticks.partition_point(|&t| t < ticks)
     }
 }
 
@@ -104,6 +126,7 @@ mod tests {
         assert_eq!(FrameIndex::new([(None, None)].into_iter(), (1, 25)), None);
         assert_eq!(FrameIndex::new([(Some(0), None)].into_iter(), (0, 1)), None);
         assert_eq!(ticks_to_duration(-1, (1, 25)), None);
+        assert_eq!(duration_to_ticks(Duration::from_secs(1), (0, 1)), None);
     }
 
     #[test]
@@ -117,5 +140,6 @@ mod tests {
         let t = index.time(1).unwrap();
         assert_eq!(t.as_nanos(), 33_366_666);
         assert_eq!(index.at_or_after(t), 1);
+        assert_eq!(index.at_or_after(Duration::MAX), 2);
     }
 }
