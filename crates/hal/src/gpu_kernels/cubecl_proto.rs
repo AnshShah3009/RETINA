@@ -3,6 +3,9 @@
 //! This module holds the pieces that more than one of the ported files needs:
 //! element-wise kernels, a reference matmul, and a host-side reduction.
 
+use std::sync::OnceLock;
+
+use cubecl::RuntimeId;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 
@@ -40,6 +43,62 @@ pub fn cubes_for(n: usize) -> CubeCount {
         CubeCount::new_1d(cubes)
     } else {
         CubeCount::new_2d(MAX_CUBES_PER_DIM, cubes.div_ceil(MAX_CUBES_PER_DIM))
+    }
+}
+
+// ============================================================================
+// Device selection
+// ============================================================================
+
+/// The device to run CubeCL kernels on: CUDA when the build links it (feature
+/// `cubecl-cuda`) and this machine can use it, otherwise wgpu.
+///
+/// A machine with neither gets an error, never a panic. The answer is settled
+/// once per process, so only the first call pays for the probe.
+///
+/// This is not [`cubecl::Device::default`]: that one takes the last runtime of
+/// the build without asking whether it has a device, and takes CUDA on the
+/// strength of a device count, so on a machine without a usable GPU the panic
+/// comes from the client call instead.
+pub fn default_device() -> crate::Result<cubecl::Device> {
+    static DEVICE: OnceLock<Result<cubecl::Device, String>> = OnceLock::new();
+    DEVICE
+        .get_or_init(|| {
+            device_on(RuntimeId::Cuda).or_else(|cuda| {
+                device_on(RuntimeId::Wgpu).map_err(|wgpu| format!("{cuda}; {wgpu}"))
+            })
+        })
+        .clone()
+        .map_err(crate::Error::BackendNotAvailable)
+}
+
+/// The default device of one runtime, checked to run a kernel.
+///
+/// Errors when the build does not link the runtime, the machine has no device
+/// for it, or the device is there and does not work.
+pub fn device_on(runtime: RuntimeId) -> Result<cubecl::Device, String> {
+    let device = match runtime {
+        RuntimeId::Cuda => cubecl::Device::cuda(0),
+        RuntimeId::Wgpu => cubecl::Device::wgpu(cubecl::device::WgpuDeviceKind::default()),
+        other => return Err(format!("{other:?} is not a runtime cv-hal uses")),
+    }
+    .map_err(|e| e.to_string())?;
+
+    // A device that enumerates may still be unusable: the runtimes unwrap
+    // every step of their initialisation, and a driver that rejects the
+    // compiled kernel only says so at the first read-back. Run one element
+    // through to find out here.
+    let probe = || {
+        let client = device.client();
+        let two = tensor_from_slice(&client, &[2.0], vec![1])?;
+        let sum = binary_elemwise(&client, &two, &two, BinOp::Add)?;
+        tensor_to_slice(&client, &sum)
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(probe)) {
+        Ok(Ok(sum)) if sum == [4.0] => Ok(device),
+        Ok(Ok(sum)) => Err(format!("{runtime:?} computed 2 + 2 = {sum:?}")),
+        Ok(Err(e)) => Err(format!("{runtime:?}: {e}")),
+        Err(_) => Err(format!("{runtime:?} device failed to initialise")),
     }
 }
 
