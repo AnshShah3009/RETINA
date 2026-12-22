@@ -198,6 +198,8 @@ pub mod cubecl_launch;
 pub mod cubecl_optimized;
 #[cfg(feature = "cubecl")]
 pub mod cubecl_proto;
+#[cfg(feature = "cubecl")]
+pub mod cubecl_volume;
 pub mod fast;
 pub mod hough;
 pub mod hough_circles;
