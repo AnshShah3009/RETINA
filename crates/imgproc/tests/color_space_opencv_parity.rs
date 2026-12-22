@@ -423,6 +423,9 @@ fn time_conversions() {
                 let d = median(|| model_to_rgb(&there, &mut dst_f, model, order).unwrap());
                 println!("{threads}T {model:?}: u8 {a:.2} {b:.2}, f32 {c:.2} {d:.2} ms");
             }
+            let mut gray = vec![0u8; w * h];
+            let a = median(|| rgb_to_gray_u8(&src, &mut gray));
+            println!("{threads}T gray: u8 {a:.2} ms");
             let nv12 = &src[..w * h * 3 / 2];
             let layout = Yuv420Layout::Nv12;
             let a = median(|| yuv420_to_rgb(nv12, &mut dst, w, h, layout, order).unwrap());

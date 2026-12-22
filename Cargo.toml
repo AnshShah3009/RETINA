@@ -139,6 +139,7 @@ image = { version = "0.25.10", default-features = false, features = ["rayon", "p
 wgpu = "30.0.1"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 wide = "1.8"
+fearless_simd = "1.4"
 futures = "0.3.34"
 thiserror = "2.0.21"
 criterion = { version = "0.8.2", default-features = false, features = ["rayon", "cargo_bench_support", "async_tokio"] }

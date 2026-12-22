@@ -1942,6 +1942,7 @@ dependencies = [
  "cv-core",
  "cv-hal",
  "cv-runtime",
+ "fearless_simd",
  "image",
  "nalgebra",
  "pollster",

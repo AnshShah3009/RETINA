@@ -23,6 +23,7 @@ pub mod moments;
 pub mod morph;
 pub mod morphology_advanced;
 pub mod resize;
+mod sampling;
 pub mod segmentation;
 pub mod simd;
 pub mod stitching;
