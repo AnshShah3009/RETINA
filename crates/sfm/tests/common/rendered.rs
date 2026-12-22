@@ -48,16 +48,60 @@ fn texture(s: f64, t: f64, seed: u32) -> f64 {
     0.45 * cell(0.41, 0x11) + 0.35 * cell(0.137, 0x22) + 0.20 * cell(0.053, 0x33)
 }
 
+/// A scene and a camera, prepared for casting rays.
+pub struct Caster<'a> {
+    /// Per rectangle: normal, and u and v scaled so a dot product gives metres.
+    prepared: Vec<(&'a Rect, Vector3<f64>, Vector3<f64>, Vector3<f64>)>,
+    r_wc: Matrix3<f64>,
+    centre: Vector3<f64>,
+    k: CameraIntrinsics,
+}
+
+impl<'a> Caster<'a> {
+    pub fn new(rects: &'a [Rect], pose_cw: &Pose, k: &CameraIntrinsics) -> Self {
+        Self {
+            prepared: rects
+                .iter()
+                .map(|r| (r, r.u.cross(&r.v), r.u.normalize(), r.v.normalize()))
+                .collect(),
+            r_wc: pose_cw.rotation_matrix().transpose(),
+            centre: pose_cw.inverse().translation,
+            k: *k,
+        }
+    }
+
+    /// The world point seen at pixel `(px, py)` and its brightness in `[0, 1]`.
+    pub fn cast(&self, px: f64, py: f64) -> Option<(Vector3<f64>, f64)> {
+        let k = &self.k;
+        let ray = self.r_wc * Vector3::new((px - k.cx) / k.fx, (py - k.cy) / k.fy, 1.0);
+        let mut nearest = f64::INFINITY;
+        let mut found = None;
+        for (rect, normal, u, v) in &self.prepared {
+            let denominator = normal.dot(&ray);
+            if denominator.abs() < 1e-12 {
+                continue;
+            }
+            let t = normal.dot(&(rect.origin - self.centre)) / denominator;
+            if t <= 1e-6 || t >= nearest {
+                continue;
+            }
+            let point = self.centre + ray * t;
+            let hit = point - rect.origin;
+            let (a, b) = (hit.dot(u), hit.dot(v));
+            if a < 0.0 || b < 0.0 || a > rect.u.norm() || b > rect.v.norm() {
+                continue;
+            }
+            nearest = t;
+            found = Some((point, texture(a, b, rect.seed)));
+        }
+        found
+    }
+}
+
 /// Render `rects` from a world-to-camera pose. Rays that hit nothing are black.
 pub fn render(rects: &[Rect], pose_cw: &Pose, k: &CameraIntrinsics) -> GrayImage {
     let (w, h) = (k.width as usize, k.height as usize);
-    let r_wc = pose_cw.rotation_matrix().transpose();
-    let centre = pose_cw.inverse().translation;
-    // Per rectangle: normal, u and v scaled so a dot product gives metres.
-    let prepared: Vec<_> = rects
-        .iter()
-        .map(|r| (r, r.u.cross(&r.v), r.u.normalize(), r.v.normalize()))
-        .collect();
+    let caster = Caster::new(rects, pose_cw, k);
     let mut pixels = vec![0u8; w * h];
     pixels.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, pixel) in row.iter_mut().enumerate() {
@@ -67,27 +111,7 @@ pub fn render(rects: &[Rect], pose_cw: &Pose, k: &CameraIntrinsics) -> GrayImage
                     // Pixel centres are at integer coordinates.
                     let px = x as f64 + (sx as f64 - 1.0) / 3.0;
                     let py = y as f64 + (sy as f64 - 1.0) / 3.0;
-                    let ray = r_wc * Vector3::new((px - k.cx) / k.fx, (py - k.cy) / k.fy, 1.0);
-                    let mut nearest = f64::INFINITY;
-                    let mut value = 0.0;
-                    for (rect, normal, u, v) in &prepared {
-                        let denominator = normal.dot(&ray);
-                        if denominator.abs() < 1e-12 {
-                            continue;
-                        }
-                        let t = normal.dot(&(rect.origin - centre)) / denominator;
-                        if t <= 1e-6 || t >= nearest {
-                            continue;
-                        }
-                        let hit = centre + ray * t - rect.origin;
-                        let (a, b) = (hit.dot(u), hit.dot(v));
-                        if a < 0.0 || b < 0.0 || a > rect.u.norm() || b > rect.v.norm() {
-                            continue;
-                        }
-                        nearest = t;
-                        value = texture(a, b, rect.seed);
-                    }
-                    sum += value;
+                    sum += caster.cast(px, py).map_or(0.0, |(_, value)| value);
                 }
             }
             *pixel = (sum / 9.0 * 255.0).round() as u8;

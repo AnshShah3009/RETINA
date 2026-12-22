@@ -21,6 +21,12 @@ nalgebra = { workspace = true }
 cv-eval = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 
+[dev-dependencies]
+cv-eval = { workspace = true }
+cv-hal = { workspace = true }
+image = { workspace = true }
+rayon = { workspace = true }
+
 [features]
 default = []
 # Exposes the reproducible synthetic scene generator (always available to the

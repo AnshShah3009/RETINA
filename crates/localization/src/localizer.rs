@@ -3,7 +3,7 @@
 use crate::database::{Database, DatabaseImage};
 use cv_calib3d::pnp::{solve_pnp_ransac, solve_pnp_refine};
 use cv_core::{CameraIntrinsics, Descriptors, KeyPoint, Matches, Pose};
-use cv_features::matcher::match_descriptors;
+use cv_features::matcher::{DescriptorKind, Matcher};
 use cv_features::retrieval::{BowVector, descriptors_to_bytes};
 use nalgebra::{Point2, Point3};
 
@@ -79,8 +79,9 @@ impl<'a> Localizer<'a> {
 
     /// Localize a query image and return its camera pose.
     ///
-    /// The pipeline is: retrieve candidate database images → ratio-test match
-    /// the query descriptors to the best candidate → lift matches to 2D–3D
+    /// The pipeline is: retrieve candidate database images → match the query
+    /// descriptors to the best candidate (ratio test and mutual check; Hamming
+    /// distance for binary descriptors, L2 for 128-byte SIFT) → lift matches to 2D–3D
     /// correspondences via the candidate's landmark indices → PnP + RANSAC →
     /// refine on the inliers.
     ///
@@ -123,6 +124,13 @@ impl<'a> Localizer<'a> {
 
         let min_correspondences = self.config.min_matches.max(6);
 
+        // Hamming for binary descriptors, L2 for SIFT. A match has to be the best
+        // one in both directions: without that, several query keypoints may claim
+        // the same landmark.
+        let matcher = Matcher::new(DescriptorKind::of(query_descriptors).match_type())
+            .with_ratio_test(self.config.ratio)
+            .with_cross_check();
+
         for &image_id in &candidates {
             let Some(image) = self.database.image(image_id) else {
                 continue;
@@ -131,11 +139,7 @@ impl<'a> Localizer<'a> {
                 continue;
             }
 
-            let matches = match_descriptors(
-                query_descriptors,
-                &image.descriptors,
-                Some(self.config.ratio),
-            );
+            let matches = matcher.match_descriptors(query_descriptors, &image.descriptors);
             let (object_points, image_points) =
                 self.correspondences(&matches, image, query_keypoints);
             if object_points.len() < min_correspondences {

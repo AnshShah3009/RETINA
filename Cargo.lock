@@ -1970,9 +1970,11 @@ dependencies = [
  "cv-core",
  "cv-eval",
  "cv-features",
+ "cv-hal",
  "cv-io",
  "image",
  "nalgebra",
+ "rayon",
 ]
 
 [[package]]
