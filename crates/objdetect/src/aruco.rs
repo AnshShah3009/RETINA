@@ -689,27 +689,36 @@ impl ArucoDetector {
             by_depth[c.depth].push(i);
         }
         let mut identified: Vec<Option<Identity>> = vec![None; candidates.len()];
+        let mut payloads: Vec<Option<PayloadCells>> = vec![None; candidates.len()];
         let mut visited = vec![false; candidates.len()];
         let mut counter = 0usize;
         let mut depth = 0usize;
         while counter < candidates.len() && depth <= max_depth {
-            // Per candidate: the corners that decoded, and to what.
-            type Found = Option<([(f64, f64); 4], Identity)>;
+            // Per candidate: the corners that decoded and to what, or the
+            // payload read at its own corners.
+            type Found = std::result::Result<([(f64, f64); 4], Identity), PayloadCells>;
             let results: Vec<Found> = by_depth[depth]
                 .par_iter()
                 .map(|&i| {
                     let c = &candidates[i];
-                    std::iter::once(&c.corners)
-                        .chain(&c.close)
-                        .find_map(|corners| {
-                            let identity = self.identify(gray, w, h, corners, &codes)?;
-                            Some((*corners, identity))
-                        })
+                    let read = |corners: &[(f64, f64); 4]| {
+                        let identity = self.identify(gray, w, h, corners, &codes)?;
+                        Ok((*corners, identity))
+                    };
+                    read(&c.corners).or_else(|payload| {
+                        c.close
+                            .iter()
+                            .find_map(|corners| read(corners).ok())
+                            .ok_or(payload)
+                    })
                 })
                 .collect();
             for (&i, found) in by_depth[depth].iter().zip(results) {
                 visited[i] = true;
-                if let Some((corners, identity)) = found {
+                if let Err(payload) = &found {
+                    payloads[i] = Some(*payload);
+                }
+                if let Ok((corners, identity)) = found {
                     candidates[i].corners = corners;
                     identified[i] = Some(identity);
                     let mut parent = candidates[i].parent;
@@ -729,7 +738,7 @@ impl ArucoDetector {
         let mut markers = Vec::new();
         let mut identities = Vec::new();
         let mut rejected = Vec::new();
-        for (c, ident) in candidates.iter().zip(&identified) {
+        for ((c, ident), payload) in candidates.iter().zip(&identified).zip(payloads) {
             match *ident {
                 Some(identity) => {
                     // OpenCV's `correctCornerPosition`: the marker appears
@@ -743,10 +752,13 @@ impl ArucoDetector {
                     identities.push(identity);
                 }
                 None => {
-                    let cells = self.extract_cells(gray, w, h, &c.corners);
+                    // Levels the loop above did not reach are read here.
+                    let payload = payload.unwrap_or_else(|| {
+                        self.payload(&self.extract_cells(gray, w, h, &c.corners))
+                    });
                     rejected.push(RejectedCandidate {
                         corners: c.corners,
-                        payload: self.payload(&cells),
+                        payload,
                     });
                 }
             }
@@ -869,7 +881,8 @@ impl ArucoDetector {
         out
     }
 
-    /// OpenCV's `_identifyOneCandidate`: what the candidate decodes to.
+    /// OpenCV's `_identifyOneCandidate`: what the candidate decodes to, else
+    /// its payload.
     fn identify(
         &self,
         gray: &[u8],
@@ -877,7 +890,7 @@ impl ArucoDetector {
         h: usize,
         corners: &[(f64, f64); 4],
         codes: &[u64],
-    ) -> Option<Identity> {
+    ) -> std::result::Result<Identity, PayloadCells> {
         let p = &self.params;
         let side = self.dictionary.marker_size();
         let cells = self.extract_cells(gray, w, h, corners);
@@ -885,16 +898,17 @@ impl ArucoDetector {
             ((side * side) as f64 * p.max_erroneous_bits_in_border_rate) as usize;
         let threshold = p.valid_bit_id_threshold as f32;
         if border_errors(&cells, side, p.marker_border_bits, threshold) > max_border_errors {
-            return None;
+            return Err(self.payload(&cells));
         }
         let max_correction =
             (self.dictionary.max_correction_bits() as f64 * p.error_correction_rate) as u32;
+        let payload = self.payload(&cells);
         let (id, rotation, errors) =
-            identify_payload(self.payload(&cells), codes, side, max_correction)?;
+            identify_payload(payload, codes, side, max_correction).ok_or(payload)?;
         // The code as the image shows it: `rotate_90` turns clockwise, the
         // marker appears turned counter-clockwise.
         let seen = rotate_variants(codes[id], side)[(4 - rotation) % 4];
-        Some(Identity {
+        Ok(Identity {
             id,
             rotation,
             errors,
@@ -1250,32 +1264,80 @@ pub(crate) fn payload_distance_to_id(
 
 /// Adaptive mean threshold. Output: 1 = foreground (dark), 0 = background.
 ///
-/// Same rule as `cv_imgproc::adaptive_threshold` with `MeanC`, `BinaryInv`,
-/// and replicate borders: the local mean is rounded to an integer and a pixel
-/// is foreground when `src - mean <= -floor(constant)`. The previous
-/// shrinking window and `src < mean - constant` (float mean) disagreed with
-/// that on flat regions and along the border. `win` is forced odd and at
-/// least 3, which is what that function accepts.
+/// Same rule and result as `cv_imgproc::adaptive_threshold` with `MeanC`,
+/// `BinaryInv`, and replicate borders: the local mean is rounded to an integer
+/// and a pixel is foreground when `src - mean <= -floor(constant)`. The
+/// previous shrinking window and `src < mean - constant` (float mean)
+/// disagreed with that on flat regions and along the border. `win` is forced
+/// odd and at least 3, which is what that function accepts.
 fn adaptive_threshold(gray: &[u8], w: usize, h: usize, win: usize, constant: f64) -> Vec<u8> {
-    if w == 0 || h == 0 || gray.len() != w.saturating_mul(h) {
-        return vec![0u8; w.saturating_mul(h)];
+    let mut out = vec![0u8; w.saturating_mul(h)];
+    if out.is_empty() || gray.len() != out.len() {
+        return out;
     }
-    let mut win = if win.is_multiple_of(2) { win + 1 } else { win };
-    if win < 3 {
-        win = 3;
+    let radius = (win / 2).max(1);
+    let win = 2 * radius + 1;
+    // Whether the rounded mean is at least `src + floor(constant)`, without
+    // the division: `2 area (src + floor(constant)) <= 2 sum + area`.
+    let below = constant.floor().clamp(-512.0, 512.0) as i64;
+    if win > 1000 {
+        // Past the 32-bit sums, which no detector setting needs.
+        let Some(img) = image::GrayImage::from_raw(w as u32, h as u32, gray.to_vec()) else {
+            return out;
+        };
+        return cv_imgproc::adaptive_threshold(
+            &img,
+            1,
+            cv_imgproc::AdaptiveMethod::MeanC,
+            cv_imgproc::ThresholdType::BinaryInv,
+            win as u32,
+            constant as f32,
+        )
+        .into_raw();
     }
-    let Some(img) = image::GrayImage::from_raw(w as u32, h as u32, gray.to_vec()) else {
-        return vec![0u8; w * h];
+    let below = below as i32;
+    let area = (win * win) as i32;
+    let row = |y: isize| {
+        let y = y.clamp(0, h as isize - 1) as usize;
+        &gray[y * w..(y + 1) * w]
     };
-    cv_imgproc::adaptive_threshold(
-        &img,
-        1,
-        cv_imgproc::AdaptiveMethod::MeanC,
-        cv_imgproc::ThresholdType::BinaryInv,
-        win as u32,
-        constant as f32,
-    )
-    .into_raw()
+    let band = h.div_ceil(rayon::current_num_threads()).max(64);
+    out.par_chunks_mut(band * w)
+        .enumerate()
+        .for_each(|(b, out)| {
+            let first = (b * band) as isize;
+            let r = radius as isize;
+            // Column sums over the window's rows, with the outer columns
+            // repeated `radius` times on either side, and one zero in front.
+            let mut columns = vec![0i32; w];
+            for y in first - r..=first + r {
+                for (c, &v) in columns.iter_mut().zip(row(y)) {
+                    *c += i32::from(v);
+                }
+            }
+            let mut padded = vec![0i32; w + win];
+            let mut sums = vec![0i32; w];
+            for (y, out) in (first..).zip(out.chunks_mut(w)) {
+                if y > first {
+                    let (enter, leave) = (row(y + r), row(y - r - 1));
+                    for ((c, &a), &b) in columns.iter_mut().zip(enter).zip(leave) {
+                        *c += i32::from(a) - i32::from(b);
+                    }
+                }
+                padded[1..=radius].fill(columns[0]);
+                padded[radius + 1..=radius + w].copy_from_slice(&columns);
+                padded[radius + w + 1..].fill(columns[w - 1]);
+                let mut sum: i32 = padded[..win].iter().sum();
+                for ((s, &enter), &leave) in sums.iter_mut().zip(&padded[win..]).zip(&padded) {
+                    sum += enter - leave;
+                    *s = sum;
+                }
+                for ((out, &v), &sum) in out.iter_mut().zip(row(y)).zip(&sums) {
+                    *out = u8::from(2 * area * (i32::from(v) + below) <= 2 * sum + area);
+                }
+            }
+        });
+    out
 }
 
 /// OpenCV's `_findMarkerContours` on one thresholded image: the contours
@@ -1875,5 +1937,38 @@ mod tests {
             7.0,
         );
         assert_eq!(got, expect.into_raw());
+    }
+
+    /// The threshold equals `cv_imgproc`'s on noise, for every window of the
+    /// detector and larger, windows wider than the image, and any constant.
+    #[test]
+    fn adaptive_threshold_equals_cv_imgproc() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        for (w, h) in [(1, 1), (1, 9), (7, 2), (31, 40), (97, 150)] {
+            let noise: Vec<u8> = (0..w * h)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    // Noise of a few levels on a ramp, so that ties happen.
+                    (i * 200 / (w * h)) as u8 + (seed >> 33) as u8 % 24
+                })
+                .collect();
+            let img = image::GrayImage::from_raw(w as u32, h as u32, noise.clone()).unwrap();
+            for win in [3, 13, 23, 45, 151] {
+                for constant in [7.0, 0.0, 2.5, -3.0, -1.5] {
+                    let expect = cv_imgproc::adaptive_threshold(
+                        &img,
+                        1,
+                        cv_imgproc::AdaptiveMethod::MeanC,
+                        cv_imgproc::ThresholdType::BinaryInv,
+                        win as u32,
+                        constant as f32,
+                    );
+                    let got = adaptive_threshold(&noise, w, h, win, constant);
+                    assert!(got == expect.into_raw(), "{w}x{h} {win} {constant}");
+                }
+            }
+        }
     }
 }
