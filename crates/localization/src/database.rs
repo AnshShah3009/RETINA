@@ -1,6 +1,7 @@
 //! The landmark database that a [`crate::Localizer`] queries against.
 
 use cv_core::{Descriptor, Descriptors, KeyPoint, Pose};
+use cv_features::matcher::{DescriptorKind, Matcher};
 use cv_features::retrieval::{BowDatabase, LshIndex, Vocabulary};
 use nalgebra::Point3;
 use std::collections::HashMap;
@@ -133,7 +134,8 @@ impl Database {
     }
 
     /// Build the retrieval indices: a flat descriptor table, an LSH index over
-    /// it, and (when a vocabulary is present) a BoW inverted index.
+    /// it (binary descriptors only), and (when a vocabulary is present) a BoW
+    /// inverted index.
     pub fn build(&mut self) {
         let mut flat = Descriptors::new();
         let mut index = Vec::new();
@@ -148,17 +150,19 @@ impl Database {
         }
 
         let dim = flat.iter().map(|d| d.data.len()).max().unwrap_or(0);
-        self.lsh = if dim == 0 || flat.is_empty() {
-            None
-        } else {
-            // Fixed layout/seed keeps the index (and therefore query results)
-            // fully deterministic.
-            let mut lsh = LshIndex::new(dim, 8, 16, 0x5eed_1dea);
-            for (id, descriptor) in flat.iter().enumerate() {
-                lsh.insert(id, descriptor.data.as_slice());
-            }
-            Some(lsh)
-        };
+        // LSH samples bits, which say nothing about the L2 distance of SIFT.
+        self.lsh =
+            if dim == 0 || flat.is_empty() || DescriptorKind::of(&flat) != DescriptorKind::Binary {
+                None
+            } else {
+                // Fixed layout/seed keeps the index (and therefore query results)
+                // fully deterministic.
+                let mut lsh = LshIndex::new(dim, 8, 16, 0x5eed_1dea);
+                for (id, descriptor) in flat.iter().enumerate() {
+                    lsh.insert(id, descriptor.data.as_slice());
+                }
+                Some(lsh)
+            };
 
         self.bow = self.vocabulary.clone().map(|vocabulary| {
             let mut bow = BowDatabase::new(vocabulary);
@@ -247,16 +251,18 @@ impl Database {
     }
 
     /// The LSH index over the flat descriptors, present only after a build with
-    /// at least one non-empty descriptor.
+    /// at least one non-empty binary descriptor.
     pub fn lsh_index(&self) -> Option<&LshIndex> {
         self.lsh.as_ref()
     }
 
     /// Rank images by how many query descriptors each one can match.
     ///
-    /// For every image the count is the number of query descriptors whose
+    /// For binary descriptors the count is the number of query descriptors whose
     /// nearest descriptor *within that image* lies within a Hamming threshold of
-    /// `25%` of the descriptor length. Images with a non-zero count are returned
+    /// `25%` of the descriptor length. No such fixed threshold separates SIFT
+    /// descriptors, so for those it is the number that pass Lowe's ratio test at
+    /// 0.8, by L2 distance. Images with a non-zero count are returned
     /// best-first with ties broken by ascending image id, truncated to `k`.
     ///
     /// This is the fallback retrieval path used when no vocabulary is available.
@@ -274,11 +280,17 @@ impl Database {
             .max()
             .unwrap_or(0);
         let threshold = ((dim_bytes * 8) / 4) as u32;
+        let kind = DescriptorKind::of(query);
+        let ratio_matcher = Matcher::new(kind.match_type()).with_ratio_test(0.8);
 
         let mut ranked: Vec<(usize, usize)> = self
             .images
             .iter()
             .map(|image| {
+                if kind == DescriptorKind::Float {
+                    let matches = ratio_matcher.match_descriptors(query, &image.descriptors);
+                    return (image.id, matches.matches.len());
+                }
                 let count = query
                     .iter()
                     .filter(|qd| {

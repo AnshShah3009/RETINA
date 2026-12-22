@@ -502,6 +502,7 @@ fn sift_detect_and_compute<'py>(
         sigma: positive("sigma", sigma)?,
         contrast_threshold: positive("contrast_threshold", contrast_threshold)?,
         edge_threshold: positive("edge_threshold", edge_threshold)?,
+        ..Default::default()
     };
     detect_and_compute(py, "sift_detect_and_compute", image, 128, |image| {
         Ok(sift.detect_and_compute(&compute_device()?, image)?)
