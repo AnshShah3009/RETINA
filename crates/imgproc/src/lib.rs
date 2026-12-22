@@ -2,6 +2,7 @@
 pub mod approx;
 pub mod bayer;
 pub mod bilateral;
+mod channels;
 pub mod color;
 pub mod color_space;
 pub mod connected_components;
