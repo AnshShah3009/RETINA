@@ -1304,6 +1304,178 @@ fn mog2_update_checks_its_arguments() {
     assert!(run(3, 2, 65, false, 6 * 195, 6).is_err());
 }
 
+// ============================================================================
+// Sparse optical flow
+// ============================================================================
+
+/// A smooth texture in `0..255` with waves of 9 to 40 pixels, shifted by
+/// `(dx, dy)`, blurred as a pyramid does it and shrunk by `2^level`.
+fn waves(w: usize, h: usize, dx: f32, dy: f32, level: usize) -> Vec<f32> {
+    let step = (1u32 << level) as f32;
+    let left = |kx: f32, ky: f32| (-0.25 * (step * step - 1.0) * (kx * kx + ky * ky)).exp();
+    let parts = [
+        50.0 * left(0.31, 0.27),
+        50.0 * left(0.16, 0.21),
+        20.0 * left(0.12, 0.7),
+    ];
+    let value = |i: usize| {
+        let x = (i % w) as f32 * step - dx;
+        let y = (i / w) as f32 * step - dy;
+        127.5
+            + parts[0] * (x * 0.31).sin() * (y * 0.27).cos()
+            + parts[1] * (x * 0.16 + y * 0.21).sin()
+            + parts[2] * (y * 0.7 - x * 0.12).cos()
+    };
+    (0..w * h).map(value).collect()
+}
+
+fn wave_pyramid(w: usize, h: usize, dx: f32, dy: f32, levels: usize) -> Vec<CpuTensor<f32>> {
+    let level = |l: usize| {
+        let (w, h) = (w >> l, h >> l);
+        cpu_tensor(&waves(w, h, dx, dy, l), 1, h, w)
+    };
+    (0..levels).map(level).collect()
+}
+
+fn upload_pyramid(ctx: &AdvancedContext, pyramid: &[CpuTensor<f32>]) -> Vec<TensorHandle> {
+    let upload = |t: &CpuTensor<f32>| {
+        let (h, w) = t.shape.hw();
+        upload_padded(ctx, t.as_slice().unwrap(), &[h, w])
+    };
+    pyramid.iter().map(upload).collect()
+}
+
+fn scattered_points(n: usize, w: usize, h: usize) -> Vec<[f32; 2]> {
+    let unit = |v: u32| v as f32 / u32::MAX as f32;
+    let place = |v: &[u32]| [unit(v[0]) * (w - 1) as f32, unit(v[1]) * (h - 1) as f32];
+    random_u32(2 * n).chunks(2).map(place).collect()
+}
+
+/// The shift is known. The tracker stops at steps of 0.01 pixels, each a little
+/// short because a central difference underestimates a slope.
+#[test]
+fn optical_flow_lk_finds_a_known_shift() {
+    for (rt, ctx) in runtimes() {
+        for (levels, dx, dy, window) in [(1, 0.6, -0.35, 11), (1, 1.3, 0.8, 21), (3, 4.6, -3.1, 21)]
+        {
+            let prev = upload_pyramid(&ctx, &wave_pyramid(256, 192, 0.0, 0.0, levels));
+            let next = upload_pyramid(&ctx, &wave_pyramid(256, 192, dx, dy, levels));
+            let points: Vec<[f32; 2]> = (0..40)
+                .map(|i| [60.3 + (i % 8) as f32 * 17.0, 55.8 + (i / 8) as f32 * 19.0])
+                .collect();
+            let got = vol::optical_flow_lk(&ctx, &prev, &next, &points, window, 30).unwrap();
+            for (p, q) in points.iter().zip(&got) {
+                let off = (q[0] - p[0] - dx).hypot(q[1] - p[1] - dy);
+                assert!(off < 0.04, "{rt} {levels} levels: {p:?} went to {q:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn optical_flow_lk_matches_the_cpu_backend() {
+    let cpu = CpuBackend::new().unwrap();
+    for (rt, ctx) in runtimes() {
+        for (levels, window, iters, tol) in [
+            (3, 21, 30, 3e-3),
+            (3, 15, 1, 3e-3),
+            (1, 7, 10, 3e-3),
+            (2, 40, 5, 3e-3),
+            (1, 1, 5, 0.0),
+            (1, 9, 0, 0.0),
+        ] {
+            let (a, b) = (
+                wave_pyramid(161, 97, 0.0, 0.0, levels),
+                wave_pyramid(161, 97, 1.9, -1.2, levels),
+            );
+            // Over the whole image, so that some windows do not fit at some
+            // levels, and two that are nowhere.
+            let mut points = scattered_points(300, 161, 97);
+            points.extend([[f32::NAN, 5.0], [-1.0e20, 1.0e20]]);
+            let want = cpu.optical_flow_lk(&a, &b, &points, window, iters).unwrap();
+            let (a, b) = (upload_pyramid(&ctx, &a), upload_pyramid(&ctx, &b));
+            let got = vol::optical_flow_lk(&ctx, &a, &b, &points, window, iters).unwrap();
+            let label = format!("{rt} levels {levels} window {window} iters {iters}");
+            let lost = want.iter().filter(|p| p[0].is_nan()).count();
+            assert!(lost >= 2 && (window == 1 || lost < 250), "{label} {lost}");
+            assert_close(&label, got.as_flattened(), want.as_flattened(), tol);
+        }
+    }
+}
+
+/// Edges, faint corners and noise around the texture threshold: the CPU decides
+/// in f64 which windows have texture. An edge of contrast 200 has a large and a
+/// zero eigenvalue, whose f32 difference is noise above the threshold.
+#[test]
+fn optical_flow_lk_loses_the_windows_the_cpu_backend_loses() {
+    let cpu = CpuBackend::new().unwrap();
+    let (w, h) = (120usize, 90usize);
+    let points: Vec<[f32; 2]> = (0..80)
+        .map(|i| [12.3 + (i % 10) as f32 * 10.1, 12.7 + (i / 10) as f32 * 9.3])
+        .collect();
+    for (rt, ctx) in runtimes() {
+        for (slope, faint) in [
+            (0.0, 0.0),
+            (0.3, 0.0),
+            (0.7, 1e-3),
+            (0.3, 3e-2),
+            (0.0, 1e-2),
+        ] {
+            let image = |dx: f32| {
+                let value = |i: usize| {
+                    let (x, y) = ((i % w) as f32 - dx, (i / w) as f32);
+                    let edge = 100.0 + 100.0 * ((x + slope * y) * 0.13).sin();
+                    edge + faint * (x * 0.4).cos() * (y * 0.5).sin()
+                };
+                vec![cpu_tensor(
+                    &(0..w * h).map(value).collect::<Vec<_>>(),
+                    1,
+                    h,
+                    w,
+                )]
+            };
+            let (a, b) = (image(0.0), image(0.4));
+            let want = cpu.optical_flow_lk(&a, &b, &points, 15, 10).unwrap();
+            let (a, b) = (upload_pyramid(&ctx, &a), upload_pyramid(&ctx, &b));
+            let got = vol::optical_flow_lk(&ctx, &a, &b, &points, 15, 10).unwrap();
+            let lost = |v: &[[f32; 2]]| v.iter().map(|p| p[0].is_nan()).collect::<Vec<_>>();
+            let differ = lost(&got)
+                .iter()
+                .zip(lost(&want))
+                .filter(|(a, b)| **a != *b)
+                .count();
+            assert!(
+                differ <= 1,
+                "{rt} slope {slope} faint {faint}: {differ} differ"
+            );
+        }
+    }
+}
+
+#[test]
+fn optical_flow_lk_checks_its_arguments() {
+    let (_, ctx) = runtimes().remove(0);
+    let image = |h: usize, w: usize| upload(&ctx, &vec![1.0; h * w], &[h, w]);
+    let run = |a: &[TensorHandle], b: &[TensorHandle], points: &[[f32; 2]], window| {
+        vol::optical_flow_lk(&ctx, a, b, points, window, 10)
+    };
+    let one = [[10.0, 10.0]];
+    assert!(run(&[], &[], &one, 5).is_err());
+    assert!(run(&[image(20, 20)], &[], &one, 5).is_err());
+    assert!(run(&[image(20, 20)], &[image(20, 21)], &one, 5).is_err());
+    let empty = || proto::empty(ctx.client(), vec![0, 5], proto::f32_storage());
+    assert!(run(&[empty()], &[empty()], &one, 5).is_err());
+    assert!(run(&[image(20, 20)], &[image(20, 20)], &one, 103).is_err());
+    assert!(
+        run(&[image(20, 20)], &[image(20, 20)], &[], 5)
+            .unwrap()
+            .is_empty()
+    );
+    // No texture.
+    let got = run(&[image(20, 20)], &[image(20, 20)], &one, 5).unwrap();
+    assert!(got[0][0].is_nan() && got[0][1].is_nan());
+}
+
 /// A 256^3 volume and a VGA camera, the setting of KinectFusion.
 #[test]
 #[ignore = "prints timings, asserts nothing"]
@@ -1708,6 +1880,48 @@ fn timings_mog2() {
         ));
         race(
             &format!("mog2_update at 1080p, 5 mixtures, adaptive {adaptive}"),
+            20,
+            &mut contenders,
+        );
+    }
+}
+
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_lk() {
+    let wgsl = wgsl_context();
+    let runtimes = runtimes();
+    let (a, b) = (
+        wave_pyramid(1920, 1080, 0.0, 0.0, 4),
+        wave_pyramid(1920, 1080, 7.3, -4.1, 4),
+    );
+    let gpu = |p: &[CpuTensor<f32>]| -> Vec<_> {
+        p.iter().map(|t| t.to_gpu_ctx(wgsl).unwrap()).collect()
+    };
+    let (wgsl_a, wgsl_b) = (gpu(&a), gpu(&b));
+    for n in [2_000, 20_000] {
+        let points = &scattered_points(n, 1920, 1080);
+        let mut contenders: Vec<Contender> = Vec::new();
+        for (rt, ctx) in &runtimes {
+            let (a, b) = (upload_pyramid(ctx, &a), upload_pyramid(ctx, &b));
+            let run = move |calls| {
+                for _ in 0..calls {
+                    black_box(vol::optical_flow_lk(ctx, &a, &b, points, 21, 30).unwrap());
+                }
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        contenders.push((
+            "WGSL".into(),
+            Box::new(|calls| {
+                for _ in 0..calls {
+                    let out = wgsl.optical_flow_lk(&wgsl_a, &wgsl_b, points, 21, 30);
+                    black_box(out.unwrap());
+                }
+            }),
+        ));
+        race(
+            &format!("optical_flow_lk at 1080p, 4 levels, window 21, {n} points"),
             20,
             &mut contenders,
         );

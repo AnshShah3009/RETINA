@@ -3259,3 +3259,410 @@ pub fn mog2_update(
     );
     Ok(())
 }
+
+// ============================================================================
+// Sparse optical flow
+// ============================================================================
+
+/// Units that share the window of one feature.
+const LK_CUBE: usize = 64;
+
+/// Largest window [`optical_flow_lk`] takes; each size compiles a kernel.
+const LK_MAX_WINDOW: usize = 101;
+
+mod lk {
+    use super::*;
+
+    /// Smallest eigenvalue of the normal matrix that counts as texture.
+    const MIN_EIGENVALUE: f32 = 1.0e-4;
+
+    /// Bilinear sample of an image, or of its central difference along x or y,
+    /// with replicated borders.
+    #[derive(CubeType, Clone, Copy)]
+    struct At {
+        i00: u32,
+        i10: u32,
+        i01: u32,
+        i11: u32,
+        ax: f32,
+        ay: f32,
+    }
+
+    #[cube]
+    fn at(x: f32, y: f32, w: u32, h: u32) -> At {
+        let x = clamp(x, 0.0f32, (w - 1u32) as f32);
+        let y = clamp(y, 0.0f32, (h - 1u32) as f32);
+        let x0 = x as u32;
+        let y0 = y as u32;
+        let x1 = min(x0 + 1u32, w - 1u32);
+        let y1 = min(y0 + 1u32, h - 1u32);
+        At {
+            i00: y0 * w + x0,
+            i10: y0 * w + x1,
+            i01: y1 * w + x0,
+            i11: y1 * w + x1,
+            ax: x - x0 as f32,
+            ay: y - y0 as f32,
+        }
+    }
+
+    #[cube]
+    fn blend(a: f32, b: f32, c: f32, d: f32, ax: f32, ay: f32) -> f32 {
+        let top = a * (1.0f32 - ax) + b * ax;
+        let bottom = c * (1.0f32 - ax) + d * ax;
+        top * (1.0f32 - ay) + bottom * ay
+    }
+
+    #[cube]
+    fn sample(image: &Tensor<f32>, x: f32, y: f32, w: u32, h: u32) -> f32 {
+        let p = at(x, y, w, h);
+        blend(
+            image[p.i00 as usize],
+            image[p.i10 as usize],
+            image[p.i01 as usize],
+            image[p.i11 as usize],
+            p.ax,
+            p.ay,
+        )
+    }
+
+    /// Half the difference of the right and the left neighbour of pixel `i`.
+    #[cube]
+    fn slope_x(image: &Tensor<f32>, i: u32, w: u32) -> f32 {
+        let x = i % w;
+        let right = select(x + 1u32 < w, i + 1u32, i);
+        let left = select(x > 0u32, i, i + 1u32) - 1u32;
+        (image[right as usize] - image[left as usize]) * 0.5f32
+    }
+
+    /// Half the difference of the lower and the upper neighbour of pixel `i`.
+    #[cube]
+    fn slope_y(image: &Tensor<f32>, i: u32, w: u32, h: u32) -> f32 {
+        let down = select(i + w < w * h, i + w, i);
+        let up = select(i >= w, i, i + w) - w;
+        (image[down as usize] - image[up as usize]) * 0.5f32
+    }
+
+    /// Sum `a` and `b` over the units of the cube, for all of them. Every unit
+    /// has to call this.
+    #[cube]
+    fn sum(shared: &mut Shared<[f32]>, a: f32, b: f32) -> Pair {
+        let unit = UNIT_POS as usize;
+        shared[unit] = a;
+        shared[LK_CUBE + unit] = b;
+        sync_cube();
+        let mut sum_a = 0.0f32;
+        let mut sum_b = 0.0f32;
+        if unit < 8 {
+            #[unroll]
+            for i in 0usize..8 {
+                sum_a += shared[unit * 8 + i];
+                sum_b += shared[LK_CUBE + unit * 8 + i];
+            }
+        }
+        sync_cube();
+        if unit < 8 {
+            shared[unit] = sum_a;
+            shared[LK_CUBE + unit] = sum_b;
+        }
+        sync_cube();
+        sum_a = 0.0f32;
+        sum_b = 0.0f32;
+        #[unroll]
+        for i in 0usize..8 {
+            sum_a += shared[i];
+            sum_b += shared[LK_CUBE + i];
+        }
+        // The next call writes again.
+        sync_cube();
+        Pair { a: sum_a, b: sum_b }
+    }
+
+    #[derive(CubeType, Clone, Copy)]
+    struct Pair {
+        a: f32,
+        b: f32,
+    }
+
+    /// One pyramid level of Bouguet's Lucas-Kanade tracker, one cube per
+    /// feature.
+    ///
+    /// The window of `prev` stays around the feature. The window of `next` lies
+    /// at the feature plus the flow in `flow`, the guess of the coarser level,
+    /// plus the residual `v` found here. A level that cannot track the feature
+    /// passes the guess on, except the finest one, which gives NaN.
+    ///
+    /// The gradients are turned to the axes of the normal matrix. That makes
+    /// its small eigenvalue a sum of squares: as the difference of two large
+    /// numbers, `f32` would not tell an edge from a corner.
+    #[cube(launch_unchecked)]
+    pub fn track_kernel(
+        grid: Grid,
+        prev: &Tensor<f32>,
+        next: &Tensor<f32>,
+        points: &Tensor<f32>,
+        flow: &mut Tensor<f32>,
+        num_points: usize,
+        w: u32,
+        h: u32,
+        scale: f32,
+        finest: u32,
+        max_iters: u32,
+        #[comptime] radius: usize,
+        #[comptime] per_unit: usize,
+    ) {
+        let point = grid.cube();
+        if point >= num_points {
+            terminate!();
+        }
+        let px = points[2 * point] * scale;
+        let py = points[2 * point + 1] * scale;
+        let gx = flow[2 * point];
+        let gy = flow[2 * point + 1];
+        let r = radius as f32;
+        let right = (w - 1u32) as f32;
+        let bottom = (h - 1u32) as f32;
+        let fits = px - r >= 0.0f32 && px + r <= right && py - r >= 0.0f32 && py + r <= bottom;
+
+        // Every unit takes each 64th pixel of the window.
+        let side = comptime!(2 * radius + 1);
+        let unit = UNIT_POS as usize;
+        let mut before = Array::<f32>::new(per_unit);
+        let mut major = Array::<f32>::new(per_unit);
+        let mut minor = Array::<f32>::new(per_unit);
+        let mut shared = Shared::<[f32]>::new_slice(2 * LK_CUBE);
+        let mut xx = 0.0f32;
+        let mut xy = 0.0f32;
+        let mut yy = 0.0f32;
+        for i in 0..per_unit {
+            let pixel = i * LK_CUBE + unit;
+            before[i] = 0.0f32;
+            major[i] = 0.0f32;
+            minor[i] = 0.0f32;
+            if fits && pixel < side * side {
+                let x = px - r + (pixel % side) as f32;
+                let y = py - r + (pixel / side) as f32;
+                let p = at(x, y, w, h);
+                let ix = blend(
+                    slope_x(prev, p.i00, w),
+                    slope_x(prev, p.i10, w),
+                    slope_x(prev, p.i01, w),
+                    slope_x(prev, p.i11, w),
+                    p.ax,
+                    p.ay,
+                );
+                let iy = blend(
+                    slope_y(prev, p.i00, w, h),
+                    slope_y(prev, p.i10, w, h),
+                    slope_y(prev, p.i01, w, h),
+                    slope_y(prev, p.i11, w, h),
+                    p.ax,
+                    p.ay,
+                );
+                before[i] = sample(prev, x, y, w, h);
+                major[i] = ix;
+                minor[i] = iy;
+                xx += ix * ix;
+                xy += ix * iy;
+                yy += iy * iy;
+            }
+        }
+        let squares = sum(&mut shared, xx, yy);
+        let mixed = sum(&mut shared, xy, 0.0f32).a;
+
+        // The axis (c, s) of the larger eigenvalue. Of the two rows that give
+        // it, the one without cancellation.
+        let half = 0.5f32 * (squares.a - squares.b);
+        let root = (half * half + mixed * mixed).sqrt();
+        let mut c = half.abs() + root;
+        let mut s = mixed;
+        if half < 0.0f32 {
+            s = c;
+            c = mixed;
+        }
+        let length = (c * c + s * s).sqrt();
+        c = select(length > 0.0f32, c / length, 1.0f32);
+        s = select(length > 0.0f32, s / length, 0.0f32);
+        let mut aa = 0.0f32;
+        let mut ab = 0.0f32;
+        let mut bb = 0.0f32;
+        for i in 0..per_unit {
+            let a = c * major[i] + s * minor[i];
+            let b = c * minor[i] - s * major[i];
+            major[i] = a;
+            minor[i] = b;
+            aa += a * a;
+            ab += a * b;
+            bb += b * b;
+        }
+        let squares = sum(&mut shared, aa, bb);
+        let mixed = sum(&mut shared, ab, 0.0f32).a;
+        let det = squares.a * squares.b - mixed * mixed;
+        // False for NaN.
+        let tracked = fits && squares.b >= MIN_EIGENVALUE && det > 0.0f32 && det < 1.0e37f32;
+
+        let mut vx = 0.0f32;
+        let mut vy = 0.0f32;
+        let mut last_x = 0.0f32;
+        let mut last_y = 0.0f32;
+        let mut live = tracked;
+        // A finished cube still goes round, which costs next to nothing:
+        // WebGPU allows a barrier only where all units surely arrive.
+        for iteration in 0..max_iters {
+            let cx = px + gx + vx;
+            let cy = py + gy + vy;
+            live = live && cx >= 0.0f32 && cx <= right && cy >= 0.0f32 && cy <= bottom;
+            let mut a = 0.0f32;
+            let mut b = 0.0f32;
+            if live {
+                for i in 0..per_unit {
+                    let pixel = i * LK_CUBE + unit;
+                    if pixel < side * side {
+                        let x = cx - r + (pixel % side) as f32;
+                        let y = cy - r + (pixel / side) as f32;
+                        let change = sample(next, x, y, w, h) - before[i];
+                        a += change * major[i];
+                        b += change * minor[i];
+                    }
+                }
+            }
+            let change = sum(&mut shared, a, b);
+            if live {
+                let da = (mixed * change.b - squares.b * change.a) / det;
+                let db = (mixed * change.a - squares.a * change.b) / det;
+                let dx = c * da - s * db;
+                let dy = s * da + c * db;
+                let size = dx * dx + dy * dy;
+                if size < 1.0e30f32 {
+                    vx += dx;
+                    vy += dy;
+                    if size <= 1.0e-4f32 {
+                        live = false;
+                    } else if iteration > 0u32
+                        && (dx + last_x).abs() < 0.01f32
+                        && (dy + last_y).abs() < 0.01f32
+                    {
+                        // A step that undoes the one before: the minimum lies
+                        // between them.
+                        vx -= 0.5f32 * dx;
+                        vy -= 0.5f32 * dy;
+                        live = false;
+                    }
+                    last_x = dx;
+                    last_y = dy;
+                } else {
+                    live = false;
+                }
+            }
+        }
+
+        if unit == 0 {
+            let mut x = gx + vx;
+            let mut y = gy + vy;
+            if finest == 0u32 {
+                x = 2.0f32 * x;
+                y = 2.0f32 * y;
+            } else if !tracked {
+                x = f32::reinterpret(0x7fc0_0000u32);
+                y = x;
+            }
+            flow[2 * point] = x;
+            flow[2 * point + 1] = y;
+        }
+    }
+}
+
+/// Track features from one image to the next with the pyramidal Lucas-Kanade
+/// method, as the CPU backend's `optical_flow_lk`.
+///
+/// * `prev_pyramid`, `next_pyramid`: images `[height, width]`, the finest level
+///   first, each level half the size of the one before
+/// * `points`: `(x, y)` in the finest level
+/// * `window_size`: side of the square window, rounded up to an odd number; at
+///   most 101
+///
+/// Returns the new position of each point, NaN for one that was lost: where the
+/// window does not fit into the finest level or has too little texture.
+///
+/// Image values are taken as they are. The texture threshold is absolute, so
+/// images in `0..1` lose more points than the same ones in `0..255`.
+pub fn optical_flow_lk(
+    ctx: &AdvancedContext,
+    prev_pyramid: &[TensorHandle],
+    next_pyramid: &[TensorHandle],
+    points: &[[f32; 2]],
+    window_size: usize,
+    max_iters: u32,
+) -> crate::Result<Vec<[f32; 2]>> {
+    let client = ctx.client();
+    let levels = prev_pyramid.len();
+    if levels == 0 || levels != next_pyramid.len() || levels > 31 {
+        return invalid(format!(
+            "optical_flow_lk needs two pyramids of the same 1 to 31 levels, got {levels} and {}",
+            next_pyramid.len()
+        ));
+    }
+    let mut images = Vec::new();
+    for (level, (prev, next)) in prev_pyramid.iter().zip(next_pyramid).enumerate() {
+        let (h, w) = expect_image(prev, "optical_flow_lk image")?;
+        if expect_image(next, "optical_flow_lk image")? != (h, w) || w == 0 || h == 0 {
+            return invalid(format!(
+                "optical_flow_lk: level {level} has a prev of {:?} and a next of {:?}",
+                prev.shape(),
+                next.shape()
+            ));
+        }
+        images.push((
+            proto::packed(client, prev),
+            proto::packed(client, next),
+            w,
+            h,
+        ));
+    }
+    let radius = window_size / 2;
+    let side = 2 * radius + 1;
+    if side > LK_MAX_WINDOW {
+        return Err(crate::Error::NotSupported(format!(
+            "optical_flow_lk takes windows up to {LK_MAX_WINDOW}, got {window_size}"
+        )));
+    }
+    if points.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let n = points.len();
+    let start = proto::tensor_from_slice(client, points.as_flattened(), vec![n, 2])?;
+    let flow = zeros(client, vec![n, 2])?;
+    let per_unit = (side * side).div_ceil(LK_CUBE);
+    for (level, (prev, next, w, h)) in images.iter().enumerate().rev() {
+        launch::run(
+            client,
+            Kernel::new("lk::track_kernel").variant(radius as u64),
+            max_iters.max(1) as usize,
+            cube_grid(n),
+            |cubes, grid| unsafe {
+                lk::track_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(LK_CUBE as u32),
+                    grid,
+                    prev.clone().into_arg(),
+                    next.clone().into_arg(),
+                    start.clone().into_arg(),
+                    flow.clone().into_arg(),
+                    n,
+                    *w as u32,
+                    *h as u32,
+                    1.0 / (1u32 << level) as f32,
+                    (level == 0) as u32,
+                    max_iters,
+                    radius,
+                    per_unit,
+                )
+            },
+        );
+    }
+    let flow = proto::tensor_to_slice(client, &flow)?;
+    let moved = |(p, f): (&[f32; 2], &[f32])| [p[0] + f[0], p[1] + f[1]];
+    Ok(points.iter().zip(flow.chunks_exact(2)).map(moved).collect())
+}
