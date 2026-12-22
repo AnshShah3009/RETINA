@@ -1127,7 +1127,16 @@ impl ShmCoordinator {
                 };
 
                 while stop.load(Ordering::Relaxed) == 0 {
-                    std::thread::sleep(interval);
+                    // Wait out the interval, or until `stop_heartbeat` unparks
+                    // us. A park can also end early for no reason.
+                    let waiting = std::time::Instant::now();
+                    while stop.load(Ordering::Acquire) == 0 {
+                        let left = interval.saturating_sub(waiting.elapsed());
+                        if left.is_zero() {
+                            break;
+                        }
+                        std::thread::park_timeout(left);
+                    }
 
                     if stop.load(Ordering::Relaxed) != 0 {
                         break;
@@ -1170,6 +1179,8 @@ impl ShmCoordinator {
         if let Ok(mut guard) = self.heartbeat_thread.lock()
             && let Some(handle) = guard.take()
         {
+            // It may be waiting for its next beat.
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }
@@ -2013,6 +2024,42 @@ mod tests {
         // which proves Drop ran to completion (including thread join).
         let path = ShmCoordinator::get_shm_path(&name);
         assert!(!path.exists(), "SHM file should be gone after drop");
+    }
+
+    #[test]
+    fn test_stopping_the_heartbeat_does_not_wait_out_the_interval() {
+        let name = unique_name("hb_stop");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        coord.start_heartbeat_thread(Duration::from_secs(5));
+        // Let the thread reach its wait.
+        std::thread::sleep(Duration::from_millis(100));
+
+        let start = std::time::Instant::now();
+        coord.stop_heartbeat();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "stop took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_the_heartbeat_keeps_beating() {
+        let name = unique_name("hb_beats");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        let beat = || coord.my_slot().heartbeat_ns.load(Ordering::Acquire);
+        coord.start_heartbeat_thread(Duration::from_millis(20));
+        for _ in 0..3 {
+            let last = beat();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while beat() == last {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the heartbeat stopped"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     #[test]
