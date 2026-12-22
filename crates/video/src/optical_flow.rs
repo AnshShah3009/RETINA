@@ -9,6 +9,7 @@ use crate::{MotionField, Result};
 use cv_core::{Error, KeyPoint};
 use image::GrayImage;
 use nalgebra::{Matrix2, Vector2};
+use rayon::prelude::*;
 
 /// Lucas-Kanade optical flow tracker
 ///
@@ -406,47 +407,44 @@ fn bilinear(buf: &[f32], w: usize, h: usize, x: f64, y: f64) -> f64 {
 /// reflect-101 border, keeping even pixels, size `ceil(w/2) x ceil(h/2)`.
 /// Pixel `i` of level `L+1` is pixel `2i` of level `L`, so a point `p` at level
 /// 0 is exactly `p / 2^L` at level `L`. Kept in f32 to avoid requantising.
-fn pyr_down(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+pub(crate) fn pyr_down(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
     const K: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
-    let reflect = |i: isize, n: usize| -> usize {
-        if n == 1 {
-            return 0;
+    // Sample `2 * i - 2 + k` of `n`.
+    let tap = |i: usize, k: usize, n: usize| -> usize {
+        let j = (2 * i + k).abs_diff(2);
+        if j < n {
+            j
+        } else {
+            (2 * (n - 1)).saturating_sub(j)
         }
-        let n = n as isize;
-        let mut i = i;
-        if i < 0 {
-            i = -i;
-        }
-        if i >= n {
-            i = 2 * (n - 1) - i;
-        }
-        i.clamp(0, n - 1) as usize
     };
     let nw = w.div_ceil(2);
     let nh = h.div_ceil(2);
+    if nw == 0 || nh == 0 {
+        return (Vec::new(), nw, nh);
+    }
     // Horizontal pass at even columns only.
     let mut tmp = vec![0.0f32; nw * h];
-    for y in 0..h {
-        for ox in 0..nw {
-            let cx = (2 * ox) as isize;
-            let mut acc = 0.0;
-            for (k, wk) in K.iter().enumerate() {
-                acc += wk * src[y * w + reflect(cx + k as isize - 2, w)];
+    tmp.par_chunks_mut(nw)
+        .zip(src.par_chunks(w))
+        .for_each(|(out, src)| {
+            for (out, s) in out[1..].iter_mut().zip(src.windows(5).step_by(2)) {
+                *out = K[0] * s[0] + K[1] * s[1] + K[2] * s[2] + K[3] * s[3] + K[4] * s[4];
             }
-            tmp[y * nw + ox] = acc;
-        }
-    }
+            // The columns whose window leaves the row.
+            for ox in [0, nw.saturating_sub(2), nw - 1] {
+                out[ox] = (0..5).fold(0.0, |acc, k| acc + K[k] * src[tap(ox, k, w)]);
+            }
+        });
     let mut out = vec![0.0f32; nw * nh];
-    for oy in 0..nh {
-        let cy = (2 * oy) as isize;
-        for x in 0..nw {
-            let mut acc = 0.0;
-            for (k, wk) in K.iter().enumerate() {
-                acc += wk * tmp[reflect(cy + k as isize - 2, h) * nw + x];
+    out.par_chunks_mut(nw).enumerate().for_each(|(oy, out)| {
+        for (k, wk) in K.iter().enumerate() {
+            let row = &tmp[tap(oy, k, h) * nw..][..nw];
+            for (out, v) in out.iter_mut().zip(row) {
+                *out += wk * v;
             }
-            out[oy * nw + x] = acc;
         }
-    }
+    });
     (out, nw, nh)
 }
 
@@ -1110,6 +1108,65 @@ mod tests {
         }
 
         (prev, next)
+    }
+
+    /// The pyramid step as it was before it ran on rows.
+    fn pyr_down_by_pixel(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+        const K: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
+        let reflect = |i: isize, n: usize| -> usize {
+            if n == 1 {
+                return 0;
+            }
+            let n = n as isize;
+            let mut i = i;
+            if i < 0 {
+                i = -i;
+            }
+            if i >= n {
+                i = 2 * (n - 1) - i;
+            }
+            i.clamp(0, n - 1) as usize
+        };
+        let nw = w.div_ceil(2);
+        let nh = h.div_ceil(2);
+        // Horizontal pass at even columns only.
+        let mut tmp = vec![0.0f32; nw * h];
+        for y in 0..h {
+            for ox in 0..nw {
+                let cx = (2 * ox) as isize;
+                let mut acc = 0.0;
+                for (k, wk) in K.iter().enumerate() {
+                    acc += wk * src[y * w + reflect(cx + k as isize - 2, w)];
+                }
+                tmp[y * nw + ox] = acc;
+            }
+        }
+        let mut out = vec![0.0f32; nw * nh];
+        for oy in 0..nh {
+            let cy = (2 * oy) as isize;
+            for x in 0..nw {
+                let mut acc = 0.0;
+                for (k, wk) in K.iter().enumerate() {
+                    acc += wk * tmp[reflect(cy + k as isize - 2, h) * nw + x];
+                }
+                out[oy * nw + x] = acc;
+            }
+        }
+        (out, nw, nh)
+    }
+
+    #[test]
+    fn pyr_down_by_rows_gives_the_same_bits() {
+        for w in 1..12 {
+            for h in 1..9 {
+                let src: Vec<f32> = (0..w * h).map(|i| (i * i % 97) as f32 * 0.37).collect();
+                assert_eq!(
+                    pyr_down(&src, w, h),
+                    pyr_down_by_pixel(&src, w, h),
+                    "{w}x{h}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -1,3 +1,5 @@
+use crate::color_space::load_words;
+use fearless_simd::{Level, dispatch, i16x16, prelude::*, u32x8};
 use image::{GrayImage, RgbImage};
 use rayon::ThreadPool;
 use rayon::prelude::*;
@@ -39,12 +41,13 @@ const G2Y: u32 = 19235;
 const B2Y: u32 = 3735;
 const GRAY_SHIFT: u32 = 15;
 
-#[inline]
-fn gray_fixed(r: u8, g: u8, b: u8) -> u8 {
+#[inline(always)]
+fn gray_fixed(weights: [u32; 3], pixel: [u8; 3]) -> u8 {
     // At most 255 * 32768 + 2^14 before the shift, so u32 cannot overflow and
     // the result is at most 255.
-    ((r as u32 * R2Y + g as u32 * G2Y + b as u32 * B2Y + (1 << (GRAY_SHIFT - 1))) >> GRAY_SHIFT)
-        as u8
+    let [a, b, c] = pixel.map(u32::from);
+    let sum = a * weights[0] + b * weights[1] + c * weights[2];
+    ((sum + (1 << (GRAY_SHIFT - 1))) >> GRAY_SHIFT) as u8
 }
 
 /// Interleaved RGB `u8` to grey, exactly `cv2.cvtColor(.., COLOR_RGB2GRAY)`:
@@ -60,9 +63,37 @@ fn gray_fixed(r: u8, g: u8, b: u8) -> u8 {
 /// If `rgb.len() != 3 * gray.len()`.
 pub fn rgb_to_gray_u8(rgb: &[u8], gray: &mut [u8]) {
     assert_eq!(rgb.len(), gray.len() * 3, "rgb_to_gray_u8: length mismatch");
-    for (g, px) in gray.iter_mut().zip(rgb.chunks_exact(3)) {
-        *g = gray_fixed(px[0], px[1], px[2]);
-    }
+    to_gray_u8(rgb, gray, [R2Y, G2Y, B2Y]);
+}
+
+/// Grey from pixels whose channels have the given 15-bit weights.
+fn to_gray_u8(pixels: &[u8], gray: &mut [u8], weights: [u32; 3]) {
+    let [a, b, c] = weights;
+    // Pairs of 16-bit factors. The last one adds half of 2^15 for rounding.
+    let first = a | b << 16;
+    let last = c | 1 << (GRAY_SHIFT - 1) << 16;
+    dispatch!(Level::new(), simd => {
+        let first = u32x8::splat(simd, first).bitcast::<i16x16<_>>();
+        let last = u32x8::splat(simd, last).bitcast::<i16x16<_>>();
+        let (blocks, rest) = pixels.as_chunks::<3>().0.as_chunks::<32>();
+        let (outs, out_rest) = gray.as_chunks_mut::<32>();
+        for (out, block) in outs.iter_mut().zip(blocks) {
+            let mut sums = [u32x8::splat(simd, 0); 4];
+            for (sum, pixels) in sums.iter_mut().zip(block.as_chunks().0) {
+                let words = load_words(simd, pixels);
+                let ab = (words & 0xff) | ((words & 0xff00) << 8);
+                let c = ((words >> 16) & 0xff) | (1 << 16);
+                let ab = ab.bitcast::<i16x16<_>>().pairwise_dot_product(first);
+                let c = c.bitcast::<i16x16<_>>().pairwise_dot_product(last);
+                *sum = (ab + c).cast_unsigned() >> GRAY_SHIFT;
+            }
+            let [a, b, c, d] = sums;
+            a.narrow(b).narrow(c.narrow(d)).store_array(out);
+        }
+        for (out, &[x, y, z]) in out_rest.iter_mut().zip(rest) {
+            *out = gray_fixed(weights, [x, y, z]);
+        }
+    });
 }
 
 /// Interleaved BGR `u8` to grey, exactly `cv2.cvtColor(.., COLOR_BGR2GRAY)`
@@ -73,9 +104,7 @@ pub fn rgb_to_gray_u8(rgb: &[u8], gray: &mut [u8]) {
 /// If `bgr.len() != 3 * gray.len()`.
 pub fn bgr_to_gray_u8(bgr: &[u8], gray: &mut [u8]) {
     assert_eq!(bgr.len(), gray.len() * 3, "bgr_to_gray_u8: length mismatch");
-    for (g, px) in gray.iter_mut().zip(bgr.chunks_exact(3)) {
-        *g = gray_fixed(px[2], px[1], px[0]);
-    }
+    to_gray_u8(bgr, gray, [B2Y, G2Y, R2Y]);
 }
 
 /// RGB to grey with OpenCV's 8-bit weights; see [`rgb_to_gray_u8`].

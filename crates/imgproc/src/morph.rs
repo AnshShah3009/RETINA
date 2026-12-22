@@ -1,5 +1,6 @@
-use crate::channels::{Image8, border_value, from_planes, map_coord, to_planes};
+use crate::channels::{Image8, RowPadding, border_value, from_planes, map_coord, to_planes};
 use crate::convolve::BorderMode;
+use crate::rows::extremum;
 use cv_core::{TensorShape, storage::Storage};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::context::MorphologyType as HalMorphType;
@@ -7,7 +8,6 @@ use cv_hal::tensor_ext::{TensorToCpu, TensorToGpu};
 use cv_runtime::orchestrator::{ResourceGroup, scheduler};
 use image::Pixel;
 use rayon::prelude::*;
-use wide::u8x16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MorphShape {
@@ -124,23 +124,6 @@ fn rect_morph_once_into<P: Pixel<Subpixel = u8>>(
     true
 }
 
-/// `out[i] = max(out[i], src[i])`, or `min`.
-fn extremum_into(out: &mut [u8], src: &[u8], is_max: bool) {
-    let op = |a: u8x16, b: u8x16| if is_max { a.max(b) } else { a.min(b) };
-    let (out, out_tail) = out.as_chunks_mut::<16>();
-    let (src, src_tail) = src.as_chunks::<16>();
-    for (out, &src) in out.iter_mut().zip(src) {
-        *out = op(u8x16::from(*out), u8x16::from(src)).to_array();
-    }
-    for (out, &src) in out_tail.iter_mut().zip(src_tail) {
-        *out = if is_max {
-            (*out).max(src)
-        } else {
-            (*out).min(src)
-        };
-    }
-}
-
 /// Dilate (`is_max`) or erode once.
 fn morph_once_into<P: Pixel<Subpixel = u8>>(
     src: &Image8<P>,
@@ -174,37 +157,70 @@ fn morph_taps<P: Pixel<Subpixel = u8>>(
     let height = src.height() as usize;
     let row_len = width * channels;
     let src = src.as_raw();
-    let outside = vec![border_value(border); row_len];
+    let columns: Vec<isize> = kernel
+        .iter()
+        .map(|&(kx, _)| bounded_offset(kx as isize, width as isize, border))
+        .collect();
+    let before = columns.iter().fold(0, |b, &kx| b.max(-kx)) as usize;
+    let after = columns.iter().fold(0, |a, &kx| a.max(kx)) as usize;
+    let padding = RowPadding::new(width, channels, before, after, border);
+    let stride = padding.row_len();
+    let pad = |row: &[u8], out: &mut [u8]| {
+        padding.pad(row, out, |row, out| out.copy_from_slice(row));
+    };
+    let outside = vec![border_value(border); stride];
+
+    // The rows the kernel reads, padded: once for all output rows, or, if it
+    // reads one row at a time, next to each output row.
+    let line = kernel.iter().all(|&(_, ky)| ky == 0);
+    let mut padded = Vec::new();
+    let rows = if before + after == 0 || line {
+        src
+    } else {
+        padded.resize(stride * height, 0);
+        padded
+            .par_chunks_mut(stride)
+            .zip(src.par_chunks(row_len))
+            .for_each(|(out, row)| pad(row, out));
+        &padded
+    };
+    let first = |kx: isize| (before as isize + kx) as usize * channels;
     output
         .as_mut()
         .par_chunks_mut(row_len)
         .enumerate()
-        .for_each(|(y, out)| {
-            out.fill(if is_max { 0 } else { 255 });
-            for &(kx, ky) in kernel {
-                let row = match map_coord(y as isize + ky as isize, height, border) {
-                    Some(y) => &src[y * row_len..][..row_len],
-                    None => &outside,
-                };
-                // Columns whose tap is inside the image, then the others.
-                let shift = kx.unsigned_abs() as usize;
-                let inner = width.saturating_sub(shift);
-                let first = if kx < 0 { width - inner } else { 0 };
-                let from = if kx < 0 { 0 } else { width - inner };
-                extremum_into(
-                    &mut out[first * channels..][..inner * channels],
-                    &row[from * channels..][..inner * channels],
-                    is_max,
-                );
-                for x in (0..first).chain(first + inner..width) {
-                    let tap = match map_coord(x as isize + kx as isize, width, border) {
-                        Some(x) => &row[x * channels..][..channels],
-                        None => &outside[..channels],
+        .for_each_init(
+            || vec![0u8; stride],
+            |padded, (y, out)| {
+                let taps: Vec<&[u8]> = if line {
+                    pad(&src[y * row_len..][..row_len], padded);
+                    let tap = |&kx| &padded[first(kx)..][..row_len];
+                    columns.iter().map(tap).collect()
+                } else {
+                    let tap = |(&(_, ky), &kx)| {
+                        let y: isize = y as isize + ky as isize;
+                        let row = match map_coord(y, height, border) {
+                            Some(y) => &rows[y * stride..][..stride],
+                            None => &outside,
+                        };
+                        &row[first(kx)..][..row_len]
                     };
-                    extremum_into(&mut out[x * channels..][..channels], tap, is_max);
-                }
-            }
-        });
+                    kernel.iter().zip(&columns).map(tap).collect()
+                };
+                extremum(out, &taps, is_max);
+            },
+        );
+}
+
+/// An offset of at most twice the `len` pixels of an axis that reads the same
+/// pixels as `offset` from each of them.
+fn bounded_offset(offset: isize, len: isize, border: BorderMode) -> isize {
+    match border {
+        BorderMode::Constant(_) | BorderMode::Replicate => offset.clamp(-len, len),
+        BorderMode::Wrap => offset % len,
+        BorderMode::Reflect => offset % (2 * len),
+        BorderMode::Reflect101 => offset % (2 * len - 2).max(1),
+    }
 }
 
 /// Dilate (`is_max`) or erode `iterations` times.

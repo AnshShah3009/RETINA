@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod alpha;
 pub mod approx;
 pub mod bayer;
 pub mod bilateral;
@@ -22,7 +23,10 @@ pub mod median;
 pub mod moments;
 pub mod morph;
 pub mod morphology_advanced;
+pub mod phase_correlation;
 pub mod resize;
+mod rows;
+mod sampling;
 pub mod segmentation;
 pub mod simd;
 pub mod stitching;
@@ -31,6 +35,7 @@ pub mod threshold;
 pub mod transform;
 pub mod yuv;
 
+pub use alpha::*;
 pub use bayer::*;
 pub use bilateral::*;
 pub use color::*;
@@ -48,6 +53,7 @@ pub use median::*;
 pub use moments::*;
 pub use morph::*;
 pub use morphology_advanced::*;
+pub use phase_correlation::*;
 pub use resize::*;
 pub use template_matching::*;
 pub use threshold::*;

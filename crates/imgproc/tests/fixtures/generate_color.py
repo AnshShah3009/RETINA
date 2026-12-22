@@ -1,6 +1,7 @@
 """Reference values of tests/color_space_opencv_parity.rs.
 
-Run with OpenCV 4.13 on x86-64 with AVX2: python3 generate_color.py
+Run with OpenCV 5.1 on x86-64 with AVX2: python3 generate_color.py
+4.13 prints the same but for Oklab, which it does not have.
 Prints Rust literals. Intel IPP is off, so the results are OpenCV's own.
 """
 import cv2
@@ -30,8 +31,8 @@ def noise(n, bits=8):
     return np.array(out, np.uint8 if bits == 8 else np.uint16)
 
 
-def floats(a):
-    return "[" + ", ".join("%s" % float(f"{v:.7g}") for v in a) + "]"
+def floats(a, exact=False):
+    return "[" + ", ".join(np.format_float_positional(v, trim="0") if exact else "%s" % float(f"{v:.7g}") for v in a) + "]"
 
 
 def main():
@@ -39,10 +40,12 @@ def main():
     every = np.stack([i >> 16, (i >> 8) & 255, i & 255], -1).astype(np.uint8)
     image = every.reshape(4096, 4096, 3)
     MODELS = ["Hsv", "HsvFull", "Hls", "HlsFull", "Lab", "Luv", "YCrCb", "Yuv", "Xyz"]
+    if hasattr(cv2, "COLOR_RGB2Oklab"):
+        MODELS.append("Oklab")
 
 
     def codes(model):
-        name = {"Lab": "Lab", "Luv": "Luv", "YCrCb": "YCrCb"}.get(model, model.upper())
+        name = {"Lab": "Lab", "Luv": "Luv", "YCrCb": "YCrCb", "Oklab": "Oklab"}.get(model, model.upper())
         if name.endswith("FULL"):
             name = name[:-4]
             return f"COLOR_RGB2{name}_FULL", f"COLOR_{name}2RGB_FULL"
@@ -71,7 +74,9 @@ def main():
         f, b = codes(m)
         there = cv2.cvtColor(np.tile(rgb, (1, 2, 1)).reshape(1, 32, 3), getattr(cv2, f))
         back = cv2.cvtColor(there, getattr(cv2, b))
-        print(f"    (ColorModel::{m}, {floats(there[0, :16].reshape(-1))}, {floats(back[0, :16].reshape(-1))}),")
+        # The way back from Oklab magnifies a rounded seventh digit near black.
+        exact = m == "Oklab"
+        print(f"    (ColorModel::{m}, {floats(there[0, :16].reshape(-1), exact)}, {floats(back[0, :16].reshape(-1), exact)}),")
 
     print("// 4:2:2 decode of every y, u, v, then encode of every colour")
     j = np.arange(1 << 23, dtype=np.uint32)

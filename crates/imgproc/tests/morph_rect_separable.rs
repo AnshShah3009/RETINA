@@ -163,3 +163,22 @@ fn rectangle_morphology_timing() {
         );
     }
 }
+
+/// Taps far outside the image read the border, or the image repeated.
+#[test]
+fn taps_far_away() {
+    let img = GrayImage::from_raw(3, 1, vec![10, 200, 30]).unwrap();
+    let mut out = GrayImage::new(3, 1);
+    for (dx, border, want) in [
+        (i32::MAX, BorderMode::Constant(5), [5, 5, 5]),
+        (i32::MIN, BorderMode::Replicate, [10, 10, 10]),
+        (3_000_001, BorderMode::Wrap, [200, 30, 10]),
+        (-6_000_006, BorderMode::Reflect, [10, 200, 30]),
+        (4_000_002, BorderMode::Reflect101, [30, 200, 10]),
+    ] {
+        dilate_with_border_into(&img, &mut out, &[(dx, 0)], 1, border);
+        assert_eq!(out.as_raw(), &want, "{border:?}");
+        erode_with_border_into(&img, &mut out, &[(dx, 0), (0, i32::MAX)], 1, border);
+        assert!(out.iter().zip(want).all(|(&v, tap)| v <= tap), "{border:?}");
+    }
+}
