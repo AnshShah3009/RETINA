@@ -92,6 +92,9 @@ fn rectangle_morphology_is_byte_identical_to_per_tap_loop() {
     // Off-centre rectangles, one wider than the image, and a duplicate tap.
     kernels.push(rect(2, 4, -3, -1));
     kernels.push(rect(-40, 3, 0, 1));
+    // Large enough for the running extremum of `cv_hal::cpu::morph_rect`.
+    kernels.push(rect(-70, 65, -1, 1));
+    kernels.push(rect(-2, 3, -64, 66));
     let mut dup = rect(-1, 1, -1, 1);
     dup.push((0, 0));
     kernels.push(dup);

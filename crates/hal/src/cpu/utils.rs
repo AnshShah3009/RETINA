@@ -1,11 +1,5 @@
 use cv_core::Float;
 
-pub(crate) fn get_val_cpu<T: Float>(src: &[T], w: usize, h: usize, x: i32, y: i32) -> T {
-    let cx = x.clamp(0, w as i32 - 1) as usize;
-    let cy = y.clamp(0, h as i32 - 1) as usize;
-    src[cy * w + cx]
-}
-
 pub(crate) fn get_pixel_cpu(src: &[f32], w: usize, h: usize, x: i32, y: i32) -> f32 {
     let cx = x.clamp(0, w as i32 - 1) as usize;
     let cy = y.clamp(0, h as i32 - 1) as usize;

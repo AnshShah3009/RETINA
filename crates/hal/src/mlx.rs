@@ -90,7 +90,7 @@ impl ComputeContext for MlxContext {
         self.cpu_fallback.threshold(input, thresh, max_value, typ)
     }
 
-    fn sobel<
+    fn sobel_with_border<
         T: Float + bytemuck::Pod + std::fmt::Debug + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
     >(
@@ -99,8 +99,10 @@ impl ComputeContext for MlxContext {
         dx: i32,
         dy: i32,
         ksize: usize,
+        border: BorderMode<T>,
     ) -> Result<(Tensor<T, S>, Tensor<T, S>)> {
-        self.cpu_fallback.sobel(input, dx, dy, ksize)
+        self.cpu_fallback
+            .sobel_with_border(input, dx, dy, ksize, border)
     }
 
     fn canny<
@@ -476,7 +478,7 @@ impl ComputeContext for MlxContext {
             .fast_detect(input, threshold, non_max_suppression)
     }
 
-    fn gaussian_blur<
+    fn gaussian_blur_with_border<
         T: Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
     >(
@@ -484,8 +486,10 @@ impl ComputeContext for MlxContext {
         input: &Tensor<T, S>,
         sigma: T,
         k_size: usize,
+        border: BorderMode<T>,
     ) -> Result<Tensor<T, S>> {
-        self.cpu_fallback.gaussian_blur(input, sigma, k_size)
+        self.cpu_fallback
+            .gaussian_blur_with_border(input, sigma, k_size, border)
     }
 
     fn subtract<

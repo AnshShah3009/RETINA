@@ -6,6 +6,7 @@
 #![allow(deprecated)]
 
 use crate::Result;
+use crate::gaussian_mixture::{GaussianMixture, Settings};
 use cv_core::{CpuTensor, Error, Tensor, TensorShape, storage::CpuStorage, storage::Storage};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::context::{ComputeContext, Mog2Params};
@@ -36,7 +37,18 @@ use cv_hal::tensor_ext::{TensorCast, TensorToCpu, TensorToGpu};
 /// * `history` - Learning rate and history length (50-500 typical)
 /// * `var_threshold` - Background-match threshold (typically 10-20). A pixel
 ///   matches a Gaussian component when `(pixel - mean)^2 < var_threshold * variance`.
-/// * `detect_shadows` - Unused. Shadow detection is not implemented.
+/// * `detect_shadows` - Mark shadows of moving objects with 127 instead of 255.
+///
+/// # Colour and shadows
+///
+/// Frames of several channels, and every frame while `detect_shadows` is on,
+/// go through the algorithm of `cv2.createBackgroundSubtractorMOG2` with its
+/// default settings, and the masks are equal to OpenCV's. It runs on the CPU,
+/// also when the device is a GPU.
+///
+/// Grey frames without shadow detection use the compute backend's mixture
+/// model, on the CPU or the GPU. It differs from OpenCV in details, such as
+/// the first mask, which is all background here and all foreground in OpenCV.
 ///
 /// # Example
 ///
@@ -49,14 +61,37 @@ use cv_hal::tensor_ext::{TensorCast, TensorToCpu, TensorToGpu};
 /// let mut mog2 = Mog2::new(100, 16.0, false);
 /// // mog2.apply_ctx(&frame_tensor, -1.0, &device);
 /// ```
+///
+/// A colour frame with a shadow:
+///
+/// ```
+/// use cv_core::{CpuTensor, TensorShape};
+/// use cv_hal::{compute::ComputeDevice, cpu::CpuBackend};
+/// use cv_video::mog2::Mog2;
+///
+/// let cpu = CpuBackend::new().unwrap();
+/// let device = ComputeDevice::Cpu(&cpu);
+/// // Three pixels in one row, one plane per channel.
+/// let shape = TensorShape::new(3, 1, 3);
+/// let wall = CpuTensor::from_vec(vec![200, 200, 200, 120, 120, 120, 80, 80, 80], shape)?;
+/// let mut mog2 = Mog2::new(100, 16.0, true);
+/// for _ in 0..20 {
+///     mog2.apply_ctx(&wall, -1.0, &device)?;
+/// }
+/// // The second pixel is darker, the third has another colour.
+/// let frame = CpuTensor::from_vec(vec![200, 140, 30, 120, 84, 30, 80, 56, 200], shape)?;
+/// let mask = mog2.apply_ctx(&frame, -1.0, &device)?;
+/// assert_eq!(mask.as_slice()?, [0, 127, 255]);
+/// # Ok::<(), cv_core::Error>(())
+/// ```
 pub struct Mog2 {
     /// Learning rate parameter and history window size
     history: usize,
     /// Background-match threshold. A component matches when
     /// `(pixel - mean)^2 < var_threshold * variance`.
     var_threshold: f32,
-    /// Accepted and stored. Shadow detection is not implemented.
-    _detect_shadows: bool,
+    /// Mark shadows with 127
+    detect_shadows: bool,
     /// Number of Gaussian components per pixel (fixed at 5)
     n_mixtures: usize,
     /// Ratio of background components (typically 0.9)
@@ -75,6 +110,8 @@ pub struct Mog2 {
     /// Persistent model storage: [H * W * N_MIXTURES * 3] flattened
     /// Contains weight, mean, and variance for each mixture component
     model: Option<Box<dyn std::any::Any>>, // Stores Tensor<f32, S>
+    /// Model for colour frames and shadows
+    mixture: GaussianMixture,
     /// Cached frame width to detect dimension changes
     width: usize,
     /// Cached frame height to detect dimension changes
@@ -96,9 +133,8 @@ impl Mog2 {
     ///     `(pixel - mean)^2 < var_threshold * variance`
     ///   - Lower values mark more pixels as foreground
     ///
-    /// * `detect_shadows` - Accepted and stored, but unused
-    ///   - Shadow detection is not implemented
-    ///   - Currently has no effect
+    /// * `detect_shadows` - Whether masks hold 127 where a pixel is a darker
+    ///   version of the background, at most by half
     ///
     /// # Returns
     ///
@@ -115,7 +151,7 @@ impl Mog2 {
             // poison the model with NaNs, so clamp it to at least 1.
             history: history.max(1),
             var_threshold,
-            _detect_shadows: detect_shadows,
+            detect_shadows,
             n_mixtures: 5,
             background_ratio: 0.9,
             var_init: 15.0,
@@ -124,6 +160,7 @@ impl Mog2 {
             adaptive_k: false,
             max_components: 5,
             model: None,
+            mixture: GaussianMixture::default(),
             width: 0,
             height: 0,
         }
@@ -148,6 +185,7 @@ impl Mog2 {
         }
         // Reset model when toggling adaptive mode
         self.model = None;
+        self.mixture = GaussianMixture::default();
         self
     }
 
@@ -158,6 +196,7 @@ impl Mog2 {
         self.max_components = max_k.clamp(1, 7);
         // Reset model when changing layout
         self.model = None;
+        self.mixture = GaussianMixture::default();
         self
     }
 
@@ -169,7 +208,7 @@ impl Mog2 {
     /// # Arguments
     ///
     /// * `frame` - Input color or grayscale image (u8, values 0-255)
-    ///   - For color images: treated as grayscale or automatically converted
+    ///   - 1 to 4 channels, one plane per channel, in any order
     ///   - Dimensions can change between calls (triggers model reset)
     ///
     /// * `learning_rate` - Adaptation rate for model updates
@@ -181,13 +220,15 @@ impl Mog2 {
     /// * `ctx` - Compute device (CPU or GPU) for processing
     ///   - GPU provides faster processing for large frames
     ///   - Falls back gracefully if GPU unavailable
+    ///   - Colour frames and shadow detection run on the CPU
     ///
     /// # Returns
     ///
-    /// * `Ok(CpuTensor<u8>)` - Binary foreground/background mask
+    /// * `Ok(CpuTensor<u8>)` - Foreground/background mask
     ///   - Value 255: foreground (moving object/change)
+    ///   - Value 127: shadow, only with `detect_shadows`
     ///   - Value 0: background (static/learned model)
-    ///   - Same dimensions as input frame
+    ///   - One channel, same height and width as input frame
     ///
     /// * `Err(VideoError)` - If model update or processing fails
     ///
@@ -197,7 +238,7 @@ impl Mog2 {
     /// - GPU memory allocation fails
     /// - Tensor conversion or casting fails
     /// - Device computation fails
-    /// - Frame dimensions are zero or invalid
+    /// - The frame has no channel or more than 4
     ///
     /// # Model Behavior
     ///
@@ -239,9 +280,19 @@ impl Mog2 {
     where
         Tensor<u8, S>: TensorToCpu<u8> + TensorToGpu<u8>,
     {
-        let (h, w) = frame.shape.hw();
+        let (channels, h, w) = frame.shape.chw();
         let width = w;
         let height = h;
+
+        if self.detect_shadows || channels != 1 {
+            // Not two models at a time: this one starts anew when needed.
+            self.model = None;
+            let frame = frame.to_cpu().map_err(|e| {
+                Error::RuntimeError(format!("Mog2: download frame to CPU failed: {e:?}"))
+            })?;
+            return self.apply_mixture(&frame, learning_rate);
+        }
+        self.mixture = GaussianMixture::default();
 
         let alpha = if learning_rate < 0.0 {
             1.0 / self.history as f32
@@ -487,6 +538,35 @@ impl Mog2 {
             }
         }
     }
+
+    /// [`Self::apply_ctx`] for colour frames and shadows.
+    fn apply_mixture(
+        &mut self,
+        frame: &CpuTensor<u8>,
+        learning_rate: f32,
+    ) -> Result<CpuTensor<u8>> {
+        let (channels, height, width) = frame.shape.chw();
+        let mask = self.mixture.apply(
+            frame.as_slice()?,
+            [channels, height, width],
+            learning_rate,
+            Settings {
+                history: self.history,
+                var_threshold: self.var_threshold,
+                background_ratio: self.background_ratio,
+                var_init: self.var_init,
+                var_min: self.var_min,
+                var_max: self.var_max,
+                max_components: if self.adaptive_k {
+                    self.max_components
+                } else {
+                    self.n_mixtures
+                },
+                detect_shadows: self.detect_shadows,
+            },
+        )?;
+        CpuTensor::from_vec(mask, TensorShape::new(1, height, width))
+    }
 }
 
 #[cfg(test)]
@@ -566,7 +646,7 @@ mod tests {
         let mog2 = Mog2::new(50, 10.0, false);
         assert_eq!(mog2.history, 50);
         assert!((mog2.var_threshold - 10.0).abs() < 0.01);
-        assert!(!mog2._detect_shadows);
+        assert!(!mog2.detect_shadows);
         assert_eq!(mog2.n_mixtures, 5);
     }
 
@@ -575,7 +655,7 @@ mod tests {
         let mog2 = Mog2::new(200, 25.0, true);
         assert_eq!(mog2.history, 200);
         assert!((mog2.var_threshold - 25.0).abs() < 0.01);
-        assert!(mog2._detect_shadows);
+        assert!(mog2.detect_shadows);
     }
 
     #[test]

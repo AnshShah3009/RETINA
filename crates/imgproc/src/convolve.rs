@@ -1,11 +1,13 @@
-use crate::simd::convolve_row_1d;
+use crate::channels::{
+    Image8, RowPadding, border_value, from_planes, map_coord, round_to_u8, to_planes,
+};
 use cv_core::{Tensor, TensorShape};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::context::BorderMode as HalBorderMode;
 use cv_hal::gpu::GpuContext;
 use cv_hal::tensor_ext::{TensorToCpu, TensorToGpu};
 use cv_runtime::orchestrator::{RuntimeRunner, scheduler};
-use image::GrayImage;
+use image::Pixel;
 use rayon::prelude::*;
 use wide::*;
 
@@ -216,70 +218,21 @@ pub fn laplacian_kernel() -> Kernel {
     Kernel::from_slice(&[0.0, 1.0, 0.0, 1.0, -4.0, 1.0, 0.0, 1.0, 0.0], 3, 3)
 }
 
-fn map_coord(coord: isize, len: usize, mode: BorderMode) -> Option<usize> {
-    let n = len as isize;
-    if n <= 0 {
-        return None;
-    }
-
-    match mode {
-        BorderMode::Constant(_) => {
-            if coord < 0 || coord >= n {
-                None
-            } else {
-                Some(coord as usize)
-            }
-        }
-        BorderMode::Replicate => Some(coord.clamp(0, n - 1) as usize),
-        BorderMode::Wrap => {
-            let mut c = coord % n;
-            if c < 0 {
-                c += n;
-            }
-            Some(c as usize)
-        }
-        BorderMode::Reflect => {
-            if n == 1 {
-                return Some(0);
-            }
-            let period = 2 * n;
-            let mut c = coord % period;
-            if c < 0 {
-                c += period;
-            }
-            if c >= n {
-                c = period - c - 1;
-            }
-            Some(c as usize)
-        }
-        BorderMode::Reflect101 => {
-            if n == 1 {
-                return Some(0);
-            }
-            let period = 2 * n - 2;
-            let mut c = coord % period;
-            if c < 0 {
-                c += period;
-            }
-            if c >= n {
-                c = period - c;
-            }
-            Some(c as usize)
-        }
-    }
-}
-
 /// 2-D correlation with `kernel` (OpenCV's `filter2D`), padding with
 /// OpenCV's default border, [`BorderMode::Reflect101`].
 ///
 /// This used to pad with `Replicate`, so every pixel within the kernel radius
 /// of an edge differed from `cv2.filter2D`. Use [`convolve_with_border`] for
 /// any other border.
-pub fn convolve(image: &GrayImage, kernel: &Kernel) -> GrayImage {
+pub fn convolve<P: Pixel<Subpixel = u8>>(image: &Image8<P>, kernel: &Kernel) -> Image8<P> {
     convolve_with_border(image, kernel, BorderMode::Reflect101)
 }
 
-pub fn convolve_with_border(image: &GrayImage, kernel: &Kernel, border: BorderMode) -> GrayImage {
+pub fn convolve_with_border<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    kernel: &Kernel,
+    border: BorderMode,
+) -> Image8<P> {
     let runner = cv_runtime::best_runner()
         .map(|(r, _)| r)
         .unwrap_or_else(|_| {
@@ -292,20 +245,20 @@ pub fn convolve_with_border(image: &GrayImage, kernel: &Kernel, border: BorderMo
     convolve_ctx(image, kernel, border, &runner)
 }
 
-pub fn convolve_ctx(
-    image: &GrayImage,
+pub fn convolve_ctx<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
     kernel: &Kernel,
     border: BorderMode,
     group: &RuntimeRunner,
-) -> GrayImage {
-    let mut output = GrayImage::new(image.width(), image.height());
+) -> Image8<P> {
+    let mut output = Image8::new(image.width(), image.height());
     convolve_into_ctx(image, &mut output, kernel, border, group);
     output
 }
 
-pub fn convolve_into_ctx(
-    image: &GrayImage,
-    output: &mut GrayImage,
+pub fn convolve_into_ctx<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    output: &mut Image8<P>,
     kernel: &Kernel,
     border: BorderMode,
     group: &RuntimeRunner,
@@ -313,16 +266,16 @@ pub fn convolve_into_ctx(
     if let Ok(ComputeDevice::Gpu(gpu)) = group.device()
         && let Ok(result) = convolve_gpu(gpu, image, kernel, border)
     {
-        output.copy_from_slice(result.as_raw());
+        *output = result;
         return;
     }
 
     convolve_with_border_into_ctx(image, output, kernel, border, group);
 }
 
-pub fn convolve_with_border_into(
-    image: &GrayImage,
-    output: &mut GrayImage,
+pub fn convolve_with_border_into<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    output: &mut Image8<P>,
     kernel: &Kernel,
     border: BorderMode,
 ) {
@@ -336,7 +289,11 @@ pub fn convolve_with_border_into(
     convolve_into_ctx(image, output, kernel, border, &runner);
 }
 
-pub fn gaussian_blur_with_border(image: &GrayImage, sigma: f32, border: BorderMode) -> GrayImage {
+pub fn gaussian_blur_with_border<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    sigma: f32,
+    border: BorderMode,
+) -> Image8<P> {
     match cv_runtime::best_runner().map(|(r, _)| r) {
         Ok(runner) => gaussian_blur_ctx(image, sigma, border, &runner),
         Err(_) => {
@@ -351,12 +308,12 @@ pub fn gaussian_blur_with_border(image: &GrayImage, sigma: f32, border: BorderMo
     }
 }
 
-pub fn gaussian_blur_ctx(
-    image: &GrayImage,
+pub fn gaussian_blur_ctx<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
     sigma: f32,
     border: BorderMode,
     group: &RuntimeRunner,
-) -> GrayImage {
+) -> Image8<P> {
     if !(sigma > 0.0) {
         // See `gaussian_blur`: no kernel size to derive one from.
         return image.clone();
@@ -369,56 +326,69 @@ pub fn gaussian_blur_ctx(
     gaussian_blur_with_border_into_ctx(image, sigma, border, group)
 }
 
-fn gaussian_blur_gpu(
+fn gaussian_blur_gpu<P: Pixel<Subpixel = u8>>(
     gpu: &GpuContext,
-    image: &GrayImage,
+    image: &Image8<P>,
     sigma: f32,
-    _border: BorderMode,
-) -> cv_hal::Result<GrayImage> {
+    border: BorderMode,
+) -> cv_hal::Result<Image8<P>> {
     use cv_core::storage::Storage;
-    use cv_hal::context::ComputeContext;
 
     let size = ((sigma * 6.0).ceil() as usize) | 1;
 
-    let src_f32: Vec<f32> = image.as_raw().iter().map(|&p| p as f32).collect();
-    let input_tensor = cv_core::CpuTensor::from_vec(
-        src_f32,
-        cv_core::TensorShape::new(1, image.height() as usize, image.width() as usize),
-    )
-    .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?;
-    let input_gpu = input_tensor.to_gpu_ctx(gpu)?;
+    // The shader only knows a constant border of 0. The kernel sums to 1, so
+    // blurring `image - v` with it and adding `v` back is a border of `v`.
+    let offset = f32::from(border_value(border));
+    let mut input = to_planes::<P, f32>(image)?;
+    if offset != 0.0 {
+        let samples = input
+            .storage
+            .as_mut_slice()
+            .ok_or_else(|| cv_hal::Error::MemoryError("Failed to get CPU slice".into()))?;
+        for v in samples {
+            *v -= offset;
+        }
+    }
+    let input_gpu = input.to_gpu_ctx(gpu)?;
 
     // Use the HAL's separable gaussian_blur shader for ~3.5x speedup over convolve_2d
-    let output_gpu = gpu.gaussian_blur(&input_gpu, sigma, size)?;
+    let output_gpu = cv_hal::gpu_kernels::convolve::gaussian_blur_with_border(
+        gpu,
+        &input_gpu,
+        sigma,
+        size,
+        hal_border(border),
+    )?;
     let output_cpu: Tensor<f32, cv_core::CpuStorage<f32>> = output_gpu.to_cpu()?;
 
-    let data: Vec<u8> = output_cpu
-        .storage
-        .as_slice()
-        .unwrap()
-        .iter()
-        .map(|&v| v.round_ties_even().clamp(0.0, 255.0) as u8)
-        .collect();
-    GrayImage::from_raw(image.width(), image.height(), data)
-        .ok_or_else(|| cv_hal::Error::MemoryError("Failed to create image from tensor".into()))
+    from_planes(
+        output_cpu.storage.as_slice().unwrap(),
+        image.width(),
+        image.height(),
+        |v| round_to_u8(v + offset),
+    )
 }
 
-fn convolve_gpu(
+pub(crate) fn hal_border(border: BorderMode) -> HalBorderMode<f32> {
+    match border {
+        BorderMode::Constant(v) => HalBorderMode::Constant(v as f32),
+        BorderMode::Replicate => HalBorderMode::Replicate,
+        BorderMode::Reflect => HalBorderMode::Reflect,
+        BorderMode::Reflect101 => HalBorderMode::Reflect101,
+        BorderMode::Wrap => HalBorderMode::Wrap,
+    }
+}
+
+fn convolve_gpu<P: Pixel<Subpixel = u8>>(
     gpu: &GpuContext,
-    image: &GrayImage,
+    image: &Image8<P>,
     kernel: &Kernel,
     border: BorderMode,
-) -> cv_hal::Result<GrayImage> {
+) -> cv_hal::Result<Image8<P>> {
     use cv_core::storage::Storage;
     use cv_hal::context::ComputeContext;
 
-    let src_f32: Vec<f32> = image.as_raw().iter().map(|&p| p as f32).collect();
-    let input_tensor = cv_core::CpuTensor::from_vec(
-        src_f32,
-        cv_core::TensorShape::new(1, image.height() as usize, image.width() as usize),
-    )
-    .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?;
-    let input_gpu = input_tensor.to_gpu_ctx(gpu)?;
+    let input_gpu = to_planes::<P, f32>(image)?.to_gpu_ctx(gpu)?;
 
     let kernel_tensor = cv_core::CpuTensor::from_vec(
         kernel.data.clone(),
@@ -427,92 +397,108 @@ fn convolve_gpu(
     .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?;
     let kernel_gpu = kernel_tensor.to_gpu_ctx(gpu)?;
 
-    let hal_border = match border {
-        BorderMode::Constant(v) => HalBorderMode::Constant(v as f32),
-        BorderMode::Replicate => HalBorderMode::Replicate,
-        BorderMode::Reflect => HalBorderMode::Reflect,
-        BorderMode::Reflect101 => HalBorderMode::Reflect101,
-        BorderMode::Wrap => HalBorderMode::Wrap,
-    };
-
-    let output_gpu = gpu.convolve_2d(&input_gpu, &kernel_gpu, hal_border)?;
+    let output_gpu = gpu.convolve_2d(&input_gpu, &kernel_gpu, hal_border(border))?;
     let output_cpu: Tensor<f32, cv_core::CpuStorage<f32>> = output_gpu.to_cpu()?;
 
-    let data: Vec<u8> = output_cpu
-        .storage
-        .as_slice()
-        .unwrap()
-        .iter()
-        .map(|&v| v.round_ties_even().clamp(0.0, 255.0) as u8)
-        .collect();
-    GrayImage::from_raw(image.width(), image.height(), data)
-        .ok_or_else(|| cv_hal::Error::MemoryError("Failed to create image from tensor".into()))
+    from_planes(
+        output_cpu.storage.as_slice().unwrap(),
+        image.width(),
+        image.height(),
+        round_to_u8,
+    )
 }
 
-#[allow(clippy::needless_range_loop)]
-pub fn convolve_with_border_into_ctx(
-    image: &GrayImage,
-    output: &mut GrayImage,
+/// `out[i] = rows[0][i] * weights[0] + rows[1][i] * weights[1] + ...`, added
+/// in that order.
+fn weighted_sum(out: &mut [f32], rows: &[&[f32]], weights: &[f32]) {
+    let len = out.len();
+    let (chunks, tail) = out.as_chunks_mut::<16>();
+    for (i, out) in chunks.iter_mut().enumerate() {
+        let mut sum = [f32x8::ZERO; 2];
+        for (row, &w) in rows.iter().zip(weights) {
+            let (v, _) = row[i * 16..][..16].as_chunks::<8>();
+            sum[0] += f32x8::from(v[0]) * f32x8::splat(w);
+            sum[1] += f32x8::from(v[1]) * f32x8::splat(w);
+        }
+        out[..8].copy_from_slice(&sum[0].to_array());
+        out[8..].copy_from_slice(&sum[1].to_array());
+    }
+    for (i, out) in (len - tail.len()..len).zip(tail) {
+        *out = rows.iter().zip(weights).map(|(row, w)| row[i] * w).sum();
+    }
+}
+
+pub fn convolve_with_border_into_ctx<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    output: &mut Image8<P>,
     kernel: &Kernel,
     border: BorderMode,
     group: &RuntimeRunner,
 ) {
-    let (kx_center, ky_center) = kernel.center();
-    if output.width() != image.width() || output.height() != image.height() {
-        *output = GrayImage::new(image.width(), image.height());
+    let (_, ky_center) = kernel.center();
+    if output.dimensions() != image.dimensions() {
+        *output = Image8::new(image.width(), image.height());
     }
     let width = image.width() as usize;
     let height = image.height() as usize;
     if width == 0 || height == 0 {
         return;
     }
-    let input_data = image.as_raw();
+    let channels = usize::from(P::CHANNEL_COUNT);
+    let row_len = width * channels;
+    let input = image.as_raw();
+    let output: &mut [u8] = output;
+    let fill = border_value(border);
+    let padding = RowPadding::new(
+        width,
+        channels,
+        kernel.width / 2,
+        kernel.width.div_ceil(2),
+        border,
+    );
+    let stride = padding.row_len();
 
     group.run(|| {
-        output
-            .as_mut()
-            .par_chunks_mut(width)
-            .enumerate()
-            .for_each(|(y, row)| {
-                for x in 0..width {
-                    let mut sum = 0.0f32;
+        let mut padded = vec![0.0f32; stride * height];
+        padded
+            .par_chunks_mut(stride)
+            .zip(input.par_chunks(row_len))
+            .for_each(|(out, row)| padding.pad(row, out));
+        let outside = vec![f32::from(fill); stride];
 
-                    for ky in 0..kernel.height {
-                        for kx in 0..kernel.width {
-                            let src_x = x as isize + kx as isize - kx_center;
-                            let src_y = y as isize + ky as isize - ky_center;
-
-                            let pixel_val = match (
-                                map_coord(src_x, width, border),
-                                map_coord(src_y, height, border),
-                            ) {
-                                (Some(ix), Some(iy)) => input_data[iy * width + ix] as f32,
-                                _ => match border {
-                                    BorderMode::Constant(v) => v as f32,
-                                    _ => 0.0,
-                                },
-                            };
-
-                            let kernel_val = kernel.get(kx, ky);
-                            sum += pixel_val * kernel_val;
-                        }
-                    }
-
-                    row[x] = sum.round_ties_even().clamp(0.0, 255.0) as u8;
+        output.par_chunks_mut(row_len).enumerate().for_each_init(
+            || vec![0.0f32; row_len],
+            |sum, (y, out)| {
+                let mut taps = Vec::with_capacity(kernel.data.len());
+                for ky in 0..kernel.height {
+                    let row = match map_coord((y + ky) as isize - ky_center, height, border) {
+                        Some(y) => &padded[y * stride..][..stride],
+                        None => &outside,
+                    };
+                    taps.extend((0..kernel.width).map(|kx| &row[kx * channels..][..row_len]));
                 }
-            });
+                weighted_sum(sum, &taps, &kernel.data);
+                for (out, &sum) in out.iter_mut().zip(&*sum) {
+                    *out = round_to_u8(sum);
+                }
+            },
+        );
     });
 }
 
-pub fn separable_convolve(image: &GrayImage, kernel_1d: &[f32], border: BorderMode) -> GrayImage {
-    let mut out = GrayImage::new(image.width(), image.height());
+pub fn separable_convolve<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    kernel_1d: &[f32],
+    border: BorderMode,
+) -> Image8<P> {
+    let mut out = Image8::new(image.width(), image.height());
     separable_convolve_into(image, &mut out, kernel_1d, border);
     out
 }
 
-pub fn separable_convolve_into(
-    image: &GrayImage,
-    out: &mut GrayImage,
+pub fn separable_convolve_into<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    out: &mut Image8<P>,
     kernel_1d: &[f32],
     border: BorderMode,
 ) {
@@ -534,9 +520,9 @@ pub fn separable_convolve_into(
     }
 }
 
-pub fn separable_convolve_into_ctx(
-    image: &GrayImage,
-    out: &mut GrayImage,
+pub fn separable_convolve_into_ctx<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    out: &mut Image8<P>,
     kx: &[f32],
     ky: &[f32],
     border: BorderMode,
@@ -548,10 +534,10 @@ pub fn separable_convolve_into_ctx(
 /// [`separable_convolve_into_ctx`] storing `sum * scale + delta`, applied to
 /// the signed filter response before it is rounded and saturated to `u8`
 /// (`cv2.sepFilter2D`'s `delta`, and `cv2.Sobel`'s `scale` and `delta`).
-#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-pub(crate) fn separable_convolve_linear_into_ctx(
-    image: &GrayImage,
-    out: &mut GrayImage,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn separable_convolve_linear_into_ctx<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    out: &mut Image8<P>,
     kx: &[f32],
     ky: &[f32],
     scale: f32,
@@ -563,7 +549,7 @@ pub(crate) fn separable_convolve_linear_into_ctx(
     assert!(ky.len() % 2 == 1, "ky size must be odd");
 
     if out.width() != image.width() || out.height() != image.height() {
-        *out = GrayImage::new(image.width(), image.height());
+        *out = Image8::new(image.width(), image.height());
     }
 
     let width = image.width() as usize;
@@ -571,8 +557,9 @@ pub(crate) fn separable_convolve_linear_into_ctx(
     if width == 0 || height == 0 {
         return;
     }
-    let rx = kx.len() / 2;
-    let ry = ky.len() / 2;
+    let channels = usize::from(P::CHANNEL_COUNT);
+    let row_len = width * channels;
+    let ry = (ky.len() / 2) as isize;
     let src = image.as_raw();
 
     // Value the *whole* row takes when it lies outside the image under a
@@ -588,91 +575,61 @@ pub(crate) fn separable_convolve_linear_into_ctx(
         _ => 0.0,
     };
 
-    let mut tmp: Vec<f32> = vec![0.0f32; width * height];
+    let mut tmp: Vec<f32> = vec![0.0f32; row_len * height];
 
     // Horizontal Pass (using kx)
+    let padding = RowPadding::new(width, channels, kx.len() / 2, kx.len() / 2, border);
     group.run(|| {
-        tmp.par_chunks_mut(width)
-            .enumerate()
-            .for_each(|(y, row_out)| {
-                let row_offset = y * width;
-                let padded_width = width + 2 * rx;
-                let mut padded_row = vec![0.0f32; padded_width];
-                for i in 0..padded_width {
-                    let src_x = (i as isize) - (rx as isize);
-                    padded_row[i] = match map_coord(src_x, width, border) {
-                        Some(ix) => src[row_offset + ix] as f32,
-                        None => match border {
-                            BorderMode::Constant(v) => v as f32,
-                            _ => 0.0,
-                        },
-                    };
-                }
-                convolve_row_1d(&padded_row, row_out, kx, rx);
-            });
+        tmp.par_chunks_mut(row_len)
+            .zip(src.par_chunks(row_len))
+            .for_each_init(
+                || vec![0.0f32; padding.row_len()],
+                |padded, (out, row)| {
+                    padding.pad(row, padded);
+                    let taps: Vec<&[f32]> = (0..kx.len())
+                        .map(|k| &padded[k * channels..][..row_len])
+                        .collect();
+                    weighted_sum(out, &taps, kx);
+                },
+            );
     });
 
     // Vertical Pass (using ky)
+    let outside = vec![constant_row_value; row_len];
+    let out: &mut [u8] = out;
     group.run(|| {
-        out.as_mut()
-            .par_chunks_mut(width)
-            .enumerate()
-            .for_each(|(y, row_out)| {
-                for x in (0..width).step_by(8) {
-                    if x + 8 <= width {
-                        let mut sum_v = f32x8::ZERO;
-                        for k in 0..ky.len() {
-                            let w_v = f32x8::splat(ky[k]);
-                            let sy_base = (y as isize) + (k as isize) - (ry as isize);
-                            let target_y = map_coord(sy_base, height, border);
-                            let mut vals = [0.0f32; 8];
-                            if let Some(iy) = target_y {
-                                let idx = iy * width + x;
-                                vals.copy_from_slice(&tmp[idx..idx + 8]);
-                            } else {
-                                vals = [constant_row_value; 8];
-                            }
-                            sum_v += f32x8::from(vals) * w_v;
-                        }
-                        let res: [f32; 8] = sum_v.into();
-                        for i in 0..8 {
-                            row_out[x + i] =
-                                (res[i] * scale + delta).round_ties_even().clamp(0.0, 255.0) as u8;
-                        }
-                    } else {
-                        for cx in x..width {
-                            let mut sum = 0.0;
-                            for k in 0..ky.len() {
-                                let sy = (y as isize) + (k as isize) - (ry as isize);
-                                let val = match map_coord(sy, height, border) {
-                                    Some(iy) => tmp[iy * width + cx],
-                                    None => constant_row_value,
-                                };
-                                sum += val * ky[k];
-                            }
-                            row_out[cx] =
-                                (sum * scale + delta).round_ties_even().clamp(0.0, 255.0) as u8;
-                        }
-                    }
+        out.par_chunks_mut(row_len).enumerate().for_each_init(
+            || vec![0.0f32; row_len],
+            |sum, (y, out)| {
+                let taps: Vec<&[f32]> = (y as isize - ry..=y as isize + ry)
+                    .map(|y| match map_coord(y, height, border) {
+                        Some(y) => &tmp[y * row_len..][..row_len],
+                        None => &outside[..],
+                    })
+                    .collect();
+                weighted_sum(sum, &taps, ky);
+                for (out, &sum) in out.iter_mut().zip(&*sum) {
+                    *out = round_to_u8(sum * scale + delta);
                 }
-            });
+            },
+        );
     });
 }
 
-pub fn gaussian_blur_with_border_into_ctx(
-    image: &GrayImage,
+pub fn gaussian_blur_with_border_into_ctx<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
     sigma: f32,
     border: BorderMode,
     group: &RuntimeRunner,
-) -> GrayImage {
-    let mut out = GrayImage::new(image.width(), image.height());
+) -> Image8<P> {
+    let mut out = Image8::new(image.width(), image.height());
     gaussian_blur_with_border_into_ctx_into(image, &mut out, sigma, border, group);
     out
 }
 
-pub fn gaussian_blur_with_border_into(
-    image: &GrayImage,
-    out: &mut GrayImage,
+pub fn gaussian_blur_with_border_into<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    out: &mut Image8<P>,
     sigma: f32,
     border: BorderMode,
 ) {
@@ -684,9 +641,9 @@ pub fn gaussian_blur_with_border_into(
     }
 }
 
-pub fn gaussian_blur_ctx_into(
-    image: &GrayImage,
-    out: &mut GrayImage,
+pub fn gaussian_blur_ctx_into<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    out: &mut Image8<P>,
     sigma: f32,
     border: BorderMode,
     group: &RuntimeRunner,
@@ -694,9 +651,9 @@ pub fn gaussian_blur_ctx_into(
     gaussian_blur_with_border_into_ctx_into(image, out, sigma, border, group);
 }
 
-fn gaussian_blur_with_border_into_ctx_into(
-    image: &GrayImage,
-    out: &mut GrayImage,
+fn gaussian_blur_with_border_into_ctx_into<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    out: &mut Image8<P>,
     sigma: f32,
     border: BorderMode,
     group: &RuntimeRunner,
@@ -725,19 +682,36 @@ fn gaussian_blur_with_border_into_ctx_into(
 /// unchanged image is what OpenCV returns for the 1x1 kernel. For OpenCV's
 /// sigma-from-size rule, build the kernel with
 /// `gaussian_kernel_1d(0.0, size)`.
-pub fn gaussian_blur(image: &GrayImage, sigma: f32) -> GrayImage {
+///
+/// Any `u8` pixel type works; each channel is blurred on its own.
+///
+/// ```
+/// use cv_imgproc::gaussian_blur;
+/// use image::{Rgb, RgbImage};
+///
+/// let mut img = RgbImage::new(9, 9);
+/// img.put_pixel(4, 4, Rgb([255, 0, 100]));
+/// let blurred = gaussian_blur(&img, 1.0);
+/// let [r, g, b] = blurred.get_pixel(4, 4).0;
+/// assert!(r > b && b > 0 && g == 0);
+/// ```
+pub fn gaussian_blur<P: Pixel<Subpixel = u8>>(image: &Image8<P>, sigma: f32) -> Image8<P> {
     gaussian_blur_with_border(image, sigma, BorderMode::Reflect101)
 }
 
 /// Normalised `size x size` box filter (`cv2.blur`) with OpenCV's default
 /// border, [`BorderMode::Reflect101`] (it used to be `Replicate`). Use
 /// [`box_blur_with_border`] for any other border.
-pub fn box_blur(image: &GrayImage, size: usize) -> GrayImage {
+pub fn box_blur<P: Pixel<Subpixel = u8>>(image: &Image8<P>, size: usize) -> Image8<P> {
     box_blur_with_border(image, size, BorderMode::Reflect101)
 }
 
 /// [`box_blur`] with an explicit border.
-pub fn box_blur_with_border(image: &GrayImage, size: usize, border: BorderMode) -> GrayImage {
+pub fn box_blur_with_border<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    size: usize,
+    border: BorderMode,
+) -> Image8<P> {
     let runner = cv_runtime::best_runner()
         .map(|(r, _)| r)
         .unwrap_or_else(|_| {
@@ -751,7 +725,11 @@ pub fn box_blur_with_border(image: &GrayImage, size: usize, border: BorderMode) 
 
 /// `box_blur` on an explicit runner, with OpenCV's default border
 /// ([`BorderMode::Reflect101`]).
-pub fn box_blur_ctx(image: &GrayImage, size: usize, group: &RuntimeRunner) -> GrayImage {
+pub fn box_blur_ctx<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    size: usize,
+    group: &RuntimeRunner,
+) -> Image8<P> {
     box_blur_with_border_ctx(image, size, BorderMode::Reflect101, group)
 }
 
@@ -762,17 +740,17 @@ pub fn box_blur_ctx(image: &GrayImage, size: usize, group: &RuntimeRunner) -> Gr
 /// `convolve_with_border_into_ctx(image, out, &box_kernel(size), border, _)`
 /// (the dense O(size^2)-per-pixel loop) but runs in O(1) per pixel: see
 /// [`box_blur_cpu_with_border_into`].
-pub fn box_blur_with_border_ctx(
-    image: &GrayImage,
+pub fn box_blur_with_border_ctx<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
     size: usize,
     border: BorderMode,
     group: &RuntimeRunner,
-) -> GrayImage {
+) -> Image8<P> {
     if let Ok(ComputeDevice::Gpu(_)) = group.device() {
         return convolve_ctx(image, &box_kernel(size), border, group);
     }
-    let mut out = GrayImage::new(image.width(), image.height());
-    group.run(|| box_blur_cpu_with_border_into(image, &mut out, size, border));
+    let mut out = Image8::new(image.width(), image.height());
+    box_blur_cpu_on(image, &mut out, size, border, group);
     out
 }
 
@@ -788,7 +766,11 @@ const BOX_BLUR_REPLAY: u16 = u16::MAX;
 /// Replicate-border box filter, byte-identical to the dense convolution with
 /// [`box_kernel`] but O(1) per pixel. Kept with its original border; see
 /// [`box_blur_cpu_with_border_into`] for the general form.
-pub fn box_blur_cpu_into(image: &GrayImage, out: &mut GrayImage, size: usize) {
+pub fn box_blur_cpu_into<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    out: &mut Image8<P>,
+    size: usize,
+) {
     box_blur_cpu_with_border_into(image, out, size, BorderMode::Replicate);
 }
 
@@ -806,62 +788,88 @@ pub fn box_blur_cpu_into(image: &GrayImage, out: &mut GrayImage, size: usize) {
 /// rest - exact ties for even `n`, and the rare near-ties of large kernels -
 /// replay the dense loop for that pixel, so every output byte is the one the
 /// dense loop produced.
-pub fn box_blur_cpu_with_border_into(
-    image: &GrayImage,
-    out: &mut GrayImage,
+pub fn box_blur_cpu_with_border_into<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    out: &mut Image8<P>,
     size: usize,
     border: BorderMode,
 ) {
-    let width = image.width() as usize;
-    let height = image.height() as usize;
-    if out.width() != image.width() || out.height() != image.height() {
-        *out = GrayImage::new(image.width(), image.height());
-    }
-    if width == 0 || height == 0 {
-        return;
-    }
+    let runner = RuntimeRunner::Sync(cv_hal::DeviceId(0));
+    box_blur_cpu_on(image, out, size, border, &runner);
+}
+
+fn box_blur_cpu_on<P: Pixel<Subpixel = u8>>(
+    image: &Image8<P>,
+    out: &mut Image8<P>,
+    size: usize,
+    border: BorderMode,
+    group: &RuntimeRunner,
+) {
     if size == 0 || size > BOX_BLUR_MAX_FAST_SIZE {
         // size 0: the dense loop sums nothing and writes 0 everywhere; huge
         // kernels: keep the dense loop rather than widen the accumulators.
-        let runner = RuntimeRunner::Sync(cv_hal::DeviceId(0));
-        convolve_with_border_into_ctx(image, out, &box_kernel(size), border, &runner);
+        convolve_with_border_into_ctx(image, out, &box_kernel(size), border, group);
         return;
     }
+    if out.dimensions() != image.dimensions() {
+        *out = Image8::new(image.width(), image.height());
+    }
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    if width == 0 || height == 0 {
+        return;
+    }
+    let channels = usize::from(P::CHANNEL_COUNT);
+    let (src, out): (&[u8], &mut [u8]) = (image, out);
+    group.run(|| box_blur_rows(src, out, width, height, channels, size, border));
+}
 
-    let src = image.as_raw();
+/// The running sums of [`box_blur_cpu_with_border_into`], which documents
+/// them, for an image that is not empty and `size` up to
+/// [`BOX_BLUR_MAX_FAST_SIZE`].
+fn box_blur_rows(
+    src: &[u8],
+    out: &mut [u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    size: usize,
+    border: BorderMode,
+) {
+    let row_len = width * channels;
     let lo = -((size / 2) as isize);
     let hi = lo + size as isize - 1;
-    // A `Constant` border contributes `v` per out-of-image tap; every other
-    // mode maps the tap back into the image.
-    let constant = match border {
-        BorderMode::Constant(v) => v as u32,
-        _ => 0,
-    };
-    let tap = |row: &[u8], c: isize| -> u32 {
-        match map_coord(c, row.len(), border) {
-            Some(i) => row[i] as u32,
-            None => constant,
-        }
-    };
+    let fill = border_value(border);
+    let padding = RowPadding::new(width, channels, size / 2, (size - 1) / 2, border);
 
     // Horizontal window sums.
-    let mut hsum = vec![0u32; width * height];
-    hsum.par_chunks_mut(width)
-        .zip(src.par_chunks(width))
-        .for_each(|(hrow, row)| {
-            let mut s: u32 = (lo..=hi).map(|k| tap(row, k)).sum();
-            hrow[0] = s;
-            for x in 1..width {
-                s += tap(row, x as isize + hi);
-                s -= tap(row, x as isize - 1 + lo);
-                hrow[x] = s;
-            }
-        });
+    let mut hsum = vec![0u32; row_len * height];
+    hsum.par_chunks_mut(row_len)
+        .zip(src.par_chunks(row_len))
+        .for_each_init(
+            || vec![0u32; padding.row_len()],
+            |padded, (sums, row)| {
+                padding.pad(row, padded);
+                for c in 0..channels {
+                    let leaving = padded.iter().skip(c).step_by(channels);
+                    let entering = padded[size * channels..].iter().skip(c).step_by(channels);
+                    let mut sums = sums.iter_mut().skip(c).step_by(channels);
+                    let mut sum: u32 = leaving.clone().take(size).sum();
+                    if let Some(first) = sums.next() {
+                        *first = sum;
+                    }
+                    for ((out, &new), &old) in sums.zip(entering).zip(leaving) {
+                        sum = sum + new - old;
+                        *out = sum;
+                    }
+                }
+            },
+        );
     // Window sum of an out-of-image row under a `Constant` border.
-    let constant_row = vec![constant * size as u32; width];
+    let constant_row = vec![u32::from(fill) * size as u32; row_len];
     let hrow_at = |r: isize| -> &[u32] {
         match map_coord(r, height, border) {
-            Some(iy) => &hsum[iy * width..][..width],
+            Some(iy) => &hsum[iy * row_len..][..row_len],
             None => &constant_row,
         }
     };
@@ -887,13 +895,12 @@ pub fn box_blur_cpu_with_border_into(
 
     // Vertical running sums over bands of rows.
     const BAND: usize = 32;
-    out.as_mut()
-        .par_chunks_mut(width * BAND)
+    out.par_chunks_mut(row_len * BAND)
         .enumerate()
         .for_each(|(band, out_band)| {
             let y0 = band * BAND;
-            let rows = out_band.len() / width;
-            let mut col: Vec<u32> = vec![0; width];
+            let rows = out_band.len() / row_len;
+            let mut col: Vec<u32> = vec![0; row_len];
             for k in lo..=hi {
                 let r = hrow_at(y0 as isize + k);
                 for (c, &v) in col.iter_mut().zip(r) {
@@ -909,8 +916,8 @@ pub fn box_blur_cpu_with_border_into(
                         *c = *c + a - s;
                     }
                 }
-                let out_row = &mut out_band[dy * width..(dy + 1) * width];
-                for (x, (o, &s)) in out_row.iter_mut().zip(&col).enumerate() {
+                let out_row = &mut out_band[dy * row_len..][..row_len];
+                for (i, (o, &s)) in out_row.iter_mut().zip(&col).enumerate() {
                     let v = match &lut {
                         Some(lut) => lut[s as usize],
                         None => decide(s),
@@ -918,14 +925,14 @@ pub fn box_blur_cpu_with_border_into(
                     *o = if v != BOX_BLUR_REPLAY {
                         v as u8
                     } else {
-                        box_blur_dense_pixel(src, width, height, x, y, lo, hi, w, border)
+                        box_blur_dense_pixel(src, width, height, channels, i, y, lo, hi, w, border)
                     };
                 }
             }
         });
 }
 
-/// One pixel of the dense box convolution, in the dense loop's exact
+/// Sample `i` of row `y` of the dense box convolution, in the dense loop's exact
 /// accumulation order (rows outer, columns inner) and border handling.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
@@ -933,33 +940,32 @@ fn box_blur_dense_pixel(
     src: &[u8],
     width: usize,
     height: usize,
-    x: usize,
+    channels: usize,
+    i: usize,
     y: usize,
     lo: isize,
     hi: isize,
     w: f32,
     border: BorderMode,
 ) -> u8 {
-    let constant = match border {
-        BorderMode::Constant(v) => v as f32,
-        _ => 0.0,
-    };
+    let (x, c) = (i / channels, i % channels);
+    let constant = f32::from(border_value(border));
     let mut sum = 0.0f32;
     for ky in lo..=hi {
         let iy = map_coord(y as isize + ky, height, border);
         for kx in lo..=hi {
             let ix = map_coord(x as isize + kx, width, border);
             let v = match (ix, iy) {
-                (Some(ix), Some(iy)) => src[iy * width + ix] as f32,
+                (Some(ix), Some(iy)) => src[(iy * width + ix) * channels + c] as f32,
                 _ => constant,
             };
             sum += v * w;
         }
     }
-    sum.round_ties_even().clamp(0.0, 255.0) as u8
+    round_to_u8(sum)
 }
 
-pub fn sharpen(image: &GrayImage, amount: f32) -> GrayImage {
+pub fn sharpen<P: Pixel<Subpixel = u8>>(image: &Image8<P>, amount: f32) -> Image8<P> {
     let mut kernel = laplacian_kernel();
     for v in &mut kernel.data {
         *v *= -amount;
@@ -976,7 +982,7 @@ pub fn sharpen(image: &GrayImage, amount: f32) -> GrayImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Luma;
+    use image::{GrayImage, Luma};
 
     #[test]
     fn gaussian_kernel_1d_is_normalized() {

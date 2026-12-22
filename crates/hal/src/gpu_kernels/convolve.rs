@@ -64,13 +64,7 @@ pub fn convolve_2d<T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static>(
         mapped_at_creation: false,
     });
 
-    let (mode_int, const_val) = match border_mode {
-        BorderMode::Constant(v) => (0, v.to_f32()),
-        BorderMode::Replicate => (1, 0.0),
-        BorderMode::Reflect => (2, 0.0),
-        BorderMode::Wrap => (3, 0.0),
-        BorderMode::Reflect101 => (4, 0.0),
-    };
+    let (mode_int, const_val) = border_mode.shader_parameters();
 
     let params = ConvolveParams {
         width: w as u32,
@@ -145,17 +139,8 @@ struct SeparableParams {
     /// tensors are laid out `(c, h, w)` with the channels innermost, so a
     /// 3-channel image is 3 interleaved images rather than one long row.
     channels: u32,
-}
-
-/// Convert a `BorderMode` to its integer representation for GPU shaders.
-fn border_mode_to_int<T: Float>(mode: &BorderMode<T>) -> u32 {
-    match mode {
-        BorderMode::Constant(_) => 0,
-        BorderMode::Replicate => 1,
-        BorderMode::Reflect => 2,
-        BorderMode::Wrap => 3,
-        BorderMode::Reflect101 => 4,
-    }
+    /// Sample outside the image, for a constant border.
+    border_value: f32,
 }
 
 pub fn gaussian_blur<T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static>(
@@ -192,7 +177,7 @@ pub fn gaussian_blur_with_border<T: Float + bytemuck::Pod + bytemuck::Zeroable +
     let output_size = input.shape.len();
     let output_byte_size = (output_size * std::mem::size_of::<f32>()) as u64;
 
-    let border_int = border_mode_to_int(&border_mode);
+    let (border_int, border_value) = border_mode.shader_parameters();
 
     let temp_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Blur Temp Buffer"),
@@ -226,6 +211,7 @@ pub fn gaussian_blur_with_border<T: Float + bytemuck::Pod + bytemuck::Zeroable +
         is_vertical: 0,
         border_mode: border_int,
         channels: c as u32,
+        border_value,
     };
     let h_params_buf = ctx
         .device
@@ -264,6 +250,8 @@ pub fn gaussian_blur_with_border<T: Float + bytemuck::Pod + bytemuck::Zeroable +
         is_vertical: 1,
         border_mode: border_int,
         channels: c as u32,
+        // The rows outside have been through the horizontal pass too.
+        border_value: kernel_1d.iter().map(|tap| border_value * tap).sum(),
     };
     let v_params_buf = ctx
         .device
