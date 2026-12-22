@@ -15,6 +15,8 @@
 //! gives one. Sizes passed beside a tensor are `(width, height)`, as in
 //! `ComputeContext`.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
@@ -23,7 +25,9 @@ use cv_core::{CameraIntrinsics, Distortion};
 use crate::context::{
     BorderMode, ColorConversion, Interpolation, MorphologyType, ThresholdType, WarpType,
 };
+use crate::gpu_kernels::ITEMS_PER_PASS;
 use crate::gpu_kernels::cubecl_advanced::AdvancedContext;
+use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
 use crate::gpu_kernels::cubecl_proto as proto;
 
 use proto::{CUBE_DIM, cubes_for, f32_storage};
@@ -59,6 +63,22 @@ fn check_len(shape: &[usize], what: &str) -> crate::Result<usize> {
         .ok_or_else(|| {
             crate::Error::InvalidInput(format!("{what} has too many elements: {shape:?}"))
         })
+}
+
+/// `0..taps` in the ranges one launch may visit: a single cube cannot be split,
+/// and over a million taps it would keep the GPU for more than 100 ms.
+fn tap_ranges(taps: usize) -> impl Iterator<Item = (usize, usize)> {
+    let step = ITEMS_PER_PASS as usize;
+    (0..taps)
+        .step_by(step)
+        .map(move |from| (from, taps.min(from + step)))
+}
+
+/// Tells the shaders apart that `#[comptime]` arguments make of one kernel.
+fn variant(args: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    args.hash(&mut hasher);
+    hasher.finish()
 }
 
 // ============================================================================
@@ -98,6 +118,7 @@ mod pixel {
     /// [`order_key`](super::order_key) of the threshold.
     #[cube(launch_unchecked)]
     pub fn threshold_kernel(
+        grid: Grid,
         input: &Tensor<u32>,
         output: &mut Tensor<u32>,
         n: usize,
@@ -107,7 +128,7 @@ mod pixel {
         #[comptime] above: Pick,
         #[comptime] below: Pick,
     ) {
-        let i = ABSOLUTE_POS;
+        let i = grid.unit();
         if i >= n {
             terminate!();
         }
@@ -250,6 +271,7 @@ mod pixel {
     /// `(wr * r + wg * g) + wb * b`, every operation rounded as the CPU does.
     #[cube(launch_unchecked)]
     pub fn gray_kernel(
+        grid: Grid,
         input: &Tensor<u32>,
         output: &mut Tensor<u32>,
         n: usize,
@@ -258,7 +280,7 @@ mod pixel {
         wb: u32,
         #[comptime] bgr: bool,
     ) {
-        let i = ABSOLUTE_POS;
+        let i = grid.unit();
         if i >= n {
             terminate!();
         }
@@ -274,8 +296,8 @@ mod pixel {
 
     /// One plane copied into three.
     #[cube(launch_unchecked)]
-    pub fn gray_to_rgb_kernel(input: &Tensor<u32>, output: &mut Tensor<u32>, n: usize) {
-        let i = ABSOLUTE_POS;
+    pub fn gray_to_rgb_kernel(grid: Grid, input: &Tensor<u32>, output: &mut Tensor<u32>, n: usize) {
+        let i = grid.unit();
         if i >= n {
             terminate!();
         }
@@ -317,21 +339,29 @@ pub fn threshold(
     } else {
         order_key(thresh.to_bits())
     };
-    unsafe {
-        pixel::threshold_kernel::launch_unchecked(
-            client,
-            cubes_for(n),
-            CubeDim::new_1d(CUBE_DIM),
-            proto::packed(client, input).into_arg(),
-            output.clone().into_arg(),
-            n,
-            thresh.to_bits(),
-            thresh_key,
-            max_value.to_bits(),
-            above,
-            below,
-        )
-    };
+    let input = proto::packed(client, input);
+    launch::run(
+        client,
+        Kernel::new("pixel::threshold_kernel").variant(variant((above, below))),
+        1,
+        cubes_for(n),
+        |cubes, grid| unsafe {
+            pixel::threshold_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                output.clone().into_arg(),
+                n,
+                thresh.to_bits(),
+                thresh_key,
+                max_value.to_bits(),
+                above,
+                below,
+            )
+        },
+    );
     Ok(output)
 }
 
@@ -363,32 +393,49 @@ pub fn cvt_color(
     if n == 0 {
         return Ok(output);
     }
-    let (input, cube) = (proto::packed(client, input), CubeDim::new_1d(CUBE_DIM));
-    unsafe {
-        if to_rgb {
-            pixel::gray_to_rgb_kernel::launch_unchecked(
-                client,
-                cubes_for(n),
-                cube,
-                input.into_arg(),
-                output.clone().into_arg(),
-                n,
-            )
-        } else {
-            pixel::gray_kernel::launch_unchecked(
-                client,
-                cubes_for(n),
-                cube,
-                input.into_arg(),
-                output.clone().into_arg(),
-                n,
-                0.299f32.to_bits(),
-                0.587f32.to_bits(),
-                0.114f32.to_bits(),
-                code == ColorConversion::BgrToGray,
-            )
-        }
-    };
+    let input = proto::packed(client, input);
+    let cube = CubeDim::new_1d(CUBE_DIM);
+    if to_rgb {
+        launch::run(
+            client,
+            Kernel::new("pixel::gray_to_rgb_kernel"),
+            1,
+            cubes_for(n),
+            |cubes, grid| unsafe {
+                pixel::gray_to_rgb_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    cube,
+                    grid,
+                    input.clone().into_arg(),
+                    output.clone().into_arg(),
+                    n,
+                )
+            },
+        );
+    } else {
+        launch::run(
+            client,
+            Kernel::new("pixel::gray_kernel"),
+            1,
+            cubes_for(n),
+            |cubes, grid| unsafe {
+                pixel::gray_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    cube,
+                    grid,
+                    input.clone().into_arg(),
+                    output.clone().into_arg(),
+                    n,
+                    0.299f32.to_bits(),
+                    0.587f32.to_bits(),
+                    0.114f32.to_bits(),
+                    code == ColorConversion::BgrToGray,
+                )
+            },
+        );
+    }
     Ok(output)
 }
 
@@ -519,6 +566,7 @@ mod resample {
     /// the rows.
     #[cube(launch_unchecked)]
     pub fn resize_nearest_kernel(
+        grid: Grid,
         input: &Tensor<u32>,
         pixels: &Tensor<u32>,
         output: &mut Tensor<u32>,
@@ -527,9 +575,9 @@ mod resample {
         dst_w: u32,
         dst_h: u32,
     ) {
-        let x = ABSOLUTE_POS_X as u32;
-        let y = ABSOLUTE_POS_Y as u32;
-        let z = ABSOLUTE_POS_Z as u32;
+        let x = grid.unit_x();
+        let y = grid.unit_y();
+        let z = grid.cube_z();
         if x >= dst_w || y >= dst_h {
             terminate!();
         }
@@ -575,6 +623,7 @@ mod resample {
     /// an axis that has no taps.
     #[cube(launch_unchecked)]
     pub fn resize_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         output: &mut Tensor<f32>,
         src_w: u32,
@@ -584,9 +633,9 @@ mod resample {
         #[comptime] taps_x: usize,
         #[comptime] taps_y: usize,
     ) {
-        let x = ABSOLUTE_POS_X as u32;
-        let y = ABSOLUTE_POS_Y as u32;
-        let z = ABSOLUTE_POS_Z as u32;
+        let x = grid.unit_x();
+        let y = grid.unit_y();
+        let z = grid.cube_z();
         if x >= dst_w || y >= dst_h {
             terminate!();
         }
@@ -738,20 +787,29 @@ pub fn resize_with(
         let pixels = nearest_pixels(w, nw).chain(nearest_pixels(h, nh)).collect();
         let output = proto::empty(client, out_shape, f32_storage());
         let cubes = tile_cubes(c, nh, nw, "resize output")?;
-        unsafe {
-            resample::resize_nearest_kernel::launch_unchecked(
-                client,
-                cubes,
-                tile_dim(),
-                proto::packed(client, input).into_arg(),
-                upload_u32(client, pixels).into_arg(),
-                output.clone().into_arg(),
-                w as u32,
-                h as u32,
-                nw as u32,
-                nh as u32,
-            )
-        };
+        let input = proto::packed(client, input);
+        let pixels = upload_u32(client, pixels);
+        launch::run(
+            client,
+            Kernel::new("resample::resize_nearest_kernel"),
+            1,
+            cubes,
+            |cubes, grid| unsafe {
+                resample::resize_nearest_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    tile_dim(),
+                    grid,
+                    input.clone().into_arg(),
+                    pixels.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as u32,
+                    h as u32,
+                    nw as u32,
+                    nh as u32,
+                )
+            },
+        );
         return Ok(output);
     }
 
@@ -775,21 +833,28 @@ pub fn resize_with(
         check_len(&[c, dst_h, dst_w], "resize output")?;
         let cubes = tile_cubes(c, dst_h, dst_w, "resize output")?;
         let output = proto::empty(client, with_size(input, dst_h, dst_w), f32_storage());
-        unsafe {
-            resample::resize_kernel::launch_unchecked(
-                client,
-                cubes,
-                tile_dim(),
-                image.into_arg(),
-                output.clone().into_arg(),
-                src_w as u32,
-                src_h as u32,
-                dst_w as u32,
-                dst_h as u32,
-                taps_x,
-                taps_y,
-            )
-        };
+        launch::run(
+            client,
+            Kernel::new("resample::resize_kernel").variant(variant((taps_x, taps_y))),
+            1,
+            cubes,
+            |cubes, grid| unsafe {
+                resample::resize_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    tile_dim(),
+                    grid,
+                    image.clone().into_arg(),
+                    output.clone().into_arg(),
+                    src_w as u32,
+                    src_h as u32,
+                    dst_w as u32,
+                    dst_h as u32,
+                    taps_x,
+                    taps_y,
+                )
+            },
+        );
         image = output;
     }
     Ok(image)
@@ -989,6 +1054,7 @@ mod sampling {
     /// Samples every plane at the coordinates two maps give.
     #[cube(launch_unchecked)]
     pub fn remap_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         map_x: &Tensor<f32>,
         map_y: &Tensor<f32>,
@@ -1000,9 +1066,9 @@ mod sampling {
         outside: f32,
         #[comptime] how: Sampling,
     ) {
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
-        let z = ABSOLUTE_POS_Z as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
+        let z = grid.cube_z() as i32;
         if x >= dst_w || y >= dst_h {
             terminate!();
         }
@@ -1020,6 +1086,7 @@ mod sampling {
     /// and `fx fy cx cy k1 k2 k3 p1 p2` after it distort and project those.
     #[cube(launch_unchecked)]
     pub fn project_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         projection: &Sequence<f32>,
         output: &mut Tensor<f32>,
@@ -1031,9 +1098,9 @@ mod sampling {
         #[comptime] camera: bool,
         #[comptime] how: Sampling,
     ) {
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
-        let z = ABSOLUTE_POS_Z as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
+        let z = grid.cube_z() as i32;
         if x >= dst_w || y >= dst_h {
             terminate!();
         }
@@ -1073,23 +1140,31 @@ fn project(
     let (c, h, w) = image_shape(input, what)?;
     let cubes = tile_cubes(c, nh, nw, what)?;
     let output = proto::empty(client, with_size(input, nh, nw), f32_storage());
-    unsafe {
-        sampling::project_kernel::launch_unchecked(
-            client,
-            cubes,
-            tile_dim(),
-            proto::packed(client, input).into_arg(),
-            projection.iter().copied().collect(),
-            output.clone().into_arg(),
-            w as i32,
-            h as i32,
-            nw as i32,
-            nh as i32,
-            outside,
-            projection.len() > 9,
-            how,
-        )
-    };
+    let input = proto::packed(client, input);
+    launch::run(
+        client,
+        Kernel::new("sampling::project_kernel").variant(variant((projection.len() > 9, how))),
+        1,
+        cubes,
+        |cubes, grid| unsafe {
+            sampling::project_kernel::launch_unchecked(
+                client,
+                cubes,
+                tile_dim(),
+                grid,
+                input.clone().into_arg(),
+                projection.iter().copied().collect(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                nw as i32,
+                nh as i32,
+                outside,
+                projection.len() > 9,
+                how,
+            )
+        },
+    );
     Ok(output)
 }
 
@@ -1218,24 +1293,35 @@ pub fn remap(
         ));
     }
     let (border, outside) = split_border(border_mode);
+    let how = Sampling::new(interpolation, NearestRule::HalfEven, Edge::Blend(border));
     let cubes = tile_cubes(c, nh, nw, "remap output")?;
-    unsafe {
-        sampling::remap_kernel::launch_unchecked(
-            client,
-            cubes,
-            tile_dim(),
-            proto::packed(client, input).into_arg(),
-            proto::packed(client, map_x).into_arg(),
-            proto::packed(client, map_y).into_arg(),
-            output.clone().into_arg(),
-            w as i32,
-            h as i32,
-            nw as i32,
-            nh as i32,
-            outside,
-            Sampling::new(interpolation, NearestRule::HalfEven, Edge::Blend(border)),
-        )
-    };
+    let input = proto::packed(client, input);
+    let map_x = proto::packed(client, map_x);
+    let map_y = proto::packed(client, map_y);
+    launch::run(
+        client,
+        Kernel::new("sampling::remap_kernel").variant(variant(how)),
+        1,
+        cubes,
+        |cubes, grid| unsafe {
+            sampling::remap_kernel::launch_unchecked(
+                client,
+                cubes,
+                tile_dim(),
+                grid,
+                input.clone().into_arg(),
+                map_x.clone().into_arg(),
+                map_y.clone().into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                nw as i32,
+                nh as i32,
+                outside,
+                how,
+            )
+        },
+    );
     Ok(output)
 }
 
@@ -1359,6 +1445,7 @@ mod morph {
     /// horizontally into shared memory, then reduces that vertically.
     #[cube(launch_unchecked)]
     pub fn rect_tile_kernel(
+        grid: Grid,
         input: &Tensor<u32>,
         output: &mut Tensor<u32>,
         width: i32,
@@ -1371,9 +1458,9 @@ mod morph {
     ) {
         let cells = comptime!((TILE + kh - 1) * TILE);
         let mut rows = Shared::<[u32]>::new_slice(cells);
-        let plane = CUBE_POS_Z as i32 * width * height;
-        let ox = CUBE_POS_X as i32 * comptime!(TILE as i32) - left;
-        let oy = CUBE_POS_Y as i32 * comptime!(TILE as i32) - up;
+        let plane = grid.cube_z() as i32 * width * height;
+        let ox = grid.cube_x() as i32 * comptime!(TILE as i32) - left;
+        let oy = grid.cube_y() as i32 * comptime!(TILE as i32) - up;
         let mut i = UNIT_POS as usize;
         while i < cells {
             let row = clamp(oy + (i / TILE) as i32, 0i32, height - 1i32);
@@ -1390,8 +1477,8 @@ mod morph {
         }
         sync_cube();
 
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x < width && y < height {
             let base = UNIT_POS_Y as usize * TILE + UNIT_POS_X as usize;
             let mut key = identity(dilate);
@@ -1407,6 +1494,7 @@ mod morph {
     /// none beyond `last`, all relative to the output pixel; replicate border.
     #[cube(launch_unchecked)]
     pub fn line_kernel(
+        grid: Grid,
         input: &Tensor<u32>,
         output: &mut Tensor<u32>,
         width: i32,
@@ -1420,12 +1508,12 @@ mod morph {
         #[comptime] reads_keys: bool,
         #[comptime] writes_keys: bool,
     ) {
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x >= width || y >= height {
             terminate!();
         }
-        let plane = ABSOLUTE_POS_Z as i32 * width * height;
+        let plane = grid.cube_z() as i32 * width * height;
         let mut key = identity(dilate);
         for t in 0..taps {
             let offset = min(first + t * step, last);
@@ -1457,6 +1545,7 @@ mod morph {
     /// to the first pixel the output's element could touch.
     #[cube(launch_unchecked)]
     pub fn element_tile_kernel(
+        grid: Grid,
         input: &Tensor<u32>,
         offsets: &Tensor<u32>,
         output: &mut Tensor<u32>,
@@ -1471,9 +1560,9 @@ mod morph {
     ) {
         let cells = comptime!(edge_x * edge_y);
         let mut tile = Shared::<[u32]>::new_slice(cells);
-        let plane = CUBE_POS_Z as i32 * width * height;
-        let ox = CUBE_POS_X as i32 * comptime!(TILE as i32) - left;
-        let oy = CUBE_POS_Y as i32 * comptime!(TILE as i32) - up;
+        let plane = grid.cube_z() as i32 * width * height;
+        let ox = grid.cube_x() as i32 * comptime!(TILE as i32) - left;
+        let oy = grid.cube_y() as i32 * comptime!(TILE as i32) - up;
         let mut i = UNIT_POS as usize;
         while i < cells {
             let row = clamp(oy + (i / edge_x) as i32, 0i32, height - 1i32);
@@ -1483,8 +1572,8 @@ mod morph {
         }
         sync_cube();
 
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x < width && y < height {
             let base = UNIT_POS_Y * comptime!(edge_x as u32) + UNIT_POS_X;
             let mut key = identity(dilate);
@@ -1497,36 +1586,45 @@ mod morph {
 
     /// Any element, reading every tap from the image. `offsets` holds the
     /// column and then the row of each tap relative to the output pixel.
+    ///
+    /// One launch visits the taps `from..to`, so that no cube runs for long;
+    /// the output holds the best of the ones before.
     #[cube(launch_unchecked)]
     pub fn element_direct_kernel(
+        grid: Grid,
         input: &Tensor<u32>,
         offsets: &Tensor<i32>,
         output: &mut Tensor<u32>,
         width: i32,
         height: i32,
-        taps: u32,
+        from: u32,
+        to: u32,
         #[comptime] dilate: bool,
     ) {
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x >= width || y >= height {
             terminate!();
         }
-        let plane = ABSOLUTE_POS_Z as i32 * width * height;
+        let plane = grid.cube_z() as i32 * width * height;
+        let index = (plane + y * width + x) as usize;
         let mut key = identity(dilate);
-        for t in 0..taps {
+        if from > 0 {
+            key = encode(output[index], dilate);
+        }
+        for t in from..to {
             let column = clamp(x + offsets[(2u32 * t) as usize], 0i32, width - 1i32);
             let row = clamp(y + offsets[(2u32 * t + 1u32) as usize], 0i32, height - 1i32);
             let v = input[(plane + row * width + column) as usize];
             key = better(key, encode(v, dilate), dilate);
         }
-        output[(plane + y * width + x) as usize] = decode(key);
+        output[index] = decode(key);
     }
 
     #[cube(launch_unchecked)]
-    pub fn fill_kernel(output: &mut Tensor<f32>, n: usize, value: f32) {
-        if ABSOLUTE_POS < n {
-            output[ABSOLUTE_POS] = value;
+    pub fn fill_kernel(grid: Grid, output: &mut Tensor<f32>, n: usize, value: f32) {
+        if grid.unit() < n {
+            output[grid.unit()] = value;
         }
     }
 }
@@ -1599,16 +1697,23 @@ pub fn morphology(
             let identity = if dilate { 0.0 } else { 255.0 };
             let output = proto::empty(client, input.shape().clone(), f32_storage());
             let (n, cube) = (c * h * w, CubeDim::new_1d(CUBE_DIM));
-            unsafe {
-                morph::fill_kernel::launch_unchecked(
-                    client,
-                    cubes_for(n),
-                    cube,
-                    output.clone().into_arg(),
-                    n,
-                    identity,
-                )
-            };
+            launch::run(
+                client,
+                Kernel::new("morph::fill_kernel"),
+                1,
+                cubes_for(n),
+                |cubes, grid| unsafe {
+                    morph::fill_kernel::launch_unchecked(
+                        client,
+                        cubes,
+                        cube,
+                        grid,
+                        output.clone().into_arg(),
+                        n,
+                        identity,
+                    )
+                },
+            );
             output
         } else if let Some(reach) = centred_rectangle(&taps) {
             // Growing a rectangle n times is growing it once by n times its
@@ -1654,22 +1759,29 @@ fn morph_rectangle(
     let (kw, kh) = (reach.left + reach.right + 1, reach.up + reach.down + 1);
     if kw.max(kh) <= RECT_MAX_TILED {
         let output = new_image();
-        unsafe {
-            morph::rect_tile_kernel::launch_unchecked(
-                client,
-                cubes,
-                tile_dim(),
-                input.clone().into_arg(),
-                output.clone().into_arg(),
-                w as i32,
-                h as i32,
-                reach.left as i32,
-                reach.up as i32,
-                kw,
-                kh,
-                dilate,
-            )
-        };
+        launch::run(
+            client,
+            Kernel::new("morph::rect_tile_kernel").variant(variant((kw, kh, dilate))),
+            1,
+            cubes,
+            |cubes, grid| unsafe {
+                morph::rect_tile_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    tile_dim(),
+                    grid,
+                    input.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    reach.left as i32,
+                    reach.up as i32,
+                    kw,
+                    kh,
+                    dilate,
+                )
+            },
+        );
         return Ok(output);
     }
 
@@ -1678,25 +1790,37 @@ fn morph_rectangle(
     let mut image = input.clone();
     for (i, pass) in passes.iter().enumerate() {
         let output = new_image();
-        unsafe {
-            morph::line_kernel::launch_unchecked(
-                client,
-                cubes.clone(),
-                tile_dim(),
-                image.into_arg(),
-                output.clone().into_arg(),
-                w as i32,
-                h as i32,
-                pass.first,
-                pass.step,
-                pass.last,
-                pass.taps,
+        launch::run(
+            client,
+            Kernel::new("morph::line_kernel").variant(variant((
                 pass.vertical,
                 dilate,
                 i > 0,
                 i + 1 < passes.len(),
-            )
-        };
+            ))),
+            pass.taps as usize,
+            cubes.clone(),
+            |cubes, grid| unsafe {
+                morph::line_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    tile_dim(),
+                    grid,
+                    image.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    pass.first,
+                    pass.step,
+                    pass.last,
+                    pass.taps,
+                    pass.vertical,
+                    dilate,
+                    i > 0,
+                    i + 1 < passes.len(),
+                )
+            },
+        );
         image = output;
     }
     Ok(image)
@@ -1763,43 +1887,63 @@ fn morph_element(
             .iter()
             .map(|&(x, y)| (y - y0) as u32 * edge_x as u32 + (x - x0) as u32)
             .collect();
-        unsafe {
-            morph::element_tile_kernel::launch_unchecked(
-                client,
-                cubes,
-                tile_dim(),
-                input.clone().into_arg(),
-                upload_u32(client, offsets).into_arg(),
-                output.clone().into_arg(),
-                w as i32,
-                h as i32,
-                -x0,
-                -y0,
-                taps.len() as u32,
-                edge_x,
-                edge_y,
-                dilate,
-            )
-        };
+        let offsets = upload_u32(client, offsets);
+        launch::run(
+            client,
+            Kernel::new("morph::element_tile_kernel").variant(variant((edge_x, edge_y, dilate))),
+            taps.len(),
+            cubes,
+            |cubes, grid| unsafe {
+                morph::element_tile_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    tile_dim(),
+                    grid,
+                    input.clone().into_arg(),
+                    offsets.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    -x0,
+                    -y0,
+                    taps.len() as u32,
+                    edge_x,
+                    edge_y,
+                    dilate,
+                )
+            },
+        );
     } else {
         let offsets: Vec<u32> = taps
             .iter()
             .flat_map(|&(x, y)| [x as u32, y as u32])
             .collect();
-        unsafe {
-            morph::element_direct_kernel::launch_unchecked(
+        let offsets = upload_u32(client, offsets);
+        let kernel = Kernel::new("morph::element_direct_kernel").variant(variant(dilate));
+        for (from, to) in tap_ranges(taps.len()) {
+            launch::run(
                 client,
-                cubes,
-                tile_dim(),
-                input.clone().into_arg(),
-                upload_u32(client, offsets).into_arg(),
-                output.clone().into_arg(),
-                w as i32,
-                h as i32,
-                taps.len() as u32,
-                dilate,
-            )
-        };
+                kernel,
+                to - from,
+                cubes.clone(),
+                |cubes, grid| unsafe {
+                    morph::element_direct_kernel::launch_unchecked(
+                        client,
+                        cubes,
+                        tile_dim(),
+                        grid,
+                        input.clone().into_arg(),
+                        offsets.clone().into_arg(),
+                        output.clone().into_arg(),
+                        w as i32,
+                        h as i32,
+                        from as u32,
+                        to as u32,
+                        dilate,
+                    )
+                },
+            );
+        }
     }
     Ok(output)
 }
@@ -1824,6 +1968,7 @@ mod pyramid {
     /// where the 5x5 window takes 25.
     #[cube(launch_unchecked)]
     pub fn pyramid_down_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         output: &mut Tensor<f32>,
         src_w: i32,
@@ -1833,9 +1978,9 @@ mod pyramid {
     ) {
         let cells = comptime!(ROWS * TILE);
         let mut rows = Shared::<[f32]>::new_slice(cells);
-        let z = CUBE_POS_Z as i32;
-        let ox = CUBE_POS_X as i32 * comptime!(TILE as i32);
-        let oy = CUBE_POS_Y as i32 * comptime!(TILE as i32);
+        let z = grid.cube_z() as i32;
+        let ox = grid.cube_x() as i32 * comptime!(TILE as i32);
+        let oy = grid.cube_y() as i32 * comptime!(TILE as i32);
         let mut i = UNIT_POS as usize;
         while i < cells {
             let row = 2i32 * oy + (i / TILE) as i32 - 2i32;
@@ -1853,8 +1998,8 @@ mod pyramid {
         }
         sync_cube();
 
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x < dst_w && y < dst_h {
             let base = 2usize * UNIT_POS_Y as usize * TILE + UNIT_POS_X as usize;
             let mut sum = 0.0f32;
@@ -1886,19 +2031,27 @@ pub fn pyramid_down(ctx: &AdvancedContext, input: &TensorHandle) -> crate::Resul
         return Ok(output);
     }
     let cubes = tile_cubes(c, nh, nw, "pyramid_down output")?;
-    unsafe {
-        pyramid::pyramid_down_kernel::launch_unchecked(
-            client,
-            cubes,
-            tile_dim(),
-            proto::packed(client, input).into_arg(),
-            output.clone().into_arg(),
-            w as i32,
-            h as i32,
-            nw as i32,
-            nh as i32,
-        )
-    };
+    let input = proto::packed(client, input);
+    launch::run(
+        client,
+        Kernel::new("pyramid::pyramid_down_kernel"),
+        1,
+        cubes,
+        |cubes, grid| unsafe {
+            pyramid::pyramid_down_kernel::launch_unchecked(
+                client,
+                cubes,
+                tile_dim(),
+                grid,
+                input.clone().into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                nw as i32,
+                nh as i32,
+            )
+        },
+    );
     Ok(output)
 }
 
@@ -1941,6 +2094,7 @@ mod filter {
     /// and not once per tap.
     #[cube(launch_unchecked)]
     pub fn filter_tile_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         weights: &Tensor<f32>,
         output: &mut Tensor<f32>,
@@ -1954,9 +2108,9 @@ mod filter {
         let edge = comptime!(TILE + kw - 1);
         let cells = comptime!((TILE + kw - 1) * (TILE + kh - 1));
         let mut tile = Shared::<[f32]>::new_slice(cells);
-        let plane = CUBE_POS_Z as i32 * width * height;
-        let ox = CUBE_POS_X as i32 * comptime!(TILE as i32) - comptime!((kw / 2) as i32);
-        let oy = CUBE_POS_Y as i32 * comptime!(TILE as i32) - comptime!((kh / 2) as i32);
+        let plane = grid.cube_z() as i32 * width * height;
+        let ox = grid.cube_x() as i32 * comptime!(TILE as i32) - comptime!((kw / 2) as i32);
+        let oy = grid.cube_y() as i32 * comptime!(TILE as i32) - comptime!((kh / 2) as i32);
         let mut i = UNIT_POS as usize;
         while i < cells {
             let column = ox + (i % edge) as i32;
@@ -1966,8 +2120,8 @@ mod filter {
         }
         sync_cube();
 
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x < width && y < height {
             let base = UNIT_POS_Y as usize * edge + UNIT_POS_X as usize;
             let mut sum = 0.0f32;
@@ -1983,8 +2137,12 @@ mod filter {
     }
 
     /// A filter of any size, reading every tap from the image.
+    ///
+    /// One launch visits the taps `from..to`, row by row, so that no cube runs
+    /// for long; the output holds the sum of the ones before.
     #[cube(launch_unchecked)]
     pub fn filter_direct_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         weights: &Tensor<f32>,
         output: &mut Tensor<f32>,
@@ -1992,25 +2150,35 @@ mod filter {
         height: i32,
         kw: i32,
         kh: i32,
+        from: i32,
+        to: i32,
         outside: f32,
         #[comptime] border: Border,
     ) {
-        let x = ABSOLUTE_POS_X as i32;
-        let y = ABSOLUTE_POS_Y as i32;
+        let x = grid.unit_x() as i32;
+        let y = grid.unit_y() as i32;
         if x >= width || y >= height {
             terminate!();
         }
-        let plane = ABSOLUTE_POS_Z as i32 * width * height;
+        let plane = grid.cube_z() as i32 * width * height;
+        let index = (plane + y * width + x) as usize;
         let mut sum = 0.0f32;
-        for j in 0..kh {
-            for i in 0..kw {
-                let column = x + i - kw / 2i32;
-                let row = y + j - kh / 2i32;
-                let v = pixel(input, plane, width, height, column, row, outside, border);
-                sum += v * weights[(j * kw + i) as usize];
+        if from > 0 {
+            sum = output[index];
+        }
+        let left = x - kw / 2i32;
+        let mut row = y - kh / 2i32 + from / kw;
+        let mut i = from % kw;
+        for t in from..to {
+            let v = pixel(input, plane, width, height, left + i, row, outside, border);
+            sum += v * weights[t as usize];
+            i += 1;
+            if i == kw {
+                i = 0;
+                row += 1;
             }
         }
-        output[(plane + y * width + x) as usize] = sum;
+        output[index] = sum;
     }
 }
 
@@ -2048,39 +2216,62 @@ pub fn convolve_2d(
     let cubes = tile_cubes(c, h, w, "convolve_2d input")?;
     let (border, outside) = split_border(border_mode);
     if (TILE + kw - 1).saturating_mul(TILE + kh - 1) <= TILE_SMEM {
-        unsafe {
-            filter::filter_tile_kernel::launch_unchecked(
-                client,
-                cubes,
-                tile_dim(),
-                proto::packed(client, input).into_arg(),
-                proto::packed(client, kernel).into_arg(),
-                output.clone().into_arg(),
-                w as i32,
-                h as i32,
-                outside,
-                kw,
-                kh,
-                border,
-            )
-        };
+        let input = proto::packed(client, input);
+        let kernel = proto::packed(client, kernel);
+        launch::run(
+            client,
+            Kernel::new("filter::filter_tile_kernel").variant(variant((kw, kh, border))),
+            1,
+            cubes,
+            |cubes, grid| unsafe {
+                filter::filter_tile_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    tile_dim(),
+                    grid,
+                    input.clone().into_arg(),
+                    kernel.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    outside,
+                    kw,
+                    kh,
+                    border,
+                )
+            },
+        );
     } else {
-        unsafe {
-            filter::filter_direct_kernel::launch_unchecked(
+        let input = proto::packed(client, input);
+        let kernel = proto::packed(client, kernel);
+        let name = Kernel::new("filter::filter_direct_kernel").variant(variant(border));
+        for (from, to) in tap_ranges(kw * kh) {
+            launch::run(
                 client,
-                cubes,
-                tile_dim(),
-                proto::packed(client, input).into_arg(),
-                proto::packed(client, kernel).into_arg(),
-                output.clone().into_arg(),
-                w as i32,
-                h as i32,
-                kw as i32,
-                kh as i32,
-                outside,
-                border,
-            )
-        };
+                name,
+                to - from,
+                cubes.clone(),
+                |cubes, grid| unsafe {
+                    filter::filter_direct_kernel::launch_unchecked(
+                        client,
+                        cubes,
+                        tile_dim(),
+                        grid,
+                        input.clone().into_arg(),
+                        kernel.clone().into_arg(),
+                        output.clone().into_arg(),
+                        w as i32,
+                        h as i32,
+                        kw as i32,
+                        kh as i32,
+                        from as i32,
+                        to as i32,
+                        outside,
+                        border,
+                    )
+                },
+            );
+        }
     }
     Ok(output)
 }

@@ -18,7 +18,7 @@
 #![cfg(feature = "cubecl")]
 
 use std::hint::black_box;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use BorderMode::{Constant, Reflect, Reflect101, Replicate, Wrap};
 use Interpolation::{Cubic, Lanczos, Linear, Nearest};
@@ -34,6 +34,7 @@ use cv_hal::cpu::CpuBackend;
 use cv_hal::gpu::GpuContext;
 use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
 use cv_hal::gpu_kernels::cubecl_geometry as geo;
+use cv_hal::gpu_kernels::cubecl_launch as launch;
 use cv_hal::gpu_kernels::cubecl_proto as proto;
 use cv_hal::tensor_ext::TensorToGpu;
 
@@ -1071,6 +1072,8 @@ fn morphology_of_any_float() {
             cross(5),
             asym(),
             ellipse(61),
+            // More taps than one launch visits.
+            ellipse(151),
         ] {
             let (kh, kw) = element.1;
             let offsets: Vec<_> = (0..kh * kw)
@@ -1225,6 +1228,110 @@ fn convolve_2d_matches_the_cpu_backend_at_every_pixel() {
         }
     }
     check(failures);
+}
+
+/// More taps than one launch visits, so the sum is carried over, in the middle
+/// of a row and at its end.
+#[test]
+fn convolve_2d_with_a_huge_kernel_matches_the_cpu_backend() {
+    let cpu = CpuBackend::new().unwrap();
+    let mut failures = Vec::new();
+    let (h, w) = (19, 21);
+    let data = fractional(2 * h * w);
+    let cpu_img = cpu_tensor(&data, 2, h, w);
+    for (rt, ctx) in runtimes() {
+        let img = upload(&ctx, &data, &[2, h, w]);
+        for (kh, kw) in [(131, 130), (3, 8192)] {
+            let n = (kh * kw) as f32;
+            let weights: Vec<f32> = texture(kh * kw).iter().map(|v| v / 128.0 / n).collect();
+            let kernel = upload(&ctx, &weights, &[kh, kw]);
+            let cpu_kernel = cpu_tensor(&weights, 1, kh, kw);
+            for border in BORDERS {
+                let out = geo::convolve_2d(&ctx, &img, &kernel, border).unwrap();
+                let want = cpu.convolve_2d(&cpu_img, &cpu_kernel, border).unwrap();
+                let label = format!("{rt} {kh}x{kw} {border:?}");
+                let want = want.as_slice().unwrap();
+                compare(&mut failures, label, &download(&ctx, &out), want, 1e-2);
+            }
+        }
+    }
+    check(failures);
+}
+
+// ------------------------------------------------------------------ launching
+
+/// Every kernel is launched in slices to leave the GPU to others in between,
+/// and where a slice ends must not show in the result.
+#[test]
+fn results_do_not_depend_on_the_slice_budget() {
+    let (h, w) = (45usize, 201usize);
+    let k = CameraIntrinsics::new(150.0, 150.0, 100.0, 22.0, w as u32, h as u32);
+    let d = Distortion::new(0.1, -0.02, 0.001, 0.002, 0.0);
+    let id = nalgebra::Matrix3::identity();
+    let data = fractional(3 * h * w);
+    let weights: Vec<f32> = texture(51 * 51).iter().map(|v| v / 255.0).collect();
+    let map: Vec<f32> = texture(h * w).iter().map(|v| v / 4.0).collect();
+    for (rt, ctx) in runtimes() {
+        let ctx = &ctx;
+        let img = upload(ctx, &data, &[3, h, w]);
+        let gray = upload(ctx, &data[..h * w], &[h, w]);
+        let map = upload(ctx, &map, &[h, w]);
+        let small = upload(ctx, &weights[..15], &[3, 5]);
+        let large = upload(ctx, &weights, &[51, 51]);
+        let run = || {
+            let morph = |element: Element, iterations| {
+                geo::morphology(ctx, &img, Open, &element.0, element.1, iterations)
+            };
+            [
+                (
+                    "threshold",
+                    geo::threshold(ctx, &img, 99.0, 1.0, ThresholdType::ToZero),
+                ),
+                (
+                    "to gray",
+                    geo::cvt_color(ctx, &img, ColorConversion::RgbToGray),
+                ),
+                (
+                    "to rgb",
+                    geo::cvt_color(ctx, &gray, ColorConversion::GrayToRgb),
+                ),
+                ("nearest", geo::resize_with(ctx, &img, (99, 80), Nearest)),
+                ("linear", geo::resize(ctx, &img, (99, 80))),
+                ("lanczos", geo::resize_with(ctx, &img, (99, 80), Lanczos)),
+                (
+                    "warp",
+                    geo::warp(ctx, &img, &AFFINE, (99, 80), WarpType::Affine),
+                ),
+                ("remap", geo::remap(ctx, &img, &map, &map, Cubic, Wrap)),
+                (
+                    "undistort",
+                    geo::undistort(ctx, &img, &k, &d, &id, &k, Linear, Reflect),
+                ),
+                ("no taps", morph((vec![0; 9], (3, 3)), 1)),
+                ("rectangle", morph(rect(3, 5), 1)),
+                ("lines", morph(rect(19, 40), 1)),
+                ("element", morph(asym(), 2)),
+                ("large element", morph(ellipse(61), 1)),
+                ("pyramid_down", geo::pyramid_down(ctx, &img)),
+                ("filter", geo::convolve_2d(ctx, &img, &small, Reflect101)),
+                (
+                    "large filter",
+                    geo::convolve_2d(ctx, &img, &large, Constant(7.5)),
+                ),
+            ]
+            .map(|(name, out)| (name, download(ctx, &out.unwrap())))
+        };
+        let budget = launch::slice_budget(ctx.client());
+        launch::set_slice_budget(ctx.client(), None);
+        let whole = run();
+        // One cube, then at most twice as many as before.
+        launch::set_slice_budget(ctx.client(), Some(Duration::from_nanos(1)));
+        let sliced = run();
+        launch::set_slice_budget(ctx.client(), budget);
+        for ((name, whole), (_, sliced)) in whole.iter().zip(&sliced) {
+            assert_eq!(whole, sliced, "{rt} {name}");
+        }
+    }
 }
 
 // -------------------------------------------------- bad and empty input, NaN
