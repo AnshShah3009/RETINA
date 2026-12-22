@@ -1,5 +1,5 @@
 //! Built-in 8x8 bitmap font for draw_text (ASCII 32-126, 95 glyphs).
-//! Each glyph is 8 bytes, one byte per row, MSB = leftmost pixel.
+//! Each glyph is 8 bytes, one byte per row, lowest bit = leftmost pixel.
 
 #[rustfmt::skip]
 pub const FONT_8X8: [[u8; 8]; 95] = [
