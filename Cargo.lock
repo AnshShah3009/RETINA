@@ -2048,6 +2048,7 @@ dependencies = [
  "cv-math",
  "hashbrown 0.17.2",
  "nalgebra",
+ "rand 0.10.5",
  "rayon",
  "rstar",
 ]
