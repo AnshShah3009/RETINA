@@ -1,6 +1,6 @@
 //! The default engine: tract, pure Rust, on the CPU.
 
-use super::{LoadOptions, ModelSource};
+use super::{InferenceBackend, LoadOptions, ModelSource};
 use crate::tensor::{ElementType, NamedTensor, TensorData, TensorSpec, with_data};
 use cv_core::{Error, Result};
 use std::sync::Arc;
@@ -126,17 +126,18 @@ impl TractBackend {
             threads,
         })
     }
+}
 
-    pub(crate) fn inputs(&self) -> &[TensorSpec] {
+impl InferenceBackend for TractBackend {
+    fn inputs(&self) -> &[TensorSpec] {
         &self.inputs
     }
 
-    pub(crate) fn outputs(&self) -> &[TensorSpec] {
+    fn outputs(&self) -> &[TensorSpec] {
         &self.outputs
     }
 
-    /// `inputs` are complete, checked against [`Self::inputs`], and in that order.
-    pub(crate) fn run(&self, inputs: &[&NamedTensor]) -> Result<Vec<NamedTensor>> {
+    fn run(&self, inputs: &[&NamedTensor]) -> Result<Vec<NamedTensor>> {
         let mut inputs = inputs
             .iter()
             .map(|t| with_data!(t.data(), v => Tensor::from_shape(t.shape(), v)).map(TValue::from))

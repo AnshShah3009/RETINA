@@ -1,7 +1,7 @@
 //! A small ONNX writer, so that tests need no model files and no Python.
 //!
 //! Dimensions are written as `"1,3,224,224"`; a word such as `"N,4"` is a
-//! symbolic dimension and `""` is a scalar.
+//! symbolic dimension, `"?,4"` leaves one without a name, and `""` is a scalar.
 #![allow(dead_code)]
 
 pub const FLOAT: i64 = 1;
@@ -51,6 +51,7 @@ fn value_info(name: &str, element: i64, dims: &str) -> Vec<u8> {
         let mut dim = Vec::new();
         match d.parse::<i64>() {
             Ok(v) => int(1, v, &mut dim),
+            Err(_) if d == "?" => {}
             Err(_) => bytes(2, d.as_bytes(), &mut dim),
         }
         bytes(1, &dim, &mut shape);

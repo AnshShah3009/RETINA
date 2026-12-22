@@ -19,5 +19,13 @@ tract-onnx = { workspace = true }
 # without `multithread-mm` tract runs every matrix product on one thread.
 tract-linalg = { version = "0.23.9", features = ["multithread-mm"] }
 
+tracing = { workspace = true }
+# `load-dynamic` opens the library at run time. Its default features stay off,
+# because one of them (`download-binaries`) fetches the library during a build.
+# `cuda` and `vitis` only add the types that name these providers.
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "api-22", "cuda", "vitis"] }
+
 [features]
 default = []
+# ONNX Runtime 1.22 or later as a second engine, for CUDA and AMD's NPUs.
+ort = ["dep:ort"]

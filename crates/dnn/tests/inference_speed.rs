@@ -4,7 +4,7 @@
 mod common;
 
 use common::networks;
-use cv_dnn::{DnnNet, LoadOptions, NamedTensor};
+use cv_dnn::{Device, DnnNet, Engine, Fallback, LoadOptions, NamedTensor};
 use std::time::Instant;
 
 fn image() -> NamedTensor {
@@ -44,6 +44,43 @@ fn time_the_default_engine() {
                 .unwrap();
             let (median, best) = pool.install(|| time(&net));
             println!("{name}, {threads:2} threads: median {median:6.1} ms, best {best:6.1} ms");
+        }
+    }
+}
+
+/// Needs `--features ort`, and `ORT_DYLIB_PATH` unless the library is installed.
+/// Devices that do not work here are skipped, saying why.
+#[test]
+#[ignore = "timing"]
+fn time_onnx_runtime() {
+    for (name, model) in [
+        ("resnet18", networks::resnet18()),
+        ("mobilenet", networks::mobilenet()),
+    ] {
+        for (device, threads) in [
+            (Device::Cpu, Some(1)),
+            (Device::Cpu, Some(8)),
+            (Device::Cpu, None),
+            (Device::Cuda, None),
+            (Device::Npu, None),
+        ] {
+            let mut options = LoadOptions::new()
+                .engine(Engine::OnnxRuntime)
+                .device(device)
+                .fallback(Fallback::Deny);
+            if let Some(threads) = threads {
+                options = options.threads(threads);
+            }
+            match DnnNet::from_bytes(&model, &options) {
+                Ok(net) => {
+                    let (median, best) = time(&net);
+                    println!(
+                        "{name}, {device:?}, threads {threads:?}: \
+                         median {median:.2} ms, best {best:.2} ms"
+                    );
+                }
+                Err(e) => println!("{name}, {device:?}: skipped, {e}"),
+            }
         }
     }
 }

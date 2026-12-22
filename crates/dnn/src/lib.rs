@@ -2,7 +2,8 @@
 //! Neural network inference
 //!
 //! Runs ONNX models with [`tract`](https://github.com/sonos/tract), an
-//! inference engine written in Rust.
+//! inference engine written in Rust. With the `ort` feature it can also load
+//! ONNX Runtime from the system, for CUDA and AMD's NPUs; see [`LoadOptions`].
 //!
 //! - [`DnnNet::load`] reads a model and [`DnnNet::run`] runs it. A network can
 //!   have any number of named inputs and outputs, of any rank, with float,
@@ -40,11 +41,11 @@ pub mod blob;
 mod preprocess;
 mod tensor;
 
-pub use backend::LoadOptions;
+pub use backend::{Device, Engine, Fallback, LoadOptions, NpuDevice, SessionReport, npu_devices};
 pub use preprocess::{BlobParams, Placement, PlaneOrder, ResizeMode, blob_from_images};
 pub use tensor::{Element, ElementType, NamedTensor, TensorData, TensorSpec};
 
-use backend::{ModelSource, TractBackend};
+use backend::{InferenceBackend, ModelSource};
 use cv_core::Tensor;
 use cv_runtime::orchestrator::ResourceGroup;
 use image::DynamicImage;
@@ -68,9 +69,11 @@ pub type DnnResult<T> = cv_core::Result<T>;
 
 /// A neural network, loaded from an ONNX file and ready to run.
 ///
-/// [`Self::run`] takes `&self`, so one network can serve several threads.
+/// [`Self::run`] takes `&self`, so one network can serve several threads. tract
+/// runs them side by side; ONNX Runtime takes them one after the other.
 pub struct DnnNet {
-    backend: TractBackend,
+    backend: Box<dyn InferenceBackend>,
+    report: SessionReport,
     /// Shape of the first input, or empty when it has free dimensions.
     input_shape: Vec<usize>,
 }
@@ -115,7 +118,7 @@ impl DnnNet {
     }
 
     fn open(source: ModelSource<'_>, options: &LoadOptions) -> Result<Self> {
-        let backend = TractBackend::load(source, options)?;
+        let (backend, report) = backend::open(source, options)?;
         let input_shape = backend
             .inputs()
             .first()
@@ -123,8 +126,28 @@ impl DnnNet {
             .unwrap_or_default();
         Ok(Self {
             backend,
+            report,
             input_shape,
         })
+    }
+
+    /// What the network runs on. Read it after asking for a device: with
+    /// [`Fallback::Allow`] the network may have ended up on the processor.
+    ///
+    /// ```
+    /// use cv_dnn::{Device, DnnNet, LoadOptions};
+    ///
+    /// # let model = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/weighted_sum.onnx");
+    /// let net = DnnNet::load_with(model, &LoadOptions::new().device(Device::Cuda))?;
+    /// let report = net.report();
+    /// if report.device != Device::Cuda {
+    ///     eprintln!("no CUDA: {}", report.fallback_reason.as_deref().unwrap_or(""));
+    /// }
+    /// # assert_eq!(report.device == Device::Cuda, report.fallback_reason.is_none());
+    /// # Ok::<(), cv_dnn::Error>(())
+    /// ```
+    pub fn report(&self) -> &SessionReport {
+        &self.report
     }
 
     /// The network's inputs, in the order of the model file.
