@@ -166,6 +166,14 @@ the brute-force searches with slow workgroups suffer: k-NN of 100,000 points
 (k = 32) went from 92 to 291 ms, and fast normals of 60,000 points from 36 to
 131 ms.
 
+CubeCL kernels are launched through `cubecl_launch::run`, with the same budget
+and planner. They take their position from a `Grid` argument that only the
+launcher can make. CubeCL does not tell whether a wgpu device is an integrated
+GPU, so all of them get 4 ms, and CUDA devices 10 ms.
+`cubecl_launch::set_slice_budget` changes it. On the same GPU, CubeCL k-NN of a
+million points took up to 17 % longer with the splitting; most other kernels
+stayed within the noise.
+
 RETINA uses a discrete GPU if there is one, and the integrated GPU otherwise or
 when asked for it (`GpuContext::init_global_on`).
 

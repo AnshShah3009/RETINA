@@ -41,6 +41,8 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - CI runs on `research/cubecl`, tests CubeCL and f16/bf16 kernels on the macOS
   Metal runner, triggers on shader and fixture changes, and fails on any warning.
 
+- `cv-hal` (`cubecl`): `cubecl_launch::run` launches CubeCL kernels in the same
+  short slices; `cubecl_launch::set_slice_budget` changes their length.
 - `cv-hal`: `GpuContext::run_kernel` and `kernel_batch` launch compute kernels in
   slices of a few milliseconds, so the desktop stays usable while the GPU works;
   `CV_GPU_SLICE_MS` and `GpuContext::set_slice_budget` change the length. See

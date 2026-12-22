@@ -209,7 +209,8 @@ GPU code lives in `crates/hal`: WGSL shaders in `crates/hal/shaders/`, host code
 - **Launch through the context.** Use `GpuContext::run_kernel` or a `KernelBatch`,
   never a raw `dispatch_workgroups` (a test scans for it), so that the desktop
   stays responsive. Put loops over an input of any length through
-  `gpu_kernels::run_in_passes`. See
+  `gpu_kernels::run_in_passes`. A CubeCL kernel takes a `Grid` and is launched
+  with `cubecl_launch::run`. See
   [Sharing the GPU](docs/ARCHITECTURE.md#sharing-the-gpu).
 - **Integer division.** Every integer `/` and `%` must be listed in the audit
   (`crates/hal/tests/wgsl_int_div_audit.rs`, documented in

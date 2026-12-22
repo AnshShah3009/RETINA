@@ -16,7 +16,7 @@ GPU kernel is added or changed on either side.
 | `subtract` | `sub` | same results |
 | `convolve_2d` | `conv2d`, `conv2d_tiled` | CubeCL has no border modes |
 | `optical_flow_lk` | `lucas_kanade_flow` | CubeCL is dense and single-level |
-| `icp_correspondences`, `icp_accumulate` | `icp_correspondences`, `icp_normal_equations` | same results, WGSL far slower |
+| `icp_correspondences`, `icp_accumulate` | `icp_correspondences`, `icp_normal_equations` | same results, CubeCL faster |
 | k-NN (`knn_bruteforce.wgsl`) | `knn` | same results, CubeCL faster; k up to 32, WGSL 128 |
 | voxel grid, Morton codes | `voxel_coordinates`, `morton_codes` | no shared test |
 | `pyramid_down` | inside `GaussianPyramidPlan` | different kernel |
@@ -31,6 +31,9 @@ GPU kernel is added or changed on either side.
 | `tsdf_integrate`, `tsdf_raycast`, `tsdf_extract_mesh` | none | missing |
 | `pointcloud_transform`, `pointcloud_normals` | none | missing |
 | `spmv`, `triangulate_points`, radix sort, LBVH | none | missing |
+
+Both sides keep the GPU usable for other programs with the same slice budget, see
+[Sharing the GPU](ARCHITECTURE.md#sharing-the-gpu).
 
 Only in CubeCL: `matmul`, pooling, activations, depthwise and transposed
 convolution, reductions along an axis, histogram, `argmax`, graph replay of the
