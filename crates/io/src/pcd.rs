@@ -4,6 +4,7 @@
 //! Supports ASCII and binary DATA formats.
 
 use crate::Result;
+use crate::georef::Frame;
 use cv_core::Error;
 use cv_core::point_cloud::PointCloud;
 use nalgebra::{Point3, Vector3};
@@ -48,7 +49,36 @@ impl PcdHeader {
 }
 
 /// Read a PCD file (ASCII or binary)
-pub fn read_pcd<R: BufRead>(mut reader: R) -> Result<PointCloud> {
+///
+/// Points are `f32`. For map coordinates stored as `TYPE F SIZE 8` or as text,
+/// use [`read_pcd_with_offset`].
+pub fn read_pcd<R: BufRead>(reader: R) -> Result<PointCloud> {
+    read_pcd_in_frame(reader, &mut Frame::World)
+}
+
+/// Read a PCD file whose coordinates are too large for `f32`.
+///
+/// Returns the points relative to an offset, and that offset: `offset + point`,
+/// computed in `f64`, is the coordinate in the file. The offset is the first
+/// point rounded to whole units, or zero for an empty cloud. A file that stores
+/// `SIZE 4` coordinates has already lost the detail, and no reader can restore
+/// it.
+///
+/// ```
+/// let pcd = "VERSION 0.7\nFIELDS x y z\nSIZE 8 8 8\nTYPE F F F\nCOUNT 1 1 1\n\
+///            WIDTH 2\nHEIGHT 1\nPOINTS 2\nDATA ascii\n\
+///            500000.0 5000000.0 420.0\n500000.0 5000000.02 420.0\n";
+/// let (cloud, offset) = cv_io::read_pcd_with_offset(pcd.as_bytes())?;
+/// assert!((offset.y + cloud.points[1].y as f64 - 5_000_000.02).abs() < 1e-6);
+/// # Ok::<(), cv_core::Error>(())
+/// ```
+pub fn read_pcd_with_offset<R: BufRead>(reader: R) -> Result<(PointCloud, Vector3<f64>)> {
+    let mut frame = Frame::Local(None);
+    let cloud = read_pcd_in_frame(reader, &mut frame)?;
+    Ok((cloud, frame.offset()))
+}
+
+fn read_pcd_in_frame<R: BufRead>(mut reader: R, frame: &mut Frame) -> Result<PointCloud> {
     let header = parse_header(&mut reader)?;
 
     match header.data_format {
@@ -60,10 +90,11 @@ pub fn read_pcd<R: BufRead>(mut reader: R) -> Result<PointCloud> {
                 &header.fields,
                 &header.types,
                 &header.counts,
+                frame,
             )
         }
-        PcdData::Binary => parse_pcd_binary(reader, &header),
-        PcdData::BinaryCompressed => parse_pcd_binary_compressed(reader, &header),
+        PcdData::Binary => parse_pcd_binary(reader, &header, frame),
+        PcdData::BinaryCompressed => parse_pcd_binary_compressed(reader, &header, frame),
     }
 }
 
@@ -231,7 +262,8 @@ fn clamp_point_count(count: usize) -> usize {
 }
 
 /// Reject a non-finite coordinate decoded from a PCD record.
-fn check_finite(x: f32, y: f32, z: f32, point_index: usize) -> Result<()> {
+fn check_finite(p: Point3<f32>, point_index: usize) -> Result<()> {
+    let (x, y, z) = (p.x, p.y, p.z);
     if x.is_finite() && y.is_finite() && z.is_finite() {
         return Ok(());
     }
@@ -250,6 +282,7 @@ fn parse_pcd_ascii<I>(
     fields: &[String],
     types: &[char],
     counts: &[usize],
+    frame: &mut Frame,
 ) -> Result<PointCloud>
 where
     I: Iterator<Item = std::io::Result<String>>,
@@ -380,16 +413,22 @@ where
         // Read point. `parse_header` rejected a header without x/y/z and the
         // row check above has already ruled out a short row, so every index
         // below is in range.
+        //
+        // The coordinates are parsed again from their tokens because the frame
+        // may keep more digits than an f32. `f64` accepts every token `f32`
+        // does, so the fallback is never taken.
+        let coordinate = |column: usize| frame.parse(tokens[column]).unwrap_or(f64::NAN);
         let (x, y, z) = (
-            values[x_idx.expect("x checked by parse_header")],
-            values[y_idx.expect("y checked by parse_header")],
-            values[z_idx.expect("z checked by parse_header")],
+            coordinate(x_idx.expect("x checked by parse_header")),
+            coordinate(y_idx.expect("y checked by parse_header")),
+            coordinate(z_idx.expect("z checked by parse_header")),
         );
+        let point = frame.point(x, y, z);
         // `f32::from_str` accepts "NaN", "inf", "infinity" and "1e40" (which
         // overflows to infinity), so a single bad coordinate used to reach the
         // cloud as a point at infinity and poison every bound computed from it.
-        check_finite(x, y, z, points.len())?;
-        points.push(Point3::new(x, y, z));
+        check_finite(point, points.len())?;
+        points.push(point);
 
         // Read normals
         if let Some(ref mut n) = normals {
@@ -481,7 +520,11 @@ where
 }
 
 /// Parse binary PCD data after the header has been read.
-fn parse_pcd_binary<R: Read>(mut reader: R, header: &PcdHeader) -> Result<PointCloud> {
+fn parse_pcd_binary<R: Read>(
+    mut reader: R,
+    header: &PcdHeader,
+    frame: &mut Frame,
+) -> Result<PointCloud> {
     let count = header.points_count;
     let stride = header.point_stride();
 
@@ -569,7 +612,7 @@ fn parse_pcd_binary<R: Read>(mut reader: R, header: &PcdHeader) -> Result<PointC
         // Read x, y, z. `parse_header` has already established that all three
         // exist, so the indices are known - they are not a positional guess.
         let read = |idx: usize| {
-            read_field_as_f32(
+            read_field(
                 point_data,
                 &field_offsets,
                 &header.sizes,
@@ -581,20 +624,21 @@ fn parse_pcd_binary<R: Read>(mut reader: R, header: &PcdHeader) -> Result<PointC
         let y = read(y_field.expect("x/y/z checked by parse_header"))?;
         let z = read(z_field.expect("x/y/z checked by parse_header"))?;
         // A PCD body is raw bytes, so a NaN or infinity is not a parse error -
-        // `read_field_as_f32` decodes the bit pattern and hands back a
+        // `read_field` decodes the bit pattern and hands back a
         // perfectly ordinary `f32`. Nothing downstream can tell it apart from
         // real data once it is inside a `PointCloud`, and every bound,
         // centroid and nearest-neighbour search computed from it is then
         // garbage. Report it where the value was decoded.
-        check_finite(x, y, z, i)?;
-        points.push(Point3::new(x, y, z));
+        let point = frame.point(x, y, z);
+        check_finite(point, i)?;
+        points.push(point);
 
         // Read normals
         if let Some(ref mut norms) = normals {
             let nx = read(nx_field.expect("normals are only read when all three exist"))?;
             let ny = read(ny_field.expect("normals are only read when all three exist"))?;
             let nz = read(nz_field.expect("normals are only read when all three exist"))?;
-            norms.push(Vector3::new(nx, ny, nz));
+            norms.push(Vector3::new(nx as f32, ny as f32, nz as f32));
         }
 
         // Read colors
@@ -618,9 +662,9 @@ fn parse_pcd_binary<R: Read>(mut reader: R, header: &PcdHeader) -> Result<PointC
                 // the length check below drops the partially filled vector
                 // instead of publishing it).
             } else if let (Some(ri), Some(gi), Some(bi)) = (r_field, g_field, b_field) {
-                let r = read(ri)?;
-                let g = read(gi)?;
-                let b = read(bi)?;
+                let r = read(ri)? as f32;
+                let g = read(gi)? as f32;
+                let b = read(bi)? as f32;
                 // Same declared-type normalisation as the ASCII path above, for
                 // the same reason: a `U1` byte value of `1` is `1/255`, not white.
                 // Measured on `TYPE F F F U U U` / `SIZE 4 4 4 1 1 1` with an
@@ -671,7 +715,11 @@ fn parse_pcd_binary<R: Read>(mut reader: R, header: &PcdHeader) -> Result<PointC
 /// of LZF-compressed data. The decompressed payload is field-major (all
 /// values of each field contiguous), which is de-interleaved into
 /// point-interleaved records before parsing.
-fn parse_pcd_binary_compressed<R: Read>(mut reader: R, header: &PcdHeader) -> Result<PointCloud> {
+fn parse_pcd_binary_compressed<R: Read>(
+    mut reader: R,
+    header: &PcdHeader,
+    frame: &mut Frame,
+) -> Result<PointCloud> {
     // Read compressed_size and uncompressed_size (two u32 LE values)
     let mut size_buf = [0u8; 8];
     reader.read_exact(&mut size_buf).map_err(|e| {
@@ -738,7 +786,7 @@ fn parse_pcd_binary_compressed<R: Read>(mut reader: R, header: &PcdHeader) -> Re
     // De-interleave into point records before parsing.
     let data = deinterleave_field_major(&decompressed, header)?;
     let cursor = std::io::Cursor::new(data);
-    parse_pcd_binary(cursor, header)
+    parse_pcd_binary(cursor, header, frame)
 }
 
 /// Convert field-major binary_compressed data into point-interleaved records,
@@ -1042,7 +1090,10 @@ fn compute_field_offsets(header: &PcdHeader) -> Vec<usize> {
     offsets
 }
 
-/// Read a single field value from the point record and return as f32.
+/// Read a single field value from the point record and return as f64.
+///
+/// `f64` holds every decodable type except the largest 64-bit integers exactly,
+/// so nothing is lost before the caller picks its frame.
 ///
 /// A `(TYPE, SIZE)` pair outside the nine decodable combinations is an error.
 /// It used to fall through a `_ => 0.0` catch-all, so `SIZE 16 4 4` (x declared
@@ -1050,13 +1101,13 @@ fn compute_field_offsets(header: &PcdHeader) -> Vec<usize> {
 /// point looked like real data, just sitting at the origin on the x axis, and
 /// nothing downstream could tell. Both operands come from the file, so the
 /// unsupported combination is named in the error rather than guessed at.
-fn read_field_as_f32(
+fn read_field(
     point_data: &[u8],
     offsets: &[usize],
     sizes: &[usize],
     types: &[char],
     field_idx: usize,
-) -> Result<f32> {
+) -> Result<f64> {
     let offset = offsets.get(field_idx).copied().unwrap_or(0);
     let size = sizes.get(field_idx).copied().unwrap_or(4);
     let typ = types.get(field_idx).copied().unwrap_or('F');
@@ -1075,37 +1126,37 @@ fn read_field_as_f32(
     Ok(match (typ, size) {
         ('F', 4) => {
             let arr: [u8; 4] = bytes.try_into().unwrap_or([0; 4]);
-            f32::from_le_bytes(arr)
+            f64::from(f32::from_le_bytes(arr))
         }
         ('F', 8) => {
             let arr: [u8; 8] = bytes.try_into().unwrap_or([0; 8]);
-            f64::from_le_bytes(arr) as f32
+            f64::from_le_bytes(arr)
         }
-        ('U', 1) => bytes[0] as f32,
+        ('U', 1) => bytes[0] as f64,
         ('U', 2) => {
             let arr: [u8; 2] = bytes.try_into().unwrap_or([0; 2]);
-            u16::from_le_bytes(arr) as f32
+            u16::from_le_bytes(arr) as f64
         }
         ('U', 4) => {
             let arr: [u8; 4] = bytes.try_into().unwrap_or([0; 4]);
-            u32::from_le_bytes(arr) as f32
+            u32::from_le_bytes(arr) as f64
         }
         ('U', 8) => {
             let arr: [u8; 8] = bytes.try_into().unwrap_or([0; 8]);
-            u64::from_le_bytes(arr) as f32
+            u64::from_le_bytes(arr) as f64
         }
-        ('I', 1) => bytes[0] as i8 as f32,
+        ('I', 1) => bytes[0] as i8 as f64,
         ('I', 2) => {
             let arr: [u8; 2] = bytes.try_into().unwrap_or([0; 2]);
-            i16::from_le_bytes(arr) as f32
+            i16::from_le_bytes(arr) as f64
         }
         ('I', 4) => {
             let arr: [u8; 4] = bytes.try_into().unwrap_or([0; 4]);
-            i32::from_le_bytes(arr) as f32
+            i32::from_le_bytes(arr) as f64
         }
         ('I', 8) => {
             let arr: [u8; 8] = bytes.try_into().unwrap_or([0; 8]);
-            i64::from_le_bytes(arr) as f32
+            i64::from_le_bytes(arr) as f64
         }
         _ => {
             return Err(Error::ParseError(format!(
@@ -1202,9 +1253,7 @@ fn write_pcd_header<W: Write>(
 /// Pack a colour triple the way a PCD `rgb` field stores it: a u32 whose bit
 /// pattern is a `f32`.
 fn packed_rgb_bits(c: Point3<f32>) -> u32 {
-    let r = (c.x.clamp(0.0, 1.0) * 255.0) as u32;
-    let g = (c.y.clamp(0.0, 1.0) * 255.0) as u32;
-    let b = (c.z.clamp(0.0, 1.0) * 255.0) as u32;
+    let [r, g, b] = [c.x, c.y, c.z].map(|v| u32::from(crate::color_to_u8(v)));
     (r << 16) | (g << 8) | b
 }
 

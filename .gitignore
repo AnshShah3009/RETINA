@@ -20,6 +20,8 @@ Cargo.lock
 *.7z
 *.iso
 *.bin
+# Font outlines and colormaps that cv-plot embeds.
+!crates/plot/src/**/*.bin
 
 # Rerun
 *.rrd

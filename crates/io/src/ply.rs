@@ -1,458 +1,1107 @@
 //! PLY (Polygon File Format) I/O
 //!
-//! PLY is a flexible format for storing 3D data with arbitrary properties.
+//! PLY is a flexible format for storing 3D data with arbitrary properties. Text
+//! and both binary byte orders are read and written, for point clouds
+//! ([`read_ply`], [`write_ply_with`]) and for triangle meshes
+//! ([`read_ply_mesh`], [`write_ply_mesh`]).
+//!
+//! ```
+//! use cv_io::{PlyFormat, PlyOptions, TriangleMesh, read_ply_mesh, write_ply_mesh};
+//! use nalgebra::Point3;
+//!
+//! let mesh = TriangleMesh::with_vertices_and_faces(
+//!     vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0), Point3::new(0.0, 1.0, 0.0)],
+//!     vec![[0, 1, 2]],
+//! );
+//! let mut file = Vec::new();
+//! write_ply_mesh(&mut file, &mesh, &PlyOptions::default())?;
+//! assert_eq!(read_ply_mesh(&file[..])?.faces, mesh.faces);
+//! # Ok::<(), cv_core::Error>(())
+//! ```
+//!
+//! Vertex positions, normals and colours are used. Other vertex properties and
+//! other elements are skipped; a `property list` inside the vertex element is
+//! an error.
 
 use crate::Result;
+use crate::georef::Frame;
+use crate::mesh::TriangleMesh;
+use crate::obj::triangulate_face;
 use cv_core::Error;
 use cv_core::point_cloud::PointCloud;
 use nalgebra::{Point3, Vector3};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
-/// Read a PLY file from a reader
+/// How the body of a PLY file is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlyFormat {
+    /// Text.
+    Ascii,
+    /// Binary, least significant byte first. What most tools write.
+    #[default]
+    BinaryLittleEndian,
+    /// Binary, most significant byte first.
+    BinaryBigEndian,
+}
+
+/// How to write a PLY file. The default is little-endian with byte colours.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PlyOptions {
+    /// Text or binary.
+    pub format: PlyFormat,
+    /// Store colours as `float` instead of `uchar`. That is exact, but some
+    /// viewers only read bytes. Bytes are rounded to nearest.
+    pub float_colors: bool,
+    /// Store `offset + point` as `double`, for clouds that were shifted to keep
+    /// large map coordinates usable. See [`read_ply_with_offset`].
+    pub offset: Option<Vector3<f64>>,
+}
+
+/// Read the vertices of a PLY file from a reader
+///
+/// Points are `f32` in the coordinates of the file. For map coordinates, use
+/// [`read_ply_with_offset`].
 pub fn read_ply<R: BufRead>(reader: R) -> Result<PointCloud> {
-    let mut lines = reader.lines();
+    read_cloud(reader, &mut Frame::World)
+}
 
-    // Parse header
-    let mut in_header = true;
+/// Read a PLY point cloud whose coordinates are too large for `f32`.
+///
+/// Returns the points relative to an offset, and that offset: `offset + point`,
+/// computed in `f64`, is the coordinate in the file. The offset is the first
+/// vertex rounded to whole units, or zero for an empty cloud. A file that
+/// stores `float` coordinates has already lost the detail.
+///
+/// ```
+/// let ply = "ply\nformat ascii 1.0\nelement vertex 2\nproperty double x\n\
+///            property double y\nproperty double z\nend_header\n\
+///            500000 5000000 420\n500000 5000000.02 420\n";
+/// let (cloud, offset) = cv_io::read_ply_with_offset(ply.as_bytes())?;
+/// assert!((offset.y + cloud.points[1].y as f64 - 5_000_000.02).abs() < 1e-6);
+/// # Ok::<(), cv_core::Error>(())
+/// ```
+pub fn read_ply_with_offset<R: BufRead>(reader: R) -> Result<(PointCloud, Vector3<f64>)> {
+    let mut frame = Frame::Local(None);
+    let cloud = read_cloud(reader, &mut frame)?;
+    Ok((cloud, frame.offset()))
+}
+
+/// Read a PLY file as a triangle mesh.
+///
+/// Polygons are triangulated, so the mesh can have more faces than the file. A
+/// file without a face element gives a mesh without faces. Faces with fewer
+/// than three corners and indices past the last vertex are errors.
+pub fn read_ply_mesh<R: BufRead>(reader: R) -> Result<TriangleMesh> {
+    read_mesh(reader, &mut Frame::World)
+}
+
+/// Read a PLY mesh whose coordinates are too large for `f32`.
+///
+/// The mesh counterpart of [`read_ply_with_offset`].
+pub fn read_ply_mesh_with_offset<R: BufRead>(reader: R) -> Result<(TriangleMesh, Vector3<f64>)> {
+    let mut frame = Frame::Local(None);
+    let mesh = read_mesh(reader, &mut frame)?;
+    Ok((mesh, frame.offset()))
+}
+
+/// A PLY scalar type.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Scalar {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    F32,
+    F64,
+}
+
+impl Scalar {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "char" | "int8" => Scalar::I8,
+            "uchar" | "uint8" => Scalar::U8,
+            "short" | "int16" => Scalar::I16,
+            "ushort" | "uint16" => Scalar::U16,
+            "int" | "int32" => Scalar::I32,
+            "uint" | "uint32" => Scalar::U32,
+            "float" | "float32" => Scalar::F32,
+            "double" | "float64" => Scalar::F64,
+            _ => return None,
+        })
+    }
+
+    fn size(self) -> usize {
+        match self {
+            Scalar::I8 | Scalar::U8 => 1,
+            Scalar::I16 | Scalar::U16 => 2,
+            Scalar::I32 | Scalar::U32 | Scalar::F32 => 4,
+            Scalar::F64 => 8,
+        }
+    }
+
+    fn is_integer(self) -> bool {
+        !matches!(self, Scalar::F32 | Scalar::F64)
+    }
+
+    /// Decode the value at the start of `bytes`. `f64` holds every type exactly.
+    #[inline]
+    fn read(self, bytes: &[u8], big_endian: bool) -> f64 {
+        /// The first `N` bytes in little-endian order.
+        #[inline]
+        fn le<const N: usize>(bytes: &[u8], big_endian: bool) -> [u8; N] {
+            let mut out = [0; N];
+            out.copy_from_slice(&bytes[..N]);
+            if big_endian {
+                out.reverse();
+            }
+            out
+        }
+        match self {
+            Scalar::I8 => bytes[0] as i8 as f64,
+            Scalar::U8 => bytes[0] as f64,
+            Scalar::I16 => i16::from_le_bytes(le(bytes, big_endian)) as f64,
+            Scalar::U16 => u16::from_le_bytes(le(bytes, big_endian)) as f64,
+            Scalar::I32 => i32::from_le_bytes(le(bytes, big_endian)) as f64,
+            Scalar::U32 => u32::from_le_bytes(le(bytes, big_endian)) as f64,
+            Scalar::F32 => f32::from_le_bytes(le(bytes, big_endian)) as f64,
+            Scalar::F64 => f64::from_le_bytes(le(bytes, big_endian)),
+        }
+    }
+}
+
+/// `property <type> <name>`, or `property list <count_type> <value_type> <name>`.
+///
+/// Types are `None` when they are not PLY types. Text can be read without
+/// knowing them, so that is an error only where the size matters.
+#[derive(Debug, Clone)]
+struct Property {
+    name: String,
+    scalar: Option<Scalar>,
+    list_count: Option<Option<Scalar>>,
+}
+
+/// One `element` of the header with its own properties. PLY writes one block of
+/// rows per element, in header order, so the vertices may come after the faces
+/// and a property only means something within its element.
+#[derive(Debug)]
+struct Element {
+    name: String,
+    /// `None` if the count is missing or not a number.
+    count: Option<usize>,
+    properties: Vec<Property>,
+}
+
+impl Element {
+    /// The row count, where it cannot be guessed.
+    fn rows(&self) -> Result<usize> {
+        self.count
+            .ok_or_else(|| Error::ParseError(format!("Invalid {} count", self.name)))
+    }
+}
+
+fn read_header<R: BufRead>(reader: &mut R) -> Result<(PlyFormat, Vec<Element>)> {
     let mut format = String::new();
-    let mut num_vertices = 0usize;
-    // Vertex properties in declared order — PLY allows any property order,
-    // so data must be indexed by name rather than assumed position.
-    //
-    // Each entry is the property name, whether it is a `list`, and whether it is
-    // declared as an integer type.
-    //
-    // The integer flag is what makes colour normalisation exact. A colour
-    // property declared `uchar` holds a byte 0..255 and must be divided by 255;
-    // one declared `float` already holds 0..1 and must not be. Guessing from
-    // the value instead cannot distinguish the two: a byte value of `1` is a
-    // legitimate near-black (`1/255`) and is also what an already-normalised
-    // `1.0` looks like, so the reader called near-black white.
-    //
-    // This is the *working* set: it is flushed at every element boundary.
-    let mut props: Vec<(String, bool, bool)> = Vec::new();
-    // The working property set is flushed on every element boundary, so this
-    // holds the *vertex* element's properties — the ones the body is read
-    // against — even when a face element is declared after them.
-    let mut vertex_props: Vec<(String, bool, bool)> = Vec::new();
-    // Body rows belonging to elements declared *before* the vertex element.
-    //
-    // PLY writes one block per element, in header order, so the body does not
-    // start at the vertices: if `element face 2` precedes `element vertex 2`,
-    // the first two rows are faces. Without this the body loop read `3 0 0 1`
-    // as a vertex - a face row's first three integers are shaped exactly like
-    // coordinates - and the real vertex block was never read at all. Measured:
-    // `Ok`, 2 points, `[[3,0,0],[3,0,1]]` where `[[1,2,3],[4,5,6]]` was the
-    // file. Total data loss, reported as success.
-    let mut rows_before_vertex: usize = 0;
-    // Rows of the element currently being described, summed into
-    // `rows_before_vertex` when the header moves on to the next element.
-    let mut current_rows: usize = 0;
-    // Counts of any further `element vertex` blocks, added to the first so the
-    // body still has to satisfy every vertex element the header declares.
-    let mut vertex_blocks_after: usize = 0;
-    let mut in_vertex_element = false;
-
-    while in_header {
-        let line = lines
-            .next()
-            .ok_or_else(|| Error::ParseError("Unexpected EOF in header".to_string()))??;
-
-        let line = line.trim();
-
-        if line.starts_with("format ") {
-            format = line
-                .split_whitespace()
-                .nth(1)
-                .ok_or_else(|| Error::ParseError("Invalid format line".to_string()))?
-                .to_string();
+    let mut elements: Vec<Element> = Vec::new();
+    let mut buffer = String::new();
+    loop {
+        buffer.clear();
+        if reader.read_line(&mut buffer)? == 0 {
+            return Err(Error::ParseError("Unexpected EOF in header".to_string()));
+        }
+        let line = buffer.trim();
+        let mut parts = line.split_whitespace();
+        let mut next = || parts.next().unwrap_or("");
+        if line == "end_header" {
+            break;
+        } else if line.starts_with("format ") {
+            next();
+            format = next().to_string();
         } else if line.starts_with("element ") {
-            // A new element closes the previous one: its properties leave the
-            // vertex column set, so two `element vertex` blocks no longer union
-            // theirs and a face property can no longer be found by the x/y/z
-            // search. If the previous element was itself a vertex element its
-            // rows are already part of `num_vertices` and are not prepended.
-            if !in_vertex_element {
-                rows_before_vertex = rows_before_vertex.saturating_add(current_rows);
-            }
-            if in_vertex_element {
-                // Hand the vertex columns over before the working set is
-                // emptied. The body is read against the vertex element's own
-                // properties, so a later `element face` must not take them away.
-                vertex_props = std::mem::take(&mut props);
-            }
-            props.clear();
-
-            let mut parts = line.split_whitespace();
-            let _keyword = parts.next();
-            let name = parts.next().unwrap_or("");
-            // The VERTEX count is the one the body length depends on, so it is
-            // parsed strictly: `element vertex` with no count, or with one that
-            // is not a number, is still an error.
-            //
-            // A NON-vertex element's count is read leniently - an unparsable one
-            // becomes 0 - because this reader SKIPS those rows as whole lines
-            // rather than parsing their columns, so the count only has to be a
-            // row tally. Making it a second error path would mean a face element
-            // could fail a file whose vertices are perfectly fine.
-            let count: usize = if name == "vertex" {
-                parts
-                    .next()
-                    .ok_or_else(|| Error::ParseError("Invalid vertex count".to_string()))?
-                    .parse()
-                    .map_err(|_| Error::ParseError("Invalid vertex count number".to_string()))?
-            } else {
-                parts.next().and_then(|c| c.parse().ok()).unwrap_or(0)
+            next();
+            let element = Element {
+                name: next().to_string(),
+                count: next().parse().ok(),
+                properties: Vec::new(),
             };
-            current_rows = count;
-            if name == "vertex" {
-                if in_vertex_element {
-                    // A second `element vertex` extends the block.
-                    vertex_blocks_after = vertex_blocks_after.saturating_add(count);
-                    current_rows = current_rows.saturating_add(count);
-                } else {
-                    in_vertex_element = true;
-                    num_vertices = count;
-                }
-            } else {
-                in_vertex_element = false;
+            // The vertex count is the one a cloud depends on, so it is checked
+            // even by a reader that stops before the body.
+            if element.name == "vertex" {
+                element.rows()?;
             }
+            elements.push(element);
         } else if line.starts_with("property ") {
+            next();
+            let first = next();
+            let (scalar, list_count) = if first == "list" {
+                let count = Scalar::from_name(next());
+                (Scalar::from_name(next()), Some(count))
+            } else {
+                (Scalar::from_name(first), None)
+            };
             let name = line
                 .split_whitespace()
-                .last()
-                .ok_or_else(|| Error::ParseError("Invalid property line".to_string()))?
+                .next_back()
+                .unwrap_or("")
                 .to_string();
-            // A `property list <count_type> <value_type> <name>` occupies a
-            // *variable* number of body columns - one for the count, then that
-            // many values - so it cannot be a fixed column position.
-            //
-            // Pushing its name anyway shifted every later property by one: a
-            // vertex declared `x y z vertex_indices red green blue` with body
-            // row `1 2 3 1 42 255 0 0` read the `42` (the first list value) as
-            // green and the `255` as blue, so a red vertex came back green.
-            // Measured: colours `[0.165, 1.0, 0.0]` where `[1.0, 0.0, 0.0]`
-            // was correct.
-            //
-            // This reader cannot represent a list, so the property is recorded
-            // and flagged, and the element is rejected below. Returning
-            // plausible-looking wrong geometry would be worse than an error.
-            // `property <type> <name>`, or `property list <count_type> <value_type> <name>`.
-            let mut parts = line.split_whitespace();
-            let _property = parts.next();
-            // The token after `property` is the type, and is `list` only for a
-            // list property - so testing it for `list` does not consume a
-            // separate token in the non-list case.
-            let first = parts.next().unwrap_or("");
-            let is_list = first == "list";
-            let declared_type = if is_list {
-                parts.next().unwrap_or("")
-            } else {
-                first
-            };
-            let is_integer = matches!(
-                declared_type,
-                "char"
-                    | "uchar"
-                    | "short"
-                    | "ushort"
-                    | "int"
-                    | "uint"
-                    | "int8"
-                    | "uint8"
-                    | "int16"
-                    | "uint16"
-                    | "int32"
-                    | "uint32"
-            );
-            props.push((name, is_list, is_integer));
-        } else if line.starts_with("property ") {
-            // A property line outside any element has nothing to attach to; it
-            // is not counted against any element's row budget.
-        } else if line == "end_header" {
-            // A vertex element that is the LAST one in the header never hit an
-            // element boundary, so its columns are handed over here instead.
-            // Guarded, because a vertex element followed by `element face` was
-            // already handed over at that boundary and this would wipe it.
-            if in_vertex_element && vertex_props.is_empty() {
-                vertex_props = std::mem::take(&mut props);
+            // A property line outside any element has nothing to attach to.
+            if let Some(element) = elements.last_mut() {
+                element.properties.push(Property {
+                    name,
+                    scalar,
+                    list_count,
+                });
             }
-            in_header = false;
         }
     }
 
-    if format != "ascii" {
-        return Err(Error::InvalidInput(format!(
-            "PLY format '{}' not supported, only ASCII",
-            format
-        )));
-    }
-
-    // A list property has no fixed column, so it cannot be the source of a
-    // scalar property and is excluded here. Only the vertex element's own
-    // properties are searched: a property declared by a later element is not a
-    // column of a vertex row.
-    let props = &vertex_props;
-    let pos_of = |names: &[&str]| -> Option<usize> {
-        props
-            .iter()
-            .position(|(p, is_list, _)| !is_list && names.contains(&p.as_str()))
+    let format = match format.as_str() {
+        "ascii" => PlyFormat::Ascii,
+        "binary_little_endian" => PlyFormat::BinaryLittleEndian,
+        "binary_big_endian" => PlyFormat::BinaryBigEndian,
+        _ => {
+            return Err(Error::InvalidInput(format!(
+                "PLY format '{format}' not supported: expected ascii, binary_little_endian or \
+                 binary_big_endian"
+            )));
+        }
     };
+    Ok((format, elements))
+}
 
-    let xi =
-        pos_of(&["x"]).ok_or_else(|| Error::ParseError("PLY: missing x property".to_string()))?;
-    let yi =
-        pos_of(&["y"]).ok_or_else(|| Error::ParseError("PLY: missing y property".to_string()))?;
-    let zi =
-        pos_of(&["z"]).ok_or_else(|| Error::ParseError("PLY: missing z property".to_string()))?;
+#[derive(Clone, Copy)]
+enum ColorColumns {
+    /// One 32-bit value holding `R << 16 | G << 8 | B`.
+    Packed(usize),
+    /// Three columns, and the value that means full intensity.
+    Channels([usize; 3], f32),
+}
 
-    let nxi = pos_of(&["nx", "normal_x"]);
-    let nyi = pos_of(&["ny", "normal_y"]);
-    let nzi = pos_of(&["nz", "normal_z"]);
-    let has_normals = nxi.is_some() && nyi.is_some() && nzi.is_some();
+/// Which columns of a vertex row hold what.
+///
+/// PLY allows any property order, so data must be indexed by name rather than
+/// assumed position.
+struct VertexLayout {
+    position: [usize; 3],
+    normal: Option<[usize; 3]>,
+    color: Option<ColorColumns>,
+    width: usize,
+}
 
-    // Colors either as packed rgb/rgba float or as separate channels.
-    let rgb_i = pos_of(&["rgb", "rgba"]);
-    let ri = pos_of(&["r", "red"]);
-    let gi = pos_of(&["g", "green"]);
-    let bi = pos_of(&["b", "blue"]);
-    let has_colors = rgb_i.is_some() || (ri.is_some() && gi.is_some() && bi.is_some());
+impl VertexLayout {
+    fn new(properties: &[Property]) -> Result<Self> {
+        // A list property has no fixed column, so it cannot be the source of a
+        // scalar property and is excluded here.
+        let find = |names: &[&str]| {
+            properties
+                .iter()
+                .position(|p| p.list_count.is_none() && names.contains(&p.name.as_str()))
+        };
+        let axis = |name: &str| {
+            find(&[name]).ok_or_else(|| Error::ParseError(format!("PLY: missing {name} property")))
+        };
+        let position = [axis("x")?, axis("y")?, axis("z")?];
 
-    // The vertex count comes from the header, and the header is attacker-
-    // controlled: `element vertex 40000000000` in a 90-byte file asks for 300 GB
-    // before a single vertex is read. Clamping to 200M still reserved 2.4 GB for
-    // that same file, because the clamp bounds the *claim* rather than the data.
-    //
-    // A vertex row is at least "x y z\n" - 6 bytes - so no file smaller than
-    // 6 * count can hold the vertices it declares. Reserving against the real
-    // data size makes the reservation proportional to what is actually there,
-    // and `BufRead` gives no length here, so the cap is a small batch that the
-    // vector grows past as the body really does turn out to be long.
-    const BYTES_PER_VERTEX_MIN: usize = 6;
-    const RESERVE_BATCH: usize = 4096;
-    let reserve = num_vertices
-        .saturating_mul(BYTES_PER_VERTEX_MIN)
-        .min(1 << 20) // never reserve more than 1 MiB up front
-        / BYTES_PER_VERTEX_MIN;
-    let reserve = reserve.max(num_vertices.min(RESERVE_BATCH));
-
-    // Parse data
-    let mut points = Vec::with_capacity(reserve);
-    let mut colors = if has_colors {
-        Some(Vec::with_capacity(reserve))
-    } else {
-        None
-    };
-    let mut normals = if has_normals {
-        Some(Vec::with_capacity(reserve))
-    } else {
-        None
-    };
-    // A vertex element declaring a `property list` cannot be parsed correctly
-    // here, and returning plausible-looking geometry would be worse than
-    // refusing.
-    //
-    // Excluding the list from the column positions fixes the property *before*
-    // it, but every scalar *after* it is still shifted, because the list occupies
-    // a variable number of body columns that this reader does not know to skip.
-    // So the file is reported rather than mis-parsed. Reading list properties
-    // properly needs a full element/property model, which is the same change
-    // that would make `property list` first-class.
-    if let Some((name, _, _)) = props.iter().find(|(_, is_list, _)| *is_list) {
-        return Err(Error::ParseError(format!(
-            "PLY: vertex property {name:?} is a `property list`, which this reader \
-             does not support. Parsing it would misplace every scalar property \
-             declared after it."
-        )));
-    }
-    let width = props.len();
-
-    // The body opens with the rows of any element declared before the vertex
-    // element, in header order. Skip exactly that many lines: they belong to
-    // another element, and the first three integers of a face row are shaped
-    // exactly like coordinates, so reading one is silent data corruption rather
-    // than a visible failure.
-    for _ in 0..rows_before_vertex {
-        lines
-            .next()
-            .ok_or_else(|| Error::ParseError("Unexpected EOF in data".to_string()))??;
-    }
-
-    // A second `element vertex` block extends the first rather than replacing
-    // it. Replacing the count is what `element vertex 1` followed by
-    // `element vertex 40000000000` did - the second block's properties were also
-    // unioned onto the first's, giving a row width no real row has.
-    let total_vertices = num_vertices.saturating_add(vertex_blocks_after);
-
-    for _ in 0..total_vertices {
-        let line = lines
-            .next()
-            .ok_or_else(|| Error::ParseError("Unexpected EOF in data".to_string()))??;
-
-        // Only the coordinates are checked here, and only *after* every token is
-        // parsed - see the note at the check below.
-        let values: Vec<f32> = line
-            .split_whitespace()
-            .map(|s| {
-                let v: f32 = s
-                    .parse()
-                    .map_err(|_| Error::ParseError(format!("Invalid number: {}", s)))?;
-                Ok(v)
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        if values.len() < width.max(3) {
-            return Err(Error::InvalidInput(
-                "Not enough values for vertex".to_string(),
-            ));
+        // A list occupies a variable number of columns, so every scalar after
+        // it would be read from the wrong place. Refusing the file is better
+        // than plausible-looking wrong geometry.
+        if let Some(p) = properties.iter().find(|p| p.list_count.is_some()) {
+            return Err(Error::ParseError(format!(
+                "PLY: vertex property {:?} is a `property list`, which this reader \
+                 does not support. Parsing it would misplace every scalar property \
+                 declared after it.",
+                p.name
+            )));
         }
 
-        // `f32::from_str` accepts "NaN", "inf" and "1e40" (which overflows to
-        // infinity), so a single bad coordinate would reach the cloud as a point
-        // at infinity and poison every bound computed from it.
-        //
-        // This MUST run on x/y/z alone, and that is why it cannot live in the
-        // parse closure above. A packed `rgb`/`rgba` column is a *bit pattern*
-        // reinterpreted as an f32 - the body literally holds the float whose
-        // bits are `R<<16 | G<<8 | B` - so the exponent field IS the colour.
-        // Checking every token refused exactly those colours:
-        //
-        // ```text
-        // 0x7f800000 -> "inf"    (R=127,G=128)
-        // 0xff800000 -> "-inf"   (R=255,G=128)
-        // 0x7fff0000 -> "NaN"    (R=127,G=255)
-        // ```
-        //
-        // a quarter of the saturated red/magenta corner of the cube. Moving the
-        // check past the parse is what lets a packed column through, and keeps
-        // the coordinate guard - and its message - exactly as strict as before.
-        for &(name, idx) in &[("x", xi), ("y", yi), ("z", zi)] {
-            if !values[idx].is_finite() {
+        let three = |a: &[&str], b: &[&str], c: &[&str]| Some([find(a)?, find(b)?, find(c)?]);
+        let normal = three(
+            &["nx", "normal_x"],
+            &["ny", "normal_y"],
+            &["nz", "normal_z"],
+        );
+        // Colors either as packed rgb/rgba or as separate channels.
+        let color = find(&["rgb", "rgba"])
+            .map(ColorColumns::Packed)
+            .or_else(|| {
+                let columns = three(&["r", "red"], &["g", "green"], &["b", "blue"])?;
+                // Scale by the *declared* type, not by guessing from the value: the
+                // byte 1 is a near-black 1/255, but as a number it looks like an
+                // already-normalised 1.0. A float-declared property is already
+                // 0..1, so dividing would darken the whole cloud.
+                let full = match properties[columns[0]].scalar {
+                    Some(Scalar::U16) => 65535.0,
+                    Some(s) if s.is_integer() => 255.0,
+                    _ => 1.0,
+                };
+                Some(ColorColumns::Channels(columns, full))
+            });
+        Ok(Self {
+            position,
+            normal,
+            color,
+            width: properties.len(),
+        })
+    }
+}
+
+/// The vertices read so far, in the frame the caller asked for.
+struct Vertices<'f> {
+    frame: &'f mut Frame,
+    points: Vec<Point3<f32>>,
+    /// `None` until a vertex element declares the attribute.
+    normals: Option<Vec<Vector3<f32>>>,
+    colors: Option<Vec<Point3<f32>>>,
+}
+
+impl Vertices<'_> {
+    /// Prepare for the rows of a vertex element.
+    ///
+    /// The count comes from the header, and the header is attacker-controlled:
+    /// `element vertex 40000000000` in a 90-byte file asks for 300 GB before a
+    /// single vertex is read. The reservation is therefore capped at a small
+    /// batch, which the vectors grow past if the body really is long.
+    fn begin(&mut self, count: usize, layout: &VertexLayout) {
+        let batch = count.min(1 << 16);
+        self.points.reserve(batch);
+        if layout.normal.is_some() {
+            self.normals.get_or_insert_default().reserve(batch);
+        }
+        if layout.color.is_some() {
+            self.colors.get_or_insert_default().reserve(batch);
+        }
+    }
+
+    /// Add one vertex. `value` gives a column, and `packed` the bits of a
+    /// packed colour column.
+    ///
+    /// Only the coordinates must be finite. A packed `rgb` column declared as a
+    /// float is a bit pattern whose exponent field *is* the colour, so checking
+    /// every column would refuse exactly the colours that look like infinities.
+    #[inline]
+    fn push(
+        &mut self,
+        layout: &VertexLayout,
+        value: impl Fn(usize) -> f64,
+        packed: impl Fn(usize) -> u32,
+    ) -> Result<()> {
+        let position = layout.position.map(&value);
+        let point = self.frame.point(position[0], position[1], position[2]);
+        for (axis, name) in ["x", "y", "z"].into_iter().enumerate() {
+            if !point[axis].is_finite() {
                 return Err(Error::ParseError(format!(
-                    "Non-finite coordinate {name}: {}",
-                    line.split_whitespace().nth(idx).unwrap_or("?")
+                    "Non-finite coordinate {name} of vertex {}: {}",
+                    self.points.len(),
+                    position[axis]
                 )));
             }
         }
-
-        points.push(Point3::new(values[xi], values[yi], values[zi]));
-
-        if has_normals {
-            normals.as_mut().unwrap().push(Vector3::new(
-                values[nxi.unwrap()],
-                values[nyi.unwrap()],
-                values[nzi.unwrap()],
-            ));
+        self.points.push(point);
+        if let (Some(columns), Some(normals)) = (layout.normal, &mut self.normals) {
+            normals.push(columns.map(|i| value(i) as f32).into());
         }
-
-        if let Some(packed_idx) = rgb_i {
-            // PLY rgb is stored as a float whose bit pattern packs u8 channels.
-            let packed: u32 = values[packed_idx].to_bits();
-            let r = ((packed >> 16) & 0xff) as f32 / 255.0;
-            let g = ((packed >> 8) & 0xff) as f32 / 255.0;
-            let b = (packed & 0xff) as f32 / 255.0;
-            colors.as_mut().unwrap().push(Point3::new(r, g, b));
-        } else if has_colors {
-            let _r = values[ri.unwrap()];
-            let _g = values[gi.unwrap()];
-            let _b = values[bi.unwrap()];
-            // Scale by the *declared* type, not by guessing from the value.
-            //
-            // The previous heuristic was `if v > 1.0 { v / 255.0 } else { v }`,
-            // which cannot tell a byte from an already-normalised float: the
-            // legitimate byte value `1` is a near-black `1/255`, but it is also
-            // what a normalised `1.0` looks like, so it was read as pure white.
-            // Measured through `write_ply` -> `read_ply`: a vertex coloured
-            // `1/255` came back `(1.0, 1.0, 1.0)` - near-black became white, a
-            // factor of 255.
-            //
-            // Byte 0 is also ambiguous but harmless: dividing 0 by 255 is 0.
-            let scale = |idx: usize| -> f32 {
-                match props.get(idx) {
-                    // An integer-declared property holds a byte; divide by 255.
-                    Some((_, _, true)) => values[idx] / 255.0,
-                    // A float-declared property is already 0..1 by the spec, so
-                    // dividing would darken the whole cloud.
-                    _ => values[idx],
+        if let (Some(columns), Some(colors)) = (layout.color, &mut self.colors) {
+            colors.push(match columns {
+                ColorColumns::Packed(i) => {
+                    let bits = packed(i);
+                    [16, 8, 0]
+                        .map(|shift| ((bits >> shift) & 0xff) as f32 / 255.0)
+                        .into()
                 }
-            };
-            colors.as_mut().unwrap().push(Point3::new(
-                scale(ri.unwrap()),
-                scale(gi.unwrap()),
-                scale(bi.unwrap()),
-            ));
+                ColorColumns::Channels(columns, full) => {
+                    columns.map(|i| value(i) as f32 / full).into()
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn into_cloud(self) -> PointCloud {
+        // Attach optional attributes only when complete — an empty or partial
+        // vector would desynchronize downstream consumers that index by point.
+        let n = self.points.len();
+        PointCloud {
+            normals: self.normals.filter(|v| v.len() == n),
+            colors: self.colors.filter(|v| v.len() == n),
+            points: self.points,
         }
     }
-
-    let mut pc = PointCloud::new(points);
-
-    // Attach optional attributes only when complete — an empty or partial
-    // vector would desynchronize downstream consumers that index by point.
-    if let Some(c) = colors
-        && c.len() == pc.len()
-    {
-        pc.colors = Some(c);
-    }
-
-    if let Some(n) = normals
-        && n.len() == pc.len()
-    {
-        pc.normals = Some(n);
-    }
-
-    Ok(pc)
 }
 
-/// Write a point cloud to PLY format
+/// Faces as read: corner indices back to back, and where each face ends.
+#[derive(Default)]
+struct Polygons {
+    corners: Vec<u32>,
+    ends: Vec<usize>,
+}
+
+impl Polygons {
+    /// Check the indices and split polygons into triangles. This waits until
+    /// everything is read, because faces may precede the vertices.
+    fn triangulate(&self, vertices: &[Point3<f32>]) -> Result<Vec<[usize; 3]>> {
+        let mut faces = Vec::with_capacity(self.ends.len());
+        let mut start = 0;
+        for (i, &end) in self.ends.iter().enumerate() {
+            let corners = &self.corners[start..end];
+            start = end;
+            if let Some(bad) = corners.iter().find(|&&c| c as usize >= vertices.len()) {
+                return Err(Error::ParseError(format!(
+                    "PLY: face {i} refers to vertex {bad}, but there are only {}",
+                    vertices.len()
+                )));
+            }
+            match corners {
+                &[a, b, c] => faces.push([a, b, c].map(|v| v as usize)),
+                [_, _, _, ..] => {
+                    let polygon: Vec<usize> = corners.iter().map(|&c| c as usize).collect();
+                    faces.extend(triangulate_face(vertices, &polygon));
+                }
+                _ => {
+                    return Err(Error::ParseError(format!(
+                        "PLY: face {i} has {} corners, but a face needs at least 3",
+                        corners.len()
+                    )));
+                }
+            }
+        }
+        Ok(faces)
+    }
+}
+
+fn read_cloud<R: BufRead>(reader: R, frame: &mut Frame) -> Result<PointCloud> {
+    Ok(read_body(reader, frame, false)?.0)
+}
+
+fn read_mesh<R: BufRead>(reader: R, frame: &mut Frame) -> Result<TriangleMesh> {
+    let (cloud, polygons) = read_body(reader, frame, true)?;
+    Ok(TriangleMesh {
+        faces: polygons.triangulate(&cloud.points)?,
+        vertices: cloud.points,
+        normals: cloud.normals,
+        colors: cloud.colors,
+    })
+}
+
+/// Read the header and every element up to the last one that is needed.
+fn read_body<R: BufRead>(
+    mut reader: R,
+    frame: &mut Frame,
+    want_faces: bool,
+) -> Result<(PointCloud, Polygons)> {
+    let (format, elements) = read_header(&mut reader)?;
+    if want_faces
+        && let Some(strips) = elements
+            .iter()
+            .find(|e| e.name == "tristrips" && e.count != Some(0))
+    {
+        return Err(Error::InvalidInput(format!(
+            "PLY: element {:?} is not supported; only `face` elements are read as faces",
+            strips.name
+        )));
+    }
+    let mut body = Body {
+        reader,
+        big_endian: format == PlyFormat::BinaryBigEndian,
+        buffer: Vec::new(),
+    };
+    let ascii = format == PlyFormat::Ascii;
+
+    let Some(first_vertex) = elements.iter().find(|e| e.name == "vertex") else {
+        return Err(Error::ParseError(
+            "PLY: missing x property (no vertex element)".to_string(),
+        ));
+    };
+    let needed = |e: &Element| e.name == "vertex" || (want_faces && e.name == "face");
+    let last = elements.iter().rposition(needed).unwrap_or(0);
+
+    let mut vertices = Vertices {
+        frame,
+        points: Vec::new(),
+        normals: None,
+        colors: None,
+    };
+    let mut polygons = Polygons::default();
+    for element in &elements[..=last] {
+        if element.name == "vertex" {
+            // A further vertex element extends the cloud. One that declares no
+            // properties continues with the columns of the first.
+            let properties = if element.properties.is_empty() {
+                &first_vertex.properties
+            } else {
+                &element.properties
+            };
+            let layout = VertexLayout::new(properties)?;
+            let rows = element.rows()?;
+            vertices.begin(rows, &layout);
+            if ascii {
+                body.ascii_vertices(rows, properties, &layout, &mut vertices)?;
+            } else {
+                body.binary_vertices(rows, properties, &layout, &mut vertices)?;
+            }
+        } else if want_faces && element.name == "face" {
+            let rows = element.rows()?;
+            if rows == 0 {
+                continue;
+            }
+            let list = element
+                .properties
+                .iter()
+                .position(|p| {
+                    p.list_count.is_some()
+                        && matches!(p.name.as_str(), "vertex_indices" | "vertex_index")
+                })
+                .ok_or_else(|| {
+                    Error::ParseError("PLY: faces have no vertex_indices list".to_string())
+                })?;
+            if ascii {
+                body.ascii_faces(rows, &element.properties, list, &mut polygons)?;
+            } else {
+                body.binary_faces(rows, &element.properties, list, &mut polygons)?;
+            }
+        } else if ascii {
+            // Skipped rows are whole lines, so their count only has to be a row
+            // tally; an unreadable one is taken as zero.
+            for _ in 0..element.count.unwrap_or(0) {
+                body.line()?;
+            }
+        } else {
+            body.skip_binary(element.rows()?, &element.properties)?;
+        }
+    }
+    Ok((vertices.into_cloud(), polygons))
+}
+
+fn eof() -> Error {
+    Error::ParseError("Unexpected EOF in data".to_string())
+}
+
+fn face_error(message: &str, token: &str) -> Error {
+    Error::ParseError(format!("PLY: {message}: {token}"))
+}
+
+/// The body of a file, with a buffer that is reused from row to row.
+struct Body<R> {
+    reader: R,
+    big_endian: bool,
+    buffer: Vec<u8>,
+}
+
+/// Bytes of a list read in one step: beyond this the length is not trusted.
+const LIST_BYTES: usize = 1 << 16;
+
+impl<R: BufRead> Body<R> {
+    fn line(&mut self) -> Result<&str> {
+        self.buffer.clear();
+        if self.reader.read_until(b'\n', &mut self.buffer)? == 0 {
+            return Err(eof());
+        }
+        std::str::from_utf8(&self.buffer)
+            .map_err(|e| Error::ParseError(format!("PLY: text is not UTF-8: {e}")))
+    }
+
+    /// Exactly `n` bytes. The caller bounds `n`.
+    fn bytes(&mut self, n: usize) -> Result<&[u8]> {
+        self.buffer.resize(n, 0);
+        self.reader
+            .read_exact(&mut self.buffer)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::UnexpectedEof => eof(),
+                _ => e.into(),
+            })?;
+        Ok(&self.buffer)
+    }
+
+    /// Exactly `n` bytes, where `n` comes from the file: memory grows with what
+    /// is there, not with what is claimed.
+    fn untrusted_bytes(&mut self, n: usize) -> Result<&[u8]> {
+        if n <= LIST_BYTES {
+            return self.bytes(n);
+        }
+        self.buffer.clear();
+        self.reader
+            .by_ref()
+            .take(n as u64)
+            .read_to_end(&mut self.buffer)?;
+        if self.buffer.len() == n {
+            Ok(&self.buffer)
+        } else {
+            Err(eof())
+        }
+    }
+
+    fn skip_bytes(&mut self, n: usize) -> Result<()> {
+        let mut section = self.reader.by_ref().take(n as u64);
+        if std::io::copy(&mut section, &mut std::io::sink())? == n as u64 {
+            Ok(())
+        } else {
+            Err(eof())
+        }
+    }
+
+    fn ascii_vertices(
+        &mut self,
+        rows: usize,
+        properties: &[Property],
+        layout: &VertexLayout,
+        out: &mut Vertices,
+    ) -> Result<()> {
+        let mut values: Vec<f64> = Vec::with_capacity(layout.width);
+        for _ in 0..rows {
+            let line = self.line()?;
+            values.clear();
+            let mut packed = 0;
+            for (column, token) in line.split_whitespace().enumerate() {
+                let value = if layout.position.contains(&column) {
+                    out.frame.parse(token)
+                } else {
+                    token.parse::<f32>().ok().map(f64::from)
+                };
+                values.push(
+                    value.ok_or_else(|| Error::ParseError(format!("Invalid number: {token}")))?,
+                );
+                if matches!(layout.color, Some(ColorColumns::Packed(c)) if c == column) {
+                    packed = parse_packed(token, properties[column].scalar);
+                }
+            }
+            if values.len() < layout.width {
+                return Err(Error::InvalidInput(
+                    "Not enough values for vertex".to_string(),
+                ));
+            }
+            out.push(layout, |i| values[i], |_| packed)?;
+        }
+        Ok(())
+    }
+
+    fn ascii_faces(
+        &mut self,
+        rows: usize,
+        properties: &[Property],
+        list: usize,
+        out: &mut Polygons,
+    ) -> Result<()> {
+        for _ in 0..rows {
+            let line = self.line()?;
+            let mut tokens = line.split_whitespace();
+            let mut next = || {
+                tokens
+                    .next()
+                    .ok_or_else(|| Error::ParseError("PLY: face row is too short".to_string()))
+            };
+            for (i, property) in properties.iter().enumerate().take(list + 1) {
+                let mut values = 1;
+                if property.list_count.is_some() {
+                    let token = next()?;
+                    values = token
+                        .parse()
+                        .map_err(|_| face_error("invalid list length", token))?;
+                }
+                for _ in 0..values {
+                    let token = next()?;
+                    if i == list {
+                        let corner = token
+                            .parse()
+                            .map_err(|_| face_error("invalid vertex index", token))?;
+                        out.corners.push(corner);
+                    }
+                }
+            }
+            out.ends.push(out.corners.len());
+        }
+        Ok(())
+    }
+
+    fn binary_vertices(
+        &mut self,
+        rows: usize,
+        properties: &[Property],
+        layout: &VertexLayout,
+        out: &mut Vertices,
+    ) -> Result<()> {
+        // Byte offset and type of each column. `VertexLayout::new` has refused
+        // lists, so the stride is fixed.
+        let mut columns = Vec::with_capacity(properties.len());
+        let mut stride = 0;
+        for property in properties {
+            let scalar = scalar_of(property)?;
+            columns.push((stride, scalar));
+            stride += scalar.size();
+        }
+        let big_endian = self.big_endian;
+        let batch = ((1 << 16) / stride).max(1);
+        let mut left = rows;
+        while left > 0 {
+            let n = left.min(batch);
+            left -= n;
+            for row in self.bytes(n * stride)?.chunks_exact(stride) {
+                let value = |i: usize| {
+                    let (offset, scalar) = columns[i];
+                    scalar.read(&row[offset..], big_endian)
+                };
+                let packed = |i: usize| match columns[i] {
+                    // The bits as stored: a NaN keeps its payload.
+                    (offset, Scalar::F32) => Scalar::U32.read(&row[offset..], big_endian) as u32,
+                    (_, Scalar::F64) => (value(i) as f32).to_bits(),
+                    _ => value(i) as i64 as u32,
+                };
+                out.push(layout, value, packed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a list length.
+    fn list_length(&mut self, count: Option<Scalar>) -> Result<usize> {
+        let scalar = count.filter(|s| s.is_integer()).ok_or_else(|| {
+            Error::ParseError("PLY: a list length must have an integer type".to_string())
+        })?;
+        let big_endian = self.big_endian;
+        let length = scalar.read(self.bytes(scalar.size())?, big_endian);
+        if length < 0.0 {
+            return Err(Error::ParseError(format!(
+                "PLY: negative list length {length}"
+            )));
+        }
+        Ok(length as usize)
+    }
+
+    fn binary_faces(
+        &mut self,
+        rows: usize,
+        properties: &[Property],
+        list: usize,
+        out: &mut Polygons,
+    ) -> Result<()> {
+        let index = scalar_of(&properties[list])?;
+        if !index.is_integer() {
+            return Err(Error::ParseError(
+                "PLY: vertex indices must be integers".to_string(),
+            ));
+        }
+        let big_endian = self.big_endian;
+        let count = properties[list].list_count.flatten();
+        let mut left = rows;
+        while left > 0 {
+            // Nearly every file has only the index list. Decode those rows from
+            // the reader's own buffer; a row that crosses its end, and any
+            // error, is left to the general path below.
+            if let (1, Some(count)) = (properties.len(), count) {
+                let available = self.reader.fill_buf()?;
+                let used = decode_faces(available, count, index, big_endian, &mut left, out);
+                self.reader.consume(used);
+                if left == 0 {
+                    break;
+                }
+            }
+            left -= 1;
+            self.skip_binary(1, &properties[..list])?;
+            let length = self.list_length(count)?;
+            let bytes = self.untrusted_bytes(length * index.size())?;
+            if let Err(corner) = push_corners(bytes, index, big_endian, out) {
+                return Err(face_error("invalid vertex index", &corner.to_string()));
+            }
+            self.skip_binary(1, &properties[list + 1..])?;
+        }
+        Ok(())
+    }
+
+    fn skip_binary(&mut self, rows: usize, properties: &[Property]) -> Result<()> {
+        if properties.is_empty() {
+            return Ok(());
+        }
+        if properties.iter().all(|p| p.list_count.is_none()) {
+            let mut stride = 0usize;
+            for property in properties {
+                stride += scalar_of(property)?.size();
+            }
+            return self.skip_bytes(rows.checked_mul(stride).ok_or_else(eof)?);
+        }
+        for _ in 0..rows {
+            for property in properties {
+                let size = scalar_of(property)?.size();
+                let values = match property.list_count {
+                    Some(count) => self.list_length(count)?,
+                    None => 1,
+                };
+                self.skip_bytes(values * size)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decode the complete rows at the start of `bytes`, each a single index list,
+/// and return their length. Stops early at a row that is not valid.
+fn decode_faces(
+    bytes: &[u8],
+    count: Scalar,
+    index: Scalar,
+    big_endian: bool,
+    left: &mut usize,
+    out: &mut Polygons,
+) -> usize {
+    let mut used = 0;
+    while *left > 0 {
+        let row = &bytes[used..];
+        if row.len() < count.size() || !count.is_integer() {
+            break;
+        }
+        let (head, tail) = row.split_at(count.size());
+        // The cast saturates, so a negative length is an empty face here.
+        let size = count.read(head, big_endian) as usize * index.size();
+        if size == 0 || tail.len() < size {
+            break;
+        }
+        if push_corners(&tail[..size], index, big_endian, out).is_err() {
+            break;
+        }
+        used += head.len() + size;
+        *left -= 1;
+    }
+    used
+}
+
+/// Add one face. A negative index is returned as the error, and the face is not
+/// added.
+#[inline]
+fn push_corners(
+    bytes: &[u8],
+    index: Scalar,
+    big_endian: bool,
+    out: &mut Polygons,
+) -> std::result::Result<(), f64> {
+    let start = out.corners.len();
+    for bytes in bytes.chunks_exact(index.size()) {
+        let corner = index.read(bytes, big_endian);
+        if corner < 0.0 {
+            out.corners.truncate(start);
+            return Err(corner);
+        }
+        out.corners.push(corner as u32);
+    }
+    out.ends.push(out.corners.len());
+    Ok(())
+}
+
+/// The type of a property in a binary file, where an unknown one is fatal.
+fn scalar_of(property: &Property) -> Result<Scalar> {
+    property.scalar.ok_or_else(|| {
+        Error::ParseError(format!(
+            "PLY: property {:?} has an unknown type",
+            property.name
+        ))
+    })
+}
+
+/// The bits of a packed colour in a text file.
+///
+/// An integer property holds the packed value itself, a float property the
+/// float with those bits. Some writers declare an integer and still print the
+/// float, so a token that is not an integer in range is read as one.
+fn parse_packed(token: &str, scalar: Option<Scalar>) -> u32 {
+    if scalar.is_some_and(Scalar::is_integer)
+        && let Ok(v) = token.parse::<i64>()
+        && (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&v)
+    {
+        return v as u32;
+    }
+    token.parse::<f32>().unwrap_or(0.0).to_bits()
+}
+
+/// Write a point cloud to PLY format, as text with byte colours
+///
+/// Use [`write_ply_with`] for binary files and lossless colours.
 pub fn write_ply<W: Write>(writer: &mut W, cloud: &PointCloud) -> Result<()> {
-    let num_points = cloud.len();
-    let has_colors = cloud.colors.is_some();
-    let has_normals = cloud.normals.is_some();
+    write_ply_with(
+        writer,
+        cloud,
+        &PlyOptions {
+            format: PlyFormat::Ascii,
+            ..Default::default()
+        },
+    )
+}
+
+/// Write a point cloud to PLY format.
+///
+/// Normals or colours that do not cover every point are left out.
+pub fn write_ply_with<W: Write>(
+    writer: &mut W,
+    cloud: &PointCloud,
+    options: &PlyOptions,
+) -> Result<()> {
+    let normals = cloud.normals.as_deref();
+    write_body(
+        writer,
+        &cloud.points,
+        normals,
+        cloud.colors.as_deref(),
+        None,
+        options,
+    )
+}
+
+/// Write a triangle mesh to PLY format.
+///
+/// Normals or colours that do not cover every vertex are left out. A face that
+/// refers to a vertex the mesh does not have is an error.
+pub fn write_ply_mesh<W: Write>(
+    writer: &mut W,
+    mesh: &TriangleMesh,
+    options: &PlyOptions,
+) -> Result<()> {
+    let limit = mesh.vertices.len().min(i32::MAX as usize);
+    if let Some(face) = mesh.faces.iter().find(|f| f.iter().any(|&i| i >= limit)) {
+        return Err(Error::InvalidInput(format!(
+            "PLY: face {face:?} refers to a vertex past the last one ({limit} usable)"
+        )));
+    }
+    let (normals, colors) = (mesh.normals.as_deref(), mesh.colors.as_deref());
+    write_body(
+        writer,
+        &mesh.vertices,
+        normals,
+        colors,
+        Some(&mesh.faces),
+        options,
+    )
+}
+
+/// Appends values to a row in the chosen format.
+struct RowWriter {
+    format: PlyFormat,
+    row: Vec<u8>,
+}
+
+impl RowWriter {
+    /// `le` is the little-endian form of `value`.
+    #[inline]
+    fn put<const N: usize>(&mut self, value: impl std::fmt::Display, mut le: [u8; N]) {
+        match self.format {
+            PlyFormat::Ascii => {
+                if !matches!(self.row.last(), None | Some(b'\n')) {
+                    self.row.push(b' ');
+                }
+                // Writing to a `Vec` cannot fail.
+                let _ = write!(self.row, "{value}");
+                return;
+            }
+            PlyFormat::BinaryLittleEndian => {}
+            PlyFormat::BinaryBigEndian => le.reverse(),
+        }
+        self.row.extend_from_slice(&le);
+    }
+
+    fn put_f32(&mut self, value: f32) {
+        self.put(value, value.to_le_bytes());
+    }
+
+    /// End a row, and pass the buffer on once it is worth a write.
+    fn end_row<W: Write>(&mut self, writer: &mut W) -> Result<()> {
+        if self.format == PlyFormat::Ascii {
+            self.row.push(b'\n');
+        }
+        if self.row.len() >= 1 << 16 {
+            self.flush(writer)?;
+        }
+        Ok(())
+    }
+
+    fn flush<W: Write>(&mut self, writer: &mut W) -> Result<()> {
+        writer.write_all(&self.row)?;
+        self.row.clear();
+        Ok(())
+    }
+}
+
+fn write_body<W: Write>(
+    writer: &mut W,
+    points: &[Point3<f32>],
+    normals: Option<&[Vector3<f32>]>,
+    colors: Option<&[Point3<f32>]>,
+    faces: Option<&[[usize; 3]]>,
+    options: &PlyOptions,
+) -> Result<()> {
+    let normals = normals.filter(|n| n.len() == points.len());
+    let colors = colors.filter(|c| c.len() == points.len());
 
     // Write header
+    let format = match options.format {
+        PlyFormat::Ascii => "ascii",
+        PlyFormat::BinaryLittleEndian => "binary_little_endian",
+        PlyFormat::BinaryBigEndian => "binary_big_endian",
+    };
     writeln!(writer, "ply")?;
-    writeln!(writer, "format ascii 1.0")?;
-    writeln!(writer, "element vertex {}", num_points)?;
-    writeln!(writer, "property float x")?;
-    writeln!(writer, "property float y")?;
-    writeln!(writer, "property float z")?;
-
-    if has_normals {
-        writeln!(writer, "property float nx")?;
-        writeln!(writer, "property float ny")?;
-        writeln!(writer, "property float nz")?;
+    writeln!(writer, "format {format} 1.0")?;
+    writeln!(writer, "element vertex {}", points.len())?;
+    let position_type = if options.offset.is_some() {
+        "double"
+    } else {
+        "float"
+    };
+    for name in ["x", "y", "z"] {
+        writeln!(writer, "property {position_type} {name}")?;
     }
-
-    if has_colors {
-        writeln!(writer, "property uchar red")?;
-        writeln!(writer, "property uchar green")?;
-        writeln!(writer, "property uchar blue")?;
+    if normals.is_some() {
+        for name in ["nx", "ny", "nz"] {
+            writeln!(writer, "property float {name}")?;
+        }
     }
-
+    if colors.is_some() {
+        let color_type = if options.float_colors {
+            "float"
+        } else {
+            "uchar"
+        };
+        for name in ["red", "green", "blue"] {
+            writeln!(writer, "property {color_type} {name}")?;
+        }
+    }
+    if let Some(faces) = faces {
+        writeln!(writer, "element face {}", faces.len())?;
+        writeln!(writer, "property list uchar int vertex_indices")?;
+    }
     writeln!(writer, "end_header")?;
 
     // Write data
-    for i in 0..num_points {
-        let p = cloud.points[i];
-        write!(writer, "{} {} {}", p.x, p.y, p.z)?;
-
-        if let Some(ref normals) = cloud.normals {
-            let n = normals[i];
-            write!(writer, " {} {} {}", n.x, n.y, n.z)?;
+    let mut out = RowWriter {
+        format: options.format,
+        row: Vec::new(),
+    };
+    for (i, point) in points.iter().enumerate() {
+        for axis in 0..3 {
+            match options.offset {
+                Some(offset) => {
+                    let world = offset[axis] + f64::from(point[axis]);
+                    out.put(world, world.to_le_bytes());
+                }
+                None => out.put_f32(point[axis]),
+            }
         }
-
-        if let Some(ref colors) = cloud.colors {
-            let c = colors[i];
-            let r = (c.x.clamp(0.0, 1.0) * 255.0) as u8;
-            let g = (c.y.clamp(0.0, 1.0) * 255.0) as u8;
-            let b = (c.z.clamp(0.0, 1.0) * 255.0) as u8;
-            write!(writer, " {} {} {}", r, g, b)?;
+        if let Some(normals) = normals {
+            normals[i].iter().for_each(|&v| out.put_f32(v));
         }
-
-        writeln!(writer)?;
+        if let Some(colors) = colors {
+            for &v in colors[i].iter() {
+                if options.float_colors {
+                    out.put_f32(v);
+                } else {
+                    let byte = crate::color_to_u8(v);
+                    out.put(byte, [byte]);
+                }
+            }
+        }
+        out.end_row(writer)?;
     }
-
-    Ok(())
+    for face in faces.unwrap_or_default() {
+        out.put(3, [3]);
+        for &index in face {
+            out.put(index, (index as i32).to_le_bytes());
+        }
+        out.end_row(writer)?;
+    }
+    out.flush(writer)
 }
 
 #[cfg(test)]

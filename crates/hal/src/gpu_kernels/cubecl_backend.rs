@@ -48,6 +48,7 @@
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 
+use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
 use crate::gpu_kernels::cubecl_optimized as opt;
 use crate::gpu_kernels::cubecl_proto as proto;
 
@@ -189,6 +190,7 @@ mod conv2d {
     /// `(b, c_out, h_out, w_out)` row-major.
     #[cube(launch_unchecked)]
     pub fn conv2d_kernel(
+        grid: Grid,
         input: &Tensor<f32>,
         weights: &Tensor<f32>,
         output: &mut Tensor<f32>,
@@ -205,7 +207,7 @@ mod conv2d {
         let height_out = output.shape(2);
         let width_out = output.shape(3);
 
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         let total = batch * channels_out * height_out * width_out;
         if idx >= total {
             terminate!();
@@ -342,19 +344,28 @@ pub(crate) fn launch_conv2d_into(
 ) {
     let k = weights.shape()[2];
     let total: usize = output.shape().iter().product();
-    unsafe {
-        conv2d::conv2d_kernel::launch_unchecked(
-            client,
-            cubes_for(total),
-            CubeDim::new_1d(CUBE_DIM),
-            proto::packed(client, input).into_arg(),
-            proto::packed(client, weights).into_arg(),
-            output.clone().into_arg(),
-            k as u32,
-            stride as u32,
-            padding as u32,
-        )
-    };
+    let input = proto::packed(client, input);
+    let weights = proto::packed(client, weights);
+    launch::run(
+        client,
+        Kernel::new("conv2d::conv2d_kernel"),
+        1,
+        cubes_for(total),
+        |cubes, grid| unsafe {
+            conv2d::conv2d_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                weights.clone().into_arg(),
+                output.clone().into_arg(),
+                k as u32,
+                stride as u32,
+                padding as u32,
+            )
+        },
+    );
 }
 
 // ============================================================================
@@ -383,12 +394,13 @@ mod pointcloud {
     /// instead.
     #[cube(launch_unchecked)]
     pub fn voxel_hash_kernel(
+        grid: Grid,
         points: &Tensor<f32>,
         voxel_keys: &mut Tensor<u32>,
         num_points: u32,
         voxel_size: f32,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         if idx >= num_points as usize {
             terminate!();
         }
@@ -416,13 +428,14 @@ mod pointcloud {
     /// so both are settled first: NaN becomes `i32::MIN`, the rest is clamped.
     #[cube(launch_unchecked)]
     pub fn voxel_coordinates_kernel(
+        grid: Grid,
         points: &Tensor<f32>,
         origin: &Tensor<f32>,
         coordinates: &mut Tensor<i32>,
         num_values: usize,
         voxel_size: f32,
     ) {
-        let idx = ABSOLUTE_POS;
+        let idx = grid.unit();
         if idx >= num_values {
             terminate!();
         }
@@ -505,18 +518,25 @@ pub fn voxel_coordinates(
     }
     let origin = tensor_from_slice(client, &origin, vec![3])?;
 
-    unsafe {
-        pointcloud::voxel_coordinates_kernel::launch_unchecked(
-            client,
-            cubes_for(num_points * 3),
-            CubeDim::new_1d(CUBE_DIM),
-            points.clone().into_arg(),
-            origin.into_arg(),
-            output.clone().into_arg(),
-            num_points * 3,
-            voxel_size,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("pointcloud::voxel_coordinates_kernel"),
+        1,
+        cubes_for(num_points * 3),
+        |cubes, grid| unsafe {
+            pointcloud::voxel_coordinates_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                points.clone().into_arg(),
+                origin.clone().into_arg(),
+                output.clone().into_arg(),
+                num_points * 3,
+                voxel_size,
+            )
+        },
+    );
 
     Ok(output)
 }
@@ -544,17 +564,24 @@ pub fn voxel_hash(
         return Ok(output);
     }
 
-    unsafe {
-        pointcloud::voxel_hash_kernel::launch_unchecked(
-            client,
-            cubes_for(num_points),
-            CubeDim::new_1d(CUBE_DIM),
-            points.clone().into_arg(),
-            output.clone().into_arg(),
-            num_points as u32,
-            voxel_size,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("pointcloud::voxel_hash_kernel"),
+        1,
+        cubes_for(num_points),
+        |cubes, grid| unsafe {
+            pointcloud::voxel_hash_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                points.clone().into_arg(),
+                output.clone().into_arg(),
+                num_points as u32,
+                voxel_size,
+            )
+        },
+    );
 
     Ok(output)
 }

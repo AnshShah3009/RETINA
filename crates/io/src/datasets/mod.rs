@@ -1,6 +1,6 @@
 //! Standard dataset loaders for visual odometry / SLAM benchmarking.
 //!
-//! This module parses the on-disk text formats of the datasets that visual
+//! This module parses the on-disk formats of the datasets that visual
 //! localization, structure-from-motion and SLAM systems are most commonly
 //! evaluated on. Each submodule documents the exact layout it consumes and
 //! cites the upstream source of that layout:
@@ -11,8 +11,8 @@
 //!   plus the standard greedy timestamp association.
 //! * [`kitti`] — KITTI odometry `poses.txt` (row-major 3x4 `[R|t]`) and
 //!   `times.txt`.
-//! * [`colmap`] — COLMAP text model (`cameras.txt`, `images.txt`,
-//!   `points3D.txt`).
+//! * [`colmap`] — COLMAP model, text (`cameras.txt`, `images.txt`,
+//!   `points3D.txt`) and binary (`cameras.bin`, `images.bin`, `points3D.bin`).
 //!
 //! Every loader validates the structure and numerics of its input and reports a
 //! descriptive [`cv_core::Error`] on malformed data. None of them panic on bad
@@ -20,8 +20,7 @@
 //! degenerate quaternions all produce an error, and an unreadable path surfaces
 //! as [`cv_core::Error::IoError`].
 //!
-//! Only the plain-text variants are supported (COLMAP's binary model and the
-//! dataset image/point-cloud binaries themselves are out of scope).
+//! The dataset image and point-cloud binaries themselves are out of scope.
 
 pub mod colmap;
 pub mod euroc;

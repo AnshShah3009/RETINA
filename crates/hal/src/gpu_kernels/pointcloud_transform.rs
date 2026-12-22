@@ -115,25 +115,12 @@ pub fn pointcloud_transform(
     });
 
     // Dispatch
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("PointCloud Transform Dispatch"),
-        });
-
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("PointCloud Transform Pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-
-        let (x, y, z) = super::dispatch_1d(num_points, 256);
-        pass.dispatch_workgroups(x, y, z);
-    }
-
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        super::dispatch_1d(num_points, 256),
+        1,
+    );
 
     Ok(crate::GpuTensor {
         storage: crate::storage::WgpuGpuStorage::from_buffer(Arc::new(output_buffer), len),

@@ -684,11 +684,16 @@ impl RasterizationResult {
 /// [`background`](Self::background), and the loss is [`compute_loss`]
 /// (masked mean squared error). [`backward`](Self::backward) returns the exact
 /// gradient of that loss with respect to every parameter the forward pass
-/// reads, following the reference CUDA rasterizer of Kerbl et al. 2023
-/// (`backward.cu`): back-to-front through the alpha compositing, through the
+/// reads, for the image model of Kerbl et al. 2023: back-to-front through the
+/// alpha compositing, through the
 /// 2-D Gaussian (conic and centre), through the EWA projection
 /// `Sigma_2D = J W Sigma W^T J^T` including the dependence of the Jacobian `J`
 /// on the mean, and through `Sigma = R S S^T R^T` to scale and quaternion.
+///
+/// The authors' CUDA rasterizer (`backward.cu`, non-commercial licence) computes
+/// the same chain and was consulted for its order. No code is taken from it:
+/// the gradients here are derived in matrix form from the equations above and
+/// checked against finite differences in `tests/gaussian_backward_fd.rs`.
 ///
 /// [`compute_loss`]: Self::compute_loss
 pub struct DifferentiableRasterizer {
@@ -735,10 +740,15 @@ impl DifferentiableRasterizer {
     /// Gradients are with respect to the parameters as stored on [`Gaussian`]:
     /// `position`, `scale` (not log-scale), `rotation` (the raw stored
     /// quaternion, through its normalisation), `opacity` (not its logit), and
-    /// the DC colour `spherical_harmonics.coeffs[0..3]`. Higher-order SH
-    /// coefficients get no gradient because the forward pass does not read
-    /// them: `Gaussian::project` colours a splat with `dc()` only, so the loss
-    /// is constant in them and zero is their true derivative.
+    /// the DC colour `spherical_harmonics.coeffs[0..3]`.
+    ///
+    /// **Higher spherical-harmonic bands have no gradient yet.** The forward pass
+    /// renders them, and this pass treats what they add to the colour as fixed.
+    /// For a Gaussian whose
+    /// [`evaluated_degree`](SphericalHarmonics::evaluated_degree) is above 0,
+    /// nothing is returned for `coeffs[3..]`, which is not the same as a zero
+    /// gradient, and `position_grad` leaves out the change of colour that comes
+    /// with the change of viewing direction. All other gradients are exact.
     ///
     /// The loss is piecewise smooth, as in the reference: the depth ordering,
     /// the `ALPHA_CUTOFF` skip, the 0.99 alpha cap and the early stop at

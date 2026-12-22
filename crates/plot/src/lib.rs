@@ -4,9 +4,10 @@
 //! This crate provides plotting and visualization capabilities equivalent to Python's
 //! matplotlib and plotly. It supports:
 //!
-//! - Line plots, scatter plots, bar charts
+//! - Line plots, scatter plots, bar charts, histograms, heatmaps with a
+//!   colorbar, error bars and filled bands
 //! - Multiple series, subplot grids
-//! - Export to SVG and HTML (interactive)
+//! - Export to PNG, SVG and HTML (interactive)
 //! - 3D visualization for point clouds
 //!
 //! ## Quick Start
@@ -29,11 +30,15 @@
 //! - [`PlotType::Line`] -- Line plot
 //! - [`PlotType::Scatter`] -- Scatter plot
 //! - [`PlotType::Bar`] -- Bar chart
+//! - [`Figure::hist`] -- Histogram
+//! - [`Figure::imshow`] -- Heatmap with a [`Colormap`] and a colorbar
+//! - [`Figure::errorbar`] -- Line with error bars
+//! - [`Figure::fill_between`] -- Area between two curves
 //!
-//! [`PlotType::Histogram`] and [`PlotType::Heatmap`] are declared but nothing
-//! draws them. `to_svg` marks such a series as unrendered in its output, and
-//! `save_svg`/`save_html` reject a figure that holds only those series instead
-//! of writing a file with an empty plot area.
+//! [`PlotType::Histogram`] and [`PlotType::Heatmap`] name a plot without the
+//! data it needs, so nothing draws them. `to_svg` marks such a series as
+//! unrendered in its output, and the `save_*` functions reject the figure
+//! instead of writing a file with an empty plot area.
 //!
 //! ## Subplots
 //!
@@ -42,12 +47,17 @@
 //! convention.
 
 pub mod chart;
+mod colormap;
 pub mod export;
+mod font;
+mod raster;
+mod scene;
 pub mod style;
 pub mod three_d;
 
-pub use chart::{Figure, Plot, PlotType, Series, SubPlot};
-pub use export::{save_html, save_png, save_svg, to_html, to_svg};
+pub use chart::{ErrorBars, Figure, Plot, PlotType, Series, SubPlot, histogram};
+pub use colormap::{Colormap, Heatmap};
+pub use export::{save_html, save_png, save_svg, to_html, to_png, to_svg};
 pub use style::{COLORS, Color, Legend, Style};
 pub use three_d::{Plot3D, Point3D, PointCloud3D};
 
