@@ -1,15 +1,19 @@
 //! QR codes (ISO/IEC 18004, model 2, versions 1 to 40).
 //!
+//! [`QrDetector`] finds the codes of an image and reads them.
 //! [`decode_qr_modules`] reads the modules of a symbol: format information,
 //! Reed-Solomon correction and the data. [`QrEncoder`] writes symbols.
 
 use cv_core::{Error, Result};
 
 mod data;
+mod detect;
 mod encode;
+mod finder;
 mod reed_solomon;
 mod symbol;
 
+pub use detect::{QrDetection, QrDetector};
 pub use encode::{QrEncoder, QrSymbol};
 
 /// Error-correction level of a QR code: the share of damaged codewords it
@@ -160,13 +164,7 @@ pub fn decode_qr_modules(modules: &[bool]) -> Result<QrCode> {
 fn read_symbol(modules: &[bool], version: usize) -> Option<QrCode> {
     let side = symbol::side(version);
     let mut formats: Vec<_> = [0, 1]
-        .map(|copy| {
-            let bits = (0..15).fold(0u32, |bits, i| {
-                let (x, y) = symbol::format_modules(side, i)[copy];
-                bits | u32::from(modules[y * side + x]) << i
-            });
-            symbol::read_format(bits)
-        })
+        .map(|copy| format_of(modules, side, copy))
         .into_iter()
         .filter(|f| f.2 <= 3)
         .collect();
@@ -202,6 +200,16 @@ fn read_symbol(modules: &[bool], version: usize) -> Option<QrCode> {
             gs1: message.gs1,
         })
     })
+}
+
+/// Level, mask and wrong bits of one of the two copies of the format
+/// information.
+fn format_of(modules: &[bool], side: usize, copy: usize) -> (QrErrorCorrection, u8, u32) {
+    let bits = (0..15).fold(0u32, |bits, i| {
+        let (x, y) = symbol::format_modules(side, i)[copy];
+        bits | u32::from(modules[y * side + x]) << i
+    });
+    symbol::read_format(bits)
 }
 
 /// Undoes the interleaving and corrects each block: the data codewords and
