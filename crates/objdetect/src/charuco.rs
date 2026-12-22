@@ -554,10 +554,11 @@ impl CharucoDetector {
     /// corners without one use the default half-window of 5. `Size()` is a
     /// zero zone of half-size 0: the window's centre pixel gets no weight.
     ///
-    /// OpenCV shifts the point by -0.5 px before `cornerSubPix` and back
-    /// after, because its marker corners use the pixel-edge convention; this
-    /// workspace's marker corners and `corner_subpix` both put pixel centres
-    /// on integers, so no shift is applied.
+    /// Marker corners and `corner_subpix` both put pixel centres on integers,
+    /// so the point goes in and comes out as it is. OpenCV up to 4.13 moved
+    /// it by half a pixel around `cornerSubPix`, which put its corners 0.5 px
+    /// too far right and down; 4.14 and 5.1 dropped that
+    /// (charuco_detector.cpp), and the corners agree.
     fn refine_subpix(
         &self,
         image: &GrayImage,
@@ -878,6 +879,7 @@ pub(crate) fn estimate_planar_pose(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aruco::PayloadCells;
     use cv_core::TensorShape;
     use nalgebra::Rotation3;
 
@@ -1426,6 +1428,7 @@ mod tests {
                 }
             }
         }
+        let payload = PayloadCells::from_code(payload, side);
         assert_eq!(payload_distance_to_id(dict, payload, 7, 1), Some(0));
         assert_ne!(payload_distance_to_id(dict, payload, 7, 0), Some(0));
         assert_ne!(payload_distance_to_id(dict, payload, 7, 3), Some(0));

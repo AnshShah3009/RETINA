@@ -43,8 +43,9 @@ mod detector_tests;
 // Dictionary
 // ---------------------------------------------------------------------------
 
-/// Predefined ArUco dictionaries: OpenCV's `DICT_4X4_50` .. `DICT_6X6_250`
-/// and its AprilTag dictionaries `DICT_APRILTAG_*`.
+/// Predefined ArUco dictionaries: OpenCV's `DICT_4X4_50` .. `DICT_7X7_1000`,
+/// `DICT_ARUCO_ORIGINAL`, `DICT_ARUCO_MIP_36h12` and its AprilTag
+/// dictionaries `DICT_APRILTAG_*`.
 ///
 /// Each variant encodes a marker bit-grid size and a dictionary size (number of
 /// distinct markers).
@@ -56,18 +57,38 @@ pub enum ArucoDictionary {
     Dict4x4_100,
     /// 4x4 grid, 250 markers
     Dict4x4_250,
+    /// 4x4 grid, 1000 markers
+    Dict4x4_1000,
     /// 5x5 grid, 50 markers
     Dict5x5_50,
     /// 5x5 grid, 100 markers
     Dict5x5_100,
     /// 5x5 grid, 250 markers
     Dict5x5_250,
+    /// 5x5 grid, 1000 markers
+    Dict5x5_1000,
     /// 6x6 grid, 50 markers
     Dict6x6_50,
     /// 6x6 grid, 100 markers
     Dict6x6_100,
     /// 6x6 grid, 250 markers
     Dict6x6_250,
+    /// 6x6 grid, 1000 markers
+    Dict6x6_1000,
+    /// 7x7 grid, 50 markers
+    Dict7x7_50,
+    /// 7x7 grid, 100 markers
+    Dict7x7_100,
+    /// 7x7 grid, 250 markers
+    Dict7x7_250,
+    /// 7x7 grid, 1000 markers
+    Dict7x7_1000,
+    /// The first ArUco library's dictionary (5x5 grid, 1024 markers),
+    /// OpenCV's `DICT_ARUCO_ORIGINAL`
+    ArucoOriginal,
+    /// ArUco MIP 36h12 (6x6 grid, 250 markers, minimum Hamming distance 12),
+    /// OpenCV's `DICT_ARUCO_MIP_36h12`
+    ArucoMip36h12,
     /// AprilTag 16h5 (4x4 grid, 30 markers), OpenCV's `DICT_APRILTAG_16h5`
     AprilTag16h5,
     /// AprilTag 25h9 (5x5 grid, 35 markers), OpenCV's `DICT_APRILTAG_25h9`
@@ -79,25 +100,45 @@ pub enum ArucoDictionary {
 }
 
 impl ArucoDictionary {
-    /// Returns the side length of the inner bit grid (4, 5, or 6).
+    /// Returns the side length of the inner bit grid (4, 5, 6 or 7).
     pub fn marker_size(&self) -> usize {
         match self {
-            Self::Dict4x4_50 | Self::Dict4x4_100 | Self::Dict4x4_250 | Self::AprilTag16h5 => 4,
-            Self::Dict5x5_50 | Self::Dict5x5_100 | Self::Dict5x5_250 | Self::AprilTag25h9 => 5,
+            Self::Dict4x4_50
+            | Self::Dict4x4_100
+            | Self::Dict4x4_250
+            | Self::Dict4x4_1000
+            | Self::AprilTag16h5 => 4,
+            Self::Dict5x5_50
+            | Self::Dict5x5_100
+            | Self::Dict5x5_250
+            | Self::Dict5x5_1000
+            | Self::ArucoOriginal
+            | Self::AprilTag25h9 => 5,
             Self::Dict6x6_50
             | Self::Dict6x6_100
             | Self::Dict6x6_250
+            | Self::Dict6x6_1000
+            | Self::ArucoMip36h12
             | Self::AprilTag36h10
             | Self::AprilTag36h11 => 6,
+            Self::Dict7x7_50 | Self::Dict7x7_100 | Self::Dict7x7_250 | Self::Dict7x7_1000 => 7,
         }
     }
 
     /// Returns the number of markers in this dictionary.
     pub fn dict_size(&self) -> usize {
         match self {
-            Self::Dict4x4_50 | Self::Dict5x5_50 | Self::Dict6x6_50 => 50,
-            Self::Dict4x4_100 | Self::Dict5x5_100 | Self::Dict6x6_100 => 100,
-            Self::Dict4x4_250 | Self::Dict5x5_250 | Self::Dict6x6_250 => 250,
+            Self::Dict4x4_50 | Self::Dict5x5_50 | Self::Dict6x6_50 | Self::Dict7x7_50 => 50,
+            Self::Dict4x4_100 | Self::Dict5x5_100 | Self::Dict6x6_100 | Self::Dict7x7_100 => 100,
+            Self::Dict4x4_250
+            | Self::Dict5x5_250
+            | Self::Dict6x6_250
+            | Self::Dict7x7_250
+            | Self::ArucoMip36h12 => 250,
+            Self::Dict4x4_1000 | Self::Dict5x5_1000 | Self::Dict6x6_1000 | Self::Dict7x7_1000 => {
+                1000
+            }
+            Self::ArucoOriginal => 1024,
             Self::AprilTag16h5 => 30,
             Self::AprilTag25h9 => 35,
             Self::AprilTag36h10 => 2320,
@@ -105,20 +146,35 @@ impl ArucoDictionary {
         }
     }
 
-    /// OpenCV's `maxCorrectionBits` for the predefined dictionary of the same
-    /// name (`DICT_4X4_50` .. `DICT_6X6_250`).
-    pub(crate) fn max_correction_bits(&self) -> u32 {
+    /// The payload cells per marker this dictionary can correct: OpenCV's
+    /// `Dictionary::maxCorrectionBits`, `(d - 1) / 2` for a minimum Hamming
+    /// distance `d` between any two markers. The detector accepts
+    /// [`DetectorParameters::error_correction_rate`] of it, rounded down.
+    ///
+    /// The values are OpenCV 5.1's (`getPredefinedDictionary` in
+    /// aruco_dictionary.cpp). Up to 4.13 OpenCV gave the AprilTag families
+    /// and `DICT_ARUCO_ORIGINAL` no correction at all, and
+    /// `DICT_ARUCO_MIP_36h12` 12 cells, its distance.
+    ///
+    /// ```
+    /// use cv_objdetect::aruco::ArucoDictionary;
+    ///
+    /// assert_eq!(ArucoDictionary::AprilTag36h11.max_correction_bits(), 5);
+    /// ```
+    pub fn max_correction_bits(&self) -> u32 {
         match self {
-            Self::Dict4x4_50 | Self::Dict4x4_100 | Self::Dict4x4_250 => 1,
+            Self::Dict4x4_50 | Self::Dict4x4_100 | Self::Dict4x4_250 | Self::ArucoOriginal => 1,
+            Self::Dict4x4_1000 => 0,
             Self::Dict5x5_50 | Self::Dict5x5_100 => 3,
-            Self::Dict5x5_250 => 2,
+            Self::Dict5x5_250 | Self::Dict5x5_1000 => 2,
             Self::Dict6x6_50 => 6,
-            Self::Dict6x6_100 | Self::Dict6x6_250 => 5,
-            // OpenCV builds its AprilTag dictionaries with no correction:
-            // only exact codes are accepted.
-            Self::AprilTag16h5 | Self::AprilTag25h9 | Self::AprilTag36h10 | Self::AprilTag36h11 => {
-                0
-            }
+            Self::Dict6x6_100 | Self::Dict6x6_250 | Self::ArucoMip36h12 | Self::AprilTag36h11 => 5,
+            Self::Dict6x6_1000 => 4,
+            Self::Dict7x7_50 => 9,
+            Self::Dict7x7_100 | Self::Dict7x7_250 => 8,
+            Self::Dict7x7_1000 => 6,
+            Self::AprilTag16h5 => 2,
+            Self::AprilTag25h9 | Self::AprilTag36h10 => 4,
         }
     }
 
@@ -168,10 +224,59 @@ pub(crate) struct RejectedCandidate {
     /// Corners, clockwise in the image; corner 0 is the top-left of the
     /// payload grid in `payload`.
     pub(crate) corners: [(f64, f64); 4],
-    /// Payload bits (border excluded) read with `corners[0]` as the top-left
-    /// cell: bit `y * side + x` is cell `(x, y)`, 1 for white, as
-    /// [`ArucoDictionary::get_marker`].
-    pub(crate) payload: u64,
+    /// Payload cells (border excluded) read with `corners[0]` as the top-left
+    /// cell.
+    pub(crate) payload: PayloadCells,
+}
+
+/// The payload cells of a candidate as OpenCV 5.1's `CellBitMasks`
+/// (aruco_dictionary.cpp): bit `y * side + x` is cell `(x, y)`, as in
+/// [`ArucoDictionary::get_marker`]. A cell with about as many white as black
+/// pixels is in both masks: it is an error whatever the marker says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PayloadCells {
+    /// Cells too white to match a black cell.
+    not_black: u64,
+    /// Cells too dark to match a white cell.
+    not_white: u64,
+}
+
+impl PayloadCells {
+    /// Cells that do not match the marker `code`.
+    fn errors(&self, code: u64) -> u32 {
+        (self.not_black ^ ((self.not_black ^ self.not_white) & code)).count_ones()
+    }
+
+    /// The cells turned by 0, 1, 2 and 3 quarter turns clockwise.
+    fn rotations(&self, side: usize) -> [Self; 4] {
+        let not_black = rotate_variants(self.not_black, side);
+        let not_white = rotate_variants(self.not_white, side);
+        [0, 1, 2, 3].map(|r| Self {
+            not_black: not_black[r],
+            not_white: not_white[r],
+        })
+    }
+
+    /// Cells that are exactly the marker `code`.
+    #[cfg(test)]
+    pub(crate) fn from_code(code: u64, side: usize) -> Self {
+        Self {
+            not_black: code,
+            not_white: !code & ((1 << (side * side)) - 1),
+        }
+    }
+}
+
+/// What a candidate decoded to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Identity {
+    id: usize,
+    /// Quarter turns counter-clockwise of the marker in the image.
+    rotation: usize,
+    /// Payload cells that differ from the marker's code.
+    pub(crate) errors: u32,
+    /// OpenCV's marker confidence, see [`ArucoDetector::detect_with_confidence`].
+    confidence: f32,
 }
 
 // ---------------------------------------------------------------------------
@@ -249,8 +354,13 @@ pub struct DetectorParameters {
     /// Below this grey-level standard deviation the marker image is taken as
     /// uniform instead of Otsu-thresholded (`minOtsuStdDev`, 5).
     pub min_otsu_std_dev: f64,
+    /// Largest difference between the white fraction of a cell's pixels and
+    /// the cell's colour in the marker (0 black, 1 white) for the cell to
+    /// match (`validBitIdThreshold`, 0.49). With the default, a cell with
+    /// exactly half its pixels white counts as an error for either colour.
+    pub valid_bit_id_threshold: f64,
     /// Fraction of the dictionary's correction capacity
-    /// (`maxCorrectionBits`) used when identifying markers
+    /// ([`ArucoDictionary::max_correction_bits`]) used when identifying markers
     /// (`errorCorrectionRate`, 0.6).
     pub error_correction_rate: f64,
     /// Corner refinement after identification (`cornerRefinementMethod`,
@@ -288,6 +398,7 @@ impl Default for DetectorParameters {
             perspective_remove_ignored_margin_per_cell: 0.13,
             max_erroneous_bits_in_border_rate: 0.35,
             min_otsu_std_dev: 5.0,
+            valid_bit_id_threshold: 0.49,
             error_correction_rate: 0.6,
             corner_refinement_method: CornerRefineMethod::None,
             corner_refinement_win_size: 5,
@@ -333,6 +444,9 @@ impl DetectorParameters {
         ];
         if non_negative.iter().any(|v| !(*v >= 0.0 && v.is_finite())) {
             return bad("rates must be finite and non-negative");
+        }
+        if !(0.0..=1.0).contains(&self.valid_bit_id_threshold) {
+            return bad("valid_bit_id_threshold must be in [0, 1]");
         }
         if self.marker_border_bits == 0 || self.perspective_remove_pixel_per_cell == 0 {
             return bad("marker_border_bits and perspective_remove_pixel_per_cell must be >= 1");
@@ -423,7 +537,7 @@ impl ArucoDetector {
     ///
     /// On the same image the result (ids, corners, and with
     /// [`ArucoDetector::detect_with_rejected`] the rejected candidates) is
-    /// OpenCV 4.13's, with [`CornerRefineMethod::None`] or `Subpix`
+    /// OpenCV 5.1's, with [`CornerRefineMethod::None`] or `Subpix`
     /// (`cv_calib3d::corner_subpix` is OpenCV's `cornerSubPix` without IPP;
     /// the pip build of cv2 resamples with IPP by default, which moves an
     /// occasional weakly conditioned refined corner, by up to a pixel on a
@@ -437,14 +551,8 @@ impl ArucoDetector {
     ///
     /// The image tensor must have shape (1, H, W) with values in [0, 255].
     pub fn detect_u8(&self, image: &CpuTensor<u8>) -> Result<Vec<DetectedMarker>> {
-        let (h, w) = (image.shape.height, image.shape.width);
-        if image.shape.channels != 1 || h == 0 || w == 0 {
-            return Err(Error::InvalidInput(
-                "aruco detect requires single-channel (1, H, W) image".into(),
-            ));
-        }
-        let gray = image.as_slice()?.to_vec();
-        self.detect_gray(&gray, w, h)
+        let (w, h) = gray_u8_size(image)?;
+        self.detect_gray(image.as_slice()?, w, h)
     }
 
     /// [`ArucoDetector::detect`] that also returns the corners of the
@@ -460,20 +568,87 @@ impl ArucoDetector {
         Ok((markers, rejected.into_iter().map(|r| r.corners).collect()))
     }
 
+    /// [`ArucoDetector::detect`] with the confidence of each marker: OpenCV
+    /// 5's `detectMarkersWithConfidence`.
+    ///
+    /// The confidence is 1 minus the fraction of the marker's area (black
+    /// border included) whose pixels have the wrong colour, in `[0, 1]`. A
+    /// clean, sharp marker has nearly 1; blur, noise, wrong cells and
+    /// misplaced corners lower it.
+    ///
+    /// ```
+    /// use cv_core::{CpuTensor, TensorShape};
+    /// use cv_objdetect::aruco::{ArucoDetector, ArucoDictionary, draw_marker};
+    ///
+    /// let dict = ArucoDictionary::AprilTag36h11;
+    /// let marker = draw_marker(dict, 5, 80).unwrap();
+    /// let mut canvas = vec![1.0f32; 120 * 120];
+    /// for (y, row) in marker.as_slice().unwrap().chunks(80).enumerate() {
+    ///     for (x, &v) in row.iter().enumerate() {
+    ///         canvas[(y + 20) * 120 + x + 20] = f32::from(v) / 255.0;
+    ///     }
+    /// }
+    /// let image = CpuTensor::from_vec(canvas, TensorShape::new(1, 120, 120)).unwrap();
+    /// let found = ArucoDetector::new(dict).detect_with_confidence(&image).unwrap();
+    /// let (marker, confidence) = &found[0];
+    /// assert_eq!((marker.id, *confidence), (5, 1.0));
+    /// ```
+    pub fn detect_with_confidence<T: Float>(
+        &self,
+        image: &CpuTensor<T>,
+    ) -> Result<Vec<(DetectedMarker, f32)>> {
+        let (gray, w, h) = tensor_to_gray(image)?;
+        self.detect_gray_with_confidence(&gray, w, h)
+    }
+
+    /// [`ArucoDetector::detect_with_confidence`] on a `u8` image, as
+    /// [`ArucoDetector::detect_u8`].
+    pub fn detect_u8_with_confidence(
+        &self,
+        image: &CpuTensor<u8>,
+    ) -> Result<Vec<(DetectedMarker, f32)>> {
+        let (w, h) = gray_u8_size(image)?;
+        self.detect_gray_with_confidence(image.as_slice()?, w, h)
+    }
+
+    fn detect_gray_with_confidence(
+        &self,
+        gray: &[u8],
+        w: usize,
+        h: usize,
+    ) -> Result<Vec<(DetectedMarker, f32)>> {
+        let (markers, identities, _) = self.detect_gray_identified(gray, w, h)?;
+        let confidences = identities.iter().map(|i| i.confidence);
+        Ok(markers.into_iter().zip(confidences).collect())
+    }
+
     /// Internal: run detection on raw grayscale u8 buffer.
     fn detect_gray(&self, gray: &[u8], w: usize, h: usize) -> Result<Vec<DetectedMarker>> {
         Ok(self.detect_gray_with_rejected(gray, w, h)?.0)
     }
 
-    /// Detection on a raw grayscale buffer that also returns the candidates
-    /// which passed the shape filters but did not decode (OpenCV's
-    /// `rejectedImgPoints`), for board-aware refinement.
+    /// [`ArucoDetector::detect_gray_identified`] without the identities.
     pub(crate) fn detect_gray_with_rejected(
         &self,
         gray: &[u8],
         w: usize,
         h: usize,
     ) -> Result<(Vec<DetectedMarker>, Vec<RejectedCandidate>)> {
+        let (markers, _, rejected) = self.detect_gray_identified(gray, w, h)?;
+        Ok((markers, rejected))
+    }
+
+    /// Detection on a raw grayscale buffer that also returns the candidates
+    /// which passed the shape filters but did not decode (OpenCV's
+    /// `rejectedImgPoints`), for board-aware refinement. `identities[i]` says
+    /// how `markers[i]` was read.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn detect_gray_identified(
+        &self,
+        gray: &[u8],
+        w: usize,
+        h: usize,
+    ) -> Result<(Vec<DetectedMarker>, Vec<Identity>, Vec<RejectedCandidate>)> {
         let p = &self.params;
         p.validate()?;
         if w == 0 || h == 0 || gray.len() != w * h {
@@ -513,30 +688,39 @@ impl ArucoDetector {
         for (i, c) in candidates.iter().enumerate() {
             by_depth[c.depth].push(i);
         }
-        let mut identified: Vec<Option<(usize, usize)>> = vec![None; candidates.len()];
+        let mut identified: Vec<Option<Identity>> = vec![None; candidates.len()];
+        let mut payloads: Vec<Option<PayloadCells>> = vec![None; candidates.len()];
         let mut visited = vec![false; candidates.len()];
         let mut counter = 0usize;
         let mut depth = 0usize;
         while counter < candidates.len() && depth <= max_depth {
-            // Per candidate: the corners that decoded, the id and rotation.
-            type Found = Option<([(f64, f64); 4], usize, usize)>;
+            // Per candidate: the corners that decoded and to what, or the
+            // payload read at its own corners.
+            type Found = std::result::Result<([(f64, f64); 4], Identity), PayloadCells>;
             let results: Vec<Found> = by_depth[depth]
                 .par_iter()
                 .map(|&i| {
                     let c = &candidates[i];
-                    std::iter::once(&c.corners)
-                        .chain(&c.close)
-                        .find_map(|corners| {
-                            let (id, rot) = self.identify(gray, w, h, corners, &codes)?;
-                            Some((*corners, id, rot))
-                        })
+                    let read = |corners: &[(f64, f64); 4]| {
+                        let identity = self.identify(gray, w, h, corners, &codes)?;
+                        Ok((*corners, identity))
+                    };
+                    read(&c.corners).or_else(|payload| {
+                        c.close
+                            .iter()
+                            .find_map(|corners| read(corners).ok())
+                            .ok_or(payload)
+                    })
                 })
                 .collect();
             for (&i, found) in by_depth[depth].iter().zip(results) {
                 visited[i] = true;
-                if let Some((corners, id, rot)) = found {
+                if let Err(payload) = &found {
+                    payloads[i] = Some(*payload);
+                }
+                if let Ok((corners, identity)) = found {
                     candidates[i].corners = corners;
-                    identified[i] = Some((id, rot));
+                    identified[i] = Some(identity);
                     let mut parent = candidates[i].parent;
                     while let Some(j) = parent {
                         if !visited[j] {
@@ -552,21 +736,29 @@ impl ArucoDetector {
         }
 
         let mut markers = Vec::new();
+        let mut identities = Vec::new();
         let mut rejected = Vec::new();
-        for (c, ident) in candidates.iter().zip(&identified) {
+        for ((c, ident), payload) in candidates.iter().zip(&identified).zip(payloads) {
             match *ident {
-                Some((id, rot)) => {
+                Some(identity) => {
                     // OpenCV's `correctCornerPosition`: the marker appears
-                    // turned `rot` quarter turns counter-clockwise, so its
-                    // top-left is image corner `4 - rot`.
-                    let corners = [0, 1, 2, 3].map(|k| c.corners[(k + 4 - rot) % 4]);
-                    markers.push(DetectedMarker { id, corners });
+                    // turned `rotation` quarter turns counter-clockwise, so
+                    // its top-left is image corner `4 - rotation`.
+                    let corners = [0, 1, 2, 3].map(|k| c.corners[(k + 4 - identity.rotation) % 4]);
+                    markers.push(DetectedMarker {
+                        id: identity.id,
+                        corners,
+                    });
+                    identities.push(identity);
                 }
                 None => {
-                    let bits = self.extract_bits(gray, w, h, &c.corners);
+                    // Levels the loop above did not reach are read here.
+                    let payload = payload.unwrap_or_else(|| {
+                        self.payload(&self.extract_cells(gray, w, h, &c.corners))
+                    });
                     rejected.push(RejectedCandidate {
                         corners: c.corners,
-                        payload: self.payload(&bits),
+                        payload,
                     });
                 }
             }
@@ -576,7 +768,7 @@ impl ArucoDetector {
         if p.corner_refinement_method == CornerRefineMethod::Subpix && !markers.is_empty() {
             self.refine_subpix(gray, w, h, &mut markers)?;
         }
-        Ok((markers, rejected))
+        Ok((markers, identities, rejected))
     }
 
     /// OpenCV's `filterTooCloseCandidates`: candidates sorted by perimeter,
@@ -689,8 +881,8 @@ impl ArucoDetector {
         out
     }
 
-    /// OpenCV's `_identifyOneCandidate`: `(id, rotation)` of the marker in
-    /// the candidate, `rotation` counting quarter turns counter-clockwise.
+    /// OpenCV's `_identifyOneCandidate`: what the candidate decodes to, else
+    /// its payload.
     fn identify(
         &self,
         gray: &[u8],
@@ -698,26 +890,43 @@ impl ArucoDetector {
         h: usize,
         corners: &[(f64, f64); 4],
         codes: &[u64],
-    ) -> Option<(usize, usize)> {
+    ) -> std::result::Result<Identity, PayloadCells> {
         let p = &self.params;
         let side = self.dictionary.marker_size();
-        let bits = self.extract_bits(gray, w, h, corners);
+        let cells = self.extract_cells(gray, w, h, corners);
         let max_border_errors =
             ((side * side) as f64 * p.max_erroneous_bits_in_border_rate) as usize;
-        if border_errors(&bits, side, p.marker_border_bits) > max_border_errors {
-            return None;
+        let threshold = p.valid_bit_id_threshold as f32;
+        if border_errors(&cells, side, p.marker_border_bits, threshold) > max_border_errors {
+            return Err(self.payload(&cells));
         }
-        let payload = self.payload(&bits);
         let max_correction =
             (self.dictionary.max_correction_bits() as f64 * p.error_correction_rate) as u32;
-        identify_payload(payload, codes, side, max_correction)
+        let payload = self.payload(&cells);
+        let (id, rotation, errors) =
+            identify_payload(payload, codes, side, max_correction).ok_or(payload)?;
+        // The code as the image shows it: `rotate_90` turns clockwise, the
+        // marker appears turned counter-clockwise.
+        let seen = rotate_variants(codes[id], side)[(4 - rotation) % 4];
+        Ok(Identity {
+            id,
+            rotation,
+            errors,
+            confidence: marker_confidence(&cells, seen, side, p.marker_border_bits),
+        })
     }
 
-    /// OpenCV's `_extractBits`: warp the candidate onto a grid of
+    /// OpenCV's `_extractCellPixelRatio`: warp the candidate onto a grid of
     /// `perspective_remove_pixel_per_cell`-pixel cells (nearest neighbour),
-    /// Otsu-threshold it and read every cell by majority, ignoring the
-    /// cell's margin. Row-major cells, 1 for white.
-    fn extract_bits(&self, gray: &[u8], w: usize, h: usize, corners: &[(f64, f64); 4]) -> Vec<u8> {
+    /// Otsu-threshold it and take the white fraction of every cell's pixels,
+    /// ignoring the cell's margin. Row-major cells, 1 for white.
+    fn extract_cells(
+        &self,
+        gray: &[u8],
+        w: usize,
+        h: usize,
+        corners: &[(f64, f64); 4],
+    ) -> Vec<f32> {
         let p = &self.params;
         let cells = self.dictionary.marker_size() + 2 * p.marker_border_bits;
         let cell = p.perspective_remove_pixel_per_cell;
@@ -752,16 +961,16 @@ impl ArucoDetector {
         let mean = inner.iter().sum::<f64>() / n;
         let std_dev = (inner.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n).sqrt();
         if std_dev < p.min_otsu_std_dev {
-            return vec![u8::from(mean > 127.0); cells * cells];
+            return vec![f32::from(u8::from(mean > 127.0)); cells * cells];
         }
 
         let Some(img) = image::GrayImage::from_raw(size as u32, size as u32, warped) else {
-            return vec![0; cells * cells];
+            return vec![0.0; cells * cells];
         };
         let (_, binary) = cv_imgproc::threshold_otsu(&img, 255, cv_imgproc::ThresholdType::Binary);
         let binary = binary.into_raw();
         let span = cell - 2 * margin;
-        let mut bits = vec![0u8; cells * cells];
+        let mut ratios = vec![0f32; cells * cells];
         for y in 0..cells {
             for x in 0..cells {
                 let mut white = 0usize;
@@ -770,26 +979,31 @@ impl ArucoDetector {
                         white += usize::from(binary[v * size + u] != 0);
                     }
                 }
-                bits[y * cells + x] = u8::from(white > span * span / 2);
+                ratios[y * cells + x] = white as f32 / (span * span) as f32;
             }
         }
-        bits
+        ratios
     }
 
-    /// The payload cells of `bits` (border excluded) as a code.
-    fn payload(&self, bits: &[u8]) -> u64 {
+    /// The payload cells of `ratios` (border excluded) against both colours.
+    fn payload(&self, ratios: &[f32]) -> PayloadCells {
         let side = self.dictionary.marker_size();
         let border = self.params.marker_border_bits;
         let cells = side + 2 * border;
-        let mut code = 0u64;
+        let threshold = self.params.valid_bit_id_threshold as f32;
+        let mut payload = PayloadCells {
+            not_black: 0,
+            not_white: 0,
+        };
         for y in 0..side {
             for x in 0..side {
-                if bits[(y + border) * cells + x + border] != 0 {
-                    code |= 1u64 << (y * side + x);
-                }
+                let ratio = ratios[(y + border) * cells + x + border];
+                let bit = y * side + x;
+                payload.not_black |= u64::from(ratio > threshold) << bit;
+                payload.not_white |= u64::from(ratio < 1.0 - threshold) << bit;
             }
         }
-        code
+        payload
     }
 
     /// `CORNER_REFINE_SUBPIX`: `cornerSubPix(grey, corners, Size(w, w),
@@ -995,6 +1209,17 @@ pub fn draw_marker(dictionary: ArucoDictionary, id: usize, size: usize) -> Resul
 // Internal helpers
 // ===========================================================================
 
+/// `(width, height)` of a non-empty single-channel tensor.
+fn gray_u8_size(image: &CpuTensor<u8>) -> Result<(usize, usize)> {
+    let (h, w) = (image.shape.height, image.shape.width);
+    if image.shape.channels != 1 || h == 0 || w == 0 {
+        return Err(Error::InvalidInput(
+            "aruco detect requires single-channel (1, H, W) image".into(),
+        ));
+    }
+    Ok((w, h))
+}
+
 /// Validate a `(1, H, W)` tensor and convert it to a grayscale `u8` buffer,
 /// returning `(pixels, width, height)`.
 pub(crate) fn tensor_to_gray<T: Float>(image: &CpuTensor<T>) -> Result<(Vec<u8>, usize, usize)> {
@@ -1025,7 +1250,7 @@ pub(crate) fn tensor_to_gray<T: Float>(image: &CpuTensor<T>) -> Result<(Vec<u8>,
 /// marker's own orientation. `None` when `id` is not in the dictionary.
 pub(crate) fn payload_distance_to_id(
     dictionary: ArucoDictionary,
-    payload: u64,
+    payload: PayloadCells,
     id: usize,
     top_left: usize,
 ) -> Option<u32> {
@@ -1033,38 +1258,86 @@ pub(crate) fn payload_distance_to_id(
     // `rotate_90` turns the bit grid clockwise; the image shows the marker
     // turned clockwise `top_left` times, so turn it back.
     let side = dictionary.marker_size();
-    let upright = rotate_variants(payload, side)[(4 - top_left % 4) % 4];
-    Some((upright ^ code).count_ones())
+    let upright = payload.rotations(side)[(4 - top_left % 4) % 4];
+    Some(upright.errors(code))
 }
 
 /// Adaptive mean threshold. Output: 1 = foreground (dark), 0 = background.
 ///
-/// Same rule as `cv_imgproc::adaptive_threshold` with `MeanC`, `BinaryInv`,
-/// and replicate borders: the local mean is rounded to an integer and a pixel
-/// is foreground when `src - mean <= -floor(constant)`. The previous
-/// shrinking window and `src < mean - constant` (float mean) disagreed with
-/// that on flat regions and along the border. `win` is forced odd and at
-/// least 3, which is what that function accepts.
+/// Same rule and result as `cv_imgproc::adaptive_threshold` with `MeanC`,
+/// `BinaryInv`, and replicate borders: the local mean is rounded to an integer
+/// and a pixel is foreground when `src - mean <= -floor(constant)`. The
+/// previous shrinking window and `src < mean - constant` (float mean)
+/// disagreed with that on flat regions and along the border. `win` is forced
+/// odd and at least 3, which is what that function accepts.
 fn adaptive_threshold(gray: &[u8], w: usize, h: usize, win: usize, constant: f64) -> Vec<u8> {
-    if w == 0 || h == 0 || gray.len() != w.saturating_mul(h) {
-        return vec![0u8; w.saturating_mul(h)];
+    let mut out = vec![0u8; w.saturating_mul(h)];
+    if out.is_empty() || gray.len() != out.len() {
+        return out;
     }
-    let mut win = if win.is_multiple_of(2) { win + 1 } else { win };
-    if win < 3 {
-        win = 3;
+    let radius = (win / 2).max(1);
+    let win = 2 * radius + 1;
+    // Whether the rounded mean is at least `src + floor(constant)`, without
+    // the division: `2 area (src + floor(constant)) <= 2 sum + area`.
+    let below = constant.floor().clamp(-512.0, 512.0) as i64;
+    if win > 1000 {
+        // Past the 32-bit sums, which no detector setting needs.
+        let Some(img) = image::GrayImage::from_raw(w as u32, h as u32, gray.to_vec()) else {
+            return out;
+        };
+        return cv_imgproc::adaptive_threshold(
+            &img,
+            1,
+            cv_imgproc::AdaptiveMethod::MeanC,
+            cv_imgproc::ThresholdType::BinaryInv,
+            win as u32,
+            constant as f32,
+        )
+        .into_raw();
     }
-    let Some(img) = image::GrayImage::from_raw(w as u32, h as u32, gray.to_vec()) else {
-        return vec![0u8; w * h];
+    let below = below as i32;
+    let area = (win * win) as i32;
+    let row = |y: isize| {
+        let y = y.clamp(0, h as isize - 1) as usize;
+        &gray[y * w..(y + 1) * w]
     };
-    cv_imgproc::adaptive_threshold(
-        &img,
-        1,
-        cv_imgproc::AdaptiveMethod::MeanC,
-        cv_imgproc::ThresholdType::BinaryInv,
-        win as u32,
-        constant as f32,
-    )
-    .into_raw()
+    let band = h.div_ceil(rayon::current_num_threads()).max(64);
+    out.par_chunks_mut(band * w)
+        .enumerate()
+        .for_each(|(b, out)| {
+            let first = (b * band) as isize;
+            let r = radius as isize;
+            // Column sums over the window's rows, with the outer columns
+            // repeated `radius` times on either side, and one zero in front.
+            let mut columns = vec![0i32; w];
+            for y in first - r..=first + r {
+                for (c, &v) in columns.iter_mut().zip(row(y)) {
+                    *c += i32::from(v);
+                }
+            }
+            let mut padded = vec![0i32; w + win];
+            let mut sums = vec![0i32; w];
+            for (y, out) in (first..).zip(out.chunks_mut(w)) {
+                if y > first {
+                    let (enter, leave) = (row(y + r), row(y - r - 1));
+                    for ((c, &a), &b) in columns.iter_mut().zip(enter).zip(leave) {
+                        *c += i32::from(a) - i32::from(b);
+                    }
+                }
+                padded[1..=radius].fill(columns[0]);
+                padded[radius + 1..=radius + w].copy_from_slice(&columns);
+                padded[radius + w + 1..].fill(columns[w - 1]);
+                let mut sum: i32 = padded[..win].iter().sum();
+                for ((s, &enter), &leave) in sums.iter_mut().zip(&padded[win..]).zip(&padded) {
+                    sum += enter - leave;
+                    *s = sum;
+                }
+                for ((out, &v), &sum) in out.iter_mut().zip(row(y)).zip(&sums) {
+                    *out = u8::from(2 * area * (i32::from(v) + below) <= 2 * sum + area);
+                }
+            }
+        });
+    out
 }
 
 /// OpenCV's `_findMarkerContours` on one thresholded image: the contours
@@ -1201,14 +1474,15 @@ fn quad_inside_quad(inner: &[(f64, f64); 4], outer: &[(f64, f64); 4]) -> bool {
     })
 }
 
-/// OpenCV's `_getBorderErrors`: white cells in the border ring.
-fn border_errors(bits: &[u8], side: usize, border: usize) -> usize {
+/// OpenCV's `_getBorderErrors`: cells of the border ring too white to be
+/// black.
+fn border_errors(ratios: &[f32], side: usize, border: usize, threshold: f32) -> usize {
     let cells = side + 2 * border;
     let mut errors = 0;
     for y in 0..cells {
         for x in 0..cells {
             let in_border = y < border || x < border || y >= cells - border || x >= cells - border;
-            if in_border && bits[y * cells + x] != 0 {
+            if in_border && ratios[y * cells + x] > threshold {
                 errors += 1;
             }
         }
@@ -1216,30 +1490,48 @@ fn border_errors(bits: &[u8], side: usize, border: usize) -> usize {
     errors
 }
 
+/// OpenCV 5.1's `_getMarkerConfidence` (aruco_detector.cpp): 1 minus the mean
+/// over all cells of the fraction of their pixels with the wrong colour.
+/// `code` is the marker as the image shows it.
+fn marker_confidence(ratios: &[f32], code: u64, side: usize, border: usize) -> f32 {
+    let cells = side + 2 * border;
+    let mut wrong = 0f32;
+    for y in 0..cells {
+        for x in 0..cells {
+            let payload =
+                (border..side + border).contains(&y) && (border..side + border).contains(&x);
+            let white = payload && (code >> ((y - border) * side + x - border)) & 1 != 0;
+            let ratio = ratios[y * cells + x];
+            wrong += if white { 1.0 - ratio } else { ratio };
+        }
+    }
+    (1.0 - wrong / (cells * cells) as f32).clamp(0.0, 1.0)
+}
+
 /// OpenCV's `Dictionary::identify`: the first marker id (in dictionary
-/// order) whose closest rotation is within `max_correction` bits of the
+/// order) whose closest rotation is within `max_correction` cells of the
 /// payload, with that rotation as quarter turns counter-clockwise of the
-/// marker in the image.
+/// marker in the image, and the number of wrong cells.
 fn identify_payload(
-    payload: u64,
+    payload: PayloadCells,
     codes: &[u64],
     side: usize,
     max_correction: u32,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, u32)> {
     // `rotate_90` turns clockwise: if the payload turned clockwise `r` times
     // equals the code, the image shows the marker turned counter-clockwise
     // `r` times, which is OpenCV's rotation `r`.
-    let rotations = rotate_variants(payload, side);
+    let rotations = payload.rotations(side);
     codes.iter().enumerate().find_map(|(id, &code)| {
         let (dist, rot) = rotations
             .iter()
             .enumerate()
-            .map(|(r, &rc)| ((rc ^ code).count_ones(), r))
+            .map(|(r, cells)| (cells.errors(code), r))
             .fold(
                 (u32::MAX, 0),
                 |best, cur| if cur.0 < best.0 { cur } else { best },
             );
-        (dist <= max_correction).then_some((id, rot))
+        (dist <= max_correction).then_some((id, rot, dist))
     })
 }
 
@@ -1279,17 +1571,20 @@ fn dictionary_codes(dict: ArucoDictionary) -> Vec<u64> {
     use crate::aruco_tables as t;
     let side = dict.marker_size();
     let nb = (side * side).div_ceil(8);
-    // The ArUco tables hold all four rotations of each code, the AprilTag
-    // tables only rotation 0.
+    // The 4x4, 5x5 and 6x6 ArUco tables hold all four rotations of each code,
+    // the others only rotation 0.
     let (table, stride): (&[u8], usize) = match dict {
         ArucoDictionary::AprilTag16h5 => (&t::APRILTAG_16H5_BYTES, nb),
         ArucoDictionary::AprilTag25h9 => (&t::APRILTAG_25H9_BYTES, nb),
         ArucoDictionary::AprilTag36h10 => (&t::APRILTAG_36H10_BYTES, nb),
         ArucoDictionary::AprilTag36h11 => (&t::APRILTAG_36H11_BYTES, nb),
+        ArucoDictionary::ArucoOriginal => (&t::ARUCO_ORIGINAL_BYTES, nb),
+        ArucoDictionary::ArucoMip36h12 => (&t::ARUCO_MIP_36H12_BYTES, nb),
         _ => match side {
             4 => (&t::DICT_4X4_BYTES, 4 * nb),
             5 => (&t::DICT_5X5_BYTES, 4 * nb),
-            _ => (&t::DICT_6X6_BYTES, 4 * nb),
+            6 => (&t::DICT_6X6_BYTES, 4 * nb),
+            _ => (&t::DICT_7X7_BYTES, nb),
         },
     };
     (0..dict.dict_size())
@@ -1642,5 +1937,38 @@ mod tests {
             7.0,
         );
         assert_eq!(got, expect.into_raw());
+    }
+
+    /// The threshold equals `cv_imgproc`'s on noise, for every window of the
+    /// detector and larger, windows wider than the image, and any constant.
+    #[test]
+    fn adaptive_threshold_equals_cv_imgproc() {
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        for (w, h) in [(1, 1), (1, 9), (7, 2), (31, 40), (97, 150)] {
+            let noise: Vec<u8> = (0..w * h)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    // Noise of a few levels on a ramp, so that ties happen.
+                    (i * 200 / (w * h)) as u8 + (seed >> 33) as u8 % 24
+                })
+                .collect();
+            let img = image::GrayImage::from_raw(w as u32, h as u32, noise.clone()).unwrap();
+            for win in [3, 13, 23, 45, 151] {
+                for constant in [7.0, 0.0, 2.5, -3.0, -1.5] {
+                    let expect = cv_imgproc::adaptive_threshold(
+                        &img,
+                        1,
+                        cv_imgproc::AdaptiveMethod::MeanC,
+                        cv_imgproc::ThresholdType::BinaryInv,
+                        win as u32,
+                        constant as f32,
+                    );
+                    let got = adaptive_threshold(&noise, w, h, win, constant);
+                    assert!(got == expect.into_raw(), "{w}x{h} {win} {constant}");
+                }
+            }
+        }
     }
 }
