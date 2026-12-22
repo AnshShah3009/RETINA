@@ -15,10 +15,11 @@
 //! gives one. Sizes passed beside a tensor are `(width, height)`, as in
 //! `ComputeContext`.
 
+use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 
-use crate::context::{ColorConversion, ThresholdType};
+use crate::context::{ColorConversion, Interpolation, ThresholdType};
 use crate::gpu_kernels::cubecl_advanced::AdvancedContext;
 use crate::gpu_kernels::cubecl_proto as proto;
 
@@ -386,4 +387,353 @@ pub fn cvt_color(
         }
     };
     Ok(output)
+}
+
+// ============================================================================
+// Tiles and borders
+// ============================================================================
+
+/// Output edge of one cube of the 2-D kernels: 16x16 = 256 units, the most
+/// WebGPU guarantees per workgroup. One unit owns one output pixel.
+const TILE: usize = 16;
+
+/// Cubes of `TILE x TILE` units covering `planes` planes of `h x w` pixels, or
+/// an error when that is more than one dispatch may hold.
+fn tile_cubes(planes: usize, h: usize, w: usize, what: &str) -> crate::Result<CubeCount> {
+    let counts = [w.div_ceil(TILE), h.div_ceil(TILE), planes];
+    if counts
+        .iter()
+        .any(|&n| n > proto::MAX_CUBES_PER_DIM as usize)
+    {
+        return Err(crate::Error::InvalidInput(format!(
+            "{what} is too long for one dispatch: {planes} planes of {h}x{w}"
+        )));
+    }
+    let [x, y, z] = counts.map(|n| n as u32);
+    Ok(CubeCount::new_3d(x, y, z))
+}
+
+fn tile_dim() -> CubeDim {
+    CubeDim::new_2d(TILE as u32, TILE as u32)
+}
+
+// ============================================================================
+// Resize
+// ============================================================================
+
+/// The source pixel of each output index of a `cv2.INTER_NEAREST` axis:
+/// `floor(x * scale)`, with no half-pixel offset, the scale being the
+/// reciprocal of `dst / src` in f64. Its rounding decides the ties, and no
+/// integer formula has it: pixel 30 of 36 to 40 is source pixel 26 and not 27.
+fn nearest_pixels(src: usize, dst: usize) -> impl Iterator<Item = u32> {
+    let scale = 1.0 / (dst as f64 / src as f64);
+    (0..dst).map(move |x| ((x as f64 * scale).floor() as usize).min(src - 1) as u32)
+}
+
+mod resample {
+    use super::*;
+
+    /// Copies the source pixels `pixels` names, for the columns and then for
+    /// the rows.
+    #[cube(launch_unchecked)]
+    pub fn resize_nearest_kernel(
+        input: &Tensor<u32>,
+        pixels: &Tensor<u32>,
+        output: &mut Tensor<u32>,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) {
+        let x = ABSOLUTE_POS_X as u32;
+        let y = ABSOLUTE_POS_Y as u32;
+        let z = ABSOLUTE_POS_Z as u32;
+        if x >= dst_w || y >= dst_h {
+            terminate!();
+        }
+        let column = pixels[x as usize];
+        let row = pixels[(dst_w + y) as usize];
+        output[((z * dst_h + y) * dst_w + x) as usize] =
+            input[((z * src_h + row) * src_w + column) as usize];
+    }
+
+    /// Where output index `x` samples an axis: `(x + 0.5) * src / dst - 0.5`
+    /// in `f32`, as the CPU backend computes it. On a long axis the last bit
+    /// of that is a visible part of a pixel, so it has to be the same bit.
+    #[cube]
+    fn position(x: u32, src: u32, dst: u32) -> f32 {
+        divide((x as f32 + 0.5f32) * src as f32, dst) - 0.5f32
+    }
+
+    /// `a / b` rounded to nearest, for `a` from 0.5 on and `b` below `2^24`.
+    ///
+    /// WebGPU lets a division be off by a few units in the last place. How far
+    /// off it is follows from the remainder `a - q * b`, which is small enough
+    /// to be exact in integers that wrap.
+    #[cube]
+    fn divide(a: f32, b: u32) -> f32 {
+        let a_bits = a.to_bits();
+        let b_bits = (b as f32).to_bits();
+        let a_digits = (a_bits & 0x7f_ffffu32) | 0x80_0000u32;
+        let b_digits = (b_bits & 0x7f_ffffu32) | 0x80_0000u32;
+        // The exponent of the exact quotient below that of `a`. That of the
+        // estimate can differ next to a power of two.
+        let shift = (b_bits >> 23u32) - 127u32 + select(a_digits < b_digits, 1u32, 0u32);
+        let exponent = ((a_bits >> 23u32) - shift) << 23u32;
+        let q = (a / b as f32).to_bits();
+        let q_digits = q - exponent + 0x80_0000u32;
+        // In units of the last place of the quotient, times `b`.
+        let remainder = (a_digits << shift) - q_digits * b;
+        // The nearest whole number of units, plus 8 to keep it positive.
+        let units = (2u32 * remainder + 17u32 * b) / (2u32 * b);
+        f32::from_bits(q + units - 8u32)
+    }
+
+    /// Mixes `taps_x * taps_y` source pixels into each output pixel, or copies
+    /// an axis that has no taps.
+    #[cube(launch_unchecked)]
+    pub fn resize_kernel(
+        input: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        #[comptime] taps_x: usize,
+        #[comptime] taps_y: usize,
+    ) {
+        let x = ABSOLUTE_POS_X as u32;
+        let y = ABSOLUTE_POS_Y as u32;
+        let z = ABSOLUTE_POS_Z as u32;
+        if x >= dst_w || y >= dst_h {
+            terminate!();
+        }
+        let base = z * src_h * src_w;
+        let mut value = 0.0f32;
+        if comptime!(taps_x > 0 && taps_y > 0) {
+            let across = axis_taps(position(x, src_w, dst_w), src_w, taps_x);
+            let down = axis_taps(position(y, src_h, dst_h), src_h, taps_y);
+            #[unroll]
+            for j in 0..taps_y {
+                let row = base + down.pixels[j] * src_w;
+                let mut line = 0.0f32;
+                #[unroll]
+                for i in 0..taps_x {
+                    line += input[(row + across.pixels[i]) as usize] * across.weights[i];
+                }
+                value += line * down.weights[j];
+            }
+        } else if comptime!(taps_x > 0) {
+            let across = axis_taps(position(x, src_w, dst_w), src_w, taps_x);
+            #[unroll]
+            for i in 0..taps_x {
+                let index = base + y * src_w + across.pixels[i];
+                value += input[index as usize] * across.weights[i];
+            }
+        } else {
+            let down = axis_taps(position(y, src_h, dst_h), src_h, taps_y);
+            #[unroll]
+            for j in 0..taps_y {
+                let index = base + down.pixels[j] * src_w + x;
+                value += input[index as usize] * down.weights[j];
+            }
+        }
+        output[((z * dst_h + y) * dst_w + x) as usize] = value;
+    }
+
+    #[derive(CubeType)]
+    struct AxisTaps {
+        pixels: Array<u32>,
+        weights: Array<f32>,
+    }
+
+    /// The pixels and weights of a sample at `position`, edge replicated.
+    #[cube]
+    fn axis_taps(position: f32, n: u32, #[comptime] taps: usize) -> AxisTaps {
+        // Two taps of the edge pixel mix to it only up to rounding.
+        let position = if comptime!(taps == 2) {
+            clamp(position, 0.0f32, (n - 1u32) as f32)
+        } else {
+            position
+        };
+        let left = position.floor();
+        let mut pixels = Array::<u32>::new(taps);
+        #[unroll]
+        for i in 0..taps {
+            let pixel = left as i32 + comptime!(i as i32 + 1 - (taps / 2) as i32);
+            pixels[i] = clamp(pixel, 0i32, n as i32 - 1i32) as u32;
+        }
+        AxisTaps {
+            pixels,
+            weights: tap_weights(position - left, taps),
+        }
+    }
+
+    /// The weights of the taps around a sample `t` right of a pixel, which is
+    /// tap `taps / 2 - 1`.
+    #[cube]
+    pub fn tap_weights(t: f32, #[comptime] taps: usize) -> Array<f32> {
+        let mut w = Array::<f32>::new(taps);
+        if comptime!(taps == 2) {
+            w[0] = 1.0f32 - t;
+            w[1] = t;
+        } else if comptime!(taps == 4) {
+            // `cv2.INTER_CUBIC`, a = -0.75, factored to be exact at t = 0.
+            let s = 1.0f32 - t;
+            w[0] = -0.75f32 * t * s * s;
+            w[1] = 1.0f32 + t * t * (1.25f32 * t - 2.25f32);
+            w[2] = 1.0f32 + s * s * (1.25f32 * s - 2.25f32);
+            w[3] = -0.75f32 * s * t * t;
+        } else {
+            // `cv2.INTER_LANCZOS4`: sin(pi d) sin(pi d / 4) / d^2, of which
+            // sin(pi d) is the same for every tap but for its sign.
+            let on_left = t < 1e-6f32;
+            let on_right = t > 0.999_999f32;
+            let mut sum = 0.0f32;
+            #[unroll]
+            for i in 0..taps {
+                let d = t + comptime!(3.0 - i as f32);
+                let v = (d * comptime!(core::f32::consts::FRAC_PI_4)).sin() / (d * d);
+                let v = v * comptime!(if i % 2 == 0 { 1.0f32 } else { -1.0f32 });
+                w[i] = v;
+                sum += v;
+            }
+            #[unroll]
+            for i in 0..taps {
+                let v = w[i] / sum;
+                let v = select(on_left, comptime!(if i == 3 { 1.0f32 } else { 0.0f32 }), v);
+                let v = select(on_right, comptime!(if i == 4 { 1.0f32 } else { 0.0f32 }), v);
+                w[i] = v;
+            }
+        }
+        w
+    }
+}
+
+/// Bilinear resize to `new_shape = (width, height)`, as the CPU backend's
+/// `resize`: [`resize_with`] with [`Interpolation::Linear`].
+pub fn resize(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    new_shape: (usize, usize),
+) -> crate::Result<TensorHandle> {
+    resize_with(ctx, input, new_shape, Interpolation::Linear)
+}
+
+/// Resize to `new_shape = (width, height)` with a chosen filter, as
+/// `cv2.resize` on a `CV_32F` image.
+///
+/// * `Nearest` takes pixel `floor(x * src / dst)`.
+/// * `Linear`, `Cubic` and `Lanczos` sample at `(x + 0.5) * src / dst - 0.5`
+///   with 2, 4 and 8 taps an axis and a replicated border. They are point
+///   samples: a reduction aliases, as `cv2.INTER_AREA` would not.
+///
+/// The CPU backend has `Linear` only and runs it whatever filter is asked for;
+/// the WGSL backend runs `Lanczos` for `Cubic` and declines `Nearest`.
+///
+/// An empty target gives an empty result, an empty source is then an error.
+pub fn resize_with(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    new_shape: (usize, usize),
+    interpolation: Interpolation,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let (c, h, w) = image_shape(input, "resize input")?;
+    let (nw, nh) = new_shape;
+    let out_len = check_len(&[c, nh, nw], "resize output")?;
+    let out_shape = with_size(input, nh, nw);
+    if out_len == 0 {
+        return Ok(proto::empty(client, out_shape, f32_storage()));
+    }
+    if h == 0 || w == 0 {
+        return Err(crate::Error::InvalidInput(format!(
+            "resize: the source is empty ({h}x{w}) and the target {nh}x{nw} is not"
+        )));
+    }
+
+    if interpolation == Interpolation::Nearest {
+        let pixels = nearest_pixels(w, nw).chain(nearest_pixels(h, nh)).collect();
+        let output = proto::empty(client, out_shape, f32_storage());
+        let cubes = tile_cubes(c, nh, nw, "resize output")?;
+        unsafe {
+            resample::resize_nearest_kernel::launch_unchecked(
+                client,
+                cubes,
+                tile_dim(),
+                proto::packed(client, input).into_arg(),
+                upload_u32(client, pixels).into_arg(),
+                output.clone().into_arg(),
+                w as u32,
+                h as u32,
+                nw as u32,
+                nh as u32,
+            )
+        };
+        return Ok(output);
+    }
+
+    let taps = taps_of(interpolation);
+    // One pass reads the square of the taps and two passes twice the taps,
+    // which is less from four taps on.
+    let passes: &[[usize; 2]] = if taps == 2 {
+        &[[2, 2]]
+    } else {
+        &[[taps, 0], [0, taps]]
+    };
+    let mut image = proto::packed(client, input);
+    let mut size = (h, w);
+    for &[taps_x, taps_y] in passes {
+        let (src_h, src_w) = size;
+        size = (
+            if taps_y > 0 { nh } else { src_h },
+            if taps_x > 0 { nw } else { src_w },
+        );
+        let (dst_h, dst_w) = size;
+        check_len(&[c, dst_h, dst_w], "resize output")?;
+        let cubes = tile_cubes(c, dst_h, dst_w, "resize output")?;
+        let output = proto::empty(client, with_size(input, dst_h, dst_w), f32_storage());
+        unsafe {
+            resample::resize_kernel::launch_unchecked(
+                client,
+                cubes,
+                tile_dim(),
+                image.into_arg(),
+                output.clone().into_arg(),
+                src_w as u32,
+                src_h as u32,
+                dst_w as u32,
+                dst_h as u32,
+                taps_x,
+                taps_y,
+            )
+        };
+        image = output;
+    }
+    Ok(image)
+}
+
+/// Taps a filter reads along each axis.
+fn taps_of(interpolation: Interpolation) -> usize {
+    match interpolation {
+        Interpolation::Nearest => 1,
+        Interpolation::Linear => 2,
+        Interpolation::Cubic => 4,
+        Interpolation::Lanczos => 8,
+    }
+}
+
+/// The shape of `image` with another height and width.
+fn with_size(image: &TensorHandle, h: usize, w: usize) -> Vec<usize> {
+    let mut shape = image.shape().to_vec();
+    let rank = shape.len();
+    shape[rank - 2..].copy_from_slice(&[h, w]);
+    shape
+}
+
+/// Upload `data` as a vector.
+fn upload_u32(client: &Client, data: Vec<u32>) -> TensorHandle {
+    let len = data.len();
+    let handle = client.create(Bytes::from_elems(data));
+    TensorHandle::new_contiguous(vec![len], handle, proto::u32_storage())
 }

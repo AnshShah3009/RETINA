@@ -374,3 +374,125 @@ fn threshold_has_the_bits_of_the_cpu_backend() {
     }
     check(failures);
 }
+
+// ------------------------------------------------------------------- resize
+
+/// `(size, interpolation, cv2.resize of the texture at at_size(size))`.
+type ResizeCase = ((usize, usize), Interpolation, [f32; 10]);
+
+#[rustfmt::skip]
+const RESIZE: [ResizeCase; 16] = [
+    ((74, 70), Nearest, [61.0, 155.0, 237.0, 29.0, 90.0, 174.0, 91.0, 185.0, 74.0, 25.0]),
+    ((74, 70), Linear, [61.0, 155.0, 237.0, 29.0, 106.3125, 129.4375, 98.1875, 144.875, 80.8125, 70.5]),
+    ((74, 70), Cubic, [20.5037, 160.6418, 263.0533, 27.9589, 106.3858, 123.7415, 88.3829, 158.8004, 73.9834, 53.0938]),
+    ((74, 70), Lanczos, [1.9321, 170.302, 257.2961, 41.5784, 98.4635, 112.418, 87.4832, 164.6734, 84.1747, 56.3148]),
+    ((100, 11), Nearest, [61.0, 155.0, 10.0, 114.0, 93.0, 1.0, 106.0, 16.0, 156.0, 132.0]),
+    ((100, 11), Linear, [223.0, 240.0, 90.9091, 51.818, 113.6799, 133.9705, 73.3973, 138.4891, 35.5632, 32.48]),
+    ((100, 11), Cubic, [252.9794, 251.9654, 79.3916, 35.9325, 119.6913, 155.2102, 51.9833, 149.8465, -7.5958, 31.0444]),
+    ((100, 11), Lanczos, [256.3708, 251.2182, 87.1162, 43.6441, 118.9887, 177.2932, 45.9513, 159.6656, -29.361, 31.9476]),
+    ((19, 50), Nearest, [61.0, 21.0, 237.0, 45.0, 7.0, 63.0, 201.0, 219.0, 156.0, 161.0]),
+    ((19, 50), Linear, [142.4737, 91.5266, 194.3684, 36.5789, 62.35, 158.8553, 110.7841, 157.4606, 54.1579, 132.2895]),
+    ((19, 50), Cubic, [148.6139, 63.7929, 215.1375, 21.2403, 54.0235, 170.0467, 112.1777, 155.2431, 45.4675, 143.5986]),
+    ((19, 50), Lanczos, [158.6401, 54.6844, 223.3205, 24.2501, 46.4667, 156.1738, 117.4821, 154.6431, 43.4469, 131.6078]),
+    ((23, 16), Nearest, [61.0, 21.0, 80.0, 169.0, 7.0, 63.0, 106.0, 207.0, 74.0, 161.0]),
+    ((23, 16), Linear, [156.2269, 183.9185, 144.1155, 58.2133, 12.7812, 128.7106, 88.7242, 110.7894, 28.1603, 25.5041]),
+    ((23, 16), Cubic, [162.5044, 196.6716, 143.5706, 36.9835, 7.969, 134.1679, 76.644, 110.5351, 5.2558, 5.3793]),
+    ((23, 16), Lanczos, [166.3515, 197.9433, 136.8514, 19.9, 12.4153, 153.6049, 73.3576, 123.2936, -10.1854, 7.9835]),
+];
+
+#[test]
+fn resize_matches_opencv() {
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        let img = upload(&ctx, &texture(H * W), &[H, W]);
+        for (size, interpolation, want) in &RESIZE {
+            let out = geo::resize_with(&ctx, &img, *size, *interpolation).unwrap();
+            assert_eq!(out.shape()[..], [size.1, size.0]);
+            let got = sampled(&download(&ctx, &out), size.0, &at_size(*size));
+            let label = format!("{rt} {size:?} {interpolation:?}");
+            compare(&mut failures, label, &got, want, TOL);
+            if *interpolation == Linear {
+                let out = geo::resize(&ctx, &img, *size).unwrap();
+                let got = sampled(&download(&ctx, &out), size.0, &at_size(*size));
+                compare(
+                    &mut failures,
+                    format!("{rt} {size:?} default"),
+                    &got,
+                    want,
+                    TOL,
+                );
+            }
+        }
+    }
+    check(failures);
+}
+
+#[test]
+fn resize_matches_the_cpu_backend_at_every_pixel() {
+    let cpu = CpuBackend::new().unwrap();
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        for (h, w) in SIZES {
+            // Three planes, each of which must be resampled on its own.
+            let data = fractional(3 * h * w);
+            let img = upload(&ctx, &data, &[3, h, w]);
+            let cpu_img = cpu_tensor(&data, 3, h, w);
+            for (nw, nh) in [
+                (1, 1),
+                (17, 33),
+                (w, h),
+                (2 * w, 2 * h),
+                (w.div_ceil(3), 40),
+            ] {
+                let out = geo::resize(&ctx, &img, (nw, nh)).unwrap();
+                assert_eq!(out.shape()[..], [3, nh, nw]);
+                let want = cpu.resize(&cpu_img, (nw, nh)).unwrap();
+                let label = format!("{rt} {h}x{w} to {nh}x{nw}");
+                let want = want.as_slice().unwrap();
+                compare(&mut failures, label, &download(&ctx, &out), want, 1e-4);
+            }
+        }
+        // Long axes, where the position has few bits left for its fraction.
+        for (h, w, nw, nh) in [
+            (2, 1920, 1283, 3),
+            (1080, 2, 3, 1441),
+            (1, 70_000, 65_537, 1),
+        ] {
+            let data = fractional(h * w);
+            let out = geo::resize(&ctx, &upload(&ctx, &data, &[h, w]), (nw, nh)).unwrap();
+            let want = cpu.resize(&cpu_tensor(&data, 1, h, w), (nw, nh)).unwrap();
+            let label = format!("{rt} {h}x{w} to {nh}x{nw}");
+            let want = want.as_slice().unwrap();
+            compare(&mut failures, label, &download(&ctx, &out), want, 1e-4);
+        }
+    }
+    check(failures);
+}
+
+/// Every filter keeps a constant image, and one of the size of the target.
+#[test]
+fn every_resize_filter_keeps_what_it_must() {
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        for (h, w) in SIZES {
+            let data = fractional(2 * h * w);
+            let img = upload(&ctx, &data, &[2, h, w]);
+            let flat = upload(&ctx, &vec![100.25; h * w], &[h, w]);
+            for interpolation in INTERPOLATIONS {
+                let label = format!("{rt} {h}x{w} {interpolation:?}");
+                let out = geo::resize_with(&ctx, &img, (w, h), interpolation).unwrap();
+                compare(
+                    &mut failures,
+                    label.clone(),
+                    &download(&ctx, &out),
+                    &data,
+                    0.0,
+                );
+                let out = geo::resize_with(&ctx, &flat, (21, 30), interpolation).unwrap();
+                let want = [100.25; 21 * 30];
+                compare(&mut failures, label, &download(&ctx, &out), &want, 1e-4);
+            }
+        }
+    }
+    check(failures);
+}
