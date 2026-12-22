@@ -4,6 +4,7 @@
 #[path = "common/rendered.rs"]
 mod rendered;
 
+use cv_calib3d::TwoViewModel;
 use cv_core::{CpuTensor, Descriptors, Pose, TensorShape};
 use cv_features::Sift;
 use cv_hal::{compute::ComputeDevice, cpu::CpuBackend};
@@ -65,6 +66,47 @@ fn orb_maps_an_orbit() {
     let (mapping, error) = map(&room(), &poses, orb);
     assert_eq!(mapping.report.registered, 6);
     assert!(error.centre_rmse < 0.1, "{error:?}");
+}
+
+/// Every point lies on one wall. An 8-point essential matrix has no unique
+/// answer there: this map used to have its cameras 0.93 m and 40 degrees off.
+#[test]
+fn a_wall_is_recognised_and_mapped() {
+    let poses = wall_scan(8);
+    for detect in [orb as Detector, sift] {
+        let (mapping, error) = map(&wall(), &poses, detect);
+        assert_eq!(mapping.report.registered, 8);
+        // Neighbours far apart can lose so many matches that chance decides.
+        let r = &mapping.report;
+        assert!(
+            r.pairs_planar + 1 >= r.pairs_verified,
+            "{} of {}",
+            r.pairs_planar,
+            r.pairs_verified
+        );
+        assert!(error.centre_rmse < 0.02, "{error:?}");
+        assert!(error.worst_rotation_deg < 0.6, "{error:?}");
+    }
+}
+
+/// The first four views turn on the spot. They must not seed the map, and the
+/// views that move give it its scale. ORB used to be 0.36 m and 18 degrees off.
+#[test]
+fn a_turning_camera_is_recognised_and_does_not_seed() {
+    let poses = pan_then_move(4, 6);
+    let (mapping, error) = map(&room(), &poses, orb);
+    for pair in &mapping.report.pair_model_diagnostics {
+        assert_eq!(
+            pair.motion == TwoViewModel::PureRotation,
+            pair.b < 4,
+            "{pair:?}"
+        );
+    }
+    let (_, second) = mapping.report.seed.expect("a seed");
+    assert!(second >= 4, "seeded with {:?}", mapping.report.seed);
+    assert_eq!(mapping.report.registered, 10);
+    assert!(error.centre_rmse < 0.02, "{error:?}");
+    assert!(error.worst_rotation_deg < 1.0, "{error:?}");
 }
 
 /// Prints one line per scene and detector. Run with `--ignored --nocapture`.

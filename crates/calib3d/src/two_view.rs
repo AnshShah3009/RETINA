@@ -36,9 +36,11 @@ pub struct TwoViewConfig {
     /// of the rotation. An error with two components instead of one needs 1.25
     /// times the epipolar threshold to keep the same share of good points.
     pub homography_threshold_px: f64,
-    /// Upper limit on RANSAC samples per model. Sampling stops earlier once
-    /// `confidence` is reached.
-    pub max_iterations: usize,
+    /// Upper limit on 5-point samples for the essential matrix. Sampling stops
+    /// earlier once `confidence` is reached.
+    pub essential_iterations: usize,
+    /// Upper limit on 4-point samples for the homography, likewise.
+    pub homography_iterations: usize,
     /// Wanted probability of having drawn at least one sample without outliers.
     pub confidence: f64,
     /// Pairs whose best model has fewer inliers than this have no geometry.
@@ -57,7 +59,8 @@ impl Default for TwoViewConfig {
         Self {
             epipolar_threshold_px: 1.5,
             homography_threshold_px: 1.9,
-            max_iterations: 1000,
+            essential_iterations: 1000,
+            homography_iterations: 1000,
             confidence: 0.999,
             min_inliers: 15,
             max_simpler_model_ratio: 0.8,
@@ -408,7 +411,8 @@ impl Motion {
         let b = b.push(1.0);
         let normal = b.cross(&a);
         let parallax = normal.norm_squared() / (a.norm_squared() * b.norm_squared());
-        if parallax < 1e-10 {
+        // One milliradian, the size of the noise: below it the sign is random.
+        if parallax < 1e-6 {
             return None;
         }
         let z1 = -b.cross(&self.t).dot(&normal);
@@ -629,9 +633,9 @@ fn ransac_motion(pairs: &[Pair], threshold: f64, config: &TwoViewConfig) -> Opti
     let mut sampler = Sampler(config.seed ^ 0x9e37_79b9_7f4a_7c15);
     let mut best: Option<Motion> = None;
     let mut best_cost = f64::INFINITY;
-    let mut needed = config.max_iterations as f64;
+    let mut needed = config.essential_iterations as f64;
     let mut iteration = 0usize;
-    while (iteration as f64) < needed.min(config.max_iterations as f64) {
+    while (iteration as f64) < needed.min(config.essential_iterations as f64) {
         iteration += 1;
         let sample: [usize; 5] = sampler.draw(n);
         let a = sample.map(|i| [pairs[i].0.x, pairs[i].0.y]);
@@ -706,7 +710,7 @@ fn ransac_homography(
     let mut best_cost = f64::INFINITY;
     let mut needed = samples_needed(wanted_inliers, n, 4, config.confidence);
     let mut iteration = 0usize;
-    while (iteration as f64) < needed.min(config.max_iterations as f64) {
+    while (iteration as f64) < needed.min(config.homography_iterations as f64) {
         iteration += 1;
         let sample: [usize; 4] = sampler.draw(n);
         let Some(h) = solve(&mut sample.into_iter()) else {
@@ -831,4 +835,30 @@ fn planar_motion(
         .iter()
         .any(|(s, m)| *s > PLANAR_AMBIGUITY * best_support && distinct(m));
     (best_support > 0.0 && !ambiguous).then_some(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_are_distinct_in_range_and_reproducible() {
+        let (mut a, mut b) = (Sampler(7), Sampler(7));
+        let mut seen = [false; 8];
+        for _ in 0..200 {
+            let sample: [usize; 5] = a.draw(8);
+            assert_eq!(sample, b.draw(8));
+            let mut sorted = sample;
+            sorted.sort_unstable();
+            assert!(sorted.windows(2).all(|w| w[0] < w[1]), "{sample:?}");
+            for i in sample {
+                seen[i] = true;
+            }
+        }
+        assert_eq!(seen, [true; 8]);
+        // As many as there are: every index once.
+        let mut all: [usize; 5] = a.draw(5);
+        all.sort_unstable();
+        assert_eq!(all, [0, 1, 2, 3, 4]);
+    }
 }
