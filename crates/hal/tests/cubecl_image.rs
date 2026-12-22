@@ -5,6 +5,7 @@
 //!   `d / 2` or `cvRound(1.5 * sigma_space)`, at least 1.
 //! * [`adv::gaussian_blur_sigma`] is `cv2.GaussianBlur` with
 //!   `BORDER_REPLICATE`, the border the CPU backend uses.
+//! * [`adv::sobel`] is `cv2.Sobel` with `ksize` 3 or 5 and `BORDER_REPLICATE`.
 //!
 //! The reference values are from OpenCV 4.13 with `cv2.ipp.setUseIPP(False)`,
 //! at the pixels [`AT`] of the image [`texture`] builds: every corner, all four
@@ -114,6 +115,27 @@ const BLUR: [BlurCase; 6] = [
     ]),
 ];
 
+/// `(ksize, gx, gy)`; exact integers.
+type SobelCase = (usize, [f32; AT.len()], [f32; AT.len()]);
+
+#[rustfmt::skip]
+const SOBEL: [SobelCase; 2] = [
+    (3, [
+        347.0, 446.0, -246.0, -179.0, -138.0, -421.0, 227.0, 371.0, -11.0, -445.0,
+        -69.0, -443.0, -195.0, 68.0, -38.0, -115.0, -156.0, 247.0, 717.0, -158.0,
+    ], [
+        363.0, 450.0, 466.0, -139.0, 192.0, -357.0, -121.0, -315.0, 395.0, 311.0,
+        -257.0, -229.0, 315.0, 464.0, -172.0, -347.0, -224.0, -57.0, 373.0, 190.0,
+    ]),
+    (5, [
+        3389.0, 3709.0, -3672.0, -3461.0, -2073.0, -3244.0, 4.0, 2033.0, -1645.0, -2448.0,
+        -628.0, -2279.0, -462.0, -740.0, -455.0, -814.0, -2714.0, 268.0, 4561.0, -2368.0,
+    ], [
+        2653.0, 3601.0, 4586.0, -3797.0, -17.0, -3388.0, -1184.0, -1981.0, 2211.0, 2580.0,
+        -1198.0, -381.0, 1946.0, 2298.0, 213.0, -206.0, -2966.0, 848.0, 2821.0, 1868.0,
+    ]),
+];
+
 /// LCG texture (`s = s*1664525 + 1013904223`, value = `s >> 24`, seed 7), the
 /// generator of `bilateral_opencv_parity.rs`.
 fn texture(n: usize) -> Vec<f32> {
@@ -205,6 +227,23 @@ fn gaussian_blur_matches_opencv() {
     assert!(failures.is_empty(), "blur vs cv2: {failures:#?}");
 }
 
+#[test]
+fn sobel_matches_opencv() {
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        let img = adv::image_from_slice(&ctx, &texture(W * H), H, W).unwrap();
+        for (k, want_x, want_y) in &SOBEL {
+            let (gx, gy) = adv::sobel(&ctx, &img, 1, 1, *k).unwrap();
+            for (name, g, want) in [("gx", gx, want_x), ("gy", gy, want_y)] {
+                let got = proto::tensor_to_slice(ctx.client(), &g).unwrap();
+                let label = format!("{rt} {name} ksize {k}");
+                compare(&mut failures, label, &sampled(&got), want);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "sobel vs cv2: {failures:#?}");
+}
+
 /// `(height, width)` that are awkward for a 16-pixel tile or a reflected
 /// border: one pixel, one row, one column, smaller than the radius, one short
 /// of a tile, a whole number of tiles, one past, and wide enough for a dozen.
@@ -291,6 +330,30 @@ fn gaussian_blur_matches_the_cpu_backend_at_every_pixel() {
 }
 
 #[test]
+fn sobel_matches_the_cpu_backend_at_every_pixel() {
+    let cpu = CpuBackend::new().unwrap();
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        for (h, w) in SIZES {
+            let data = texture(3 * h * w);
+            let img = proto::tensor_from_slice(ctx.client(), &data, vec![3, h, w]).unwrap();
+            let cpu_img = cpu_tensor(&data, 3, h, w);
+            for (dx, dy, k) in [(1, 1, 3), (1, 1, 5), (1, 0, 3), (0, 1, 5)] {
+                let (gx, gy) = adv::sobel(&ctx, &img, dx, dy, k).unwrap();
+                let (want_x, want_y) = cpu.sobel(&cpu_img, dx, dy, k).unwrap();
+                for (name, g, want) in [("gx", gx, want_x), ("gy", gy, want_y)] {
+                    assert_eq!(g.shape()[..], [3, h, w]);
+                    let got = proto::tensor_to_slice(ctx.client(), &g).unwrap();
+                    let label = format!("{rt} {h}x{w} {name} d {dx}/{dy} ksize {k}");
+                    compare(&mut failures, label, &got, want.as_slice().unwrap());
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "sobel vs CPU: {failures:#?}");
+}
+
+#[test]
 fn malformed_input_is_rejected() {
     let (_, ctx) = runtimes().remove(0);
     let t = |shape: Vec<usize>| {
@@ -302,6 +365,8 @@ fn malformed_input_is_rejected() {
     assert!(adv::bilateral_filter_opencv(&ctx, &planes, 5, 10.0, 2.0).is_err());
     assert!(adv::gaussian_blur_sigma(&ctx, &row, 1.0, 5).is_err());
     assert!(adv::gaussian_blur_sigma(&ctx, &img, 1.0, 0).is_err());
+    assert!(adv::sobel(&ctx, &row, 1, 1, 3).is_err());
+    assert!(adv::sobel(&ctx, &img, 1, 1, 7).is_err());
 }
 
 /// Every function of `cubecl_advanced`, on what `input` makes of a seed and a
@@ -313,6 +378,7 @@ fn run_all(
     let (a, b) = (input(1, [9, 11]), input(2, [9, 11]));
     let (p, q, m) = (input(3, [5, 3]), input(4, [6, 3]), input(5, [4, 4]));
     let (gx, gy) = adv::compute_gradients(ctx, &a).unwrap();
+    let (sx, sy) = adv::sobel(ctx, &a, 1, 1, 3).unwrap();
     let outputs = [
         (
             "icp_residuals",
@@ -351,6 +417,8 @@ fn run_all(
             "blur, two passes",
             adv::gaussian_blur_sigma(ctx, &a, 5.0, 31).unwrap(),
         ),
+        ("sobel x", sx),
+        ("sobel y", sy),
     ];
     let mut results: Vec<_> = outputs
         .iter()

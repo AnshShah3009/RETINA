@@ -393,7 +393,7 @@ mod optical_flow {
 /// Returns `(grad_x, grad_y)`, both `[height, width]`.
 ///
 /// The gradient is a three-point central difference, not a Sobel stencil —
-/// see [`optical_flow::gradient_kernel`].
+/// see [`optical_flow::gradient_kernel`]. [`sobel`] is the Sobel operator.
 pub fn compute_gradients(
     ctx: &AdvancedContext,
     image: &TensorHandle,
@@ -955,6 +955,15 @@ fn tile_cubes(planes: usize, h: usize, w: usize) -> CubeCount {
     )
 }
 
+/// `cv2.getDerivKernels` for `ksize` 3 and 5: the `(derivative, smoothing)`
+/// weights of tap `i`.
+fn sobel_taps(ksize: usize, i: usize) -> (f32, f32) {
+    match ksize {
+        3 => ([-1.0, 0.0, 1.0][i], [1.0, 2.0, 1.0][i]),
+        _ => ([-1.0, -2.0, 0.0, 2.0, 1.0][i], [1.0, 4.0, 6.0, 4.0, 1.0][i]),
+    }
+}
+
 /// The largest `m` with `m^2 + dy^2 <= radius^2`: `dy` rows from its centre,
 /// the disc of `radius` spans the columns `-m..=m`.
 fn disc_half_width(radius: usize, dy: usize) -> usize {
@@ -1204,6 +1213,58 @@ mod filters {
         }
         output[(plane + y * width + x) as usize] = sum;
     }
+
+    /// Both Sobel derivatives, replicate border.
+    ///
+    /// Each row of the window is smoothed and differentiated, and the two are
+    /// then combined down the column. A gradient that is not wanted is zero.
+    #[cube(launch_unchecked)]
+    pub fn sobel_kernel(
+        input: &Tensor<f32>,
+        grad_x: &mut Tensor<f32>,
+        grad_y: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        #[comptime] ksize: usize,
+        #[comptime] want_x: bool,
+        #[comptime] want_y: bool,
+    ) {
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x >= width || y >= height {
+            terminate!();
+        }
+        let plane = ABSOLUTE_POS_Z as i32 * width * height;
+        let mut gx = 0.0f32;
+        let mut gy = 0.0f32;
+        #[unroll]
+        for j in 0..ksize {
+            let row =
+                plane + replicate(y + comptime!(j as i32 - (ksize / 2) as i32), height) * width;
+            let mut deriv = 0.0f32;
+            let mut smooth = 0.0f32;
+            #[unroll]
+            for i in 0..ksize {
+                let column = replicate(x + comptime!(i as i32 - (ksize / 2) as i32), width);
+                let val = input[(row + column) as usize];
+                deriv += val * comptime!(sobel_taps(ksize, i).0);
+                smooth += val * comptime!(sobel_taps(ksize, i).1);
+            }
+            gx += deriv * comptime!(sobel_taps(ksize, j).1);
+            gy += smooth * comptime!(sobel_taps(ksize, j).0);
+        }
+        let index = (plane + y * width + x) as usize;
+        if comptime!(want_x) {
+            grad_x[index] = gx;
+        } else {
+            grad_x[index] = 0.0f32;
+        }
+        if comptime!(want_y) {
+            grad_y[index] = gy;
+        } else {
+            grad_y[index] = 0.0f32;
+        }
+    }
 }
 
 /// `(planes, height, width)` of a `[height, width]` image or a planar
@@ -1355,6 +1416,49 @@ pub fn gaussian_blur_sigma(
         };
     }
     Ok(output)
+}
+
+/// Sobel derivatives with a replicated border, as the CPU backend's `sobel`
+/// (`cv2.Sobel` with `BORDER_REPLICATE`, unscaled).
+///
+/// * `input`: `[height, width]`, or planar `[channels, height, width]`
+/// * `ksize`: 3 or 5
+///
+/// Returns `(d/dx, d/dy)`. As on the CPU backend, `dx` and `dy` only switch
+/// the two on: a gradient whose order is not positive is all zero.
+pub fn sobel(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    dx: i32,
+    dy: i32,
+    ksize: usize,
+) -> crate::Result<(TensorHandle, TensorHandle)> {
+    let client = ctx.client();
+    let (c, h, w) = expect_planes(input, "sobel input")?;
+    if ksize != 3 && ksize != 5 {
+        return Err(crate::Error::NotSupported(format!(
+            "CubeCL Sobel supports ksize 3 and 5, got {ksize}"
+        )));
+    }
+
+    let grad_x = empty(client, input.shape().clone());
+    let grad_y = empty(client, input.shape().clone());
+    unsafe {
+        filters::sobel_kernel::launch_unchecked(
+            client,
+            tile_cubes(c, h, w),
+            CubeDim::new_2d(TILE as u32, TILE as u32),
+            packed(client, input).into_arg(),
+            grad_x.clone().into_arg(),
+            grad_y.clone().into_arg(),
+            w as i32,
+            h as i32,
+            ksize,
+            dx > 0,
+            dy > 0,
+        )
+    };
+    Ok((grad_x, grad_y))
 }
 
 // ============================================================================
