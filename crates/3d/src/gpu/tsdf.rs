@@ -88,8 +88,10 @@ pub fn integrate_depth(
                 let px = fx * cam_x / cam_z + cx;
                 let py = fy * cam_y / cam_z + cy;
 
-                let px_i = px as i32;
-                let py_i = py as i32;
+                // A pixel's ray goes through its integer coordinate, so the
+                // nearest pixel is the rounded projection, as in `TSDFVolume`.
+                let px_i = px.round() as i32;
+                let py_i = py.round() as i32;
 
                 if px_i < 0 || py_i < 0 || px_i >= w_img as i32 || py_i >= h_img as i32 {
                     continue;
