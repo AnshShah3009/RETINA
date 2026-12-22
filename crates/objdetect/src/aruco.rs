@@ -398,7 +398,8 @@ impl ArucoDetector {
 
     /// Detect ArUco markers in a single-channel floating-point grayscale image.
     ///
-    /// The image tensor must have shape (1, H, W) with values in [0, 1].
+    /// The image tensor must have shape (1, H, W) with values in [0, 1], or
+    /// in [0, 255] when any of them is above 2.
     ///
     /// # Pipeline (OpenCV `detectMarkers`)
     /// 1. Adaptive mean threshold (inverted) with each window size from
@@ -1003,8 +1004,18 @@ pub(crate) fn tensor_to_gray<T: Float>(image: &CpuTensor<T>) -> Result<(Vec<u8>,
             "aruco detect requires single-channel (1, H, W) image".into(),
         ));
     }
+    // The range belongs to the image, not to the pixel: 1.0 is white in a
+    // 0-to-1 image and nearly black in a 0-to-255 one. Smoothing and resizing
+    // overshoot 1, so the line is drawn at 2; a 0-to-255 image that dark shows
+    // no marker anyway.
     let data = image.as_slice()?;
-    Ok((data.iter().map(|&v| float_to_u8(v)).collect(), w, h))
+    let brightest = data.iter().fold(0.0, |m, &v| f64::max(m, v.to_f64()));
+    let scale = if brightest <= 2.0 { 255.0 } else { 1.0 };
+    let gray = data
+        .iter()
+        .map(|&v| (v.to_f64() * scale).round().clamp(0.0, 255.0) as u8)
+        .collect();
+    Ok((gray, w, h))
 }
 
 /// Hamming distance between a payload sampled in image orientation and the
@@ -1024,17 +1035,6 @@ pub(crate) fn payload_distance_to_id(
     let side = dictionary.marker_size();
     let upright = rotate_variants(payload, side)[(4 - top_left % 4) % 4];
     Some((upright ^ code).count_ones())
-}
-
-/// Convert a Float pixel value to u8. Assumes [0,1] for floats and [0,255] for u8-like values.
-fn float_to_u8<T: Float>(v: T) -> u8 {
-    let f = v.to_f64();
-    // Heuristic: if max plausible value <= 1.0, treat as normalised.
-    if (0.0..=1.0).contains(&f) {
-        (f * 255.0).round().clamp(0.0, 255.0) as u8
-    } else {
-        f.clamp(0.0, 255.0).round() as u8
-    }
 }
 
 /// Adaptive mean threshold. Output: 1 = foreground (dark), 0 = background.
@@ -1481,6 +1481,41 @@ mod tests {
             "marker id=3 not detected in f32 image; found {:?}",
             detections.iter().map(|d| d.id).collect::<Vec<_>>()
         );
+    }
+
+    /// A camera image as floats finds what the same image as `u8` finds,
+    /// whether it runs from 0 to 255 or from 0 to 1. The range was guessed per
+    /// pixel, so in a 0-to-255 image the darkest pixels, those of value 1,
+    /// became white; and in a 0-to-1 image a pixel a little above 1, as any
+    /// smoothing or resizing leaves behind, became black.
+    #[test]
+    fn a_float_image_is_read_like_the_u8_one() {
+        let (w, h, size) = (200usize, 160usize, 60usize);
+        let code = draw_marker(ArucoDictionary::Dict4x4_50, 3, size).unwrap();
+        let code = code.as_slice().unwrap();
+        // Black prints as 1, white as 200.
+        let mut img = vec![200u8; w * h];
+        for y in 0..size {
+            for x in 0..size {
+                img[(40 + y) * w + 50 + x] = if code[y * size + x] == 0 { 1 } else { 200 };
+            }
+        }
+        let shape = TensorShape::new(1, h, w);
+        let detector = ArucoDetector::new(ArucoDictionary::Dict4x4_50);
+        let corners = |found: Vec<DetectedMarker>| -> Vec<(usize, [(f64, f64); 4])> {
+            found.iter().map(|m| (m.id, m.corners)).collect()
+        };
+        let as_u8 = CpuTensor::from_vec(img.clone(), shape).unwrap();
+        let expected = corners(detector.detect_u8(&as_u8).unwrap());
+        assert_eq!(expected.len(), 1);
+
+        // 0 to 255, then 0 to 1 with white at 1.02.
+        for scale in [1.0f32, 1.02 / 200.0] {
+            let float: Vec<f32> = img.iter().map(|&v| f32::from(v) * scale).collect();
+            let float = CpuTensor::from_vec(float, shape).unwrap();
+            let found = corners(detector.detect(&float).unwrap());
+            assert_eq!(found, expected, "scale {scale}");
+        }
     }
 
     #[test]
