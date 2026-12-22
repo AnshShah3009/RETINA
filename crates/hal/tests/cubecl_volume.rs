@@ -29,7 +29,7 @@ use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
 use cv_hal::gpu_kernels::cubecl_proto as proto;
 use cv_hal::gpu_kernels::cubecl_volume as vol;
 use cv_hal::gpu_kernels::marching_cubes::{Vertex, extract_mesh_v2};
-use cv_hal::gpu_kernels::optical_flow::{self as wgsl_flow, FlowBlurMode};
+use cv_hal::gpu_kernels::optical_flow::{self as wgsl_flow, FlowBlurMode, Tvl1Config};
 use cv_hal::gpu_kernels::radix_sort::radix_sort_key_value_u32;
 use cv_hal::gpu_kernels::spatial::voxel_downsample;
 use cv_hal::tensor_ext::TensorToGpu;
@@ -1629,6 +1629,131 @@ fn farneback_matches_opencv_at_any_size() {
     }
 }
 
+/// Scales, warps, outer and inner iterations and median of a TV-L1 flow.
+fn tvl1_config([scales, warps, outer, inner, median]: [u32; 5]) -> Tvl1Config {
+    Tvl1Config {
+        num_scales: scales,
+        num_warps: warps,
+        num_outer_iters: outer,
+        num_inner_iters: inner,
+        median_filtering: median,
+        ..Tvl1Config::default()
+    }
+}
+
+/// `cv2.optflow.DualTVL1OpticalFlow` of OpenCV 5.1 on the pair, with
+/// `epsilon = 0` so that it runs all iterations. From `tvl1_points.py`.
+#[test]
+fn tvl1_matches_opencv() {
+    const AT: [(usize, usize); 6] = [(0, 0), (95, 79), (12, 9), (50, 40), (83, 20), (30, 70)];
+    #[rustfmt::skip]
+    let cases: [([u32; 5], f32, [[f32; 2]; 6]); 4] = [
+        ([1, 1, 3, 7, 5], 2e-6, [
+            [-0.211077, -0.277372], [-0.058086, 0.006627], [0.598605, -1.058367],
+            [0.073302, 0.106353], [1.385226, 0.645529], [-0.989107, -0.121783],
+        ]),
+        ([1, 1, 2, 11, 3], 2e-6, [
+            [-0.230687, -0.281345], [-0.028548, -0.186357], [0.624397, -1.037906],
+            [0.073346, 0.106721], [1.396768, 0.652163], [-1.050357, -0.099009],
+        ]),
+        ([2, 1, 10, 30, 5], 2e-5, [
+            [0.104050, -2.669784], [0.031699, 1.197980], [0.209851, -2.680022],
+            [0.059501, 0.075073], [2.363943, 1.110872], [-2.373083, 0.131781],
+        ]),
+        // OpenCV's own flow moves by up to 6e-3 if the frames do by 2e-5 (of 255).
+        ([5, 1, 10, 30, 5], 1e-3, [
+            [0.281641, -3.309781], [-0.271679, 3.406563], [0.263062, -3.070809],
+            [0.066402, 0.090126], [2.393139, 1.071840], [-2.281561, 0.104973],
+        ]),
+    ];
+    for (rt, ctx) in runtimes() {
+        let [prev, next] = &opencv_pair(&ctx);
+        for (config, tol, want) in cases {
+            let got = vol::tvl1_optical_flow(&ctx, prev, next, tvl1_config(config)).unwrap();
+            assert_eq!(got.shape()[..], [2, 80, 96]);
+            let got = download(&ctx, &got);
+            let at = |(x, y): (usize, usize)| [got[y * 96 + x], got[(80 + y) * 96 + x]];
+            let got: Vec<[f32; 2]> = AT.into_iter().map(at).collect();
+            let label = format!("{rt} {config:?}");
+            assert_close(&label, got.as_flattened(), want.as_flattened(), tol);
+        }
+    }
+}
+
+/// The same with the default parameters, on the whole frame.
+///
+/// Where the flow leaves the frame there is no data, and along the edges of
+/// such areas 7500 iterations multiply rounding errors. OpenCV's own flow moves
+/// by 0.00085 on average, 0.008 away from the border and 0.08 at it if noise of
+/// 2e-5 (of 255) is added to the frames, and by 0.0019, 0.026 and 0.75 for a
+/// noise of 1e-3.
+#[test]
+fn tvl1_matches_opencv_with_default_parameters() {
+    let want = flow_fixture("dense_parity_tvl1.npy");
+    for (rt, ctx) in runtimes() {
+        let [prev, next] = &opencv_pair(&ctx);
+        let got = vol::tvl1_optical_flow(&ctx, prev, next, Tvl1Config::default()).unwrap();
+        let got = download(&ctx, &got);
+        let [inner, _] = flow_distance(&got, &want, PAIR, 8);
+        let area = PAIR[0] * PAIR[1];
+        let off = |i: usize| (got[i] - want[i]).hypot(got[area + i] - want[area + i]);
+        let mean = (0..area).map(off).sum::<f32>() / area as f32;
+        assert!(mean < 3e-3, "{rt}: off by {mean} on average");
+        assert!(inner < 0.1, "{rt}: off by {inner}");
+    }
+}
+
+/// OpenCV is off by 0.0664 there.
+#[test]
+fn tvl1_finds_a_known_shift() {
+    let flow = |ctx: &AdvancedContext, prev: &TensorHandle, next: &TensorHandle| {
+        vol::tvl1_optical_flow(ctx, prev, next, Tvl1Config::default()).unwrap()
+    };
+    assert_finds_shift("tvl1", &flow, 0.6, -0.35, 0.067);
+}
+
+/// OpenCV 5.1 for small frames, in the middle and in the last corner, from
+/// `tvl1_points.py`. It reads past a frame with a side of one pixel. There is
+/// no flow along that side.
+#[test]
+fn tvl1_matches_opencv_at_any_size() {
+    let config = tvl1_config([2, 1, 2, 11, 5]);
+    let cases = [
+        ([2, 2], [1.046370, 0.129361], [1.046370, 0.129361]),
+        ([3, 65], [0.603966, -0.436842], [0.455236, -0.580137]),
+        ([67, 33], [0.640009, -0.311836], [0.434046, -0.519303]),
+    ];
+    for (rt, ctx) in runtimes() {
+        let run = |[h, w]: [usize; 2], dx, dy| {
+            let frame = |dx, dy| -> Vec<f32> {
+                let frame = waves(w, h, dx, dy, 0);
+                frame.into_iter().map(f32::round).collect()
+            };
+            let [prev, next] =
+                [frame(0.0, 0.0), frame(dx, dy)].map(|f| upload_padded(&ctx, &f, &[h, w]));
+            let got = vol::tvl1_optical_flow(&ctx, &prev, &next, config).unwrap();
+            assert_eq!(got.shape()[..], [2, h, w]);
+            download(&ctx, &got)
+        };
+        for (size @ [h, w], middle, corner) in cases {
+            let got = run(size, 0.6, -0.35);
+            let at = |i: usize| [got[i], got[h * w + i]];
+            let label = format!("{rt} {size:?}");
+            assert_close(&label, &at(h / 2 * w + w / 2), &middle, 2e-5);
+            assert_close(&label, &at(h * w - 1), &corner, 2e-5);
+        }
+        for size @ [h, w] in [[1, 1], [1, 9], [9, 1], [1, 40], [40, 1]] {
+            let got = run(size, 0.6, -0.35);
+            let (u, v) = got.split_at(h * w);
+            assert!(got.iter().all(|v| v.is_finite()), "{rt} {size:?}: {got:?}");
+            assert!(w > 1 || u.iter().all(|&u| u == 0.0), "{rt} {size:?}: {u:?}");
+            assert!(h > 1 || v.iter().all(|&v| v == 0.0), "{rt} {size:?}: {v:?}");
+        }
+        // Without a difference there is no flow.
+        assert!(run([67, 33], 0.0, 0.0).iter().all(|&v| v == 0.0), "{rt}");
+    }
+}
+
 /// NaN spreads as far as the pixels around it are used, and no further.
 #[test]
 fn farneback_keeps_nan_in_its_neighbourhood() {
@@ -1653,6 +1778,36 @@ fn farneback_keeps_nan_in_its_neighbourhood() {
             assert!(near || got == clean, "{rt} at {x}, {y}: {got} vs {clean}");
         }
         prev = waves(w, h, 0.0, 0.0, 0);
+    }
+}
+
+/// An iteration takes NaN one pixel further: along the axes, and diagonally up
+/// or down, because the flow looks left and above and the dual variables right
+/// and below.
+#[test]
+fn tvl1_keeps_nan_in_its_neighbourhood() {
+    let (h, w) = (60, 90);
+    let next = waves(w, h, 0.6, -0.35, 0);
+    for (rt, ctx) in runtimes() {
+        let flow = |prev: &[f32]| {
+            let [prev, next] = [prev, &next].map(|f| upload(&ctx, f, &[h, w]));
+            let config = tvl1_config([1, 1, 1, 7, 0]);
+            download(
+                &ctx,
+                &vol::tvl1_optical_flow(&ctx, &prev, &next, config).unwrap(),
+            )
+        };
+        let mut prev = waves(w, h, 0.0, 0.0, 0);
+        let clean = flow(&prev);
+        prev[20 * w + 30] = f32::NAN;
+        let got = flow(&prev);
+        for (i, (got, clean)) in got.iter().zip(&clean).enumerate() {
+            let (x, y) = (i % w, i / w % h);
+            let (dx, dy) = (x as i32 - 30, y as i32 - 20);
+            let near = dx.abs().max(dy.abs()).max((dx + dy).abs()) <= 6;
+            assert_eq!(got.is_nan(), near, "{rt} at {x}, {y}");
+            assert!(near || got == clean, "{rt} at {x}, {y}: {got} vs {clean}");
+        }
     }
 }
 
@@ -1688,6 +1843,50 @@ fn dense_flow_rejects_bad_arguments() {
     for sigma in [0.0, -1.0, f32::NAN, f32::INFINITY, 0.05] {
         assert!(run(&wide, &wide, 1, 0.5, 15, 1, 5, sigma).is_err());
     }
+}
+
+#[test]
+fn tvl1_rejects_bad_arguments() {
+    let ctx = runtimes().remove(0).1;
+    let [wide, tall] = [[24, 32], [32, 24]].map(|s| upload(&ctx, &[0.0; 24 * 32], &s));
+    let empty = upload(&ctx, &[], &[0, 4]);
+    let planes = upload(&ctx, &[0.0; 24 * 32], &[1, 24, 32]);
+    let good = tvl1_config([1; 5]);
+    let run = |a, b, config| vol::tvl1_optical_flow(&ctx, a, b, config).is_ok();
+    assert!(run(&wide, &wide, good));
+    assert!(!run(&wide, &tall, good));
+    assert!(!run(&empty, &empty, good));
+    assert!(!run(&planes, &planes, good));
+    for i in 0..4 {
+        let mut counts = [1; 5];
+        counts[i] = 0;
+        assert!(!run(&wide, &wide, tvl1_config(counts)), "{counts:?}");
+    }
+    for (median, valid) in [(0, true), (2, false), (3, true), (5, true), (7, false)] {
+        let config = tvl1_config([1, 1, 1, 1, median]);
+        assert_eq!(run(&wide, &wide, config), valid, "median {median}");
+    }
+    for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        for config in [
+            Tvl1Config { tau: bad, ..good },
+            Tvl1Config {
+                lambda: bad,
+                ..good
+            },
+            Tvl1Config { theta: bad, ..good },
+            Tvl1Config {
+                scale_step: bad,
+                ..good
+            },
+        ] {
+            assert!(!run(&wide, &wide, config), "{config:?}");
+        }
+    }
+    let config = Tvl1Config {
+        scale_step: 1.0,
+        ..good
+    };
+    assert!(!run(&wide, &wide, config));
 }
 
 /// A 256^3 volume and a VGA camera, the setting of KinectFusion.
@@ -2179,7 +2378,7 @@ fn race_dense_flow(
 }
 
 #[test]
-#[ignore = "timing"]
+#[ignore = "prints timings, asserts nothing"]
 fn timings_farneback() {
     let mode = FlowBlurMode::Box;
     race_dense_flow(
@@ -2188,6 +2387,19 @@ fn timings_farneback() {
         &|ctx, prev, next| {
             let flow = wgsl_flow::farneback(ctx, prev, next, 4, 0.5, 15, 3, 5, 1.2, mode);
             black_box(flow.unwrap());
+        },
+    );
+}
+
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_tvl1() {
+    let config = Tvl1Config::default();
+    race_dense_flow(
+        "tvl1_optical_flow, default parameters",
+        &|ctx, prev, next| vol::tvl1_optical_flow(ctx, prev, next, config).unwrap(),
+        &|ctx, prev, next| {
+            black_box(wgsl_flow::tvl1_optical_flow(ctx, prev, next, config).unwrap());
         },
     );
 }

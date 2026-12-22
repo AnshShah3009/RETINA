@@ -16,7 +16,7 @@ use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
 use crate::gpu_kernels::cubecl_proto as proto;
 use crate::gpu_kernels::marching_cubes::Vertex;
 use crate::gpu_kernels::marching_cubes_tables as tables;
-use crate::gpu_kernels::optical_flow::FlowBlurMode;
+use crate::gpu_kernels::optical_flow::{FlowBlurMode, Tvl1Config};
 
 use proto::{f32_storage, u32_storage};
 
@@ -3813,11 +3813,16 @@ fn flow_frames(
 
 /// Blur an image with an odd number of weights and resize it, bilinearly with
 /// half-pixel centres.
+///
+/// `step` is the distance between the pixels taken. By default they are spread
+/// over the whole image, as `cv2.resize` does if it is given a size and not a
+/// factor.
 fn blur_and_resize(
     client: &Client,
     image: &TensorHandle,
     [h, w]: [usize; 2],
     [to_h, to_w]: [usize; 2],
+    step: Option<f64>,
     weights: &[f32],
 ) -> crate::Result<TensorHandle> {
     let padded = [&[0.0], weights, &[0.0]].concat();
@@ -3845,7 +3850,7 @@ fn blur_and_resize(
                     src_w as u32,
                     columns as u32,
                     len as u32,
-                    (len as f64 / to as f64) as f32,
+                    step.unwrap_or(len as f64 / to as f64) as f32,
                     weights.len() as u32,
                     vertical,
                 )
@@ -4264,7 +4269,7 @@ pub fn farneback(
         let weights = crate::cpu::gaussian_kernel_1d(sigma as f32, taps);
         let mut polys = Vec::with_capacity(2);
         for frame in &frames {
-            let image = blur_and_resize(client, frame, [h, w], [lh, lw], &weights)?;
+            let image = blur_and_resize(client, frame, [h, w], [lh, lw], None, &weights)?;
             let (sums, poly) = (scratch(3), scratch(5));
             launch::run(
                 client,
@@ -4360,5 +4365,569 @@ pub fn farneback(
         coarse = Some((flow, lh, lw));
     }
     let (flow, ..) = coarse.expect("there is at least one level");
+    Ok(flow)
+}
+
+/// Edge of the tile one cube of [`tvl1::iterate_kernel`] updates.
+const TVL1_TILE: usize = 16;
+
+/// Most iterations of one launch, which is also how far around the tile the
+/// result depends on the pixels.
+const TVL1_STEPS: usize = 5;
+
+/// Edge of the tile with these pixels.
+const TVL1_SIDE: usize = TVL1_TILE + 2 * TVL1_STEPS;
+
+/// Pixels a unit takes care of.
+const TVL1_PARTS: usize = (TVL1_SIDE * TVL1_SIDE).div_ceil(TVL1_TILE * TVL1_TILE);
+
+/// Six values per pixel, within the 16 KiB that WebGPU guarantees.
+const TVL1_SHARED: usize = 6 * TVL1_SIDE * TVL1_SIDE;
+const _: () = assert!(TVL1_SHARED <= 4096);
+
+/// After `tvl1flow.cpp` of OpenCV's optflow module (Apache-2.0).
+mod tvl1 {
+    use super::*;
+
+    /// Weights of a bicubic interpolation at `t` between the second and the
+    /// third of four pixels, with OpenCV's coefficient of -0.75.
+    #[cube]
+    fn cubic(t: f32) -> Array<f32> {
+        let a = -0.75f32;
+        let s = 1.0f32 - t;
+        let mut weights = Array::<f32>::new(4usize);
+        weights[0] = ((a * (t + 1.0f32) - 5.0f32 * a) * (t + 1.0f32) + 8.0f32 * a) * (t + 1.0f32)
+            - 4.0f32 * a;
+        weights[1] = ((a + 2.0f32) * t - (a + 3.0f32)) * t * t + 1.0f32;
+        weights[2] = ((a + 2.0f32) * s - (a + 3.0f32)) * s * s + 1.0f32;
+        weights[3] = 1.0f32 - weights[0] - weights[1] - weights[2];
+        weights
+    }
+
+    /// Take `next` and its gradient from where the flow points to. Gives the
+    /// gradient, its squared length, and the difference to `prev` that is left
+    /// without flow. Everything outside the image is zero.
+    #[cube(launch_unchecked)]
+    pub fn warp_kernel(
+        grid: Grid,
+        prev: &Tensor<f32>,
+        next: &Tensor<f32>,
+        flow: &Tensor<f32>,
+        warp: &mut Tensor<f32>,
+        w: u32,
+        h: u32,
+    ) {
+        let i = grid.unit() as u32;
+        if i >= w * h {
+            terminate!();
+        }
+        let u = flow[i as usize];
+        let v = flow[(w * h + i) as usize];
+        // From two pixels outside nothing of the image is in reach.
+        let x = clamp((i % w) as f32 + u, -2.0f32, w as f32 + 1.0f32);
+        let y = clamp((i / w) as f32 + v, -2.0f32, h as f32 + 1.0f32);
+        let left = x.floor();
+        let top = y.floor();
+        let weights_x = cubic(x - left);
+        let weights_y = cubic(y - top);
+        let left = left as i32 - 1i32;
+        let top = top as i32 - 1i32;
+
+        let mut value = 0.0f32;
+        let mut slope_x = 0.0f32;
+        let mut slope_y = 0.0f32;
+        #[unroll]
+        for r in 0usize..4 {
+            let py = top + r as i32;
+            if py >= 0i32 && py < h as i32 {
+                let py = py as u32;
+                let row = py * w;
+                let above = select(py > 0u32, row, w) - w;
+                let below = select(py + 1u32 < h, row + w, row);
+                #[unroll]
+                for c in 0usize..4 {
+                    let px = left + c as i32;
+                    if px >= 0i32 && px < w as i32 {
+                        let px = px as u32;
+                        let before = select(px > 0u32, px, 1u32) - 1u32;
+                        let after = select(px + 1u32 < w, px + 1u32, px);
+                        let weight = weights_x[c] * weights_y[r];
+                        value += weight * next[(row + px) as usize];
+                        slope_x += weight
+                            * 0.5f32
+                            * (next[(row + after) as usize] - next[(row + before) as usize]);
+                        slope_y += weight
+                            * 0.5f32
+                            * (next[(below + px) as usize] - next[(above + px) as usize]);
+                    }
+                }
+            }
+        }
+        let out = 4 * i as usize;
+        warp[out] = slope_x;
+        warp[out + 1] = slope_y;
+        warp[out + 2] = slope_x * slope_x + slope_y * slope_y;
+        warp[out + 3] = value - slope_x * u - slope_y * v - prev[i as usize];
+    }
+
+    #[cube]
+    fn sort_two(values: &mut Array<f32>, low: usize, high: usize) {
+        let a = values[low];
+        let b = values[high];
+        values[low] = min(a, b);
+        values[high] = max(a, b);
+    }
+
+    /// Median of `window`, of which `values` holds the first `len`, and all but
+    /// `taken` are still to come.
+    ///
+    /// The smallest and the largest of more than half the values cannot be the
+    /// median. They make room for the next one, until three are left.
+    #[cube]
+    fn median(
+        values: &mut Array<f32>,
+        window: &Array<f32>,
+        #[comptime] len: usize,
+        #[comptime] taken: usize,
+    ) -> f32 {
+        let last = comptime!(len - 1);
+        #[unroll]
+        for i in 0..comptime!(len / 2) {
+            sort_two(values, i, last - i);
+        }
+        #[unroll]
+        for i in 1..comptime!(len.div_ceil(2)) {
+            sort_two(values, 0usize, i);
+        }
+        #[unroll]
+        for i in comptime!(len / 2)..last {
+            sort_two(values, i, last);
+        }
+        if comptime!(len > 3) {
+            values[0] = window[taken];
+            median(values, window, comptime!(len - 1), comptime!(taken + 1))
+        } else {
+            values[1]
+        }
+    }
+
+    /// Median filter of `2 * radius + 1` pixels a side, with a replicated
+    /// border, for both planes of a flow.
+    #[cube(launch_unchecked)]
+    pub fn median_kernel(
+        grid: Grid,
+        src: &Tensor<f32>,
+        dst: &mut Tensor<f32>,
+        w: u32,
+        h: u32,
+        #[comptime] radius: usize,
+    ) {
+        let i = grid.unit() as u32;
+        let area = w * h;
+        if i >= 2u32 * area {
+            terminate!();
+        }
+        let plane = i / area * area;
+        let x = i % area % w;
+        let y = i % area / w;
+        let side = comptime!(2 * radius + 1);
+        let mut window = Array::<f32>::new(comptime!(side * side));
+        #[unroll]
+        for r in 0..side {
+            let py = min(max(y + r as u32, radius as u32) - radius as u32, h - 1u32);
+            #[unroll]
+            for c in 0..side {
+                let px = min(max(x + c as u32, radius as u32) - radius as u32, w - 1u32);
+                window[r * side + c] = src[(plane + py * w + px) as usize];
+            }
+        }
+        let start = comptime!(side * side / 2 + 2);
+        let mut values = Array::<f32>::new(start);
+        #[unroll]
+        for k in 0..start {
+            values[k] = window[k];
+        }
+        dst[i as usize] = median(&mut values, &window, start, start);
+    }
+
+    #[derive(CubeType, CubeLaunch, Clone, Copy)]
+    pub struct Steps {
+        /// lambda * theta
+        pub data: f32,
+        pub theta: f32,
+        /// tau / theta
+        pub dual: f32,
+        /// Iterations, up to [`TVL1_STEPS`].
+        pub count: u32,
+        /// Whether to take the dual variables as zero.
+        pub fresh: u32,
+    }
+
+    /// Pixel `part` of a unit, among those of the tile and around it.
+    #[derive(CubeType, Clone, Copy)]
+    struct Cell {
+        at: usize,
+        /// In the image, with [`TVL1_STEPS`] added.
+        x: u32,
+        y: u32,
+        inside: bool,
+    }
+
+    #[cube]
+    fn cell(grid: &Grid, part: usize, w: u32, h: u32) -> Cell {
+        let at = part * (TVL1_TILE * TVL1_TILE) + UNIT_POS as usize;
+        let border = TVL1_STEPS as u32;
+        let x = grid.cube_x() * TVL1_TILE as u32 + (at % TVL1_SIDE) as u32;
+        let y = grid.cube_y() * TVL1_TILE as u32 + (at / TVL1_SIDE) as u32;
+        Cell {
+            at,
+            x,
+            y,
+            inside: at < TVL1_SIDE * TVL1_SIDE
+                && x >= border
+                && y >= border
+                && x < w + border
+                && y < h + border,
+        }
+    }
+
+    /// A few primal-dual iterations.
+    ///
+    /// A cube works on a copy of its tile and the pixels around it. Every
+    /// iteration takes the flow from the dual variables to the left and above,
+    /// then these from the flow to the right and below. So the outermost pixels
+    /// of the copy are wrong after the first iteration, the next ones after the
+    /// second, and the tile itself is right to the end.
+    #[cube(launch_unchecked)]
+    pub fn iterate_kernel(
+        grid: Grid,
+        warp: &Tensor<f32>,
+        flow: &Tensor<f32>,
+        dual: &Tensor<f32>,
+        new_flow: &mut Tensor<f32>,
+        new_dual: &mut Tensor<f32>,
+        w: u32,
+        h: u32,
+        steps: Steps,
+    ) {
+        let border = TVL1_STEPS as u32;
+        let area = (w * h) as usize;
+        // u, v, and the dual variables of each.
+        let mut tile = Shared::<[f32]>::new_slice(TVL1_SHARED);
+        let mut data = Array::<f32>::new(4 * TVL1_PARTS);
+        #[unroll]
+        for part in 0..TVL1_PARTS {
+            let c = cell(&grid, part, w, h);
+            if c.inside {
+                let i = ((c.y - border) * w + c.x - border) as usize;
+                tile[6 * c.at] = flow[i];
+                tile[6 * c.at + 1] = flow[area + i];
+                #[unroll]
+                for k in 0usize..4 {
+                    data[4 * part + k] = warp[4 * i + k];
+                    let mut value = 0.0f32;
+                    if steps.fresh == 0u32 {
+                        value = dual[4 * i + k];
+                    }
+                    tile[6 * c.at + 2 + k] = value;
+                }
+            }
+        }
+        sync_cube();
+
+        for _ in 0..steps.count {
+            #[unroll]
+            for part in 0..TVL1_PARTS {
+                let c = cell(&grid, part, w, h);
+                if c.inside {
+                    let own = 6 * c.at;
+                    let slope_x = data[4 * part];
+                    let slope_y = data[4 * part + 1];
+                    let square = data[4 * part + 2];
+                    let u = tile[own];
+                    let v = tile[own + 1];
+
+                    // Towards the flow that explains the image.
+                    let rest = data[4 * part + 3] + slope_x * u + slope_y * v;
+                    let mut step = 0.0f32;
+                    if rest < -steps.data * square {
+                        step = steps.data;
+                    } else if rest > steps.data * square {
+                        step = -steps.data;
+                    } else if square > f32::EPSILON {
+                        step = -rest / square;
+                    }
+
+                    // Towards a smooth one.
+                    let mut smooth_u = tile[own + 2] + tile[own + 3];
+                    let mut smooth_v = tile[own + 4] + tile[own + 5];
+                    if c.x > border && c.at % TVL1_SIDE > 0 {
+                        smooth_u -= tile[own - 6 + 2];
+                        smooth_v -= tile[own - 6 + 4];
+                    }
+                    if c.y > border && c.at >= TVL1_SIDE {
+                        smooth_u -= tile[own - 6 * TVL1_SIDE + 3];
+                        smooth_v -= tile[own - 6 * TVL1_SIDE + 5];
+                    }
+                    tile[own] = u + step * slope_x + steps.theta * smooth_u;
+                    tile[own + 1] = v + step * slope_y + steps.theta * smooth_v;
+                }
+            }
+            sync_cube();
+            #[unroll]
+            for part in 0..TVL1_PARTS {
+                let c = cell(&grid, part, w, h);
+                if c.inside {
+                    let own = 6 * c.at;
+                    let right = c.x + 1u32 < w + border && c.at % TVL1_SIDE + 1 < TVL1_SIDE;
+                    let below = c.y + 1u32 < h + border && c.at + TVL1_SIDE < TVL1_SIDE * TVL1_SIDE;
+                    #[unroll]
+                    for k in 0usize..2 {
+                        let value = tile[own + k];
+                        let mut dx = 0.0f32;
+                        let mut dy = 0.0f32;
+                        if right {
+                            dx = tile[own + 6 + k] - value;
+                        }
+                        if below {
+                            dy = tile[own + 6 * TVL1_SIDE + k] - value;
+                        }
+                        let scale = 1.0f32 + steps.dual * (dx * dx + dy * dy).sqrt();
+                        let at = own + 2 + 2 * k;
+                        tile[at] = (tile[at] + steps.dual * dx) / scale;
+                        tile[at + 1] = (tile[at + 1] + steps.dual * dy) / scale;
+                    }
+                }
+            }
+            sync_cube();
+        }
+
+        let x = grid.cube_x() * TVL1_TILE as u32 + UNIT_POS_X;
+        let y = grid.cube_y() * TVL1_TILE as u32 + UNIT_POS_Y;
+        if x < w && y < h {
+            let i = (y * w + x) as usize;
+            let own =
+                6 * ((UNIT_POS_Y + border) as usize * TVL1_SIDE + (UNIT_POS_X + border) as usize);
+            new_flow[i] = tile[own];
+            new_flow[area + i] = tile[own + 1];
+            #[unroll]
+            for k in 0usize..4 {
+                new_dual[4 * i + k] = tile[own + 2 + k];
+            }
+        }
+    }
+}
+
+/// Dense optical flow with a total-variation prior and an L1 data term, as
+/// OpenCV's `DualTVL1OpticalFlow` with `gamma = 0` and the WGSL backend's
+/// `tvl1_optical_flow`.
+///
+/// `prev` and `next` are `[height, width]`. Their values are taken as they are;
+/// `lambda` is meant for `0..255`. OpenCV multiplies frames of floats by 255
+/// first.
+///
+/// Returns `[2, height, width]`: the horizontal flow `u`, then the vertical
+/// flow `v`, with `prev(x, y) = next(x + u, y + v)`.
+///
+/// All iterations run. OpenCV stops early by default (`epsilon`), which would
+/// need a read-back after each of them.
+///
+/// With few iterations the result is that of OpenCV 5.1 with `epsilon = 0` to a
+/// few millionths of a pixel. The default parameters run thousands of them, which
+/// multiply rounding errors where there is no data, as the flow points out of
+/// the frame. There results differ between devices, by a few thousandths of a
+/// pixel on average, but by up to about a pixel next to the border. OpenCV's
+/// flow moves as much if the frames change by a thousandth of a grey level.
+/// The `tvl1_optical_flow` of the WGSL backend warps with a replicated border
+/// where OpenCV and this function have zeros.
+///
+/// ```
+/// use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
+/// use cv_hal::gpu_kernels::cubecl_proto as proto;
+/// use cv_hal::gpu_kernels::cubecl_volume::tvl1_optical_flow;
+/// use cv_hal::gpu_kernels::optical_flow::Tvl1Config;
+///
+/// # fn main() -> cv_hal::Result<()> {
+/// let ctx = AdvancedContext::from_device(&proto::default_device()?);
+/// // A smooth texture that moves by one pixel to the right.
+/// let frame = |shift: f32| {
+///     let value = |i: usize| {
+///         let (x, y) = ((i % 48) as f32 - shift, (i / 48) as f32);
+///         128.0 + 60.0 * (0.3 * x).sin() + 60.0 * (0.3 * y).cos()
+///     };
+///     let pixels: Vec<f32> = (0..32 * 48).map(value).collect();
+///     proto::tensor_from_slice(ctx.client(), &pixels, vec![32, 48])
+/// };
+/// let flow = tvl1_optical_flow(&ctx, &frame(0.0)?, &frame(1.0)?, Tvl1Config::default())?;
+/// let flow = proto::tensor_to_slice(ctx.client(), &flow)?;
+/// let middle = 16 * 48 + 24;
+/// assert!((flow[middle] - 1.0).abs() < 0.1);
+/// assert!(flow[32 * 48 + middle].abs() < 0.1);
+/// # Ok(())
+/// # }
+/// ```
+pub fn tvl1_optical_flow(
+    ctx: &AdvancedContext,
+    prev: &TensorHandle,
+    next: &TensorHandle,
+    config: Tvl1Config,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let (frames, h, w) = flow_frames(client, "tvl1_optical_flow", prev, next)?;
+    if h.max(w).div_ceil(TVL1_TILE) > proto::MAX_CUBES_PER_DIM as usize {
+        return invalid(format!(
+            "tvl1_optical_flow: a frame of {w}x{h} is too large"
+        ));
+    }
+    let positive = |v: f32| v > 0.0 && v.is_finite();
+    if ![config.tau, config.lambda, config.theta]
+        .into_iter()
+        .all(positive)
+    {
+        return invalid(format!(
+            "tvl1_optical_flow: tau, lambda and theta must be positive, got {config:?}"
+        ));
+    }
+    if !(config.scale_step > 0.0 && config.scale_step < 1.0) {
+        return invalid(format!(
+            "tvl1_optical_flow: scale_step must be between 0 and 1, got {}",
+            config.scale_step
+        ));
+    }
+    let counts = [
+        config.num_scales,
+        config.num_warps,
+        config.num_outer_iters,
+        config.num_inner_iters,
+    ];
+    if counts.contains(&0) {
+        return invalid(format!(
+            "tvl1_optical_flow needs at least one scale, warp and iteration, got {config:?}"
+        ));
+    }
+    let radius = match config.median_filtering {
+        0 | 1 => 0,
+        3 => 1,
+        5 => 2,
+        size => {
+            return invalid(format!(
+                "tvl1_optical_flow: median_filtering must be 0, 1, 3 or 5, got {size}"
+            ));
+        }
+    };
+
+    let step = f64::from(config.scale_step);
+    let mut pyramid = vec![(frames, h, w)];
+    for _ in 1..config.num_scales {
+        let (finer, h, w) = pyramid.last().expect("it has the frames");
+        let size = |len: &usize| (*len as f64 * step).round_ties_even() as usize;
+        let to @ [lh, lw] = [size(h), size(w)];
+        if lh.min(lw) < 16 {
+            break;
+        }
+        let shrink = |image| blur_and_resize(client, image, [*h, *w], to, Some(1.0 / step), &[1.0]);
+        let level = [shrink(&finer[0])?, shrink(&finer[1])?];
+        pyramid.push((level, lh, lw));
+    }
+
+    let line = CubeDim::new_1d(proto::CUBE_DIM);
+    let square = CubeDim::new_2d(TVL1_TILE as u32, TVL1_TILE as u32);
+    let mut coarse = None;
+    for (frames, h, w) in pyramid.into_iter().rev() {
+        let empty = |shape| proto::empty(client, shape, f32_storage());
+        let mut flow = first_flow(client, coarse.take(), h, w, 1.0 / config.scale_step);
+        let mut other_flow = empty(vec![2, h, w]);
+        let mut dual = empty(vec![h, w, 4]);
+        let mut other_dual = empty(vec![h, w, 4]);
+        let warp = empty(vec![h, w, 4]);
+        let mut fresh = true;
+        for _ in 0..config.num_warps {
+            launch::run(
+                client,
+                Kernel::new("tvl1::warp_kernel"),
+                1,
+                proto::cubes_for(h * w),
+                |cubes, grid| unsafe {
+                    tvl1::warp_kernel::launch_unchecked(
+                        client,
+                        cubes,
+                        line,
+                        grid,
+                        frames[0].clone().into_arg(),
+                        frames[1].clone().into_arg(),
+                        flow.clone().into_arg(),
+                        warp.clone().into_arg(),
+                        w as u32,
+                        h as u32,
+                    )
+                },
+            );
+            for _ in 0..config.num_outer_iters {
+                if radius > 0 {
+                    launch::run(
+                        client,
+                        Kernel::new("tvl1::median_kernel").variant(radius as u64),
+                        1,
+                        proto::cubes_for(2 * h * w),
+                        |cubes, grid| unsafe {
+                            tvl1::median_kernel::launch_unchecked(
+                                client,
+                                cubes,
+                                line,
+                                grid,
+                                flow.clone().into_arg(),
+                                other_flow.clone().into_arg(),
+                                w as u32,
+                                h as u32,
+                                radius,
+                            )
+                        },
+                    );
+                    std::mem::swap(&mut flow, &mut other_flow);
+                }
+                let mut left = config.num_inner_iters;
+                while left > 0 {
+                    let count = left.min(TVL1_STEPS as u32);
+                    left -= count;
+                    launch::run(
+                        client,
+                        Kernel::new("tvl1::iterate_kernel"),
+                        count as usize,
+                        CubeCount::new_2d(
+                            w.div_ceil(TVL1_TILE) as u32,
+                            h.div_ceil(TVL1_TILE) as u32,
+                        ),
+                        |cubes, grid| unsafe {
+                            tvl1::iterate_kernel::launch_unchecked(
+                                client,
+                                cubes,
+                                square,
+                                grid,
+                                warp.clone().into_arg(),
+                                flow.clone().into_arg(),
+                                dual.clone().into_arg(),
+                                other_flow.clone().into_arg(),
+                                other_dual.clone().into_arg(),
+                                w as u32,
+                                h as u32,
+                                tvl1::StepsLaunch::new(
+                                    config.lambda * config.theta,
+                                    config.theta,
+                                    config.tau / config.theta,
+                                    count,
+                                    fresh as u32,
+                                ),
+                            )
+                        },
+                    );
+                    std::mem::swap(&mut flow, &mut other_flow);
+                    std::mem::swap(&mut dual, &mut other_dual);
+                    fresh = false;
+                }
+            }
+        }
+        coarse = Some((flow, h, w));
+    }
+    let (flow, ..) = coarse.expect("there is at least one scale");
     Ok(flow)
 }
