@@ -57,22 +57,19 @@
 //! Agreement is asserted in **ray-march parameter**, which is the shared
 //! quantity: the two backends march the same normalised ray from the same origin
 //! and report where along it they found a crossing. Measured on this machine
-//! with the planar fixture below, worst-case CPU-vs-GPU disagreement is ~9% of
-//! the ray range - see `KNOWN_RESIDUAL`.
+//! with the planar fixture below, worst-case CPU-vs-GPU disagreement is 0.6% of
+//! the ray range - see `TOL_FRAC`.
 //!
 //! **Out of scope, and found while calibrating this file - not fixed here:**
 //! the two backends disagree far more than the pose bug ever made them, for
 //! reasons that predate it, and fixing them was not part of this task:
 //!
-//! - The depth *columns* are different quantities. The shader emits the
-//!   crossing converted to a camera-frame Z (`t * dir_cam.z`); the CPU emits
-//!   ray range. Measured on a pixel where the true ray range is 1.2379, the CPU
-//!   says 1.2821 and the shader says 1.2093.
-//! - The CPU's crossing interpolation overshoots by up to a full march step
-//!   (`t - step * v/(prev-v)` with both terms already measured *at* `t`), and
-//!   the shader's `t_step` is `voxel_size * 0.5` while the CPU's `step` is the
-//!   same - so one step's worth of error is *expected* on any non-axis ray,
-//!   where that step spans `0.5 * voxel_size / |dir_cam|` along the ray.
+//! - The depth *columns* were different quantities: the shader emits the
+//!   crossing converted to a camera-frame Z (`t * dir_cam.z`), the CPU emitted
+//!   ray range. Fixed since: both emit Z.
+//! - The CPU's crossing interpolation overshot by up to two march steps
+//!   (`t - step * v/(prev-v)`, whose second term is negative). Fixed since,
+//!   and checked against an exact surface in `tsdf_raycast_depth.rs`.
 //! - The shader samples the nearest voxel while the CPU interpolates
 //!   trilinearly, and their out-of-volume rules differ.
 //! - `CpuBackend::tsdf_raycast`'s sampler returns "empty space" for any point
@@ -81,11 +78,9 @@
 //!   principal point is therefore placed just off the image corner, which makes
 //!   every ray's `mx` and `my` strictly positive and clears that restriction.
 //!
-//! Analytic ground truth is deliberately *not* used as the reference: both
-//! backends overshoot the true surface by about one march step (CPU 1.2821 vs
-//! true ray range 1.2379 on the pixel above), so neither currently satisfies an
-//! exact-surface assertion and asserting one would be asserting a defect as
-//! correct.
+//! Analytic ground truth is deliberately *not* used as the reference here: the
+//! shader samples the nearest voxel, so it does not satisfy an exact-surface
+//! assertion. The CPU does, and `tsdf_raycast_depth.rs` asserts it.
 
 use cv_core::storage::CpuStorage;
 use cv_core::{Tensor, TensorShape};
@@ -117,11 +112,12 @@ const INTRINSICS: [f32; 4] = [48.0, 48.0, -1.0, -1.0];
 /// boundary cannot manufacture a hit the surface does not explain.
 const RANGE: (f32, f32) = (0.01, 2.2);
 /// Tolerance as a fraction of the ray's traversed range. Measured worst-case
-/// disagreement is 9.3%, from the causes listed in the module docs; the margin
+/// disagreement is 0.6% (9.3%, with a tolerance of 0.15, before the CPU's
+/// crossing and depth column were fixed; see the module docs); the margin
 /// above that absorbs driver and scheduling variation without being loose enough
 /// to admit a different surface. The bug this file exists to catch is a ray from
 /// the wrong origin in the wrong direction, which is off by *metres*.
-const TOL_FRAC: f32 = 0.15;
+const TOL_FRAC: f32 = 0.03;
 
 fn get_gpu_context() -> Option<&'static GpuContext> {
     if let Ok(ctx) = GpuContext::global() {
@@ -293,10 +289,9 @@ fn cam_len(p: usize) -> f32 {
 
 /// Either backend's depth column as a distance along the unit ray.
 ///
-/// The shader scales its crossing by `dir_cam.z == 1/|dir_cam|` to report a
-/// camera-frame Z; the CPU reports ray range directly. Dividing the GPU's
-/// column by the same factor puts both on the ray, where they are comparable.
-/// On axis that factor is 1.0, so this introduces no disagreement of its own.
+/// Both backends scale the crossing by `dir_cam.z == 1/|dir_cam|` to report a
+/// camera-frame Z. Dividing by the same factor puts it back on the ray, where
+/// the tolerance is defined.
 fn ray_range(p: usize, depth: f32) -> f32 {
     depth * cam_len(p)
 }

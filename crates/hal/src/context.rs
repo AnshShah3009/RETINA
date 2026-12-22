@@ -268,6 +268,12 @@ pub trait ComputeContext: Send + Sync {
         threshold: T,
     ) -> Result<Vec<cv_core::Detection>>;
 
+    /// Render a TSDF volume from `camera_pose` (world to camera).
+    ///
+    /// Returns a planar `(4, height, width)` tensor: the camera-frame Z of the
+    /// surface, as `tsdf_integrate` takes it, then the world-frame normal. A
+    /// ray without a surface is 0 in every plane. `depth_range` bounds the
+    /// march along the ray.
     #[allow(clippy::too_many_arguments)]
     fn tsdf_raycast<T: Float + 'static, S: Storage<T> + cv_core::StorageFactory<T> + 'static>(
         &self,
