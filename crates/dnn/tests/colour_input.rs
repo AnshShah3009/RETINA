@@ -36,7 +36,7 @@ fn a_grey_image_fills_all_three_planes() {
     assert_eq!(got[..2], [0.0, 100.0 / 255.0]);
 }
 
-/// cv2 4.13 `cvtColor(RGB2GRAY)` gives 150 for pure green and 76 for pure red.
+/// cv2 5.1 `cvtColor(RGB2GRAY)` gives 150 for pure green and 76 for pure red.
 #[test]
 fn a_one_channel_model_gets_opencv_luma() {
     let image = RgbImage::from_fn(2, 1, |x, _| {

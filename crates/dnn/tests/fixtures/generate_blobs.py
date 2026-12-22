@@ -1,6 +1,7 @@
 """Writes blobs_cv2.txt, the reference for tests/blob_opencv_parity.rs.
 
-Made with OpenCV 4.13.0:  python3 generate_blobs.py > blobs_cv2.txt
+Made with OpenCV 5.1.0; 4.13.0 writes the same file.
+    python3 generate_blobs.py > blobs_cv2.txt
 `generate_blobs.py N` adds N random cases, for a wider check by hand.
 """
 
@@ -16,6 +17,8 @@ MODES = {
     "letterbox": cv2.dnn.DNN_PMODE_LETTERBOX,
 }
 FILL = (114.0, 7.0, 201.0)
+# OpenCV 5 moved this constant out of cv2.dnn.
+NCHW = getattr(cv2, "DATA_LAYOUT_NCHW", None) or cv2.dnn.DNN_LAYOUT_NCHW
 
 
 def image(w, h):
@@ -33,7 +36,7 @@ def blob(mode, order, w, h, out_w, out_h, mean=(0.0,) * 3, scale=(1.0,) * 3):
         img = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
     params = cv2.dnn.Image2BlobParams(
         scale, (out_w, out_h), mean, swap, cv2.CV_32F,
-        cv2.dnn.DNN_LAYOUT_NCHW, MODES[mode], fill,
+        NCHW, MODES[mode], fill,
     )
     return cv2.dnn.blobFromImageWithParams(img, params)
 
