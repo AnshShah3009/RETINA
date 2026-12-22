@@ -1358,3 +1358,731 @@ pub fn radix_sort_key_value_u32(
     let sorted = TensorHandle::new_contiguous(values.shape().clone(), sorted.handle, sorted.dtype);
     Ok((keys, sorted))
 }
+
+// ============================================================================
+// Point clouds
+// ============================================================================
+
+/// Children of a node of the tree over a cloud, and points of a leaf.
+const TREE_WIDTH: u32 = 8;
+
+/// Most neighbours [`pointcloud_normals`] takes; each number compiles a kernel.
+const MAX_NEIGHBOURS: u32 = 64;
+
+/// One row of a 4x4 matrix, as kernel scalars.
+#[derive(CubeType, CubeLaunch, Clone, Copy)]
+struct Row {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+mod cloud {
+    use super::*;
+
+    /// A homogeneous point.
+    pub type Point = Vector<f32, Const<4>>;
+
+    /// Above every squared distance that counts.
+    const FAR: f32 = 3.0e38;
+
+    #[cube]
+    fn point(x: f32, y: f32, z: f32, w: f32) -> Point {
+        let mut p = Point::empty();
+        p.insert(0usize, x);
+        p.insert(1usize, y);
+        p.insert(2usize, z);
+        p.insert(3usize, w);
+        p
+    }
+
+    #[cube(launch_unchecked)]
+    pub fn transform_kernel(
+        grid: Grid,
+        points: &Tensor<Point>,
+        output: &mut Tensor<Point>,
+        num_points: usize,
+        r0: Row,
+        r1: Row,
+        r2: Row,
+        r3: Row,
+    ) {
+        let i = grid.unit();
+        if i >= num_points {
+            terminate!();
+        }
+        let p = points[i];
+        output[i] = point(times(r0, p), times(r1, p), times(r2, p), times(r3, p));
+    }
+
+    #[cube]
+    fn times(row: Row, p: Point) -> f32 {
+        row.x * p.extract(0usize)
+            + row.y * p.extract(1usize)
+            + row.z * p.extract(2usize)
+            + row.w * p.extract(3usize)
+    }
+
+    /// Whether no coordinate is NaN or infinite, by the bits: a compiler may
+    /// assume that a float is neither.
+    #[cube]
+    fn is_finite(p: Point) -> bool {
+        let exponent = 0x7f80_0000u32;
+        (u32::reinterpret(p.extract(0usize)) & exponent) != exponent
+            && (u32::reinterpret(p.extract(1usize)) & exponent) != exponent
+            && (u32::reinterpret(p.extract(2usize)) & exponent) != exponent
+    }
+
+    /// Bits whose order as an integer is that of the float.
+    #[cube]
+    fn ordered(x: f32) -> u32 {
+        let bits = u32::reinterpret(x);
+        select(bits >> 31u32 == 1u32, !bits, bits | 0x8000_0000u32)
+    }
+
+    #[cube]
+    fn unordered(bits: u32) -> f32 {
+        f32::reinterpret(select(bits >> 31u32 == 1u32, bits & 0x7fff_ffffu32, !bits))
+    }
+
+    /// Smallest x, y and z over the finite points in `bounds[0..3]`, largest
+    /// ones in `bounds[3..6]`, as [`ordered`] bits.
+    #[cube(launch_unchecked)]
+    pub fn bounds_kernel(
+        grid: Grid,
+        points: &Tensor<Point>,
+        bounds: &Tensor<Atomic<u32>>,
+        num_points: usize,
+        num_cubes: usize,
+    ) {
+        let cube = grid.cube();
+        if cube >= num_cubes {
+            terminate!();
+        }
+        // Within the cube first, so that few units contend for the result.
+        let own = Shared::<[Atomic<u32>]>::new_slice(6usize);
+        if UNIT_POS == 0u32 {
+            #[unroll]
+            for a in 0usize..3 {
+                own[a].store(u32::MAX);
+                own[a + 3].store(0u32);
+            }
+        }
+        sync_cube();
+        for j in 0usize..SORT_PER_UNIT {
+            let i = cube * SORT_BLOCK + UNIT_POS as usize * SORT_PER_UNIT + j;
+            if i < num_points {
+                let p = points[i];
+                if is_finite(p) {
+                    #[unroll]
+                    for a in 0usize..3 {
+                        let bits = ordered(p.extract(a));
+                        own[a].fetch_min(bits);
+                        own[a + 3].fetch_max(bits);
+                    }
+                }
+            }
+        }
+        sync_cube();
+        if UNIT_POS == 0u32 {
+            #[unroll]
+            for a in 0usize..3 {
+                bounds[a].fetch_min(own[a].load());
+                bounds[a + 3].fetch_max(own[a + 3].load());
+            }
+        }
+    }
+
+    /// The low 10 bits of `v`, three places apart.
+    #[cube]
+    fn spread(v: u32) -> u32 {
+        let v = (v | (v << 16u32)) & 0x0300_00ffu32;
+        let v = (v | (v << 8u32)) & 0x0300_f00fu32;
+        let v = (v | (v << 4u32)) & 0x030c_30c3u32;
+        (v | (v << 2u32)) & 0x0924_9249u32
+    }
+
+    /// The place of every point on a Z-order curve through its bounding cube,
+    /// with `levels` cells along each axis, and its index. Points that are not
+    /// finite go to the end.
+    #[cube(launch_unchecked)]
+    pub fn curve_kernel(
+        grid: Grid,
+        points: &Tensor<Point>,
+        bounds: &Tensor<u32>,
+        codes: &mut Tensor<u32>,
+        order: &mut Tensor<u32>,
+        num_points: usize,
+        levels: f32,
+    ) {
+        let i = grid.unit();
+        if i >= num_points {
+            terminate!();
+        }
+        let p = points[i];
+        let mut code = 0xffff_ffffu32;
+        if is_finite(p) {
+            let mut span = 0.0f32;
+            #[unroll]
+            for a in 0usize..3 {
+                span = max(span, unordered(bounds[a + 3]) - unordered(bounds[a]));
+            }
+            let scale = select(span > 0.0f32, levels / span, 0.0f32);
+            code = 0u32;
+            #[unroll]
+            for a in 0usize..3 {
+                let cell = (p.extract(a) - unordered(bounds[a])) * scale;
+                let cell = clamp(cell, 0.0f32, levels - 1.0f32) as u32;
+                code |= spread(cell) << a as u32;
+            }
+        }
+        codes[i] = code;
+        order[i] = i as u32;
+    }
+
+    #[cube(launch_unchecked)]
+    pub fn gather_kernel(
+        grid: Grid,
+        points: &Tensor<Point>,
+        order: &Tensor<u32>,
+        output: &mut Tensor<Point>,
+        num_points: usize,
+    ) {
+        let i = grid.unit();
+        if i < num_points {
+            output[i] = points[order[i] as usize];
+        }
+    }
+
+    /// Boxes around each eight points in a row (`leaves`), or around each eight
+    /// boxes that start at `first_in`. A box is two vectors, the smallest and
+    /// the largest corner. Points that are not finite are left out.
+    #[cube(launch_unchecked)]
+    pub fn boxes_kernel(
+        grid: Grid,
+        points: &Tensor<Point>,
+        boxes: &mut Tensor<Point>,
+        first_in: usize,
+        num_in: usize,
+        first_out: usize,
+        num_out: usize,
+        #[comptime] leaves: bool,
+    ) {
+        let i = grid.unit();
+        if i >= num_out {
+            terminate!();
+        }
+        let width = TREE_WIDTH as usize;
+        let mut low = Point::new(FAR);
+        let mut high = Point::new(-FAR);
+        #[unroll]
+        for c in 0usize..8 {
+            let from = i * width + c;
+            if from < num_in {
+                if comptime!(leaves) {
+                    let p = points[from];
+                    if is_finite(p) {
+                        low = min(low, p);
+                        high = max(high, p);
+                    }
+                } else {
+                    low = min(low, boxes[2 * (first_in + from)]);
+                    high = max(high, boxes[2 * (first_in + from) + 1]);
+                }
+            }
+        }
+        boxes[2 * (first_out + i)] = low;
+        boxes[2 * (first_out + i) + 1] = high;
+    }
+
+    #[cube]
+    fn norm_sq(x: f32, y: f32, z: f32) -> f32 {
+        x * x + y * y + z * z
+    }
+
+    /// The nearest points so far, ascending by squared distance.
+    #[derive(CubeType)]
+    struct Nearest {
+        dists: Array<f32>,
+        indices: Array<u32>,
+    }
+
+    /// Offer the points of a leaf to the list. Between equal distances the
+    /// first one offered stays ahead.
+    #[cube]
+    fn scan_leaf(
+        points: &Tensor<Point>,
+        num_points: u32,
+        leaf: u32,
+        p: Point,
+        best: &mut Nearest,
+        #[comptime] k: usize,
+    ) {
+        for i in leaf * TREE_WIDTH..min(leaf * TREE_WIDTH + TREE_WIDTH, num_points) {
+            let q = points[i as usize];
+            let d = norm_sq(
+                q.extract(0usize) - p.extract(0usize),
+                q.extract(1usize) - p.extract(1usize),
+                q.extract(2usize) - p.extract(2usize),
+            );
+            if d < best.dists[k - 1] {
+                let mut slot = (k - 1).runtime();
+                while slot > 0 && d < best.dists[slot - 1] {
+                    best.dists[slot] = best.dists[slot - 1];
+                    best.indices[slot] = best.indices[slot - 1];
+                    slot -= 1;
+                }
+                best.dists[slot] = d;
+                best.indices[slot] = i;
+            }
+        }
+    }
+
+    /// Unit normal of the plane through a neighbourhood, the direction its
+    /// covariance is smallest in: the closed form of the CPU backend, which
+    /// takes it from Geometric Tools' `RobustEigenSymmetric3x3`. +z if there is
+    /// no such direction.
+    #[cube]
+    fn smallest_axis(xx: f32, xy: f32, xz: f32, yy: f32, yz: f32, zz: f32) -> Point {
+        let mut normal = point(0.0f32, 0.0f32, 1.0f32, 0.0f32);
+        let size = max(max(xx.abs(), yy.abs()), zz.abs());
+        let size = max(size, max(max(xy.abs(), xz.abs()), yz.abs()));
+        if size >= 1.0e-30f32 {
+            let a00 = xx / size;
+            let a01 = xy / size;
+            let a02 = xz / size;
+            let a11 = yy / size;
+            let a12 = yz / size;
+            let a22 = zz / size;
+            let q = (a00 + a11 + a22) / 3.0f32;
+            let b00 = a00 - q;
+            let b11 = a11 - q;
+            let b22 = a22 - q;
+            let off = norm_sq(a01, a02, a12);
+            let p = ((norm_sq(b00, b11, b22) + 2.0f32 * off) / 6.0f32).sqrt();
+            if p >= 1.0e-10f32 {
+                let c00 = b11 * b22 - a12 * a12;
+                let c01 = a01 * b22 - a12 * a02;
+                let c02 = a01 * a12 - b11 * a02;
+                let det = (b00 * c00 - a01 * c01 + a02 * c02) / (p * p * p);
+                let angle = clamp(det * 0.5f32, -1.0f32, 1.0f32).acos() / 3.0f32;
+                let least = q + p * (angle + 2.094_395_1f32).cos() * 2.0f32;
+                // The eigenvector is orthogonal to the rows of A - least * I:
+                // take the longest of their cross products.
+                let d0 = a00 - least;
+                let d1 = a11 - least;
+                let d2 = a22 - least;
+                let mut x = a01 * a12 - a02 * d1;
+                let mut y = a02 * a01 - d0 * a12;
+                let mut z = d0 * d1 - a01 * a01;
+                let mut most = norm_sq(x, y, z);
+                let x1 = a01 * d2 - a02 * a12;
+                let y1 = a02 * a02 - d0 * d2;
+                let z1 = d0 * a12 - a01 * a02;
+                let len1 = norm_sq(x1, y1, z1);
+                if len1 > most {
+                    x = x1;
+                    y = y1;
+                    z = z1;
+                    most = len1;
+                }
+                let x2 = d1 * d2 - a12 * a12;
+                let y2 = a12 * a02 - a01 * d2;
+                let z2 = a01 * a12 - d1 * a02;
+                let len2 = norm_sq(x2, y2, z2);
+                if len2 > most {
+                    x = x2;
+                    y = y2;
+                    z = z2;
+                    most = len2;
+                }
+                let len = most.sqrt();
+                if len >= 1.0e-10f32 {
+                    normal = point(x / len, y / len, z / len, 0.0f32);
+                }
+            }
+        }
+        normal
+    }
+
+    /// Normal of every point from its `k` nearest points, itself included.
+    ///
+    /// `points` is in the order of a space-filling curve, `order` says where
+    /// each came from, and `boxes` is the tree of [`boxes_kernel`]. `levels`
+    /// holds the first box and the number of boxes of each level, leaves first.
+    ///
+    /// The points around the own one on the curve fill the list. Then the walk
+    /// goes through the tree from left to right and skips every box further
+    /// away than the k-th best, so that the result is exact.
+    #[cube(launch_unchecked)]
+    pub fn normals_kernel(
+        grid: Grid,
+        points: &Tensor<Point>,
+        order: &Tensor<u32>,
+        boxes: &Tensor<Point>,
+        levels: &Tensor<u32>,
+        normals: &mut Tensor<Point>,
+        num_points: u32,
+        top: u32,
+        #[comptime] k: usize,
+    ) {
+        let i = grid.unit();
+        if i >= num_points as usize {
+            terminate!();
+        }
+        let p = points[i];
+        let px = p.extract(0usize);
+        let py = p.extract(1usize);
+        let pz = p.extract(2usize);
+        let mut best = Nearest {
+            dists: Array::new(k),
+            indices: Array::new(k),
+        };
+        #[unroll]
+        for t in 0..k {
+            best.dists[t] = FAR;
+            best.indices[t] = 0u32;
+        }
+
+        if is_finite(p) {
+            let own = i as u32 / TREE_WIDTH;
+            let from = select(own > 0u32, own, 1u32) - 1u32;
+            let to = min(own + 2u32, levels[1]);
+            scan_leaf(points, num_points, own, p, &mut best, k);
+            for leaf in from..to {
+                if leaf != own {
+                    scan_leaf(points, num_points, leaf, p, &mut best, k);
+                }
+            }
+
+            let mut level = top;
+            let mut node = 0u32;
+            let mut first = levels[2 * level as usize];
+            let mut count = levels[2 * level as usize + 1];
+            while node < count {
+                let at = 2 * (first + node) as usize;
+                let low = boxes[at];
+                let high = boxes[at + 1];
+                let dx = max(low.extract(0usize) - px, px - high.extract(0usize));
+                let dy = max(low.extract(1usize) - py, py - high.extract(1usize));
+                let dz = max(low.extract(2usize) - pz, pz - high.extract(2usize));
+                let d = norm_sq(max(dx, 0.0f32), max(dy, 0.0f32), max(dz, 0.0f32));
+                let near = d < best.dists[k - 1];
+                if near && level > 0u32 {
+                    level -= 1u32;
+                    node *= TREE_WIDTH;
+                    first = levels[2 * level as usize];
+                    count = levels[2 * level as usize + 1];
+                } else {
+                    if near && (node < from || node >= to) {
+                        scan_leaf(points, num_points, node, p, &mut best, k);
+                    }
+                    node += 1u32;
+                    // Past the last child of a node: go on after the node.
+                    while level < top && (node % TREE_WIDTH == 0u32 || node >= count) {
+                        level += 1u32;
+                        node = node.div_ceil(TREE_WIDTH);
+                        first = levels[2 * level as usize];
+                        count = levels[2 * level as usize + 1];
+                    }
+                }
+            }
+        }
+
+        // Relative to the point itself, which keeps the digits that the
+        // coordinates of a cloud far from the origin would use up.
+        let mut found = 0.0f32;
+        let mut mx = 0.0f32;
+        let mut my = 0.0f32;
+        let mut mz = 0.0f32;
+        for t in 0..k {
+            if best.dists[t] < FAR {
+                let q = points[best.indices[t] as usize];
+                found += 1.0f32;
+                mx += q.extract(0usize) - px;
+                my += q.extract(1usize) - py;
+                mz += q.extract(2usize) - pz;
+            }
+        }
+        let mut normal = point(0.0f32, 0.0f32, 1.0f32, 0.0f32);
+        if found >= 3.0f32 {
+            mx /= found;
+            my /= found;
+            mz /= found;
+            let mut xx = 0.0f32;
+            let mut xy = 0.0f32;
+            let mut xz = 0.0f32;
+            let mut yy = 0.0f32;
+            let mut yz = 0.0f32;
+            let mut zz = 0.0f32;
+            for t in 0..k {
+                if best.dists[t] < FAR {
+                    let q = points[best.indices[t] as usize];
+                    let x = q.extract(0usize) - px - mx;
+                    let y = q.extract(1usize) - py - my;
+                    let z = q.extract(2usize) - pz - mz;
+                    xx += x * x;
+                    xy += x * y;
+                    xz += x * z;
+                    yy += y * y;
+                    yz += y * z;
+                    zz += z * z;
+                }
+            }
+            normal = smallest_axis(xx, xy, xz, yy, yz, zz);
+            // Towards the origin.
+            let away = normal.extract(0usize) * px
+                + normal.extract(1usize) * py
+                + normal.extract(2usize) * pz;
+            if away > 0.0f32 {
+                normal = -normal;
+            }
+        }
+        normals[order[i] as usize] = normal;
+    }
+}
+
+/// Number of points of an `[n, 4]` cloud.
+fn expect_homogeneous(points: &TensorHandle, what: &str) -> crate::Result<usize> {
+    let [n, 4] = points.shape()[..] else {
+        return invalid(format!(
+            "{what} must be [num_points, 4], got {:?}",
+            points.shape()
+        ));
+    };
+    if n > i32::MAX as usize / 4 {
+        return invalid(format!("{what} holds too many points: {n}"));
+    }
+    Ok(n)
+}
+
+/// Multiply every point by a 4x4 matrix, as the CPU backend's
+/// `pointcloud_transform`.
+///
+/// * `points`: `[num_points, 4]`, homogeneous
+///
+/// Returns `[num_points, 4]`; the fourth component is transformed like the
+/// others and nothing is divided by it.
+pub fn pointcloud_transform(
+    ctx: &AdvancedContext,
+    points: &TensorHandle,
+    transform: &[[f32; 4]; 4],
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let n = expect_homogeneous(points, "pointcloud_transform points")?;
+    let output = proto::empty(client, vec![n, 4], f32_storage());
+    if n == 0 {
+        return Ok(output);
+    }
+    let points = proto::packed(client, points);
+    let row = |i: usize| {
+        let [x, y, z, w] = transform[i];
+        RowLaunch::new(x, y, z, w)
+    };
+    launch::run(
+        client,
+        Kernel::new("cloud::transform_kernel"),
+        1,
+        proto::cubes_for(n),
+        |cubes, grid| unsafe {
+            cloud::transform_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(proto::CUBE_DIM),
+                grid,
+                points.clone().into_arg(),
+                output.clone().into_arg(),
+                n,
+                row(0),
+                row(1),
+                row(2),
+                row(3),
+            )
+        },
+    );
+    Ok(output)
+}
+
+/// A cloud in the order of a space-filling curve, with a tree of boxes over it.
+struct CloudTree {
+    points: TensorHandle,
+    /// Index of each point in the cloud it came from.
+    order: TensorHandle,
+    boxes: TensorHandle,
+    /// First box and number of boxes of each level, leaves first.
+    levels: Vec<u32>,
+}
+
+fn build_tree(client: &Client, points: &TensorHandle, n: usize) -> CloudTree {
+    let units = CubeDim::new_1d(proto::CUBE_DIM);
+    let none = u32::MAX;
+    let bounds = tensor_u32(client, &[none, none, none, 0, 0, 0]);
+    let num_cubes = n.div_ceil(SORT_BLOCK);
+    launch::run(
+        client,
+        Kernel::new("cloud::bounds_kernel"),
+        1,
+        cube_grid(num_cubes),
+        |cubes, grid| unsafe {
+            cloud::bounds_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(SORT_CUBE as u32),
+                grid,
+                points.clone().into_arg(),
+                bounds.clone().into_arg(),
+                n,
+                num_cubes,
+            )
+        },
+    );
+
+    // Cells need not be finer than the points are dense; 24 bits take one pass
+    // of the sort less than 30.
+    let bits = if n > 1 << 18 { 10 } else { 8 };
+    let codes = proto::empty(client, vec![n], u32_storage());
+    let order = proto::empty(client, vec![n], u32_storage());
+    launch::run(
+        client,
+        Kernel::new("cloud::curve_kernel"),
+        1,
+        proto::cubes_for(n),
+        |cubes, grid| unsafe {
+            cloud::curve_kernel::launch_unchecked(
+                client,
+                cubes,
+                units.clone(),
+                grid,
+                points.clone().into_arg(),
+                bounds.clone().into_arg(),
+                codes.clone().into_arg(),
+                order.clone().into_arg(),
+                n,
+                (1 << bits) as f32,
+            )
+        },
+    );
+    let (_, order) = sort_by_low_bits(client, &codes, Some(&order), 3 * bits);
+    let order = order.expect("values went in");
+    let sorted = proto::empty(client, vec![n, 4], f32_storage());
+    launch::run(
+        client,
+        Kernel::new("cloud::gather_kernel"),
+        1,
+        proto::cubes_for(n),
+        |cubes, grid| unsafe {
+            cloud::gather_kernel::launch_unchecked(
+                client,
+                cubes,
+                units.clone(),
+                grid,
+                points.clone().into_arg(),
+                order.clone().into_arg(),
+                sorted.clone().into_arg(),
+                n,
+            )
+        },
+    );
+
+    let mut levels = Vec::new();
+    let (mut total, mut count) = (0, n);
+    while levels.is_empty() || count > TREE_WIDTH as usize {
+        count = count.div_ceil(TREE_WIDTH as usize);
+        levels.extend([total as u32, count as u32]);
+        total += count;
+    }
+    let boxes = proto::empty(client, vec![total, 8], f32_storage());
+    let mut from = (0, n);
+    for (level, range) in levels.chunks(2).enumerate() {
+        let to = (range[0] as usize, range[1] as usize);
+        launch::run(
+            client,
+            Kernel::new("cloud::boxes_kernel").variant((level == 0) as u64),
+            1,
+            proto::cubes_for(to.1),
+            |cubes, grid| unsafe {
+                cloud::boxes_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    units.clone(),
+                    grid,
+                    sorted.clone().into_arg(),
+                    boxes.clone().into_arg(),
+                    from.0,
+                    from.1,
+                    to.0,
+                    to.1,
+                    level == 0,
+                )
+            },
+        );
+        from = to;
+    }
+    CloudTree {
+        points: sorted,
+        order,
+        boxes,
+        levels,
+    }
+}
+
+/// Normal of every point of a cloud from its `k_neighbors` nearest points, as
+/// the CPU backend's `pointcloud_normals`.
+///
+/// * `points`: `[num_points, 4]`, homogeneous; the fourth component is ignored
+/// * `k_neighbors`: the point itself is one of them; at most 64
+///
+/// Returns `[num_points, 4]`: unit normals towards the origin and a 0. The
+/// neighbours are exact. A point has the normal +z if the cloud or
+/// `k_neighbors` leaves it fewer than three neighbours, and the z axis that
+/// points towards the origin if they all coincide. A point with a NaN or
+/// infinite coordinate is no neighbour of any other and gets +z itself.
+pub fn pointcloud_normals(
+    ctx: &AdvancedContext,
+    points: &TensorHandle,
+    k_neighbors: u32,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let n = expect_homogeneous(points, "pointcloud_normals points")?;
+    if n == 0 {
+        return Ok(proto::empty(client, vec![0, 4], f32_storage()));
+    }
+    let k = k_neighbors.min(n as u32);
+    if k < 3 {
+        let up = [0.0, 0.0, 1.0, 0.0].repeat(n);
+        return proto::tensor_from_slice(client, &up, vec![n, 4]);
+    }
+    if k > MAX_NEIGHBOURS {
+        return Err(crate::Error::NotSupported(format!(
+            "pointcloud_normals takes at most {MAX_NEIGHBOURS} neighbours, got {k_neighbors}"
+        )));
+    }
+    let points = proto::packed(client, points);
+    let tree = build_tree(client, &points, n);
+    let normals = proto::empty(client, vec![n, 4], f32_storage());
+    let levels = tensor_u32(client, &tree.levels);
+    launch::run(
+        client,
+        Kernel::new("cloud::normals_kernel").variant(k as u64),
+        1,
+        proto::cubes_for(n),
+        |cubes, grid| unsafe {
+            cloud::normals_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(proto::CUBE_DIM),
+                grid,
+                tree.points.clone().into_arg(),
+                tree.order.clone().into_arg(),
+                tree.boxes.clone().into_arg(),
+                levels.clone().into_arg(),
+                normals.clone().into_arg(),
+                n as u32,
+                tree.levels.len() as u32 / 2 - 1,
+                k as usize,
+            )
+        },
+    );
+    Ok(normals)
+}

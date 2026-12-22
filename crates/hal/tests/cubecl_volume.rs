@@ -711,6 +711,183 @@ fn radix_sort_keeps_shapes_and_checks_its_arguments() {
     assert!(vol::radix_sort_u32(&ctx, &upload(&ctx, &[1.0], &[1])).is_err());
 }
 
+// ============================================================================
+// Point clouds
+// ============================================================================
+
+/// `n` homogeneous points on a bumpy saddle in front of the origin.
+fn saddle_cloud(n: usize) -> Vec<f32> {
+    let point = |i: usize| {
+        let x = (i * 37 % 101) as f64 / 101.0 * 2.0 - 1.0;
+        let y = (i * 61 % 103) as f64 / 103.0 * 2.0 - 1.0;
+        let z = 3.0 + 0.3 * x * x - 0.2 * y * x + 0.02 * (i * 7 % 5) as f64;
+        [x as f32, y as f32, z as f32, 1.0]
+    };
+    (0..n).flat_map(point).collect()
+}
+
+/// `n` points at random places on a sphere of radius 1 around (0.2, 0.1, 4),
+/// off it by up to 0.02.
+fn random_cloud(n: usize) -> Vec<f32> {
+    let unit = |v: u32| v as f32 / u32::MAX as f32 * 2.0 - 1.0;
+    let point = |v: &[u32]| {
+        let (x, y, z) = (unit(v[0]), unit(v[1]), unit(v[2]));
+        let r = (1.0 + 0.02 * unit(v[3])) / (x * x + y * y + z * z).sqrt().max(1e-3);
+        [0.2 + x * r, 0.1 + y * r, 4.0 + z * r, 1.0]
+    };
+    random_u32(4 * n).chunks(4).flat_map(point).collect()
+}
+
+#[test]
+fn pointcloud_transform_matches_the_cpu_backend() {
+    let cpu = CpuBackend::new().unwrap();
+    // Every element differs, and the last row is not (0, 0, 0, 1).
+    let m = [
+        [0.9, -0.3, 0.2, 1.5],
+        [0.4, 1.1, -0.7, -2.5],
+        [-0.6, 0.05, 0.8, 0.25],
+        [0.01, -0.02, 0.03, 1.25],
+    ];
+    for (rt, ctx) in runtimes() {
+        for n in [0usize, 1, 63, 65, 1001] {
+            let mut data = random_cloud(n);
+            if n > 2 {
+                data[5] = f32::NAN;
+                data[7] = 0.0;
+            }
+            for points in [
+                upload(&ctx, &data, &[n, 4]),
+                upload_padded(&ctx, &data, &[n, 4]),
+            ] {
+                let got = vol::pointcloud_transform(&ctx, &points, &m).unwrap();
+                assert_eq!(got.shape()[..], [n, 4]);
+                let want = cpu
+                    .pointcloud_transform(&cpu_tensor(&data, 1, n, 4), &m)
+                    .unwrap();
+                let want = want.as_slice().unwrap();
+                assert_close(&format!("{rt} {n}"), &download(&ctx, &got), want, 2e-6);
+            }
+        }
+        // By hand: a quarter turn about z, then a shift.
+        let turn = [
+            [0.0, -1.0, 0.0, 10.0],
+            [1.0, 0.0, 0.0, 20.0],
+            [0.0, 0.0, 1.0, 30.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let points = upload(&ctx, &[1.0, 2.0, 3.0, 1.0, 1.0, 2.0, 3.0, 0.0], &[2, 4]);
+        let got = vol::pointcloud_transform(&ctx, &points, &turn).unwrap();
+        let want = [8.0, 21.0, 33.0, 1.0, -2.0, 1.0, 3.0, 0.0];
+        assert_eq!(download(&ctx, &got), want, "{rt}");
+        assert!(vol::pointcloud_transform(&ctx, &upload(&ctx, &[0.0; 6], &[2, 3]), &turn).is_err());
+    }
+}
+
+/// `estimate_normals(KDTreeSearchParamKNN(9))` of Open3D 0.20 in f64, turned
+/// towards the origin. Its neighbours include the point itself.
+#[test]
+#[rustfmt::skip]
+fn pointcloud_normals_match_open3d() {
+    let want = [
+        (0, [-0.364401, 0.193360, -0.910947]),
+        (37, [-0.086420, 0.153090, -0.984426]),
+        (74, [-0.622415, 0.149693, -0.768239]),
+        (111, [0.189862, -0.098076, -0.976900]),
+        (148, [-0.494290, 0.027521, -0.868861]),
+        (185, [0.337720, 0.027652, -0.940840]),
+        (222, [-0.097759, -0.047292, -0.994086]),
+        (259, [0.388982, -0.182026, -0.903083]),
+        (296, [0.054873, 0.018716, -0.998318]),
+    ];
+    for (rt, ctx) in runtimes() {
+        let points = upload(&ctx, &saddle_cloud(300), &[300, 4]);
+        let got = vol::pointcloud_normals(&ctx, &points, 9).unwrap();
+        let got = download(&ctx, &got);
+        for (i, [x, y, z]) in want {
+            assert_close(&format!("{rt} {i}"), &got[4 * i..4 * i + 4], &[x, y, z, 0.0], 2e-5);
+        }
+    }
+}
+
+/// Sizes around a leaf and a level of the tree, and numbers of neighbours up to
+/// more than there are points.
+#[test]
+fn pointcloud_normals_match_the_cpu_backend() {
+    let cpu = CpuBackend::new().unwrap();
+    for (rt, ctx) in runtimes() {
+        for (n, k) in [
+            (1, 5),
+            (3, 3),
+            (7, 20),
+            (9, 4),
+            (64, 8),
+            (65, 8),
+            (513, 5),
+            (4100, 16),
+            (20_000, 33),
+            (500, 2),
+            (500, 0),
+        ] {
+            let data = random_cloud(n);
+            let got = vol::pointcloud_normals(&ctx, &upload_padded(&ctx, &data, &[n, 4]), k);
+            let got = download(&ctx, &got.unwrap());
+            let want = cpu
+                .pointcloud_normals(&cpu_tensor(&data, 1, n, 4), k)
+                .unwrap();
+            let want = want.as_slice().unwrap();
+            assert_eq!(got.len(), want.len());
+            // Where two directions are about equally flat the CPU's own f32
+            // rounding decides, and towards the origin has two answers for a
+            // normal across the line of sight: a few points may differ.
+            let off = got.chunks(4).zip(want.chunks(4)).filter(|(g, w)| {
+                assert_eq!(g[3], 0.0);
+                g.iter().zip(*w).any(|(g, w)| (g - w).abs() > 2e-3)
+            });
+            let off = off.count();
+            assert!(off * 500 <= n, "{rt} n {n} k {k}: {off} normals differ");
+        }
+    }
+}
+
+/// Points that are not finite do not disturb the others.
+#[test]
+fn pointcloud_normals_skip_points_that_are_not_finite() {
+    for (rt, ctx) in runtimes() {
+        let clean = random_cloud(1000);
+        let mut data = clean.clone();
+        for (i, bad) in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY]
+            .iter()
+            .enumerate()
+        {
+            data.extend([1.0, 1.0, 1.0, 1.0]);
+            let at = data.len() - 4 + i;
+            data[at] = *bad;
+        }
+        let run = |data: &[f32]| {
+            let points = upload(&ctx, data, &[data.len() / 4, 4]);
+            download(&ctx, &vol::pointcloud_normals(&ctx, &points, 12).unwrap())
+        };
+        let (got, want) = (run(&data), run(&clean));
+        assert_eq!(got[..4000], want[..], "{rt}");
+        assert_eq!(got[4000..], [0.0, 0.0, 1.0, 0.0].repeat(3), "{rt}");
+        // Every point in one place has no plane: the z axis, towards the origin
+        // like any normal.
+        assert_eq!(run(&[2.0; 400]), [0.0, 0.0, -1.0, 0.0].repeat(100), "{rt}");
+    }
+}
+
+#[test]
+fn pointcloud_arguments_are_checked() {
+    let (_, ctx) = runtimes().remove(0);
+    let empty = proto::empty(ctx.client(), vec![0, 4], proto::f32_storage());
+    let got = vol::pointcloud_normals(&ctx, &empty, 8).unwrap();
+    assert_eq!(got.shape()[..], [0, 4]);
+    let triples = upload(&ctx, &[0.0; 9], &[3, 3]);
+    assert!(vol::pointcloud_normals(&ctx, &triples, 3).is_err());
+    let many = upload(&ctx, &random_cloud(100), &[100, 4]);
+    assert!(vol::pointcloud_normals(&ctx, &many, 65).is_err());
+}
+
 /// A 256^3 volume and a VGA camera, the setting of KinectFusion.
 #[test]
 #[ignore = "prints timings, asserts nothing"]
@@ -876,5 +1053,69 @@ fn timings_sort() {
             }),
         ));
         race(&format!("radix sort of {n} pairs"), 30, &mut contenders);
+    }
+}
+
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_pointcloud() {
+    let wgsl = wgsl_context();
+    let runtimes = runtimes();
+    let n = 100_000;
+    let data = random_cloud(n);
+    let wgsl_points = cpu_tensor(&data, 1, n, 4).to_gpu_ctx(wgsl).unwrap();
+    let points: Vec<_> = runtimes
+        .iter()
+        .map(|(_, ctx)| upload(ctx, &data, &[n, 4]))
+        .collect();
+    let mut contenders: Vec<Contender> = Vec::new();
+    for ((rt, ctx), points) in runtimes.iter().zip(&points) {
+        let run = move |calls| {
+            for _ in 0..calls {
+                black_box(vol::pointcloud_transform(ctx, points, &IDENTITY).unwrap());
+            }
+            wait(ctx);
+        };
+        contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+    }
+    contenders.push((
+        "WGSL".into(),
+        Box::new(|calls| {
+            for _ in 0..calls {
+                black_box(wgsl.pointcloud_transform(&wgsl_points, &IDENTITY).unwrap());
+            }
+            wait_wgsl(wgsl);
+        }),
+    ));
+    race("pointcloud_transform of 100000", 40, &mut contenders);
+    drop(contenders);
+
+    // The WGSL kernel leaves the point itself out, so it finds one more.
+    let wgsl_points = &wgsl_points;
+    for k in [9, 16] {
+        let mut contenders: Vec<Contender> = Vec::new();
+        for ((rt, ctx), points) in runtimes.iter().zip(&points) {
+            let run = move |calls| {
+                for _ in 0..calls {
+                    black_box(vol::pointcloud_normals(ctx, points, k).unwrap());
+                }
+                wait(ctx);
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        contenders.push((
+            "WGSL".into(),
+            Box::new(move |calls| {
+                for _ in 0..calls {
+                    black_box(wgsl.pointcloud_normals(wgsl_points, k - 1).unwrap());
+                }
+                wait_wgsl(wgsl);
+            }),
+        ));
+        race(
+            &format!("pointcloud_normals of 100000, k = {k}"),
+            20,
+            &mut contenders,
+        );
     }
 }
