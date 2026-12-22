@@ -7,6 +7,7 @@
 mod dnn;
 pub mod errors;
 pub mod helpers;
+mod imgproc;
 mod runtime;
 
 use pyo3::prelude::*;
@@ -22,6 +23,7 @@ pub(crate) use functions;
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    submodule(m, "imgproc", imgproc::register)?;
     submodule(m, "dnn", dnn::register)?;
     submodule(m, "runtime", runtime::register)?;
     Ok(())

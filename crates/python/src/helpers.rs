@@ -229,8 +229,10 @@ pub fn points(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<Point3<f32>>> 
     let input = read::<f32>(name, obj, "(N, 3)")?;
     Ok(input
         .data
-        .chunks_exact(3)
-        .map(|p| Point3::new(p[0], p[1], p[2]))
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&p| Point3::from(p))
         .collect())
 }
 
@@ -250,7 +252,7 @@ pub fn vectors(
 /// An `(N, 2)` float64 array of 2-D points.
 pub fn points2(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<[f64; 2]>> {
     let input = read::<f64>(name, obj, "(N, 2)")?;
-    Ok(input.data.chunks_exact(2).map(|p| [p[0], p[1]]).collect())
+    Ok(input.data.as_chunks::<2>().0.to_vec())
 }
 
 /// Check that a per-item array has one row per item.

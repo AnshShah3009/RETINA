@@ -48,3 +48,6 @@ strip = true
 [tool.pytest.ini_options]
 testpaths = ["crates/python/tests"]
 addopts = "--import-mode=importlib"
+
+[tool.ruff]
+line-length = 100

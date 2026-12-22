@@ -19,7 +19,9 @@ def default_device():
 
 
 def test_device_choice_is_validated():
-    with pytest.raises(ValueError, match="device: expected one of 'auto', 'cpu', 'gpu', got 'cuda'"):
+    with pytest.raises(
+        ValueError, match="device: expected one of 'auto', 'cpu', 'gpu', got 'cuda'"
+    ):
         runtime.set_device("cuda")
     with pytest.raises(TypeError):
         runtime.set_device(0)
