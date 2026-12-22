@@ -104,23 +104,10 @@ pub fn stereo_match<T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static>(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Stereo Match Dispatch"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let x = (w as u32).div_ceil(16);
-        let y = (h as u32).div_ceil(16);
-        pass.dispatch_workgroups(x, y, 1);
-    }
-    ctx.submit(encoder);
+    let x = (w as u32).div_ceil(16);
+    let y = (h as u32).div_ceil(16);
+    let work = u64::from(params.num_disparities.unsigned_abs()) * (params.block_size as u64).pow(2);
+    ctx.run_kernel(&pipeline, &[&bind_group], (x, y, 1), work);
 
     Ok(cv_core::Tensor {
         storage: WgpuGpuStorage::from_buffer(Arc::new(output_buffer), out_len),

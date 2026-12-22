@@ -953,3 +953,21 @@ fn always_last_pool(device: &wgpu::Device) -> AlwaysLast {
         mapped_at_creation: false,
     }))
 }
+
+/// Buffers of ever new sizes must not pile up: on an integrated GPU they come
+/// out of the system's memory.
+#[test]
+fn idle_buffers_are_bounded_in_total() {
+    let Some(ctx) = ctx_or_skip() else { return };
+    const MIB: u64 = 1024 * 1024;
+    let pool = GpuBufferPool::new();
+    let usage = BufferUsages::STORAGE;
+    for i in 0..6u64 {
+        let size = (120 + i) * MIB;
+        let buffer = pool.get(&ctx.device, size, usage);
+        pool.return_buffer(&ctx.device, buffer, usage);
+        let idle = pool.idle_bytes(&ctx.device);
+        assert!(idle >= size, "the last buffer is kept: {idle}");
+        assert!(idle <= GpuBufferPool::MAX_IDLE_BYTES, "{idle}");
+    }
+}

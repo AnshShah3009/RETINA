@@ -436,8 +436,14 @@ pub struct TrainingReport {
     pub status: TrainingStatus,
     /// Euclidean norm over all Gaussians' parameter gradients at the last step.
     pub final_gradient_norm: f32,
+    /// Gaussians whose spherical harmonics above the DC term were rendered but
+    /// not trained, because [`DifferentiableRasterizer::backward`] has no
+    /// gradient for them. Their higher bands are unchanged.
+    pub untrained_harmonics: usize,
 }
 
+/// Fits a cloud to one image. Of the spherical harmonics only the DC colour is
+/// trained; see [`TrainingReport::untrained_harmonics`].
 pub struct GaussianTrainer {
     pub optimizer: GaussianOptimizer,
     rasterizer: DifferentiableRasterizer,
@@ -519,6 +525,11 @@ impl GaussianTrainer {
             losses,
             status,
             final_gradient_norm: self.last_gradient_norm,
+            untrained_harmonics: cloud
+                .gaussians
+                .iter()
+                .filter(|g| g.spherical_harmonics.evaluated_degree() > 0)
+                .count(),
         }
     }
 }

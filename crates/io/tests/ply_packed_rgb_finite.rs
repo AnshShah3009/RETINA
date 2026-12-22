@@ -35,8 +35,8 @@
 //!   print always writes the bare word `NaN`, which parses back as `0x7fc00000`
 //!   — sign and payload gone before the reader sees a byte. Such a colour is now
 //!   read rather than refused, but it decodes to nonsense. Only a binary PLY
-//!   could carry it, and the format this reader supports is ASCII only. Pinned
-//!   below as the documented limit of the fix.
+//!   can carry it, which `ply_binary.rs` tests. Pinned below as the documented
+//!   limit of the text format.
 //!
 //! `crates/io/src/pcd.rs` gets this right for both its ASCII and binary paths:
 //! it parses the tokens, runs the finiteness check on the three coordinates

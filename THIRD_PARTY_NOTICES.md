@@ -64,3 +64,14 @@ Crates RETINA depends on are under their own licences, all permissive (MIT,
 Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, Unlicense, and the font licences of
 egui's bundled fonts). `deny.toml` lists what is allowed, and CI checks it with
 `cargo deny`.
+
+## DejaVu Sans
+
+- Project: [DejaVu fonts](https://dejavu-fonts.github.io/), based on Bitstream
+  Vera, Copyright (c) 2003 Bitstream, Inc., with glyphs from Arev, Copyright (c)
+  2006 Tavmjong Bah.
+- Licence: the Bitstream Vera and Arev font licences, full text in
+  [crates/plot/src/font/LICENSE](crates/plot/src/font/LICENSE).
+- What RETINA uses: `crates/plot/src/font/*.bin`, glyph outlines that `cv-plot`
+  embeds to draw text in PNG files.
+- Changes: the outlines were re-encoded as binary tables.

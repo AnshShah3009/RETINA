@@ -42,11 +42,15 @@ struct Hit {
 @group(0) @binding(2) var<storage, read> mesh_faces: array<vec3<u32>>; // Triangle indices
 @group(0) @binding(3) var<storage, read_write> hits: array<Hit>;
 
+// The faces are visited in several passes, because one invocation cannot be
+// interrupted: over a million of them it would hold the GPU for a noticeable
+// time (see gpu_kernels::run_in_passes). The nearest hit so far is kept in `hits`.
 struct RaycastParams {
     num_rays: u32,
-    num_faces: u32,
-    _pad0: u32,
-    _pad1: u32,
+    // Faces `first..end` are visited in this pass.
+    first: u32,
+    end: u32,
+    _pad: u32,
 };
 
 @group(1) @binding(0) var<uniform> params: RaycastParams;
@@ -128,8 +132,15 @@ fn main(
     var hit_v = 0.0;
     var hit_face_idx = 0u;
     
-    // Test against all triangles
-    for (var face_idx = 0u; face_idx < params.num_faces; face_idx = face_idx + 1u) {
+    if (params.first > 0u) {
+        let found = hits[ray_idx].point_dist.w;
+        if (found >= 0.0) {
+            closest_t = found;
+        }
+    }
+
+    // Test against the triangles of this pass
+    for (var face_idx = params.first; face_idx < params.end; face_idx = face_idx + 1u) {
         let face = mesh_faces[face_idx];
         let v0 = mesh_vertices[face.x];
         let v1 = mesh_vertices[face.y];
@@ -156,7 +167,7 @@ fn main(
         
         hits[ray_idx].point_dist = vec4<f32>(hit_point, closest_t);
         hits[ray_idx].normal_pad = vec4<f32>(normal, 0.0);
-    } else {
+    } else if (params.first == 0u) {
         hits[ray_idx].point_dist = vec4<f32>(0.0, 0.0, 0.0, -1.0); // w = no hit
         hits[ray_idx].normal_pad = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }

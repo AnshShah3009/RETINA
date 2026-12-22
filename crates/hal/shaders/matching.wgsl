@@ -1,8 +1,14 @@
+// The train descriptors are visited in several passes, because one invocation cannot be
+// interrupted: over a million of them it would hold the GPU for a noticeable
+// time (see gpu_kernels::run_in_passes). The best two so far
+// are kept in `matches_out`.
+
 struct Params {
     query_len: u32,
-    train_len: u32,
     desc_size: u32, // bytes per descriptor
-    ratio_threshold: f32,
+    // Train descriptors `first..end` are visited in this pass.
+    first: u32,
+    end: u32,
 }
 
 @group(0) @binding(0) var<storage, read> query_data: array<u32>;
@@ -54,7 +60,14 @@ fn main(
     var second_best = 1000000u;
     var best_train_idx = 0u;
 
-    for (var t_idx = 0u; t_idx < params.train_len; t_idx++) {
+    if (params.first > 0u) {
+        let found = matches_out[q_idx];
+        best_train_idx = u32(found.x);
+        best_dist = u32(found.y);
+        second_best = u32(found.z);
+    }
+
+    for (var t_idx = params.first; t_idx < params.end; t_idx++) {
         let t_base = t_idx * u32_per_desc;
         var dist = 0u;
         

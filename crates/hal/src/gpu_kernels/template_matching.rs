@@ -183,23 +183,14 @@ pub fn match_template<T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static>(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Match Template Dispatch"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let x = (out_w as u32).div_ceil(16);
-        let y = (out_h as u32).div_ceil(16);
-        pass.dispatch_workgroups(x, y, 1);
-    }
-    ctx.submit(encoder);
+    let x = (out_w as u32).div_ceil(16);
+    let y = (out_h as u32).div_ceil(16);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        (x, y, 1),
+        (templ_w * templ_h) as u64,
+    );
 
     Ok(output(output_buffer))
 }

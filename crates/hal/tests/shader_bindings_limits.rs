@@ -786,40 +786,26 @@ fn raycasting_shader_and_host_agree_on_bindings() {
     );
 
     for (group, bindings_in_group) in &derived_by_group {
-        let group_block = bind_group_entries(&host, *group)
+        let bound = buffers_bound(&host, *group)
             .unwrap_or_else(|| panic!("raycasting.rs builds no bind group against layout {group}"));
-        for binding in bindings_in_group {
-            assert!(
-                group_block.contains(&format!("binding: {binding},")),
-                "raycasting.rs bind group {group} does not supply binding {binding}"
-            );
-        }
+        assert_eq!(
+            bindings_in_group,
+            &(0..bound).collect::<BTreeSet<_>>(),
+            "raycasting.rs binds {bound} buffers in group {group}"
+        );
     }
 }
 
-/// Return the `entries: &[...]` body of every `create_bind_group` call in `src`
-/// that is built against `get_bind_group_layout(group)`, concatenated.
-fn bind_group_entries(src: &str, group: u32) -> Option<String> {
-    let mut out = String::new();
-    let mut found = false;
-    let mut cursor = 0usize;
-    while let Some(rel) = src[cursor..].find(&format!("get_bind_group_layout({group})")) {
-        found = true;
-        let after = cursor + rel;
-        let rest = &src[after..];
-        let Some(start) = rest.find("entries:") else {
-            break;
-        };
-        let tail = &rest[start..];
-        let Some(end) = tail.find("],") else {
-            break;
-        };
-        out.push_str(&tail[..end]);
-        out.push('\n');
-        cursor = after + start + end;
-    }
-    if found { Some(out) } else { None }
+/// Number of buffers `src` passes to `bind_buffers` for bind group `group`.
+/// They are bound at `0..n`.
+fn buffers_bound(src: &str, group: u32) -> Option<u32> {
+    let src: String = src.split_whitespace().collect();
+    let call = format!("bind_buffers(ctx,&pipeline,{group},&[");
+    let list = &src[src.find(&call)? + call.len()..];
+    let list = &list[..list.find(']')?];
+    Some(list.split(',').filter(|b| !b.is_empty()).count() as u32)
 }
+
 /// Coverage guard: the corpus this file checks must be the whole shader set,
 /// not just `shaders/*`. The original `every_shader_compiles`-style coverage
 /// looked only at `shaders/`, and every file that actually violated the limit
@@ -840,9 +826,10 @@ fn the_whole_shader_corpus_is_covered() {
         // tvl1_*.wgsl shaders that replaced its inline TV-L1 kernels; 105
         // since tvl1_primal.wgsl and tvl1_dual.wgsl were fused into
         // tvl1_primal_dual.wgsl; 106 with farneback_poly_setup.wgsl, the
-        // image-independent half of the polynomial expansion.
-        106,
-        "expected 106 .wgsl files across shaders/ and src/gpu_kernels/"
+        // image-independent half of the polynomial expansion; 105 since the
+        // mesh bounds are computed by pointcloud_bounds.wgsl.
+        105,
+        "expected 105 .wgsl files across shaders/ and src/gpu_kernels/"
     );
     let kernels = files
         .iter()

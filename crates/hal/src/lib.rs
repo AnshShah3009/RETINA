@@ -1,5 +1,4 @@
 pub mod backend;
-pub mod batch;
 pub mod compute;
 pub mod context;
 pub mod cpu;

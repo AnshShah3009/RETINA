@@ -136,17 +136,13 @@ fn accumulate(
         });
     encoder.clear_buffer(&acc_buffer, 0, None);
     encoder.clear_buffer(&ambiguous_buffer, 0, Some(4));
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Hough Vote"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let (x, y, z) = crate::gpu_kernels::dispatch_1d((w * h) as u32, 256);
-        pass.dispatch_workgroups(x, y, z);
-    }
     ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        crate::gpu_kernels::dispatch_1d((w * h) as u32, 256),
+        num_angle as u64,
+    );
 
     let read = |buf: &wgpu::Buffer, bytes: usize| -> Result<Vec<u32>> {
         pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(

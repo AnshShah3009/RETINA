@@ -252,20 +252,14 @@ pub fn resize_with_mode<T: cv_core::float::Float + bytemuck::Pod>(
         entries: &entries,
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        // One invocation per output element; the plane is `global_id.z`.
-        pass.dispatch_workgroups(new_width.div_ceil(16), new_height.div_ceil(16), c as u32);
-    }
-    ctx.submit(encoder);
+    // One invocation per output element; the plane is `global_id.z`.
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        (new_width.div_ceil(16), new_height.div_ceil(16), c as u32),
+        1,
+    );
+
     Ok(output)
 }
 

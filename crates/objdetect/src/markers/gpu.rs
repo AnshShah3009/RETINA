@@ -20,6 +20,7 @@
 use crate::Result;
 use bytemuck::{Pod, Zeroable};
 use cv_core::Error;
+use cv_hal::gpu::{ComputeKernel, GpuContext};
 use cv_hal::gpu_utils;
 use image::GrayImage;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -108,10 +109,8 @@ struct GpuParams {
 
 /// GPU context for marker detection shader.
 pub struct MarkerGpuContext {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    pipeline: wgpu::ComputePipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
+    ctx: GpuContext,
+    pipeline: ComputeKernel,
 }
 
 impl MarkerGpuContext {
@@ -120,127 +119,10 @@ impl MarkerGpuContext {
     /// This compiles the shader and initializes the GPU device.
     /// Returns `None` if no suitable GPU is available.
     pub fn new() -> Option<Self> {
-        pollster::block_on(Self::new_async())
-    }
-
-    async fn new_async() -> Option<Self> {
-        let instance = wgpu::Instance::default();
-
-        // Try to get any available adapter
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            })
-            .await
-            .ok()?;
-
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("Marker GPU Device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::default(),
-                experimental_features: wgpu::ExperimentalFeatures::default(),
-                trace: wgpu::Trace::default(),
-            })
-            .await
-            .ok()?;
-
-        // Create bind group layout
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Marker Bind Group Layout"),
-            entries: &[
-                // Image texture (binding 0)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    },
-                    count: None,
-                },
-                // Candidates buffer (binding 1)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // Results buffer (binding 2)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // Params uniform (binding 3)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                // Dictionary buffer (binding 4)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        // Create shader module
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Marker Scan Shader"),
-            source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
-                "shaders/marker_scan.wgsl"
-            ))),
-        });
-
-        // Create pipeline
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Marker Pipeline Layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Marker Scan Pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
-        Some(Self {
-            device,
-            queue,
-            pipeline,
-            bind_group_layout,
-        })
+        let ctx = GpuContext::new().ok()?;
+        let pipeline =
+            ctx.create_compute_pipeline(include_str!("shaders/marker_scan.wgsl"), "main");
+        Some(Self { ctx, pipeline })
     }
 
     /// Run marker candidate scanning on the GPU.
@@ -305,8 +187,8 @@ impl MarkerGpuContext {
         // Convert image to f32 normalized format
         let image_data: Vec<f32> = image.as_raw().iter().map(|&v| v as f32 / 255.0).collect();
 
-        let texture = self.device.create_texture_with_data(
-            &self.queue,
+        let texture = self.ctx.device.create_texture_with_data(
+            &self.ctx.queue,
             &wgpu::TextureDescriptor {
                 label: Some("Marker Image Texture"),
                 size: texture_size,
@@ -324,17 +206,18 @@ impl MarkerGpuContext {
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         // Create candidates buffer
-        let candidates_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Candidates Buffer"),
-                contents: bytemuck::cast_slice(candidates),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+        let candidates_buffer =
+            self.ctx
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Candidates Buffer"),
+                    contents: bytemuck::cast_slice(candidates),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
 
         // Create results buffer
         let results_size = (candidates.len() * std::mem::size_of::<GpuMarkerResult>()) as u64;
-        let results_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let results_buffer = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Results Buffer"),
             size: results_size,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -342,7 +225,7 @@ impl MarkerGpuContext {
         });
 
         // Create staging buffer for reading results
-        let staging_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let staging_buffer = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Staging Buffer"),
             size: results_size,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
@@ -362,6 +245,7 @@ impl MarkerGpuContext {
         };
 
         let params_buffer = self
+            .ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Params Buffer"),
@@ -375,66 +259,64 @@ impl MarkerGpuContext {
             .flat_map(|&code| [(code & 0xffffffff) as u32, (code >> 32) as u32])
             .collect();
 
-        let dictionary_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Dictionary Buffer"),
-                contents: bytemuck::cast_slice(&dict_data),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+        let dictionary_buffer =
+            self.ctx
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Dictionary Buffer"),
+                    contents: bytemuck::cast_slice(&dict_data),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
 
         // Create bind group
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Marker Bind Group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&texture_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: candidates_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: results_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: params_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: dictionary_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let bind_group = self
+            .ctx
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Marker Bind Group"),
+                layout: &self.pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&texture_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: candidates_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: results_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: params_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: dictionary_buffer.as_entire_binding(),
+                    },
+                ],
+            });
 
-        // Encode and submit compute pass
+        // One workgroup per candidate; split past wgpu's 65535-per-axis limit.
+        self.ctx.run_kernel(
+            &self.pipeline,
+            &[&bind_group],
+            cv_hal::gpu_kernels::dispatch_groups_1d(candidates.len() as u32),
+            dictionary.len() as u64,
+        );
+
         let mut encoder = self
+            .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Marker Encoder"),
+                label: Some("Marker Readback"),
             });
-
-        {
-            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Marker Compute Pass"),
-                timestamp_writes: None,
-            });
-
-            compute_pass.set_pipeline(&self.pipeline);
-            compute_pass.set_bind_group(0, &bind_group, &[]);
-            // One workgroup per candidate; split past wgpu's 65535-per-axis limit.
-            let (wx, wy, wz) = cv_hal::gpu_kernels::dispatch_groups_1d(candidates.len() as u32);
-            compute_pass.dispatch_workgroups(wx, wy, wz);
-        }
-
         // Copy results to staging buffer
         encoder.copy_buffer_to_buffer(&results_buffer, 0, &staging_buffer, 0, results_size);
 
-        let index = self.queue.submit(std::iter::once(encoder.finish()));
+        let index = self.ctx.queue.submit(std::iter::once(encoder.finish()));
 
         // Read back results
         let buffer_slice = staging_buffer.slice(..);
@@ -443,7 +325,7 @@ impl MarkerGpuContext {
             tx.send(result).unwrap();
         });
 
-        let _ = self.device.poll(wgpu::PollType::Wait {
+        let _ = self.ctx.device.poll(wgpu::PollType::Wait {
             submission_index: Some(index),
             timeout: Some(std::time::Duration::from_secs(120)),
         });

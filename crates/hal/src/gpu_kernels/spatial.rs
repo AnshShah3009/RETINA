@@ -213,19 +213,12 @@ fn main(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Voxel Downsample"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &voxel_bind_group, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_points as u32, 256);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&voxel_bind_group],
+        crate::gpu_kernels::dispatch_1d(num_points as u32, 256),
+        1,
+    );
 
     let count_data: Vec<u32> = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
         ctx.device.clone(),
@@ -412,19 +405,12 @@ fn main(
         ],
     });
 
-    let mut build_enc = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Build Spatial Hash"),
-        });
-    {
-        let mut pass = build_enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&build_pipeline);
-        pass.set_bind_group(0, &build_bg, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_tgt as u32, 256);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    ctx.submit(build_enc);
+    ctx.run_kernel(
+        &build_pipeline,
+        &[&build_bg],
+        crate::gpu_kernels::dispatch_1d(num_tgt as u32, 256),
+        1,
+    );
 
     let correspondence_shader = r#"
 struct CorrParams {
@@ -531,19 +517,12 @@ fn main(
         ],
     });
 
-    let mut corr_enc = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Find Correspondences"),
-        });
-    {
-        let mut pass = corr_enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&corr_pipeline);
-        pass.set_bind_group(0, &corr_bg, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_src as u32, 64);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    ctx.submit(corr_enc);
+    ctx.run_kernel(
+        &corr_pipeline,
+        &[&corr_bg],
+        crate::gpu_kernels::dispatch_1d(num_src as u32, 64),
+        1,
+    );
 
     let raw_results: Vec<[f32; 4]> =
         pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
