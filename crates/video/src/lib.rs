@@ -26,6 +26,7 @@
 
 use image::GrayImage;
 
+mod gaussian_mixture;
 /// Kalman filter implementations
 pub mod kalman;
 /// Mixture of Gaussians background subtraction
