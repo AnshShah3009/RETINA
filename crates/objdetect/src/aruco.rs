@@ -43,8 +43,9 @@ mod detector_tests;
 // Dictionary
 // ---------------------------------------------------------------------------
 
-/// Predefined ArUco dictionaries: OpenCV's `DICT_4X4_50` .. `DICT_6X6_250`
-/// and its AprilTag dictionaries `DICT_APRILTAG_*`.
+/// Predefined ArUco dictionaries: OpenCV's `DICT_4X4_50` .. `DICT_7X7_1000`,
+/// `DICT_ARUCO_ORIGINAL`, `DICT_ARUCO_MIP_36h12` and its AprilTag
+/// dictionaries `DICT_APRILTAG_*`.
 ///
 /// Each variant encodes a marker bit-grid size and a dictionary size (number of
 /// distinct markers).
@@ -56,18 +57,38 @@ pub enum ArucoDictionary {
     Dict4x4_100,
     /// 4x4 grid, 250 markers
     Dict4x4_250,
+    /// 4x4 grid, 1000 markers
+    Dict4x4_1000,
     /// 5x5 grid, 50 markers
     Dict5x5_50,
     /// 5x5 grid, 100 markers
     Dict5x5_100,
     /// 5x5 grid, 250 markers
     Dict5x5_250,
+    /// 5x5 grid, 1000 markers
+    Dict5x5_1000,
     /// 6x6 grid, 50 markers
     Dict6x6_50,
     /// 6x6 grid, 100 markers
     Dict6x6_100,
     /// 6x6 grid, 250 markers
     Dict6x6_250,
+    /// 6x6 grid, 1000 markers
+    Dict6x6_1000,
+    /// 7x7 grid, 50 markers
+    Dict7x7_50,
+    /// 7x7 grid, 100 markers
+    Dict7x7_100,
+    /// 7x7 grid, 250 markers
+    Dict7x7_250,
+    /// 7x7 grid, 1000 markers
+    Dict7x7_1000,
+    /// The first ArUco library's dictionary (5x5 grid, 1024 markers),
+    /// OpenCV's `DICT_ARUCO_ORIGINAL`
+    ArucoOriginal,
+    /// ArUco MIP 36h12 (6x6 grid, 250 markers, minimum Hamming distance 12),
+    /// OpenCV's `DICT_ARUCO_MIP_36h12`
+    ArucoMip36h12,
     /// AprilTag 16h5 (4x4 grid, 30 markers), OpenCV's `DICT_APRILTAG_16h5`
     AprilTag16h5,
     /// AprilTag 25h9 (5x5 grid, 35 markers), OpenCV's `DICT_APRILTAG_25h9`
@@ -79,25 +100,45 @@ pub enum ArucoDictionary {
 }
 
 impl ArucoDictionary {
-    /// Returns the side length of the inner bit grid (4, 5, or 6).
+    /// Returns the side length of the inner bit grid (4, 5, 6 or 7).
     pub fn marker_size(&self) -> usize {
         match self {
-            Self::Dict4x4_50 | Self::Dict4x4_100 | Self::Dict4x4_250 | Self::AprilTag16h5 => 4,
-            Self::Dict5x5_50 | Self::Dict5x5_100 | Self::Dict5x5_250 | Self::AprilTag25h9 => 5,
+            Self::Dict4x4_50
+            | Self::Dict4x4_100
+            | Self::Dict4x4_250
+            | Self::Dict4x4_1000
+            | Self::AprilTag16h5 => 4,
+            Self::Dict5x5_50
+            | Self::Dict5x5_100
+            | Self::Dict5x5_250
+            | Self::Dict5x5_1000
+            | Self::ArucoOriginal
+            | Self::AprilTag25h9 => 5,
             Self::Dict6x6_50
             | Self::Dict6x6_100
             | Self::Dict6x6_250
+            | Self::Dict6x6_1000
+            | Self::ArucoMip36h12
             | Self::AprilTag36h10
             | Self::AprilTag36h11 => 6,
+            Self::Dict7x7_50 | Self::Dict7x7_100 | Self::Dict7x7_250 | Self::Dict7x7_1000 => 7,
         }
     }
 
     /// Returns the number of markers in this dictionary.
     pub fn dict_size(&self) -> usize {
         match self {
-            Self::Dict4x4_50 | Self::Dict5x5_50 | Self::Dict6x6_50 => 50,
-            Self::Dict4x4_100 | Self::Dict5x5_100 | Self::Dict6x6_100 => 100,
-            Self::Dict4x4_250 | Self::Dict5x5_250 | Self::Dict6x6_250 => 250,
+            Self::Dict4x4_50 | Self::Dict5x5_50 | Self::Dict6x6_50 | Self::Dict7x7_50 => 50,
+            Self::Dict4x4_100 | Self::Dict5x5_100 | Self::Dict6x6_100 | Self::Dict7x7_100 => 100,
+            Self::Dict4x4_250
+            | Self::Dict5x5_250
+            | Self::Dict6x6_250
+            | Self::Dict7x7_250
+            | Self::ArucoMip36h12 => 250,
+            Self::Dict4x4_1000 | Self::Dict5x5_1000 | Self::Dict6x6_1000 | Self::Dict7x7_1000 => {
+                1000
+            }
+            Self::ArucoOriginal => 1024,
             Self::AprilTag16h5 => 30,
             Self::AprilTag25h9 => 35,
             Self::AprilTag36h10 => 2320,
@@ -105,17 +146,31 @@ impl ArucoDictionary {
         }
     }
 
-    /// OpenCV's `maxCorrectionBits` for the predefined dictionary of the same
-    /// name (`DICT_4X4_50` .. `DICT_6X6_250`).
-    pub(crate) fn max_correction_bits(&self) -> u32 {
+    /// The payload cells per marker this dictionary can correct: OpenCV's
+    /// `Dictionary::maxCorrectionBits`, `(d - 1) / 2` for a minimum Hamming
+    /// distance `d` between any two markers. The detector accepts
+    /// [`DetectorParameters::error_correction_rate`] of it, rounded down.
+    ///
+    /// The values are OpenCV 5.1's (`getPredefinedDictionary` in
+    /// aruco_dictionary.cpp).
+    ///
+    /// ```
+    /// use cv_objdetect::aruco::ArucoDictionary;
+    ///
+    /// assert_eq!(ArucoDictionary::Dict7x7_50.max_correction_bits(), 9);
+    /// ```
+    pub fn max_correction_bits(&self) -> u32 {
         match self {
-            Self::Dict4x4_50 | Self::Dict4x4_100 | Self::Dict4x4_250 => 1,
+            Self::Dict4x4_50 | Self::Dict4x4_100 | Self::Dict4x4_250 | Self::ArucoOriginal => 1,
+            Self::Dict4x4_1000 => 0,
             Self::Dict5x5_50 | Self::Dict5x5_100 => 3,
-            Self::Dict5x5_250 => 2,
+            Self::Dict5x5_250 | Self::Dict5x5_1000 => 2,
             Self::Dict6x6_50 => 6,
-            Self::Dict6x6_100 | Self::Dict6x6_250 => 5,
-            // OpenCV builds its AprilTag dictionaries with no correction:
-            // only exact codes are accepted.
+            Self::Dict6x6_100 | Self::Dict6x6_250 | Self::ArucoMip36h12 => 5,
+            Self::Dict6x6_1000 => 4,
+            Self::Dict7x7_50 => 9,
+            Self::Dict7x7_100 | Self::Dict7x7_250 => 8,
+            Self::Dict7x7_1000 => 6,
             Self::AprilTag16h5 | Self::AprilTag25h9 | Self::AprilTag36h10 | Self::AprilTag36h11 => {
                 0
             }
@@ -1279,17 +1334,20 @@ fn dictionary_codes(dict: ArucoDictionary) -> Vec<u64> {
     use crate::aruco_tables as t;
     let side = dict.marker_size();
     let nb = (side * side).div_ceil(8);
-    // The ArUco tables hold all four rotations of each code, the AprilTag
-    // tables only rotation 0.
+    // The 4x4, 5x5 and 6x6 ArUco tables hold all four rotations of each code,
+    // the others only rotation 0.
     let (table, stride): (&[u8], usize) = match dict {
         ArucoDictionary::AprilTag16h5 => (&t::APRILTAG_16H5_BYTES, nb),
         ArucoDictionary::AprilTag25h9 => (&t::APRILTAG_25H9_BYTES, nb),
         ArucoDictionary::AprilTag36h10 => (&t::APRILTAG_36H10_BYTES, nb),
         ArucoDictionary::AprilTag36h11 => (&t::APRILTAG_36H11_BYTES, nb),
+        ArucoDictionary::ArucoOriginal => (&t::ARUCO_ORIGINAL_BYTES, nb),
+        ArucoDictionary::ArucoMip36h12 => (&t::ARUCO_MIP_36H12_BYTES, nb),
         _ => match side {
             4 => (&t::DICT_4X4_BYTES, 4 * nb),
             5 => (&t::DICT_5X5_BYTES, 4 * nb),
-            _ => (&t::DICT_6X6_BYTES, 4 * nb),
+            6 => (&t::DICT_6X6_BYTES, 4 * nb),
+            _ => (&t::DICT_7X7_BYTES, nb),
         },
     };
     (0..dict.dict_size())

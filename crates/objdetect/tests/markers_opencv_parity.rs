@@ -1,9 +1,11 @@
-//! `cv_objdetect::markers` against OpenCV 4.13's `cv2.aruco`.
+//! `cv_objdetect::markers` against OpenCV 5.1's `cv2.aruco`.
 //!
 //! The PNG fixtures and the expected values below come from
-//! `tests/fixtures/markers/generate.py`: dictionaries, markers and ChArUco
-//! boards drawn by OpenCV, and what OpenCV's `ArucoDetector` and
-//! `CharucoDetector` find in them.
+//! `tests/fixtures/markers/generate.py` (run with OpenCV 4.13) and
+//! `generate_5x.py` (5.1): dictionaries, markers and ChArUco boards drawn by
+//! OpenCV, and what OpenCV's `ArucoDetector` and `CharucoDetector` find in
+//! them. 5.1 finds the same markers and corners as 4.13 in the scenes of
+//! `generate.py`.
 
 use cv_core::{CpuTensor, TensorShape};
 use cv_objdetect::aruco::ArucoDetector;
@@ -33,26 +35,87 @@ fn found(dets: impl IntoIterator<Item = (u16, [nalgebra::Point2<f32>; 4])>) -> V
     out
 }
 
-/// FNV-1a over every marker's payload grid, row-major, 1 = white: OpenCV's
-/// `Dictionary::getBitsFromByteList` for every id of every dictionary.
+/// Every predefined dictionary: `(dictionary, payload side, markers,
+/// maxCorrectionBits, checksum)` of OpenCV 5.1. The checksum is FNV-1a over
+/// every marker's payload grid, row-major, 1 = white: OpenCV's
+/// `Dictionary::getBitsFromByteList` for every id.
+const DICTIONARIES: [(ArucoDictionary, usize, usize, u32, u64); 22] = [
+    (ArucoDictionary::Dict4x4_50, 4, 50, 1, 0xe2417ad5bd52fcf1),
+    (ArucoDictionary::Dict4x4_100, 4, 100, 1, 0xa2fe095b5fd1e534),
+    (ArucoDictionary::Dict4x4_250, 4, 250, 1, 0x2991763e01083345),
+    (
+        ArucoDictionary::Dict4x4_1000,
+        4,
+        1000,
+        0,
+        0x7c5db9e1a5d43f3b,
+    ),
+    (ArucoDictionary::Dict5x5_50, 5, 50, 3, 0xd59d38d6a61471ae),
+    (ArucoDictionary::Dict5x5_100, 5, 100, 3, 0x04110637e3c53b98),
+    (ArucoDictionary::Dict5x5_250, 5, 250, 2, 0x8c9d9e1feb6e8172),
+    (
+        ArucoDictionary::Dict5x5_1000,
+        5,
+        1000,
+        2,
+        0xe9400f75a4d22a2f,
+    ),
+    (ArucoDictionary::Dict6x6_50, 6, 50, 6, 0x69856416627da313),
+    (ArucoDictionary::Dict6x6_100, 6, 100, 5, 0x23a1c555c1499295),
+    (ArucoDictionary::Dict6x6_250, 6, 250, 5, 0xf65af45d0f582e69),
+    (
+        ArucoDictionary::Dict6x6_1000,
+        6,
+        1000,
+        4,
+        0xf5b9db35ce45e078,
+    ),
+    (ArucoDictionary::Dict7x7_50, 7, 50, 9, 0xf3f1b0f5018d7de5),
+    (ArucoDictionary::Dict7x7_100, 7, 100, 8, 0x07387185417435e2),
+    (ArucoDictionary::Dict7x7_250, 7, 250, 8, 0x887beae466c42885),
+    (
+        ArucoDictionary::Dict7x7_1000,
+        7,
+        1000,
+        6,
+        0xe1f3933efbc93ff7,
+    ),
+    (
+        ArucoDictionary::ArucoOriginal,
+        5,
+        1024,
+        1,
+        0x8cefdeaeefdaff25,
+    ),
+    (
+        ArucoDictionary::ArucoMip36h12,
+        6,
+        250,
+        5,
+        0x6c9a49bf36869c95,
+    ),
+    (ArucoDictionary::AprilTag16h5, 4, 30, 2, 0xcae940bac39c3325),
+    (ArucoDictionary::AprilTag25h9, 5, 35, 4, 0xce20954833c95bc5),
+    (
+        ArucoDictionary::AprilTag36h10,
+        6,
+        2320,
+        4,
+        0x1e6c64f9640270c7,
+    ),
+    (
+        ArucoDictionary::AprilTag36h11,
+        6,
+        587,
+        5,
+        0x41439cfa91d9b1be,
+    ),
+];
+
 #[test]
 fn every_dictionary_marker_matches_opencv() {
-    let expected = [
-        (ArucoDictionary::Dict4x4_50, 0xe2417ad5bd52fcf1u64),
-        (ArucoDictionary::Dict4x4_100, 0xa2fe095b5fd1e534),
-        (ArucoDictionary::Dict4x4_250, 0x2991763e01083345),
-        (ArucoDictionary::Dict5x5_50, 0xd59d38d6a61471ae),
-        (ArucoDictionary::Dict5x5_100, 0x04110637e3c53b98),
-        (ArucoDictionary::Dict5x5_250, 0x8c9d9e1feb6e8172),
-        (ArucoDictionary::Dict6x6_50, 0x69856416627da313),
-        (ArucoDictionary::Dict6x6_100, 0x23a1c555c1499295),
-        (ArucoDictionary::Dict6x6_250, 0xf65af45d0f582e69),
-        (ArucoDictionary::AprilTag16h5, 0xcae940bac39c3325),
-        (ArucoDictionary::AprilTag25h9, 0xce20954833c95bc5),
-        (ArucoDictionary::AprilTag36h10, 0x1e6c64f9640270c7),
-        (ArucoDictionary::AprilTag36h11, 0x41439cfa91d9b1be),
-    ];
-    for (dict, want) in expected {
+    for (dict, side, markers, _, want) in DICTIONARIES {
+        assert_eq!((dict.marker_size(), dict.dict_size()), (side, markers));
         let mut h = 0xcbf29ce484222325u64;
         for id in 0..dict.dict_size() {
             for bit in dict.get_marker(id).unwrap().into_iter().flatten() {
@@ -60,6 +123,7 @@ fn every_dictionary_marker_matches_opencv() {
             }
         }
         assert_eq!(h, want, "{dict:?}");
+        assert!(dict.get_marker(markers).is_none());
     }
 }
 
