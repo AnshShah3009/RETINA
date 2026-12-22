@@ -140,24 +140,44 @@ fn solve_ax_xb(
     b_rot: &[Matrix3<f64>],
     b_tr: &[Vector3<f64>],
 ) -> Option<(Matrix3<f64>, Vector3<f64>)> {
-    let mut gram = nalgebra::Matrix4::<f64>::zeros();
-    for (ra, rb) in a_rot.iter().zip(b_rot.iter()) {
-        let qa = mat3_to_quat(ra);
-        let qb = mat3_to_quat(rb);
-        let d = quat_left(&qa) - quat_right(&qb);
-        gram += d.transpose() * d;
-    }
-
-    // Null vector: eigenvector of the PSD Gram matrix with the smallest eigenvalue.
-    let eig = gram.symmetric_eigen();
-    let idx = eig
-        .eigenvalues
+    // `q` and `-q` are the same rotation, but the constraint is on quaternions:
+    // `qA * qX = qX * qB` holds only when both carry the *matching* sign. A
+    // rotation of more than 120 degrees has a negative trace, and nalgebra then
+    // derives the sign from whichever diagonal entry dominates - which differs
+    // between A and B, since they turn about different axes. Such a pair used
+    // to contribute `qA * qX = -qX * qB`, whose minimiser is a different
+    // rotation altogether. Conjugate quaternions share their scalar part, so
+    // `w >= 0` on both sides picks matching signs.
+    let mut quats: Vec<([f64; 4], [f64; 4])> = a_rot
         .iter()
-        .enumerate()
-        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(i, _)| i)?;
-    let col = eig.eigenvectors.column(idx);
-    let q = [col[0], col[1], col[2], col[3]];
+        .zip(b_rot.iter())
+        .map(|(ra, rb)| {
+            (
+                positive_scalar(mat3_to_quat(ra)),
+                positive_scalar(mat3_to_quat(rb)),
+            )
+        })
+        .collect();
+    let mut q = min_gram_eigenvector(&quats)?;
+    // Close to half a turn `w` is close to zero and measurement noise alone can
+    // give the two sides opposite signs, so re-derive the sign of those pairs
+    // from the solution and solve again until none changes.
+    for _ in 0..10 {
+        let x = nalgebra::Vector4::from(q);
+        let mut changed = false;
+        for (qa, qb) in quats.iter_mut() {
+            let ax = quat_left(qa) * x;
+            let xb = quat_right(qb) * x;
+            if ax.dot(&xb) < 0.0 {
+                *qb = qb.map(|v| -v);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        q = min_gram_eigenvector(&quats)?;
+    }
     let r_x = quat_to_mat3(&q)?;
 
     let mut tr_rows: Vec<[f64; 3]> = Vec::with_capacity(a_rot.len());
@@ -174,6 +194,30 @@ fn solve_ax_xb(
     let t_x = solve_least_squares_3n(&tr_rows, &tr_rhs)?;
 
     Some((r_x, t_x))
+}
+
+/// Eigenvector with the smallest eigenvalue of the PSD Gram matrix
+/// `sum (L(q_A) - R(q_B))^T (L(q_A) - R(q_B))`.
+fn min_gram_eigenvector(quats: &[([f64; 4], [f64; 4])]) -> Option<[f64; 4]> {
+    let mut gram = nalgebra::Matrix4::<f64>::zeros();
+    for (qa, qb) in quats {
+        let d = quat_left(qa) - quat_right(qb);
+        gram += d.transpose() * d;
+    }
+    let eig = gram.symmetric_eigen();
+    let idx = eig
+        .eigenvalues
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)?;
+    let col = eig.eigenvectors.column(idx);
+    Some([col[0], col[1], col[2], col[3]])
+}
+
+/// The representative of `{q, -q}` whose scalar part is not negative.
+fn positive_scalar(q: [f64; 4]) -> [f64; 4] {
+    if q[0] < 0.0 { q.map(|v| -v) } else { q }
 }
 
 /// Matrix3 -> quaternion in (w, x, y, z) order.

@@ -205,12 +205,15 @@ where
         };
         let (inliers, score, mask) = scorer(&model, points);
 
-        // Local optimization
+        // Local optimization. The refit replaces the model only when it scores
+        // better: it minimises the estimator's own error over the old inlier
+        // set, which need not lower the scorer's cost.
         let (model, inliers, score, mask) = if inliers
             >= (n as f64 * params.lo_inlier_ratio) as usize
             && params.local_optim != LocalOptimMethod::Null
         {
             refine_local(points, &model, &mask, params, estimator, scorer)
+                .filter(|refit| refit.2 < score)
                 .unwrap_or((model, inliers, score, mask))
         } else {
             (model, inliers, score, mask)
@@ -245,19 +248,34 @@ fn compute_neighbors(points: &[Point2<f64>], k: usize) -> Vec<Vec<usize>> {
     let k = k.min(n - 1);
     let mut neighbors = Vec::with_capacity(n);
 
+    // The k nearest so far, nearest first; ties keep the lower index. A point
+    // further away than the last of them along either axis alone is skipped
+    // before its distance is computed.
+    let mut nearest: Vec<(f64, usize)> = Vec::with_capacity(k + 1);
     for i in 0..n {
-        let mut dists: Vec<(f64, usize)> = points
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| *j != i)
-            .map(|(j, p)| {
-                let d = (p.x - points[i].x).hypot(p.y - points[i].y);
-                (d, j)
-            })
-            .collect();
-        dists.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        dists.truncate(k);
-        neighbors.push(dists.into_iter().map(|(_, j)| j).collect());
+        nearest.clear();
+        for (j, p) in points.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            let (dx, dy) = (p.x - points[i].x, p.y - points[i].y);
+            let full = nearest.len() == k;
+            if full
+                && nearest
+                    .last()
+                    .is_none_or(|last| dx.abs() > last.0 || dy.abs() > last.0)
+            {
+                continue;
+            }
+            // `abs` clears the sign of a NaN, which then orders last.
+            let d = dx.hypot(dy).abs();
+            let at = nearest.partition_point(|e| e.0.total_cmp(&d).is_le());
+            if at < k {
+                nearest.insert(at, (d, j));
+                nearest.truncate(k);
+            }
+        }
+        neighbors.push(nearest.iter().map(|&(_, j)| j).collect());
     }
     neighbors
 }
@@ -482,6 +500,43 @@ mod tests {
     /// The residual metric the `scorers` functions take.
     fn line_residual(model: &(f64, f64), p: &Point2<f64>) -> f64 {
         (p.y - (model.0 * p.x + model.1)).abs()
+    }
+
+    /// The bounded neighbour search returns what a full sort by distance, then
+    /// index, returns, on scattered points and on a grid full of ties.
+    #[test]
+    fn neighbors_match_a_full_sort() {
+        let mut s: u64 = 5;
+        let mut rnd = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for cell in [0.0, 60.0] {
+            let pts: Vec<Point2<f64>> = (0..200)
+                .map(|_| {
+                    let (x, y) = (rnd() * 640.0, rnd() * 480.0);
+                    if cell > 0.0 {
+                        Point2::new((x / cell).floor(), (y / cell).floor())
+                    } else {
+                        Point2::new(x, y)
+                    }
+                })
+                .collect();
+            for k in [0, 1, 8, 500] {
+                let got = compute_neighbors(&pts, k);
+                for (i, a) in pts.iter().enumerate() {
+                    let mut all: Vec<(f64, usize)> = (0..pts.len())
+                        .filter(|&j| j != i)
+                        .map(|j| ((pts[j].x - a.x).hypot(pts[j].y - a.y), j))
+                        .collect();
+                    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let want: Vec<usize> = all.iter().take(k).map(|e| e.1).collect();
+                    assert_eq!(got[i], want, "cell {cell}, k {k}, point {i}");
+                }
+            }
+        }
     }
 
     /// The scorers are real functions now, so they are tested like any other:

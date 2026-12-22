@@ -342,7 +342,15 @@ pub fn stereo_rectify_matrices(
     // a right camera mounted to the left came out rotated 180 deg
     // (R1 = diag(-1, -1, 1)) and a vertical rig 90 deg, where OpenCV leaves
     // both unrotated and moves the sign into P2.
-    let half = nalgebra::Rotation3::from_matrix_unchecked(m).scaled_axis() * -0.5;
+    //
+    // The axis-angle goes through a quaternion: `Rotation3::scaled_axis()` is
+    // NaN for a matrix whose trace rounds above 3, which `R * R^T` of two
+    // parallel cameras often does.
+    let half = nalgebra::UnitQuaternion::from_rotation_matrix(
+        &nalgebra::Rotation3::from_matrix_unchecked(m),
+    )
+    .scaled_axis()
+        * -0.5;
     let r_r = nalgebra::Rotation3::from_scaled_axis(half).into_inner();
     let t = r_r * t_rel;
     let idx = if t.x.abs() > t.y.abs() { 0 } else { 1 };

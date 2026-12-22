@@ -84,11 +84,24 @@ impl StereoMatcherCtx for SgmMatcher {
             return Ok(res);
         }
 
+        // Only these columns can test every disparity in the range; the rest
+        // stay invalid.
+        let columns = self.testable_columns(width);
+        if columns.is_empty() || height <= 2 * SGM_WINDOW_HALF {
+            return Ok(DisparityMap::new(
+                left.width(),
+                left.height(),
+                self.min_disparity,
+                self.max_disparity,
+            ));
+        }
+
         // Step 1: Compute pixel-wise matching costs (Census or SAD)
         let cost_volume = self.compute_matching_costs(left, right);
 
         // Step 2: Aggregate costs along multiple paths
-        let aggregated_costs = self.aggregate_costs(&cost_volume, width, height, num_disparities);
+        let aggregated_costs =
+            self.aggregate_costs(&cost_volume, width, height, num_disparities, &columns);
 
         // Step 3: Winner-take-all to select disparities
         let mut disparity = DisparityMap::new(
@@ -109,8 +122,7 @@ impl StereoMatcherCtx for SgmMatcher {
                         // volume stays zero, so winner-take-all would report
                         // `min_disparity` as a valid disparity. Leave them NaN
                         // (invalid), matching DisparityMap::new's convention.
-                        if x < SGM_WINDOW_HALF
-                            || x + SGM_WINDOW_HALF >= width
+                        if !columns.contains(&x)
                             || y < SGM_WINDOW_HALF
                             || y + SGM_WINDOW_HALF >= height
                         {
@@ -148,6 +160,17 @@ impl SgmMatcher {
         self.p1 = p1;
         self.p2 = p2;
         self
+    }
+
+    /// Columns whose matching window stays inside the right image at every
+    /// disparity of the range, the ones `cv2.StereoSGBM` reports too. Next to
+    /// the border the far end of the range has nothing to compare with, and
+    /// the cost of comparing nothing is zero, the best there is.
+    fn testable_columns(&self, width: usize) -> std::ops::Range<usize> {
+        let half = SGM_WINDOW_HALF as i64;
+        let first = half + i64::from(self.max_disparity).max(0);
+        let end = width as i64 - half + i64::from(self.min_disparity).min(0);
+        first as usize..end.max(first) as usize
     }
 
     fn compute_gpu(
@@ -254,6 +277,7 @@ impl SgmMatcher {
         width: usize,
         height: usize,
         num_disparities: usize,
+        columns: &std::ops::Range<usize>,
     ) -> Vec<u32> {
         let mut aggregated = vec![0u32; width * height * num_disparities];
         // Reused scratch buffer to avoid per-direction allocation churn.
@@ -268,6 +292,7 @@ impl SgmMatcher {
                 width,
                 height,
                 num_disparities,
+                columns,
                 dx,
                 dy,
             );
@@ -285,13 +310,17 @@ impl SgmMatcher {
         width: usize,
         height: usize,
         num_disparities: usize,
+        columns: &std::ops::Range<usize>,
         dx: i32,
         dy: i32,
     ) {
+        // Paths start at the edge of the testable columns, so the meaningless
+        // costs beyond it never reach a pixel inside.
+        let (first, end) = (columns.start as i32, columns.end as i32);
         let (x_start, x_end, x_step) = if dx >= 0 {
-            (0i32, width as i32, 1i32)
+            (first, end, 1i32)
         } else {
-            (width as i32 - 1, -1i32, -1i32)
+            (end - 1, first - 1, -1i32)
         };
         let (y_start, y_end, y_step) = if dy >= 0 {
             (0i32, height as i32, 1i32)
@@ -307,7 +336,7 @@ impl SgmMatcher {
                 let py = y - dy;
                 let idx_base = (y as usize * width + x as usize) * num_disparities;
 
-                if px >= 0 && px < width as i32 && py >= 0 && py < height as i32 {
+                if px >= first && px < end && py >= 0 && py < height as i32 {
                     let prev_idx = (py as usize * width + px as usize) * num_disparities;
                     let mut prev_min = u32::MAX;
                     for pd in 0..num_disparities {
@@ -471,8 +500,8 @@ mod tests {
                 y
             );
         }
-        // Interior pixels remain valid.
-        assert!(d.data[w + 1].is_finite(), "interior pixel should be valid");
+        // Pixels that can test every disparity up to 16 remain valid.
+        assert!(d.data[w + 17].is_finite(), "interior pixel should be valid");
     }
 
     #[test]
