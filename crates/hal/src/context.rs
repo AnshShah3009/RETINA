@@ -43,6 +43,19 @@ pub enum Interpolation {
     Lanczos,
 }
 
+/// OpenCV's bilateral kernel radius: `d / 2` for `d > 0`, otherwise
+/// `cvRound(1.5 * sigma_space)` (half to even), and never below 1. As in
+/// OpenCV, a non-positive (or NaN) `sigma_space` counts as 1 here too.
+pub(crate) fn bilateral_radius(d: i32, sigma_space: f32) -> i32 {
+    let radius = if d > 0 {
+        d / 2
+    } else {
+        let sigma = if sigma_space > 0.0 { sigma_space } else { 1.0 };
+        (f64::from(sigma) * 1.5).round_ties_even() as i32
+    };
+    radius.max(1)
+}
+
 /// A unified context for executing compute operations.
 ///
 /// This trait abstracts over different compute backends (CPU, CUDA, Vulkan/WebGPU),
@@ -352,7 +365,14 @@ pub trait ComputeContext: Send + Sync {
         input: &Tensor<T, S>,
     ) -> Result<Tensor<T, S>>;
 
-    /// Bilateral Filter
+    /// Bilateral filter of a single-channel image, with the kernel of
+    /// `cv2.bilateralFilter` on a `CV_32FC1` image.
+    ///
+    /// The kernel is the disc of offsets within the radius: `d / 2`, or
+    /// `cvRound(1.5 * sigma_space)` when `d <= 0`, and at least 1. The border is
+    /// reflect-101 and the result is not rounded. `sigma_color` is in the
+    /// image's own units. A non-positive sigma is replaced by 1; OpenCV 4.13
+    /// returns a copy of the input instead.
     fn bilateral_filter<
         T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,

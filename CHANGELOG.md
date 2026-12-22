@@ -74,6 +74,10 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- `cv-hal` `bilateral_filter` (CPU, and the f32, f16 and bf16 GPU kernels) now
+  uses OpenCV's kernel: the disc within the radius instead of the square, a
+  reflect-101 border instead of replicate, and `cvRound(1.5 * sigma_space)` with
+  a minimum of 1 instead of `ceil` for the radius. Results change for every image.
 - `GpuBufferPool` keyed buffers by the `&Device` address, so a device handle
   allocated where a dropped one had been inherited its pooled buffers; on Metal
   the next copy failed wgpu validation ("Source and destination cannot be the

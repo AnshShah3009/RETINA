@@ -77,14 +77,14 @@ remaining B source, `spatial.rs`, is not reachable through `dispatch`.
 
 ## Summary
 
-81 integer divisions or modulos, spread over 30 of the 115 sources that naga
-accepts (65 table rows):
+83 integer divisions or modulos, spread over 32 of the 115 sources that naga
+accepts (67 table rows):
 
 | class | sites | rows | before this audit |
 | --- | ---: | ---: | --- |
 | A, nonzero constant | 46 | 32 | 55 |
 | B, host-guaranteed | 2 | 2 | 4 (`feature_collection_f32.wgsl` moved to S) |
-| S, shader-proven | 33 | 31 | 8 |
+| S, shader-proven | 35 | 33 | 8 |
 | C, needs a guard | 0 | 0 | 20 |
 
 ### Guards added
@@ -121,6 +121,8 @@ Each guard is in the shader, so it also covers the raw-uniform `dispatch` path.
 | `crates/calib3d/src/stereo_matching/shaders/stereo.wgsl` | `/` | `2u` | 2 | A | literal |
 | `crates/hal/shaders/bilateral.wgsl` | `%` | `4u` | 1 | A | literal (packed u8 lane) |
 | `crates/hal/shaders/bilateral.wgsl` | `/` | `4u` | 2 | A | literal (packed u8 word) |
+| `crates/hal/shaders/bilateral_f32.wgsl` | `%` | `2 * n - 2` | 1 | S | `reflect_101` returns before the `%` when `n <= 1`, so the divisor is >= 2 |
+| `crates/hal/shaders/bilateral_packed16.wgsl` | `%` | `2 * n - 2` | 1 | S | as `bilateral_f32.wgsl`, the same `reflect_101` |
 | `crates/hal/shaders/canny.wgsl` | `%` | `params.width` | 2 | S | `sobel` returns unless `i < width * height`. `nms` returns unless `word * 4 < n` and calls `nms_state(i)` only for `i < n = width * height`. Width 0 makes the product 0, so neither path reaches the division. |
 | `crates/hal/shaders/canny.wgsl` | `/` | `params.width` | 2 | S | as above |
 | `crates/hal/shaders/cast.wgsl` | `%` | `4u` | 1 | A | literal |

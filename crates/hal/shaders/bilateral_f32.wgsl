@@ -13,11 +13,22 @@ struct Params {
 @group(0) @binding(1) var<storage, read_write> output_data: array<f32>;
 @group(0) @binding(2) var<uniform> params: Params;
 
+// BORDER_REFLECT_101, `gfedcb|abcdefgh|gfedcba`, for any distance outside.
+fn reflect_101(p: i32, len: u32) -> u32 {
+    let n = i32(len);
+    // Divisor guard (docs/wgsl_int_div_audit.md): below this line n >= 2, so
+    // `2 * n - 2` is at least 2.
+    if (n <= 1) { return 0u; }
+    let period = 2 * n - 2;
+    // The extension is symmetric about 0, so |p| folds to the same pixel.
+    let c = abs(p) % period;
+    return u32(select(c, period - c, c >= n));
+}
+
 fn get_f32(x: i32, y: i32) -> f32 {
-    let cl_x = clamp(x, 0, i32(params.width) - 1);
-    let cl_y = clamp(y, 0, i32(params.height) - 1);
-    let idx = u32(cl_y) * params.width + u32(cl_x);
-    return input_data[idx];
+    let sx = reflect_101(x, params.width);
+    let sy = reflect_101(y, params.height);
+    return input_data[sy * params.width + sx];
 }
 
 @compute @workgroup_size(16, 16)
@@ -36,6 +47,10 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     for (var j = -params.radius; j <= params.radius; j++) {
         for (var i = -params.radius; i <= params.radius; i++) {
+            // OpenCV's kernel is the disc within the radius, not the square.
+            if (i * i + j * j > params.radius * params.radius) {
+                continue;
+            }
             let val = get_f32(x + i, y + j);
             
             let dist_sq = f32(i * i + j * j);
