@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 pub mod approx;
+pub mod bayer;
 pub mod bilateral;
+mod channels;
 pub mod color;
+pub mod color_space;
 pub mod connected_components;
 pub mod contours;
 pub mod convolve;
@@ -15,6 +18,7 @@ pub mod histogram;
 pub mod hough;
 mod kernels;
 pub mod local_threshold;
+pub mod median;
 pub mod moments;
 pub mod morph;
 pub mod morphology_advanced;
@@ -24,9 +28,13 @@ pub mod simd;
 pub mod stitching;
 pub mod template_matching;
 pub mod threshold;
+pub mod transform;
+pub mod yuv;
 
+pub use bayer::*;
 pub use bilateral::*;
 pub use color::*;
+pub use color_space::*;
 pub use connected_components::*;
 pub use contours::*;
 pub use convolve::*;
@@ -36,12 +44,15 @@ pub use edges::*;
 pub use geometry::*;
 pub use histogram::*;
 pub use local_threshold::*;
+pub use median::*;
 pub use moments::*;
 pub use morph::*;
 pub use morphology_advanced::*;
 pub use resize::*;
 pub use template_matching::*;
 pub use threshold::*;
+pub use transform::*;
+pub use yuv::*;
 
 pub type ImgprocError = cv_core::Error;
 pub type Result<T> = cv_core::Result<T>;

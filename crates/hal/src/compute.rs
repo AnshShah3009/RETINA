@@ -82,6 +82,25 @@ impl<'a> ComputeDevice<'a> {
         }
     }
 
+    /// See [`ComputeContext::sobel_with_border`].
+    pub fn sobel_with_border<
+        T: Float + bytemuck::Pod + std::fmt::Debug + 'static,
+        S: Storage<T> + cv_core::StorageFactory<T> + 'static,
+    >(
+        &self,
+        input: &Tensor<T, S>,
+        dx: i32,
+        dy: i32,
+        ksize: usize,
+        border: BorderMode<T>,
+    ) -> Result<(Tensor<T, S>, Tensor<T, S>)> {
+        match self {
+            ComputeDevice::Cpu(cpu) => cpu.sobel_with_border(input, dx, dy, ksize, border),
+            ComputeDevice::Gpu(gpu) => gpu.sobel_with_border(input, dx, dy, ksize, border),
+            ComputeDevice::Mlx(mlx) => mlx.sobel_with_border(input, dx, dy, ksize, border),
+        }
+    }
+
     pub fn morphology<S: Storage<u8> + cv_core::StorageFactory<u8> + 'static>(
         &self,
         input: &Tensor<u8, S>,
@@ -418,6 +437,24 @@ impl<'a> ComputeDevice<'a> {
             ComputeDevice::Cpu(cpu) => cpu.gaussian_blur(input, sigma, k_size),
             ComputeDevice::Gpu(gpu) => gpu.gaussian_blur(input, sigma, k_size),
             ComputeDevice::Mlx(mlx) => mlx.gaussian_blur(input, sigma, k_size),
+        }
+    }
+
+    /// See [`ComputeContext::gaussian_blur_with_border`].
+    pub fn gaussian_blur_with_border<
+        T: Float + bytemuck::Pod + 'static,
+        S: Storage<T> + cv_core::StorageFactory<T> + 'static,
+    >(
+        &self,
+        input: &Tensor<T, S>,
+        sigma: T,
+        k_size: usize,
+        border: BorderMode<T>,
+    ) -> Result<Tensor<T, S>> {
+        match self {
+            ComputeDevice::Cpu(cpu) => cpu.gaussian_blur_with_border(input, sigma, k_size, border),
+            ComputeDevice::Gpu(gpu) => gpu.gaussian_blur_with_border(input, sigma, k_size, border),
+            ComputeDevice::Mlx(mlx) => mlx.gaussian_blur_with_border(input, sigma, k_size, border),
         }
     }
 

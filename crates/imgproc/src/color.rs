@@ -115,6 +115,104 @@ pub fn to_rgb(img: &GrayImage) -> RgbImage {
     convert_gray_to_rgb(img)
 }
 
+/// Add an alpha channel to interleaved RGB or BGR pixels (`COLOR_RGB2RGBA`,
+/// where OpenCV uses the opaque `alpha`: 255 for `u8`, 1 for `f32`).
+///
+/// # Errors
+///
+/// [`cv_core::Error::DimensionMismatch`] unless `src` has 3 and `dst` 4
+/// samples per pixel for the same number of pixels.
+///
+/// # Example
+///
+/// ```
+/// let mut rgba = [0u8; 8];
+/// cv_imgproc::add_alpha(&[1, 2, 3, 4, 5, 6], &mut rgba, 255)?;
+/// assert_eq!(rgba, [1, 2, 3, 255, 4, 5, 6, 255]);
+/// # Ok::<(), cv_core::Error>(())
+/// ```
+pub fn add_alpha<T: Copy + Send + Sync>(src: &[T], dst: &mut [T], alpha: T) -> crate::Result<()> {
+    check_alpha_lengths(src.len(), dst.len())?;
+    dst.par_chunks_mut(4096 * 4)
+        .zip(src.par_chunks(4096 * 3))
+        .for_each(|(dst, src)| {
+            for (d, s) in dst.as_chunks_mut().0.iter_mut().zip(src.as_chunks().0) {
+                let &[r, g, b] = s;
+                *d = [r, g, b, alpha];
+            }
+        });
+    Ok(())
+}
+
+/// Remove the alpha channel from interleaved RGBA or BGRA pixels
+/// (`COLOR_RGBA2RGB`). Colours are copied, not blended.
+///
+/// # Errors
+///
+/// [`cv_core::Error::DimensionMismatch`] unless `src` has 4 and `dst` 3
+/// samples per pixel for the same number of pixels.
+///
+/// # Example
+///
+/// ```
+/// let mut rgb = [0u8; 6];
+/// cv_imgproc::drop_alpha(&[1, 2, 3, 0, 4, 5, 6, 255], &mut rgb)?;
+/// assert_eq!(rgb, [1, 2, 3, 4, 5, 6]);
+/// # Ok::<(), cv_core::Error>(())
+/// ```
+pub fn drop_alpha<T: Copy + Send + Sync>(src: &[T], dst: &mut [T]) -> crate::Result<()> {
+    check_alpha_lengths(dst.len(), src.len())?;
+    dst.par_chunks_mut(4096 * 3)
+        .zip(src.par_chunks(4096 * 4))
+        .for_each(|(dst, src)| {
+            for (d, s) in dst.as_chunks_mut().0.iter_mut().zip(src.as_chunks().0) {
+                let &[r, g, b, _] = s;
+                *d = [r, g, b];
+            }
+        });
+    Ok(())
+}
+
+/// Exchange the red and blue channels in place: RGB to BGR and back, or RGBA
+/// to BGRA with `channels` 4.
+///
+/// # Errors
+///
+/// [`cv_core::Error::DimensionMismatch`] unless `channels` is 3 or 4 and
+/// divides the length of `pixels`.
+///
+/// # Example
+///
+/// ```
+/// let mut pixels = [1u8, 2, 3, 4, 5, 6];
+/// cv_imgproc::swap_red_blue(&mut pixels, 3)?;
+/// assert_eq!(pixels, [3, 2, 1, 6, 5, 4]);
+/// # Ok::<(), cv_core::Error>(())
+/// ```
+pub fn swap_red_blue<T: Send>(pixels: &mut [T], channels: usize) -> crate::Result<()> {
+    if !matches!(channels, 3 | 4) || !pixels.len().is_multiple_of(channels) {
+        return Err(cv_core::Error::DimensionMismatch(format!(
+            "cannot swap red and blue of {} samples in {channels} channels",
+            pixels.len()
+        )));
+    }
+    pixels.par_chunks_mut(4096 * channels).for_each(|chunk| {
+        for px in chunk.chunks_exact_mut(channels) {
+            px.swap(0, 2);
+        }
+    });
+    Ok(())
+}
+
+fn check_alpha_lengths(colour: usize, with_alpha: usize) -> crate::Result<()> {
+    if colour.is_multiple_of(3) && with_alpha.is_multiple_of(4) && colour / 3 == with_alpha / 4 {
+        return Ok(());
+    }
+    Err(cv_core::Error::DimensionMismatch(format!(
+        "{colour} samples of 3 channels and {with_alpha} of 4 are not the same number of pixels"
+    )))
+}
+
 pub fn adjust_brightness(src: &GrayImage, factor: f32) -> GrayImage {
     adjust_brightness_in_pool(src, factor, None)
 }

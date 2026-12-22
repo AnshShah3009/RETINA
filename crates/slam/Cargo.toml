@@ -20,6 +20,7 @@ nalgebra = { workspace = true }
 image = { workspace = true }
 
 [dev-dependencies]
+cv-eval = { workspace = true }
 futures = { workspace = true }
 
 [features]

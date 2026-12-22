@@ -14,6 +14,7 @@ pub mod canny_opencv;
 pub mod hough_standard;
 pub mod morph_rect;
 mod separable;
+pub(crate) mod sift_descriptor;
 pub mod simd;
 pub mod stereo_sad;
 pub mod template_match;
@@ -167,6 +168,7 @@ impl CpuBackend {
         h: usize,
         kx: &[T],
         ky: &[T],
+        border: BorderMode<T>,
     ) -> Result<()> {
         // Nothing to filter. The pooled byte buffer below would be empty, and
         // an empty `Vec<u8>` is not aligned for `T`, so the cast would panic.
@@ -191,8 +193,9 @@ impl CpuBackend {
             bytemuck::cast_slice_mut(&mut intermediate_vec[..required_bytes]);
 
         let plane = w * h;
-        separable::filter_rows(&src[..plane], intermediate, w, kx);
-        separable::filter_columns(intermediate, &mut dst[..plane], w, h, ky);
+        separable::filter_rows(&src[..plane], intermediate, w, kx, border);
+        let border = separable::after_rows(border, kx);
+        separable::filter_columns(intermediate, &mut dst[..plane], w, h, ky, border);
 
         pool.return_buffer(intermediate_vec);
         Ok(())
