@@ -296,9 +296,9 @@ impl CharucoCorners {
 }
 
 /// Camera model parsed from [`CharucoParameters`].
-struct Camera {
-    intrinsics: CameraIntrinsics,
-    distortion: Distortion,
+pub(crate) struct Camera {
+    pub(crate) intrinsics: CameraIntrinsics,
+    pub(crate) distortion: Distortion,
 }
 
 /// ChArUco detector
@@ -825,7 +825,11 @@ fn apply_homography(h: &Matrix3<f64>, p: [f64; 2]) -> Option<[f64; 2]> {
 /// points, decompose the homography from the board plane to normalised
 /// coordinates into `[r1 r2 t]`, then refine by Levenberg-Marquardt on the
 /// distorted reprojection error.
-fn estimate_planar_pose(obj: &[Point3<f64>], img: &[Point2<f64>], cam: &Camera) -> Option<Pose> {
+pub(crate) fn estimate_planar_pose(
+    obj: &[Point3<f64>],
+    img: &[Point2<f64>],
+    cam: &Camera,
+) -> Option<Pose> {
     let k = &cam.intrinsics;
     let undistorted = undistort_points(img, k, &cam.distortion).ok()?;
     let normalized: Vec<[f64; 2]> = undistorted
