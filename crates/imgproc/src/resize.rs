@@ -470,31 +470,36 @@ fn resample_kernel(
         return dst;
     }
 
-    let src_width = src_w as f32;
-    let src_height = src_h as f32;
-    let dst_width = dst_w.max(1) as f32;
-    let dst_height = dst_h.max(1) as f32;
     let row_len = dst_w as usize * channels;
+
+    // The taps of destination index `i` along one axis: source index (edge
+    // replicated) and weight. `stride` turns the index into a buffer offset.
+    let taps = |i: usize, src_len: u32, dst_len: u32, stride: usize| {
+        let f = (i as f32 + 0.5) * src_len as f32 / dst_len as f32 - 0.5;
+        let first = f.floor() as i32 - radius + 1;
+        weights(f).into_iter().enumerate().map(move |(k, w)| {
+            let s = (first + k as i32).clamp(0, src_len as i32 - 1) as usize;
+            (s * stride, w)
+        })
+    };
+    // A column's taps are the same in every row, so compute them once.
+    let columns: Vec<(usize, f32)> = (0..dst_w as usize)
+        .flat_map(|x| taps(x, src_w, dst_w, channels))
+        .collect();
+    let taps_per_column = columns.len() / dst_w as usize;
 
     dst.par_chunks_mut(row_len)
         .enumerate()
         .for_each(|(y, row)| {
-            let fy = (y as f32 + 0.5) * src_height / dst_height - 0.5;
-            let y0 = fy.floor() as i32;
-            let wy = weights(fy);
+            let rows: Vec<(usize, f32)> =
+                taps(y, src_h, dst_h, src_w as usize * channels).collect();
 
-            for x in 0..dst_w as usize {
-                let fx = (x as f32 + 0.5) * src_width / dst_width - 0.5;
-                let x0 = fx.floor() as i32;
-                let wx = weights(fx);
-
+            for (x, column) in columns.chunks_exact(taps_per_column).enumerate() {
                 let mut acc = [0.0f32; 4];
-                for (i, &wxi) in wx.iter().enumerate() {
-                    let sx = (x0 - radius + 1 + i as i32).clamp(0, src_w as i32 - 1) as usize;
-                    for (j, &wyj) in wy.iter().enumerate() {
-                        let sy = (y0 - radius + 1 + j as i32).clamp(0, src_h as i32 - 1) as usize;
+                for &(sx, wxi) in column {
+                    for &(sy, wyj) in &rows {
                         let w = wxi * wyj;
-                        let base = (sy * src_w as usize + sx) * channels;
+                        let base = sy + sx;
                         for c in 0..channels {
                             acc[c] += src[base + c] as f32 * w;
                         }
