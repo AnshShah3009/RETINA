@@ -2453,9 +2453,13 @@ impl ComputeContext for CpuBackend {
                             let old_v = plane[v_idx];
                             let old_w = plane[v_idx + 1];
 
-                            let new_w = (old_w + 1.0).min(50.0);
-                            plane[v_idx] = (old_v * old_w + tsdf_val) / new_w;
-                            plane[v_idx + 1] = new_w;
+                            // The mean is over the weight summed here; only
+                            // the stored weight is capped. Dividing by the
+                            // capped one added `tsdf_val / 50` on every
+                            // frame once the voxel was full.
+                            let sum_w = old_w + 1.0;
+                            plane[v_idx] = (old_v * old_w + tsdf_val) / sum_w;
+                            plane[v_idx + 1] = sum_w.min(50.0);
                         }
                     }
                 });
