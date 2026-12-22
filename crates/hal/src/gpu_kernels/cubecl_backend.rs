@@ -369,76 +369,6 @@ pub(crate) fn launch_conv2d_into(
 mod pointcloud {
     use super::*;
 
-    /// K-nearest-neighbours, one unit per query.
-    ///
-    /// Insertion sort into a fixed-size register array of capacity 32.
-    /// BUG(original): the original computed `dists[k_idx]` for `k_idx` in
-    /// `0..k` but only ever shifted/inserted within that range, and returned
-    /// distances for slots that were never filled when fewer than `k` points
-    /// existed. Here slots are initialised to `+inf` and the caller is
-    /// required to pass `k <= 32`; with `k > num_points` the trailing entries
-    /// stay `+inf` and index 0, which is the honest answer.
-    #[cube(launch_unchecked)]
-    pub fn knn_kernel(
-        points: &Tensor<f32>,
-        queries: &Tensor<f32>,
-        distances: &mut Tensor<f32>,
-        indices: &mut Tensor<u32>,
-        k: u32,
-        num_points: u32,
-        num_queries: u32,
-    ) {
-        let q = ABSOLUTE_POS;
-        if q >= num_queries as usize {
-            terminate!();
-        }
-
-        let kk = k as usize;
-        let n = num_points as usize;
-
-        // Fill with +inf so unfilled slots are distinguishable.
-        let mut dists = Array::new(32usize);
-        let mut idxs = Array::new(32usize);
-        for t in 0..32usize {
-            dists[t] = 1e30f32;
-            idxs[t] = 0u32;
-        }
-
-        let qx = queries[q * 3];
-        let qy = queries[q * 3 + 1];
-        let qz = queries[q * 3 + 2];
-
-        for p in 0..n {
-            let dx = qx - points[p * 3];
-            let dy = qy - points[p * 3 + 1];
-            let dz = qz - points[p * 3 + 2];
-            let d = dx * dx + dy * dy + dz * dz;
-
-            // Insertion into the sorted prefix.
-            let mut j = 0usize;
-            while j < kk {
-                if d < dists[j] {
-                    // Shift right.
-                    let mut s = kk - 1;
-                    while s > j {
-                        dists[s] = dists[s - 1];
-                        idxs[s] = idxs[s - 1];
-                        s -= 1;
-                    }
-                    dists[j] = d;
-                    idxs[j] = p as u32;
-                    break;
-                }
-                j += 1;
-            }
-        }
-
-        for j in 0..kk {
-            distances[q * kk + j] = dists[j];
-            indices[q * kk + j] = idxs[j];
-        }
-    }
-
     /// Voxel grid hashing.
     ///
     /// BUG(original): the original wrote the hash into column 0 and the point
@@ -500,55 +430,23 @@ pub fn pairwise_squared_distance(
     )
 }
 
-/// K-nearest-neighbours search.
+/// K-nearest-neighbours search: [`opt::knn`] without a search radius.
 ///
-/// `k` must be <= 32 (the register-array capacity compiled into the kernel).
+/// `k` must be <= 32.
+///
+/// BUG(original): the original computed `dists[k_idx]` for `k_idx` in
+/// `0..k` but only ever shifted/inserted within that range, and returned
+/// distances for slots that were never filled when fewer than `k` points
+/// existed. With `k > num_points` the trailing entries are `1e30` and index 0,
+/// which is the honest answer.
 pub fn knn(
     ctx: &CubeCLContext,
     points: &TensorHandle,
     queries: &TensorHandle,
     k: usize,
 ) -> crate::Result<(TensorHandle, TensorHandle)> {
-    let client = &ctx.client;
-
-    if k == 0 || k > 32 {
-        return Err(crate::Error::InvalidInput(
-            "knn requires 1 <= k <= 32".into(),
-        ));
-    }
-    if points.shape().len() != 2 || points.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(
-            "knn points must be [n, 3]".into(),
-        ));
-    }
-    if queries.shape().len() != 2 || queries.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(
-            "knn queries must be [n, 3]".into(),
-        ));
-    }
-
-    let num_points = points.shape()[0];
-    let num_queries = queries.shape()[0];
-
-    let distances = empty_contiguous(client, vec![num_queries, k], f32_storage());
-    let indices = empty_contiguous(client, vec![num_queries, k], u32_storage());
-
-    unsafe {
-        pointcloud::knn_kernel::launch_unchecked(
-            client,
-            cubes_for(num_queries),
-            CubeDim::new_1d(CUBE_DIM),
-            points.clone().into_arg(),
-            queries.clone().into_arg(),
-            distances.clone().into_arg(),
-            indices.clone().into_arg(),
-            k as u32,
-            num_points as u32,
-            num_queries as u32,
-        )
-    };
-
-    Ok((distances, indices))
+    let ctx = opt::OptimizedContext::new(ctx.client.clone(), false);
+    opt::knn(&ctx, points, queries, k, 0.0)
 }
 
 /// Voxel grid hashing for downsampling.

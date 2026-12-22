@@ -271,6 +271,15 @@ fn knn_never_returns_a_nan_point_and_leaves_a_nan_query_empty() {
 }
 
 #[test]
+fn knn_finds_points_further_than_the_empty_slot_value() {
+    // Squared distances of 1e32 and 4e32: finite, above the 1e30 padding.
+    let points = [1e16, 0.0, 0.0, 0.0, 2e16, 0.0];
+    let queries = [0.0, 0.0, 0.0];
+    let want = (vec![1e32, 4e32, EMPTY_SLOT], vec![0, 1, 0]);
+    check_knn(&points, &queries, 3, &want);
+}
+
+#[test]
 fn knn_of_an_empty_cloud_is_all_padding_and_of_no_queries_is_empty() {
     let queries = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
     for (name, c) in clients() {
@@ -531,5 +540,134 @@ fn icp_accepts_an_empty_source() {
         assert_eq!(j.shape()[..], [0, 6], "{name}");
         let (jtj, jtr) = opt::accumulate_normal_equations(&c, &j, &r).unwrap();
         assert_eq!((jtj, jtr), ([0.0; 36], [0.0; 6]), "{name}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timing against the hand-written WGSL
+// ---------------------------------------------------------------------------
+//
+//   cargo test -p cv-hal --features cubecl --test cubecl_3d -- \
+//       --ignored --nocapture --test-threads 1 timing
+//
+// Inputs are resident on the device before the clock starts, and every sample
+// ends with the results read back to the host.
+
+fn gpu() -> &'static cv_hal::gpu::GpuContext {
+    use cv_hal::gpu::GpuContext;
+    GpuContext::global()
+        .or_else(|_| pollster::block_on(GpuContext::init_global()))
+        .expect("wgpu adapter")
+}
+
+/// Median milliseconds of each candidate, after a warm-up that compiles the
+/// kernels. The candidates take turns within every sample, so other load on the
+/// GPU falls on all of them.
+fn print_medians(what: &str, samples: usize, runs: &mut [(&str, Box<dyn FnMut() + '_>)]) {
+    let mut ms = vec![Vec::new(); runs.len()];
+    for sample in 0..samples + 2 {
+        for ((_, run), ms) in runs.iter_mut().zip(&mut ms) {
+            let start = std::time::Instant::now();
+            run();
+            if sample >= 2 {
+                ms.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+    }
+    print!("{what}:");
+    for ((name, _), ms) in runs.iter().zip(&mut ms) {
+        ms.sort_by(f64::total_cmp);
+        print!("  {name} {:.2}", ms[samples / 2]);
+    }
+    println!("  ms");
+}
+
+fn as_vec4(points: &[f32]) -> Vec<[f32; 4]> {
+    points
+        .chunks_exact(3)
+        .map(|p| [p[0], p[1], p[2], 1.0])
+        .collect()
+}
+
+#[test]
+#[ignore = "timing"]
+fn timing_knn_against_knn_bruteforce_wgsl() {
+    use cv_hal::gpu_kernels::buffer_utils::{create_buffer, create_buffer_uninit, read_buffer};
+    use wgpu::BufferUsages as Usage;
+    let gpu = gpu();
+    println!("WGSL on {}", gpu.device.adapter_info().name);
+    for (n, nq) in [
+        (10_000, 10_000),
+        (100_000, 10_000),
+        (100_000, 100_000),
+        (1_000_000, 100_000),
+    ] {
+        let (points, _) = surface(n, 12345);
+        let (queries, _) = surface(nq, 777);
+        for k in [1usize, 8, 32] {
+            let samples = if n * nq > 10_000_000_000 { 5 } else { 21 };
+            let bytes = nq * k * 8;
+            let buffers = [
+                create_buffer(&gpu.device, &as_vec4(&points), Usage::STORAGE),
+                create_buffer(&gpu.device, &as_vec4(&queries), Usage::STORAGE),
+                create_buffer_uninit(&gpu.device, bytes, Usage::STORAGE | Usage::COPY_SRC),
+                create_buffer(
+                    &gpu.device,
+                    &[[n as u32, k as u32, nq as u32, 0]],
+                    Usage::UNIFORM,
+                ),
+            ];
+            let want = std::cell::RefCell::new(Vec::new());
+            let run_wgsl = || {
+                let pipeline = gpu.create_compute_pipeline(
+                    include_str!("../src/gpu_kernels/knn_bruteforce.wgsl"),
+                    "main",
+                );
+                let entries: Vec<_> = buffers
+                    .iter()
+                    .zip(0..)
+                    .map(|(b, binding)| wgpu::BindGroupEntry {
+                        binding,
+                        resource: b.as_entire_binding(),
+                    })
+                    .collect();
+                let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &entries,
+                });
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&pipeline);
+                    pass.set_bind_group(0, &group, &[]);
+                    pass.dispatch_workgroups((nq as u32).div_ceil(64), 1, 1);
+                }
+                gpu.queue.submit([encoder.finish()]);
+                let out = pollster::block_on(read_buffer::<f32>(
+                    gpu.device.clone(),
+                    &gpu.queue,
+                    &buffers[2],
+                    0,
+                    bytes,
+                ))
+                .unwrap();
+                *want.borrow_mut() = out;
+            };
+            let mut runs: Vec<(&str, Box<dyn FnMut()>)> = vec![("WGSL", Box::new(run_wgsl))];
+            for (name, c) in clients() {
+                let (p, q) = (up_points(&c, &points), up_points(&c, &queries));
+                let want = &want;
+                let run = move || {
+                    let (d, i) = opt::knn(&ctx(&c), &p, &q, k, 0.0).unwrap();
+                    let d = down(&c, &d);
+                    down_u32(&c, &i);
+                    let last = d.len() - 1;
+                    assert!((d[last] - want.borrow()[last * 2]).abs() <= 1e-5, "{name}");
+                };
+                runs.push((name, Box::new(run)));
+            }
+            print_medians(&format!("knn n={n} q={nq} k={k}"), samples, &mut runs);
+        }
     }
 }

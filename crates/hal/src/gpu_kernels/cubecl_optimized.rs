@@ -1439,6 +1439,10 @@ pub fn element_values_and_indices(
 // Point Cloud Operations
 // ============================================================================
 
+/// Four-component vectors in the shared tile of [`pointcloud_opt::knn_kernel`]:
+/// one block of three per unit, 3 KiB.
+const KNN_TILE_VECTORS: usize = proto::CUBE_DIM as usize * 3;
+
 mod pointcloud_opt {
     use super::*;
 
@@ -1541,10 +1545,61 @@ mod pointcloud_opt {
         morton_codes[idx] = code;
     }
 
-    /// k-NN with a distance-based early rejection.
+    #[cube]
+    fn norm_sq(x: f32, y: f32, z: f32) -> f32 {
+        x * x + y * y + z * z
+    }
+
+    /// Insert `(dist, index)` into the ascending list `dists`/`indices`.
     ///
-    /// `distances`/`indices` are `[num_queries, k]`. `k` must be <= 32 (the
-    /// register-array capacity compiled into the kernel).
+    /// Every slot is rewritten through a select, with the loop over the
+    /// compile-time `k` unrolled. All indices are constants, so the list lives
+    /// in registers, and units of a subgroup that insert at different positions
+    /// do not diverge. The strict comparison puts an equal distance after the
+    /// ones already there.
+    #[cube]
+    fn insert_neighbour(
+        dists: &mut Array<f32>,
+        indices: &mut Array<u32>,
+        dist: f32,
+        index: u32,
+        #[comptime] k: usize,
+    ) {
+        #[unroll]
+        for s in 1..k {
+            let slot = k - s;
+            let shift = dist < dists[slot - 1];
+            let place = dist < dists[slot];
+            dists[slot] = select(shift, dists[slot - 1], select(place, dist, dists[slot]));
+            indices[slot] = select(
+                shift,
+                indices[slot - 1],
+                select(place, index, indices[slot]),
+            );
+        }
+        let first = dist < dists[0];
+        dists[0] = select(first, dist, dists[0]);
+        indices[0] = select(first, index, indices[0]);
+    }
+
+    /// Brute-force k-NN, one unit per query. `distances`/`indices` are
+    /// `[num_queries, k]`, ascending.
+    ///
+    /// The points are visited in blocks of four: `blocks` is `points` bound a
+    /// second time as four-component vectors, and three of those hold four
+    /// points. Every unit of a cube scans the same blocks, so each stages one
+    /// in shared memory and all of them read the staged tile. The four
+    /// distances of a block are tested against the current k-th best together,
+    /// and a block that improves nothing costs no more than its arithmetic. The
+    /// zero to three points after the last whole block are read through
+    /// `points`.
+    ///
+    /// Units past the last query still stage their block and reach every
+    /// `sync_cube`.
+    ///
+    /// Only points with a squared distance strictly below `limit` count. A NaN
+    /// distance fails that test and is never returned. Slots nothing fills get
+    /// `empty_dist` and `empty_index`.
     ///
     /// BUG(original): the early-rejection test was dead code with an
     /// arithmetic slip. It computed
@@ -1559,89 +1614,172 @@ mod pointcloud_opt {
     /// but the branch body was `continue`, a statement CubeCL does not have,
     /// and more importantly the *name* is a lie: nothing about it stops early.
     /// The full `num_points` loop body always ran; only the insertion was
-    /// skipped. Worse, `for shift in (j + 1..k).rev()` is a Rust-1.26+ reversed
-    /// range syntax that has no CubeCL equivalent at all, so the insertion-sort
-    /// shift could not have expanded.
-    ///
-    /// The rejection test is kept (it does save the insertion work) and
-    /// expressed as a guarded block instead of `continue`. Everything else is
-    /// the same insertion sort as
-    /// [`crate::gpu_kernels::cubecl_backend::knn`].
+    /// skipped. The first port lost the comparison with `worst` altogether, so
+    /// every point was compared with up to `k` slots; it is back.
     #[cube(launch_unchecked)]
-    pub fn knn_early_stop_kernel(
+    pub fn knn_kernel(
         points: &Tensor<f32>,
+        blocks: &Tensor<Vector<f32, Const<4>>>,
         queries: &Tensor<f32>,
         distances: &mut Tensor<f32>,
         indices: &mut Tensor<u32>,
-        k: usize,
-        num_points: usize,
-        num_queries: usize,
-        max_search_radius: f32,
+        num_points: u32,
+        num_queries: u32,
+        limit: f32,
+        empty_dist: f32,
+        empty_index: u32,
+        #[comptime] k: usize,
     ) {
         let q_idx = ABSOLUTE_POS;
-        if q_idx >= num_queries {
-            terminate!();
+        let live = q_idx < num_queries as usize;
+        let mut qx = 0.0f32;
+        let mut qy = 0.0f32;
+        let mut qz = 0.0f32;
+        if live {
+            qx = queries[q_idx * 3];
+            qy = queries[q_idx * 3 + 1];
+            qz = queries[q_idx * 3 + 2];
         }
 
-        let qx = queries[q_idx * 3];
-        let qy = queries[q_idx * 3 + 1];
-        let qz = queries[q_idx * 3 + 2];
-
-        let mut local_dists = Array::new(32usize);
-        let mut local_indices = Array::new(32usize);
-        let mut t = 0usize;
-        while t < 32usize {
-            local_dists[t] = 1e30f32;
-            local_indices[t] = 0u32;
-            t += 1usize;
+        let mut best_d = Array::<f32>::new(k);
+        let mut best_i = Array::<u32>::new(k);
+        #[unroll]
+        for t in 0..k {
+            best_d[t] = limit;
+            best_i[t] = empty_index;
         }
+        let mut worst = limit;
 
-        let enabled = max_search_radius > 0.0;
-        let mut radius_sq = 1e30f32;
-        if enabled {
-            radius_sq = max_search_radius * max_search_radius;
-        }
+        // One block per unit: x0 y0 z0 x1 | y1 z1 x2 y2 | z2 x3 y3 z3
+        let mut tile = Shared::<[Vector<f32, Const<4>>]>::new_slice(KNN_TILE_VECTORS);
+        let num_blocks = num_points / 4;
+        let mut first = 0u32;
+        while first < num_blocks {
+            let own = first + UNIT_POS;
+            if own < num_blocks {
+                let from = own as usize * 3;
+                let to = UNIT_POS as usize * 3;
+                tile[to] = blocks[from];
+                tile[to + 1] = blocks[from + 1];
+                tile[to + 2] = blocks[from + 2];
+            }
+            sync_cube();
 
-        for p_idx in 0..num_points {
-            let px = points[p_idx * 3];
-            let py = points[p_idx * 3 + 1];
-            let pz = points[p_idx * 3 + 2];
-
-            let dx = qx - px;
-            let dy = qy - py;
-            let dz = qz - pz;
-            let dist = dx * dx + dy * dy + dz * dz;
-
-            // Reject anything outside the search radius outright.
-            if dist > radius_sq {
-                // Outside the radius: skip this point entirely.
-            } else {
-                let mut j = 0usize;
-                while j < k {
-                    if dist < local_dists[j] {
-                        // Shift the sorted tail right by one.
-                        let mut shift = k - 1;
-                        while shift > j {
-                            local_dists[shift] = local_dists[shift - 1];
-                            local_indices[shift] = local_indices[shift - 1];
-                            shift -= 1;
-                        }
-                        local_dists[j] = dist;
-                        local_indices[j] = p_idx as u32;
-                        break;
+            if live {
+                let mut staged = num_blocks - first;
+                if staged > CUBE_DIM {
+                    staged = CUBE_DIM;
+                }
+                for b in 0..staged {
+                    let at = b as usize * 3;
+                    let u = tile[at];
+                    let v = tile[at + 1];
+                    let w = tile[at + 2];
+                    let d0 = norm_sq(
+                        qx - u.extract(0usize),
+                        qy - u.extract(1usize),
+                        qz - u.extract(2usize),
+                    );
+                    let d1 = norm_sq(
+                        qx - u.extract(3usize),
+                        qy - v.extract(0usize),
+                        qz - v.extract(1usize),
+                    );
+                    let d2 = norm_sq(
+                        qx - v.extract(2usize),
+                        qy - v.extract(3usize),
+                        qz - w.extract(0usize),
+                    );
+                    let d3 = norm_sq(
+                        qx - w.extract(1usize),
+                        qy - w.extract(2usize),
+                        qz - w.extract(3usize),
+                    );
+                    if d0 < worst || d1 < worst || d2 < worst || d3 < worst {
+                        // Each insertion is a no-op for a distance that does not
+                        // beat the list, so only the block as a whole branches.
+                        let p = (first + b) * 4;
+                        insert_neighbour(&mut best_d, &mut best_i, d0, p, k);
+                        insert_neighbour(&mut best_d, &mut best_i, d1, p + 1, k);
+                        insert_neighbour(&mut best_d, &mut best_i, d2, p + 2, k);
+                        insert_neighbour(&mut best_d, &mut best_i, d3, p + 3, k);
+                        worst = best_d[k - 1];
                     }
-                    j += 1;
                 }
             }
+            sync_cube();
+            first += CUBE_DIM;
         }
 
-        let mut j = 0usize;
-        while j < k {
-            distances[q_idx * k + j] = local_dists[j];
-            indices[q_idx * k + j] = local_indices[j];
-            j += 1;
+        if live {
+            for p in num_blocks * 4..num_points {
+                let at = p as usize * 3;
+                let d = norm_sq(qx - points[at], qy - points[at + 1], qz - points[at + 2]);
+                insert_neighbour(&mut best_d, &mut best_i, d, p, k);
+            }
+
+            #[unroll]
+            for t in 0..k {
+                let filled = best_d[t] < limit;
+                distances[q_idx * k + t] = select(filled, best_d[t], empty_dist);
+                indices[q_idx * k + t] = best_i[t];
+            }
         }
     }
+}
+
+/// Distance written to a k-NN slot that no point fills. Its index is 0.
+const EMPTY_NEIGHBOUR: f32 = 1e30;
+
+/// The bound to compare squared distances against with `<`, so that a distance
+/// of exactly `radius` is still inside.
+fn below_radius(radius: f32) -> f32 {
+    (radius * radius).next_up()
+}
+
+/// Launch [`pointcloud_opt::knn_kernel`] on validated clouds.
+fn launch_knn(
+    client: &Client,
+    points: &TensorHandle,
+    queries: &TensorHandle,
+    k: usize,
+    limit: f32,
+    empty_index: u32,
+) -> (TensorHandle, TensorHandle) {
+    let num_queries = queries.shape()[0];
+    let distances = empty_contiguous(client, vec![num_queries, k], f32_storage());
+    let indices = empty_contiguous(client, vec![num_queries, k], u32_storage());
+    if num_queries == 0 {
+        return (distances, indices);
+    }
+    // A cloud without one whole block never reads `blocks`, but wgpu refuses to
+    // bind fewer bytes than one vector.
+    let blocks = if points.shape()[0] < 4 {
+        empty_contiguous(client, vec![4], f32_storage())
+    } else {
+        points.clone()
+    };
+
+    unsafe {
+        pointcloud_opt::knn_kernel::launch_unchecked(
+            client,
+            cubes_for(num_queries),
+            CubeDim::new_1d(CUBE_DIM),
+            points.clone().into_arg(),
+            blocks.into_arg(),
+            queries.clone().into_arg(),
+            distances.clone().into_arg(),
+            indices.clone().into_arg(),
+            points.shape()[0] as u32,
+            num_queries as u32,
+            limit,
+            EMPTY_NEIGHBOUR,
+            empty_index,
+            k,
+        )
+    };
+
+    (distances, indices)
 }
 
 /// Pairwise squared distance between all point pairs.
@@ -1732,15 +1870,20 @@ pub fn morton_codes(
     Ok(codes)
 }
 
-/// k-NN with a distance-based early rejection.
+/// Exact k-NN by brute force on the device.
 ///
 /// * `points` — `[num_points, 3]`
 /// * `queries` — `[num_queries, 3]`
-/// * `k` — 1..=32
+/// * `k` — 1..=32; a kernel is compiled per `k`
 /// * `max_search_radius` — points further than this are skipped entirely;
 ///   `<= 0` disables the rejection
 ///
-/// BUG(original): see [`pointcloud_opt::knn_early_stop_kernel`] — the
+/// Returns squared distances and indices, both `[num_queries, k]`, ascending;
+/// the smaller index comes first on a tie. When fewer than `k` points qualify
+/// the remaining slots hold distance `1e30` and index 0. A point or a query
+/// with a NaN coordinate has no neighbours.
+///
+/// BUG(original): see [`pointcloud_opt::knn_kernel`] — the
 /// "early stop" never stopped anything and the insertion sort could not have
 /// expanded.
 pub fn knn(
@@ -1750,47 +1893,19 @@ pub fn knn(
     k: usize,
     max_search_radius: f32,
 ) -> crate::Result<(TensorHandle, TensorHandle)> {
-    let client = ctx.client();
     if k == 0 || k > 32 {
         return Err(crate::Error::InvalidInput(
             "knn requires 1 <= k <= 32".into(),
         ));
     }
-    if points.shape().len() != 2 || points.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(format!(
-            "points must be [n, 3], got {:?}",
-            points.shape()
-        )));
-    }
-    if queries.shape().len() != 2 || queries.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(format!(
-            "queries must be [n, 3], got {:?}",
-            queries.shape()
-        )));
-    }
-    let num_points = points.shape()[0];
-    let num_queries = queries.shape()[0];
-
-    let distances = empty_contiguous(client, vec![num_queries, k], f32_storage());
-    let indices = empty_contiguous(client, vec![num_queries, k], u32_storage());
-
-    unsafe {
-        pointcloud_opt::knn_early_stop_kernel::launch_unchecked(
-            client,
-            cubes_for(num_queries),
-            CubeDim::new_1d(CUBE_DIM),
-            points.clone().into_arg(),
-            queries.clone().into_arg(),
-            distances.clone().into_arg(),
-            indices.clone().into_arg(),
-            k,
-            num_points,
-            num_queries,
-            max_search_radius,
-        )
+    expect_points(points, "points")?;
+    expect_points(queries, "queries")?;
+    let limit = if max_search_radius > 0.0 {
+        below_radius(max_search_radius)
+    } else {
+        f32::INFINITY
     };
-
-    Ok((distances, indices))
+    Ok(launch_knn(ctx.client(), points, queries, k, limit, 0))
 }
 
 // ============================================================================
