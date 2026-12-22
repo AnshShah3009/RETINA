@@ -5,7 +5,7 @@
 
 use nalgebra::{Matrix4, Point3, Vector3};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use cv_core::CameraIntrinsicsF32;
 use cv_runtime::orchestrator::RuntimeRunner;
@@ -69,7 +69,7 @@ impl VoxelBlock {
         let w = self.weights[idx];
         self.tsdf[idx] = (self.tsdf[idx] * w + tsdf) / (w + 1.0);
         let old = self.colors[idx];
-        let mix = |o: u8, c: u8| ((o as f32 * w + c as f32) / (w + 1.0)) as u8;
+        let mix = |o: u8, c: u8| ((o as f32 * w + c as f32) / (w + 1.0)).round() as u8;
         self.colors[idx] = Vector3::new(
             mix(old.x, color.x),
             mix(old.y, color.y),
@@ -254,10 +254,14 @@ impl TSDFVolume {
         // Written to reject NaN as well as out-of-range depths.
         let valid_depth = |d: f32| d > 0.0 && d <= MAX_INTEGRATION_DEPTH;
 
-        let touched: HashSet<(i32, i32, i32)> = group.run(|| {
+        let touched: hashbrown::HashSet<(i32, i32, i32)> = group.run(|| {
             (0..height)
                 .into_par_iter()
-                .fold(HashSet::new, |mut set, v| {
+                .fold(hashbrown::HashSet::new, |mut set, v| {
+                    // The blocks of the previous pixel's ray, in order. This
+                    // ray almost always meets the same ones, and comparing with
+                    // them saves nearly every hash insertion.
+                    let mut previous: Vec<(i32, i32, i32)> = Vec::new();
                     for u in 0..width {
                         // Lengths were validated above, before the parallel
                         // region, so every index is in range.
@@ -274,21 +278,32 @@ impl TSDFVolume {
                         // Samples at most half a voxel apart in 3D.
                         let len = (rx * rx + ry * ry + 1.0).sqrt();
                         let steps = ((z1 - z0) * len / (0.5 * vs)).ceil().max(1.0) as usize;
+                        let mut met = 0;
                         for i in 0..=steps {
                             let z = z0 + (z1 - z0) * i as f32 / steps as f32;
                             let p = extrinsics.transform_point(&Point3::new(rx * z, ry * z, z));
-                            set.insert((
+                            let block = (
                                 ((p.x / vs).floor() as i32).div_euclid(bs),
                                 ((p.y / vs).floor() as i32).div_euclid(bs),
                                 ((p.z / vs).floor() as i32).div_euclid(bs),
-                            ));
+                            );
+                            if met > 0 && previous[met - 1] == block {
+                                continue;
+                            }
+                            if previous.get(met) != Some(&block) {
+                                previous.truncate(met);
+                                previous.push(block);
+                                set.insert(block);
+                            }
+                            met += 1;
                         }
                     }
                     set
                 })
-                .reduce(HashSet::new, |mut a, b| {
-                    a.extend(b);
-                    a
+                .reduce(hashbrown::HashSet::new, |a, b| {
+                    let (mut large, small) = if a.len() < b.len() { (b, a) } else { (a, b) };
+                    large.extend(small);
+                    large
                 })
         });
 
@@ -298,7 +313,7 @@ impl TSDFVolume {
         let mut targets: Vec<&mut VoxelBlock> = self
             .blocks
             .iter_mut()
-            .filter(|(c, _)| touched.contains(c))
+            .filter(|(c, _)| touched.contains(*c))
             .map(|(_, b)| b)
             .collect();
 
@@ -367,6 +382,8 @@ impl TSDFVolume {
     /// cells straddling a block seam are meshed. They used to be skipped -
     /// cells ran `0..BLOCK_SIZE - 1` within each block - which left a
     /// one-voxel crack every eight voxels.
+    ///
+    /// Triangles are ordered by block, then by cell.
     pub fn extract_mesh(&self) -> Vec<Triangle> {
         const CORNERS: [(usize, usize, usize); 8] = [
             (0, 0, 0),
@@ -379,9 +396,10 @@ impl TSDFVolume {
             (0, 1, 1),
         ];
         let n = VoxelBlock::BLOCK_SIZE;
-        let mut triangles = Vec::new();
 
-        for (&(bx, by, bz), block) in &self.blocks {
+        let mesh_block = |&(bx, by, bz): &(i32, i32, i32)| {
+            let mut triangles = Vec::new();
+            let block = &self.blocks[&(bx, by, bz)];
             // This block and its +x / +y / +z neighbours, indexed by
             // `dx | dy << 1 | dz << 2`.
             let neighbours: [Option<&VoxelBlock>; 8] = core::array::from_fn(|i| {
@@ -427,36 +445,123 @@ impl TSDFVolume {
                     }
                 }
             }
-        }
+            triangles
+        };
 
-        triangles
+        self.sorted_blocks()
+            .par_iter()
+            .flat_map_iter(mesh_block)
+            .collect()
     }
 
-    /// Extract point cloud from surface (zero-crossings)
+    /// The coordinates of every block, in order: the blocks live in a `HashMap`,
+    /// whose order changes from run to run.
+    fn sorted_blocks(&self) -> Vec<(i32, i32, i32)> {
+        let mut coords: Vec<(i32, i32, i32)> = self.blocks.keys().copied().collect();
+        coords.sort_unstable();
+        coords
+    }
+
+    /// Extract the surface points: `(position, normal, colour)` of every zero
+    /// crossing between two voxels adjacent along x, y or z.
+    ///
+    /// As in Open3D's `extract_point_cloud`, both voxels must have been
+    /// observed and lie inside the truncation band, and the position and colour
+    /// are interpolated to where the distance is zero. The normal is the
+    /// distance gradient, which points out of the surface, towards the camera.
+    ///
+    /// Points are ordered by block, then by voxel.
     pub fn extract_point_cloud(&self) -> Vec<(Point3<f32>, Vector3<f32>, Vector3<u8>)> {
+        self.sorted_blocks()
+            .par_iter()
+            .flat_map_iter(|&block| self.block_surface_points(block))
+            .collect()
+    }
+
+    /// The zero crossings from each voxel of one block to its +x, +y and +z
+    /// neighbours.
+    fn block_surface_points(
+        &self,
+        (bx, by, bz): (i32, i32, i32),
+    ) -> Vec<(Point3<f32>, Vector3<f32>, Vector3<u8>)> {
+        let n = VoxelBlock::BLOCK_SIZE as i32;
+        // The block and the 26 around it, so neither a crossing nor a gradient
+        // stops at a block face.
+        let around: [Option<&VoxelBlock>; 27] = core::array::from_fn(|i| {
+            let i = i as i32;
+            self.blocks
+                .get(&(bx + i % 3 - 1, by + i / 3 % 3 - 1, bz + i / 9 - 1))
+        });
+        // An observed voxel at block-relative coordinates in `-n..2 * n`.
+        let sample = |v: [i32; 3]| -> Option<(f32, Vector3<u8>)> {
+            let block = v.map(|c| c.div_euclid(n) + 1);
+            let local = v.map(|c| c.rem_euclid(n) as usize);
+            let b = around[(block[0] + 3 * block[1] + 9 * block[2]) as usize]?;
+            let idx = VoxelBlock::voxel_index((local[0], local[1], local[2]));
+            (b.weights[idx] > 0.0).then(|| (b.tsdf[idx], b.colors[idx]))
+        };
+        // Distance gradient at a voxel, from its observed neighbours only: an
+        // unobserved voxel holds a placeholder. One-sided where one is missing.
+        let gradient = |v: [i32; 3], centre: f32| -> Vector3<f32> {
+            Vector3::from_fn(|axis, _| {
+                let at = |step: i32| {
+                    let mut w = v;
+                    w[axis] += step;
+                    sample(w).map(|(t, _)| t)
+                };
+                match (at(-1), at(1)) {
+                    (Some(lo), Some(hi)) => (hi - lo) / 2.0,
+                    (Some(lo), None) => centre - lo,
+                    (None, Some(hi)) => hi - centre,
+                    (None, None) => 0.0,
+                }
+            })
+        };
+        // Open3D's bounds: a value at the truncation limit says only that the
+        // surface is at least that far away, so it cannot place a crossing.
+        let in_band = |t: f32| (-0.98..0.98).contains(&t);
+
         let mut points = Vec::new();
-
-        for (block_coords, block) in &self.blocks {
-            for z in 0..VoxelBlock::BLOCK_SIZE {
-                for y in 0..VoxelBlock::BLOCK_SIZE {
-                    for x in 0..VoxelBlock::BLOCK_SIZE {
-                        let local = (x, y, z);
-                        let tsdf = block.get_tsdf(local);
-                        let weight = block.weights[VoxelBlock::voxel_index(local)];
-
-                        // Check if this is a surface voxel (near zero crossing)
-                        if weight > 0.0 && tsdf.abs() < 0.1 {
-                            let world_pos = self.voxel_to_world(*block_coords, local);
-                            let normal = self.estimate_normal(*block_coords, local);
-                            let color = block.colors[VoxelBlock::voxel_index(local)];
-
-                            points.push((world_pos, normal, color));
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let v0 = [x, y, z];
+                    let Some((t0, c0)) = sample(v0).filter(|&(t, _)| in_band(t)) else {
+                        continue;
+                    };
+                    let p0 = self
+                        .voxel_to_world((bx, by, bz), (x as usize, y as usize, z as usize))
+                        .coords;
+                    for axis in 0..3 {
+                        let mut v1 = v0;
+                        v1[axis] += 1;
+                        let Some((t1, c1)) = sample(v1).filter(|&(t, _)| in_band(t)) else {
+                            continue;
+                        };
+                        // Zero counts as outside, as in `extract_mesh`, so a
+                        // surface through a voxel centre is found exactly once.
+                        if (t0 < 0.0) == (t1 < 0.0) {
+                            continue;
                         }
+                        let s = t0 / (t0 - t1);
+                        let mut p = p0;
+                        p[axis] += s * self.voxel_size;
+                        let normal = gradient(v0, t0).lerp(&gradient(v1, t1), s);
+                        let color = c0.zip_map(&c1, |a, b| {
+                            (a as f32 + s * (b as f32 - a as f32)).round() as u8
+                        });
+                        points.push((
+                            Point3::from(p),
+                            // A locally flat region has a zero gradient; guard
+                            // against dividing by zero so the normal stays
+                            // finite (zeros) instead of becoming NaN.
+                            normal.try_normalize(1e-8).unwrap_or(Vector3::zeros()),
+                            color,
+                        ));
                     }
                 }
             }
         }
-
         points
     }
 
@@ -476,41 +581,6 @@ impl TSDFVolume {
             (vy as f32 + 0.5) * self.voxel_size,
             (vz as f32 + 0.5) * self.voxel_size,
         )
-    }
-
-    fn estimate_normal(
-        &self,
-        block_coords: (i32, i32, i32),
-        local: (usize, usize, usize),
-    ) -> Vector3<f32> {
-        // Simple central difference gradient
-        let x = local.0;
-        let y = local.1;
-        let z = local.2;
-
-        let dx = self.get_tsdf_safe(block_coords, (x + 1, y, z))
-            - self.get_tsdf_safe(block_coords, (x.saturating_sub(1), y, z));
-        let dy = self.get_tsdf_safe(block_coords, (x, y + 1, z))
-            - self.get_tsdf_safe(block_coords, (x, y.saturating_sub(1), z));
-        let dz = self.get_tsdf_safe(block_coords, (x, y, z + 1))
-            - self.get_tsdf_safe(block_coords, (x, y, z.saturating_sub(1)));
-
-        // A locally flat region has a zero gradient; guard against dividing by
-        // zero so the normal stays finite (zeros) instead of becoming NaN.
-        Vector3::new(dx, dy, dz)
-            .try_normalize(1e-8)
-            .unwrap_or(Vector3::zeros())
-    }
-
-    fn get_tsdf_safe(&self, block_coords: (i32, i32, i32), local: (usize, usize, usize)) -> f32 {
-        if let Some(block) = self.blocks.get(&block_coords) {
-            let x = local.0.min(VoxelBlock::BLOCK_SIZE - 1);
-            let y = local.1.min(VoxelBlock::BLOCK_SIZE - 1);
-            let z = local.2.min(VoxelBlock::BLOCK_SIZE - 1);
-            block.get_tsdf((x, y, z))
-        } else {
-            1.0 // Empty space
-        }
     }
 }
 
@@ -1115,14 +1185,38 @@ mod tests {
     }
 
     #[test]
-    fn test_estimate_normal_flat_region_is_finite() {
+    fn test_surface_point_normal_with_zero_gradient_is_finite() {
         let mut volume = TSDFVolume::new(0.02, 0.06);
-        // A uniform block has a zero gradient everywhere.
-        volume.blocks.insert((0, 0, 0), VoxelBlock::new((0, 0, 0)));
+        // The sign alternates along x, so there is a crossing at every step but
+        // the central differences on both sides of it are zero.
+        let mut block = VoxelBlock::new((0, 0, 0));
+        for i in 0..VoxelBlock::VOXELS_PER_BLOCK {
+            block.tsdf[i] = if i % 2 == 0 { 0.5 } else { -0.5 };
+            block.weights[i] = 1.0;
+        }
+        volume.blocks.insert((0, 0, 0), block);
 
-        let normal = volume.estimate_normal((0, 0, 0), (4, 4, 4));
-        assert_eq!(normal, Vector3::zeros());
-        assert!(normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite());
+        let points = volume.extract_point_cloud();
+        assert_eq!(points.len(), 7 * 8 * 8);
+        assert!(
+            points
+                .iter()
+                .all(|(_, n, _)| n.iter().all(|c| c.is_finite()))
+        );
+        assert!(points.iter().any(|(_, n, _)| *n == Vector3::zeros()));
+    }
+
+    /// The colour is a running mean kept in 8 bits. Truncating it lost up to a
+    /// level per frame, so noise pulled the colour down to its darkest value.
+    #[test]
+    fn colour_noise_averages_out_instead_of_darkening() {
+        let mut block = VoxelBlock::new((0, 0, 0));
+        for i in 0..100 {
+            let c = if i % 2 == 0 { 90 } else { 110 };
+            block.fuse(0, 0.0, Vector3::new(c, c, c), 100.0);
+        }
+        let got = block.colors[0].x;
+        assert!((98..=102).contains(&got), "the mean is 100, got {got}");
     }
 
     /// `MC_EDGE_TABLE` must agree with the sign rule that defines it.

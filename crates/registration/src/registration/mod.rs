@@ -160,6 +160,7 @@ pub fn registration_icp_point_to_plane(
     // surface after one iteration: reported 1.43e-2, actual 1.03e-6), and the only stop
     // was `rmse < 1e-6`, which noisy data never reaches.
     let mut transformation = *init_transformation;
+    let mut frame = SolveFrame::new(source, init_transformation);
     let mut correspondences = find_correspondences(
         source,
         &target_nn,
@@ -188,48 +189,25 @@ pub fn registration_icp_point_to_plane(
 
     for iter in 0..max_iterations {
         // Point-to-plane normal equations at the current pose.
-        let mut ata = nalgebra::Matrix6::<f32>::zeros();
-        let mut atb = nalgebra::Vector6::<f32>::zeros();
-
-        // Correspondences that actually contribute geometry. A target without
-        // normals gives none, `ata` stays zero, and the solve would leave the
-        // pose untouched while the metrics reported a perfect fit. A target
-        // cloud with no normals is the *normal* case, since `PointCloud`
-        // makes the field optional, so it is reported as a failure.
-        let mut n_used = 0usize;
-        if let Some(normals) = target.normals.as_ref() {
-            for &(src_idx, tgt_idx, _) in &correspondences {
-                n_used += 1;
-                let (jacobian, residual) = point_to_plane_row(
-                    &transformed_source_point(&source.points[src_idx], &transformation),
-                    &target.points[tgt_idx],
-                    &normals[tgt_idx],
-                );
-                ata += jacobian * jacobian.transpose();
-                atb += jacobian * residual;
-            }
-        }
-        if n_used < 3 {
-            return None;
-        }
+        //
+        // A target without normals gives no geometry at all: `ata` would stay
+        // zero, and the solve would leave the pose untouched while the metrics
+        // reported a perfect fit. A target cloud with no normals is the
+        // *normal* case, since `PointCloud` makes the field optional, so it is
+        // reported as a failure.
+        let normals = target
+            .normals
+            .as_ref()
+            .filter(|n| n.len() == target.points.len())?;
+        let (ata, atb) = frame.normal_equations(&correspondences, |&(s, t, _)| {
+            (source.points[s], target.points[t], normals[t])
+        });
 
         // A singular `A` means the correspondences cannot determine a rigid
         // motion - a collinear target, a planar one with identical normals.
-        // The pseudo-inverse recovers the solvable subspace; if even that fails,
+        // `SolveFrame::step` recovers the solvable subspace; if even that fails,
         // `None` - never a perfect score for a transform that never moved.
-        let delta = match ata.try_inverse() {
-            Some(ata_inv) => -(ata_inv * atb),
-            None => {
-                let Ok(pinv) = ata.pseudo_inverse(1e-6) else {
-                    return None;
-                };
-                -(pinv * atb)
-            }
-        };
-        if !delta.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        transformation = compose_point_to_plane_update(&transformation, &delta);
+        transformation = frame.step(&ata, &atb)?;
         iterations = iter + 1;
 
         // Re-evaluate at the pose just reached.
@@ -274,8 +252,8 @@ const RELATIVE_RMSE: f32 = 1e-6;
 
 /// Source point the point-to-plane residual is linearised at.
 ///
-/// The GPU loop uploads this point and hands the accumulator the identity,
-/// because the pose is already applied. Linearising the raw point and then
+/// The GPU loop uploads this point to find its correspondences, and
+/// [`SolveFrame`] linearises at the same point about its centre. Linearising the raw point and then
 /// composing `update * initial` applies the initial pose twice: a source point
 /// at x = 1, a target at x = 0 with normal +x, and an initial translation of
 /// -1 (already correct) produces a twist of -1 from the untransformed point,
@@ -300,11 +278,130 @@ pub(crate) fn pack_points_xyz1(points: &[Point3<f32>], pose: &Matrix4<f32>) -> V
     packed
 }
 
+/// Eigenvalues below this fraction of the largest count as zero in
+/// [`SolveFrame::step`]. The inputs are f32, so a direction that is truly
+/// undetermined (the spin of a plane) shows up as the square of f32 rounding,
+/// about 1e-14.
+const RCOND: f64 = 1e-10;
+
+/// The coordinates the normal equations are built and solved in: origin at the
+/// centroid of the source under the initial pose, unit length its RMS radius.
+///
+/// The rotation rows of the Jacobian are lever arms about the origin. About the
+/// world origin, a cloud 500 units away gives rotation and translation columns
+/// that agree to 1 part in 500, and the squares in `J^T J` lose more digits
+/// than f32 has. About its own centre the two decouple.
+pub(crate) struct SolveFrame {
+    centre: nalgebra::Vector3<f64>,
+    radius: f64,
+    /// The running pose, followed by the shift of the centre to the origin.
+    local_pose: Matrix4<f64>,
+}
+
+impl SolveFrame {
+    pub(crate) fn new(source: &PointCloud, pose: &Matrix4<f32>) -> Self {
+        let pose = pose.cast::<f64>();
+        let moved = || {
+            source
+                .points
+                .iter()
+                .map(|p| pose.transform_point(&p.cast()).coords)
+                .filter(|p| p.iter().all(|c| c.is_finite()))
+        };
+        let n = moved().count().max(1) as f64;
+        let centre = moved().sum::<nalgebra::Vector3<f64>>() / n;
+        let radius = (moved().map(|p| (p - centre).norm_squared()).sum::<f64>() / n).sqrt();
+        Self {
+            centre,
+            radius: if radius > 0.0 { radius } else { 1.0 },
+            local_pose: Matrix4::new_translation(&-centre) * pose,
+        }
+    }
+
+    /// A raw source point, moved by the running pose, in this frame.
+    pub(crate) fn source_point(&self, p: &Point3<f32>) -> Point3<f32> {
+        self.local_pose.transform_point(&p.cast()).cast()
+    }
+
+    /// A target point in this frame.
+    pub(crate) fn target_point(&self, q: &Point3<f32>) -> Point3<f32> {
+        (q.cast::<f64>() - self.centre).cast()
+    }
+
+    /// `J^T J` and `J^T r` of the point-to-plane residuals over `items`, where
+    /// `row` gives the raw source point, target point and target normal of one.
+    ///
+    /// Summed in fixed chunks, so the result does not depend on the thread count.
+    fn normal_equations<C: Sync>(
+        &self,
+        items: &[C],
+        row: impl Fn(&C) -> (Point3<f32>, Point3<f32>, nalgebra::Vector3<f32>) + Sync,
+    ) -> (nalgebra::Matrix6<f64>, nalgebra::Vector6<f64>) {
+        let zero = || (nalgebra::Matrix6::zeros(), nalgebra::Vector6::zeros());
+        let partial: Vec<(nalgebra::Matrix6<f64>, nalgebra::Vector6<f64>)> = items
+            .par_chunks(4096)
+            .map(|chunk| {
+                let (mut ata, mut atb) = zero();
+                for item in chunk {
+                    let (p, q, n) = row(item);
+                    let (jacobian, residual) =
+                        point_to_plane_row(&self.source_point(&p), &self.target_point(&q), &n);
+                    let jacobian = jacobian.cast::<f64>();
+                    ata += jacobian * jacobian.transpose();
+                    atb += jacobian * f64::from(residual);
+                }
+                (ata, atb)
+            })
+            .collect();
+        partial
+            .into_iter()
+            .fold(zero(), |sum, part| (sum.0 + part.0, sum.1 + part.1))
+    }
+
+    /// Apply the Gauss-Newton step of `ata * delta = -atb`, built from rows of
+    /// this frame, and return the new running pose in world coordinates.
+    ///
+    /// Directions whose eigenvalue is below [`RCOND`] of the largest are not
+    /// determined by the correspondences and get no motion. An exact inverse
+    /// only notices a singular matrix when rounding happens to leave it exactly
+    /// singular, which a plane facing along an axis does and a tilted one does
+    /// not. `None` if nothing is determined, or a value is not finite.
+    pub(crate) fn step(
+        &mut self,
+        ata: &nalgebra::Matrix6<f64>,
+        atb: &nalgebra::Vector6<f64>,
+    ) -> Option<Matrix4<f32>> {
+        if !ata.iter().chain(atb.iter()).all(|v| v.is_finite()) {
+            return None;
+        }
+        // In units of the radius, so that turning and sliding are comparable.
+        let inv_r = self.radius.recip();
+        let scale = nalgebra::Vector6::new(1.0, 1.0, 1.0, inv_r, inv_r, inv_r);
+        let eigen = ata
+            .component_mul(&(scale * scale.transpose()))
+            .symmetric_eigen();
+        let largest = eigen.eigenvalues.max();
+        if largest <= 0.0 {
+            return None;
+        }
+        let rhs = eigen.eigenvectors.transpose() * atb.component_mul(&scale);
+        let solved = rhs.zip_map(&eigen.eigenvalues, |b, l| {
+            if l > RCOND * largest { -b / l } else { 0.0 }
+        });
+        let delta = (eigen.eigenvectors * solved).component_mul(&scale);
+        if !delta.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        self.local_pose = compose_point_to_plane_update(&self.local_pose, &delta);
+        Some((Matrix4::new_translation(&self.centre) * self.local_pose).cast())
+    }
+}
+
 /// Left-compose the solved twist onto the pose the residual was linearised at.
-pub(crate) fn compose_point_to_plane_update(
-    transformation: &Matrix4<f32>,
-    delta: &nalgebra::Vector6<f32>,
-) -> Matrix4<f32> {
+pub(crate) fn compose_point_to_plane_update<T: nalgebra::RealField + Copy>(
+    transformation: &Matrix4<T>,
+    delta: &nalgebra::Vector6<T>,
+) -> Matrix4<T> {
     exponential_map_se3(delta) * transformation
 }
 
@@ -388,6 +485,7 @@ pub fn registration_icp_point_to_plane_ctx(
     use cv_hal::tensor_ext::TensorToGpu;
 
     let mut transformation = *init_transformation;
+    let mut frame = SolveFrame::new(source, init_transformation);
     let mut best_fitness = 0.0;
     let mut best_rmse = f32::MAX;
     // The transform / were measured at. Returning the
@@ -409,17 +507,13 @@ pub fn registration_icp_point_to_plane_ctx(
         cv_core::TensorShape::new(1, target.points.len(), 4),
     )
     .map_err(|e| Error::RuntimeError(format!("Failed to create target tensor: {:?}", e)))?;
-    let target_normals_tensor: cv_core::CpuTensor<f32> = Tensor::from_vec(
-        target
-            .normals
-            .as_ref()
-            .ok_or_else(|| Error::InvalidInput("Target point cloud must have normals".to_string()))?
-            .iter()
-            .flat_map(|n| [n.x, n.y, n.z, 0.0])
-            .collect(),
-        cv_core::TensorShape::new(1, target.points.len(), 4),
-    )
-    .map_err(|e| Error::RuntimeError(format!("Failed to create target normals tensor: {:?}", e)))?;
+    let target_normals = target
+        .normals
+        .as_ref()
+        .filter(|n| n.len() == target.points.len())
+        .ok_or_else(|| {
+            Error::InvalidInput("Target point cloud must have one normal per point".to_string())
+        })?;
 
     let gpu = match ctx {
         cv_hal::compute::ComputeDevice::Gpu(gpu) => gpu,
@@ -439,20 +533,12 @@ pub fn registration_icp_point_to_plane_ctx(
     let t_gpu = target_tensor.to_gpu_ctx(gpu).map_err(|e| {
         Error::RuntimeError(format!("Failed to upload target tensor to GPU: {:?}", e))
     })?;
-    let n_gpu = target_normals_tensor.to_gpu_ctx(gpu).map_err(|e| {
-        Error::RuntimeError(format!(
-            "Failed to upload target normals tensor to GPU: {:?}",
-            e
-        ))
-    })?;
 
     for iter in 0..max_iterations {
         // Move the source by the pose this iteration linearises at — the
         // initial pose on the way in, not the identity — and pack `(x, y, z, 1)`.
-        // The accumulator is handed identity because the point is already moved;
-        // passing the pose as well would apply it twice. An xyz `(3, N, 1)`
-        // buffer is what the shader used to see from iteration 1 on: `len/4`
-        // scrambled points.
+        // An xyz `(3, N, 1)` buffer is what the shader used to see from
+        // iteration 1 on: `len/4` scrambled points.
         let packed = pack_points_xyz1(&source.points, &transformation);
         let moved_tensor: cv_core::CpuTensor<f32> =
             Tensor::from_vec(packed, cv_core::TensorShape::new(1, source.points.len(), 4))
@@ -507,27 +593,12 @@ pub fn registration_icp_point_to_plane_ctx(
             break;
         }
 
-        let correspondences: Vec<(u32, u32)> = correspondences_raw
-            .iter()
-            .map(|&(s, t, _)| (s as u32, t as u32))
-            .collect();
-
-        // Accumulate Normal Equations on device
-        let (ata, atb): (nalgebra::Matrix6<f32>, nalgebra::Vector6<f32>) = ctx
-            // `s_gpu` already holds the source moved by the running pose, so
-            // the shader is given identity - it multiplies the point by this
-            // matrix itself, and passing the pose as well would apply the
-            // motion twice per iteration.
-            .icp_accumulate(
-                &s_gpu,
-                &t_gpu,
-                &n_gpu,
-                &correspondences,
-                &Matrix4::identity(),
-            )
-            .map_err(|e| {
-                Error::RuntimeError(format!("Failed to accumulate normal equations: {:?}", e))
-            })?;
+        // Accumulated here in f64 rather than by the `icp_accumulate` kernel.
+        // That one sums in f32, and over 90000 points the matrix came out wrong
+        // in the fourth digit, with an eigenvalue of -33 where it has none.
+        let (ata, atb) = frame.normal_equations(&correspondences_raw, |&(s, t, _)| {
+            (source.points[s], target.points[t], target_normals[t])
+        });
 
         // Solve for update on CPU (Matrix6 is small).
         //
@@ -535,33 +606,16 @@ pub fn registration_icp_point_to_plane_ctx(
         // `else`, so the pose simply stayed where it was, the loop kept going,
         // and the tail reported that pose as a registration. Reached by a
         // collinear target, or a planar one whose normals are all identical.
-        // Now: exact inverse, else pseudo-inverse, else an error - the same
-        // ladder the CPU function uses at ~213-260.
-        match ata.try_inverse() {
-            Some(ata_inv) => {
-                let delta = -(ata_inv * atb);
-                transformation = compose_point_to_plane_update(&transformation, &delta);
-            }
-            None => {
-                let Ok(pinv) = ata.pseudo_inverse(1e-6) else {
-                    return Err(Error::AlgorithmError(
-                        "registration_icp_point_to_plane_ctx: normal equations are \
-                         singular and the pseudo-inverse failed, so no motion can \
-                         be determined from these correspondences"
-                            .to_string(),
-                    ));
-                };
-                let delta = -(pinv * atb);
-                if !delta.iter().all(|v| v.is_finite()) {
-                    return Err(Error::AlgorithmError(
-                        "registration_icp_point_to_plane_ctx: pseudo-inverse \
-                         produced a non-finite update"
-                            .to_string(),
-                    ));
-                }
-                transformation = compose_point_to_plane_update(&transformation, &delta);
-            }
-        }
+        // Now: the solvable subspace, else an error - the same solve the CPU
+        // function uses.
+        transformation = frame.step(&ata, &atb).ok_or_else(|| {
+            Error::AlgorithmError(
+                "registration_icp_point_to_plane_ctx: the normal equations are \
+                     zero or not finite, so no motion can be determined from these \
+                     correspondences"
+                    .to_string(),
+            )
+        })?;
 
         // Evaluation (could be optimized on GPU too)
         let (fitness, rmse) =
@@ -628,31 +682,33 @@ pub fn registration_multi_scale_icp(
 }
 
 /// Exponential map from se(3) to SE(3)
-fn exponential_map_se3(delta: &nalgebra::Vector6<f32>) -> Matrix4<f32> {
+fn exponential_map_se3<T: nalgebra::RealField + Copy>(delta: &nalgebra::Vector6<T>) -> Matrix4<T> {
     let omega = nalgebra::Vector3::new(delta[3], delta[4], delta[5]);
     let v = nalgebra::Vector3::new(delta[0], delta[1], delta[2]);
 
+    let (zero, one) = (T::zero(), T::one());
     let theta = omega.norm();
+    let small = theta < nalgebra::convert(1e-6);
 
-    let rotation = if theta < 1e-6 {
+    let rotation = if small {
         nalgebra::Matrix3::identity()
     } else {
         let k = omega / theta;
-        let k_cross = nalgebra::Matrix3::new(0.0, -k.z, k.y, k.z, 0.0, -k.x, -k.y, k.x, 0.0);
+        let k_cross = nalgebra::Matrix3::new(zero, -k.z, k.y, k.z, zero, -k.x, -k.y, k.x, zero);
         nalgebra::Matrix3::identity()
             + k_cross * theta.sin()
-            + k_cross * k_cross * (1.0 - theta.cos())
+            + k_cross * k_cross * (one - theta.cos())
     };
 
     // Proper SE(3) exponential map using left Jacobian
-    let translation = if theta < 1e-6 {
+    let translation = if small {
         v
     } else {
         let k = omega / theta;
-        let k_cross = nalgebra::Matrix3::new(0.0, -k.z, k.y, k.z, 0.0, -k.x, -k.y, k.x, 0.0);
+        let k_cross = nalgebra::Matrix3::new(zero, -k.z, k.y, k.z, zero, -k.x, -k.y, k.x, zero);
         let k_cross_sq = k_cross * k_cross;
         let left_jacobian = nalgebra::Matrix3::identity()
-            + k_cross * ((1.0 - theta.cos()) / theta)
+            + k_cross * ((one - theta.cos()) / theta)
             + k_cross_sq * ((theta - theta.sin()) / theta);
         left_jacobian * v
     };
