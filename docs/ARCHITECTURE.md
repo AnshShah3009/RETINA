@@ -160,9 +160,11 @@ that shares its memory with the CPU, 10 ms on others.
 `CV_GPU_SLICE_MS` sets the budget in milliseconds and `0` turns the splitting
 off, which is only sensible on a GPU that nothing else uses.
 `GpuContext::set_slice_budget` does the same per device.
-The splitting has a cost. On an RTX 5070 Ti with the 10 ms budget, most kernels
-measured took 0 to 11 % longer, the short ones the most. A smaller budget can cost
-much more: at 4 ms, fast normals of 60,000 points went from 36 to 131 ms.
+The splitting has a cost. On an RTX 5070 Ti with the 10 ms budget, kernels took
+0 to 16 % longer, except where the measurements were too noisy to tell. At 4 ms
+the brute-force searches with slow workgroups suffer: k-NN of 100,000 points
+(k = 32) went from 92 to 291 ms, and fast normals of 60,000 points from 36 to
+131 ms.
 
 RETINA uses a discrete GPU if there is one, and the integrated GPU otherwise or
 when asked for it (`GpuContext::init_global_on`).
