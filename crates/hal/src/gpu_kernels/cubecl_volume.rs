@@ -11,8 +11,10 @@ use cubecl::std::tensor::TensorHandle;
 
 use crate::gpu_kernels::cubecl_advanced::AdvancedContext;
 use crate::gpu_kernels::cubecl_proto as proto;
+use crate::gpu_kernels::marching_cubes::Vertex;
+use crate::gpu_kernels::marching_cubes_tables as tables;
 
-use proto::f32_storage;
+use proto::{f32_storage, u32_storage};
 
 // ============================================================================
 // Shared helpers
@@ -63,6 +65,21 @@ fn pinhole_arg([fx, fy, cx, cy]: [f32; 4]) -> PinholeLaunch {
 fn zeros(client: &Client, shape: Vec<usize>) -> crate::Result<TensorHandle> {
     let len = shape.iter().product();
     proto::tensor_from_slice(client, &vec![0.0; len], shape)
+}
+
+/// Cubes for `n` launches of a kernel indexed by `CUBE_POS`; the surplus ones
+/// of the last row have a position of `n` or more.
+fn cube_grid(n: usize) -> CubeCount {
+    let per_row = proto::MAX_CUBES_PER_DIM as usize;
+    CubeCount::new_2d(
+        n.clamp(1, per_row) as u32,
+        n.div_ceil(per_row).max(1) as u32,
+    )
+}
+
+fn tensor_u32(client: &Client, data: &[u32]) -> TensorHandle {
+    let handle = client.create_from_slice(bytemuck::cast_slice(data));
+    TensorHandle::new_contiguous(vec![data.len()], handle, u32_storage())
 }
 
 // ============================================================================
@@ -565,4 +582,346 @@ pub fn tsdf_raycast(
         )
     };
     Ok(output)
+}
+
+// ============================================================================
+// Marching cubes
+// ============================================================================
+
+/// Cells of a row that one cube handles, one per unit: the most that WebGPU
+/// guarantees. Blocks of 64 took half as long again.
+const MC_BLOCK: usize = 256;
+
+/// The triangle table with a case in two words: 15 edge numbers of four bits,
+/// then the number of triangles.
+fn packed_triangle_table() -> [u32; 512] {
+    std::array::from_fn(|word| {
+        let case = word / 2;
+        (0..8).fold(0, |packed, i| {
+            let at = word % 2 * 8 + i;
+            let nibble = if at == 15 {
+                tables::TRI_COUNT[case]
+            } else {
+                // The filler, -1, is never read.
+                tables::TRI_TABLE[case * 16 + at] as u32 & 15
+            };
+            packed | nibble << (4 * i)
+        })
+    })
+}
+
+mod mesh {
+    use super::*;
+    use tsdf::Voxel;
+
+    /// Marks a voxel column of [`load_cases`] that has an unobserved voxel.
+    const UNSEEN: u32 = 1 << 16;
+
+    /// Marching cubes case of each cell in a block of a row, and 0, the case
+    /// without triangles, for the cells past the end of the row or with an
+    /// unobserved corner.
+    ///
+    /// The four voxels with the same x are read once and shared by the cells on
+    /// their two sides, as bits 0 to 7 for the cell on the right and 8 to 15
+    /// for the one on the left. Every unit of the cube has to call this.
+    #[cube]
+    fn load_cases(
+        voxels: &Tensor<Voxel>,
+        columns: &mut Shared<[u32]>,
+        row: usize,
+        first: usize,
+        vol_x: usize,
+        plane: usize,
+        iso: f32,
+    ) -> u32 {
+        let unit = UNIT_POS as usize;
+        let mut i = unit;
+        while i <= MC_BLOCK {
+            let mut column = UNSEEN.runtime();
+            if first + i < vol_x {
+                let at = row + first + i;
+                let near = voxels[at];
+                let up = voxels[at + vol_x];
+                let far = voxels[at + plane];
+                let far_up = voxels[at + plane + vol_x];
+                if near.extract(1usize) > 0.0f32
+                    && up.extract(1usize) > 0.0f32
+                    && far.extract(1usize) > 0.0f32
+                    && far_up.extract(1usize) > 0.0f32
+                {
+                    // Corners 0, 3, 4, 7 of one cell and 1, 2, 5, 6 of the other.
+                    column = select(near.extract(0usize) < iso, 0x0201u32, 0u32)
+                        | select(up.extract(0usize) < iso, 0x0408u32, 0u32)
+                        | select(far.extract(0usize) < iso, 0x2010u32, 0u32)
+                        | select(far_up.extract(0usize) < iso, 0x4080u32, 0u32);
+                }
+            }
+            columns[i] = column;
+            i += MC_BLOCK;
+        }
+        sync_cube();
+        let left = columns[unit];
+        let right = columns[unit + 1];
+        select(
+            (left | right) & UNSEEN == 0u32,
+            (left & 0xffu32) | ((right >> 8u32) & 0xffu32),
+            0u32,
+        )
+    }
+
+    #[cube]
+    fn triangles_of(table: &Tensor<u32>, case: u32) -> u32 {
+        table[case as usize * 2 + 1] >> 28u32
+    }
+
+    /// Triangles in each block of cells.
+    #[cube(launch_unchecked)]
+    pub fn count_kernel(
+        voxels: &Tensor<Voxel>,
+        table: &Tensor<u32>,
+        counts: &mut Tensor<u32>,
+        vol_x: usize,
+        vol_y: usize,
+        blocks_per_row: usize,
+        iso: f32,
+    ) {
+        let mut columns = Shared::<[u32]>::new_slice(MC_BLOCK + 1);
+        let sum = Shared::<Atomic<u32>>::new();
+        if UNIT_POS == 0u32 {
+            sum.store(0u32);
+        }
+        let row = (CUBE_POS_Z as usize * vol_y + CUBE_POS_Y as usize) * vol_x;
+        let first = CUBE_POS_X as usize * MC_BLOCK;
+        let case = load_cases(voxels, &mut columns, row, first, vol_x, vol_x * vol_y, iso);
+        let triangles = triangles_of(table, case);
+        if triangles > 0u32 {
+            sum.fetch_add(triangles);
+        }
+        sync_cube();
+        if UNIT_POS == 0u32 {
+            let block = (CUBE_POS_Z as usize * (vol_y - 1) + CUBE_POS_Y as usize) * blocks_per_row
+                + CUBE_POS_X as usize;
+            counts[block] = sum.load();
+        }
+    }
+
+    #[cube]
+    fn mix(a: u32, b: u32, mu: f32) -> f32 {
+        a as f32 + mu * (b as f32 - a as f32)
+    }
+
+    /// Emit the triangles of the listed blocks, each at its place in the order
+    /// of the cells. `blocks` holds pairs of a block and the number of
+    /// triangles before it.
+    #[cube(launch_unchecked)]
+    pub fn emit_kernel(
+        voxels: &Tensor<Voxel>,
+        table: &Tensor<u32>,
+        blocks: &Tensor<u32>,
+        vertices: &mut Tensor<Vector<f32, Const<4>>>,
+        num_blocks: usize,
+        num_triangles: u32,
+        vol_x: usize,
+        vol_y: usize,
+        blocks_per_row: usize,
+        voxel_size: f32,
+        iso: f32,
+    ) {
+        let live = CUBE_POS < num_blocks;
+        // Surplus cubes repeat the first block without writing it.
+        let entry = select(live, CUBE_POS, 0usize);
+        let block = blocks[2 * entry] as usize;
+        let first = block % blocks_per_row * MC_BLOCK;
+        let y = block / blocks_per_row % (vol_y - 1);
+        let z = block / blocks_per_row / (vol_y - 1);
+        let plane = vol_x * vol_y;
+        let row = z * plane + y * vol_x;
+
+        let mut columns = Shared::<[u32]>::new_slice(MC_BLOCK + 1);
+        let mut counts = Shared::<[u32]>::new_slice(MC_BLOCK);
+        let unit = UNIT_POS as usize;
+        let case = load_cases(voxels, &mut columns, row, first, vol_x, plane, iso);
+        let triangles = triangles_of(table, case);
+        counts[unit] = triangles;
+        sync_cube();
+
+        if live && triangles > 0u32 {
+            let mut at = blocks[2 * entry + 1];
+            for before in 0..unit {
+                at += counts[before];
+            }
+            let x = first + unit;
+            let words = case as usize * 2;
+            let mut corner = Array::<f32>::new(9usize);
+            for t in 0..triangles {
+                if at + t < num_triangles {
+                    #[unroll]
+                    for v in 0usize..3 {
+                        let nibble = t * 3u32 + v as u32;
+                        let word = table[words + (nibble / 8u32) as usize];
+                        let edge = (word >> (nibble % 8u32 * 4u32)) & 15u32;
+                        // The corners an edge joins: 0-1-2-3-0 around the near
+                        // face, 4-5-6-7-4 around the far one, then across.
+                        let a = edge & 7u32;
+                        let around = (edge & 4u32) | ((edge + 1u32) & 3u32);
+                        let b = select(edge < 8u32, around, a + 4u32);
+                        // Corners 0-1-2-3 are at x = 0, 1, 1, 0 and
+                        // y = 0, 0, 1, 1.
+                        let ax = ((a + 1u32) >> 1u32) & 1u32;
+                        let ay = (a >> 1u32) & 1u32;
+                        let az = a >> 2u32;
+                        let bx = ((b + 1u32) >> 1u32) & 1u32;
+                        let by = (b >> 1u32) & 1u32;
+                        let bz = b >> 2u32;
+                        let from = row + x;
+                        let va = voxels
+                            [from + ax as usize + ay as usize * vol_x + az as usize * plane]
+                            .extract(0usize);
+                        let vb = voxels
+                            [from + bx as usize + by as usize * vol_x + bz as usize * plane]
+                            .extract(0usize);
+                        let eps = 1.0e-5f32;
+                        let mut mu = (iso - va) / (vb - va);
+                        if (va - iso).abs() < eps {
+                            mu = 0.0f32;
+                        } else if (vb - iso).abs() < eps {
+                            mu = 1.0f32;
+                        } else if (va - vb).abs() < eps {
+                            mu = 0.0f32;
+                        }
+                        corner[v * 3] = (x as f32 + mix(ax, bx, mu) + 0.5f32) * voxel_size;
+                        corner[v * 3 + 1] = (y as f32 + mix(ay, by, mu) + 0.5f32) * voxel_size;
+                        corner[v * 3 + 2] = (z as f32 + mix(az, bz, mu) + 0.5f32) * voxel_size;
+                    }
+
+                    let ux = corner[3] - corner[0];
+                    let uy = corner[4] - corner[1];
+                    let uz = corner[5] - corner[2];
+                    let vx = corner[6] - corner[0];
+                    let vy = corner[7] - corner[1];
+                    let vz = corner[8] - corner[2];
+                    let nx = uy * vz - uz * vy;
+                    let ny = uz * vx - ux * vz;
+                    let nz = ux * vy - uy * vx;
+                    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                    let flat = len <= 1.0e-10f32;
+                    let mut normal = Vector::<f32, Const<4>>::zeroed();
+                    normal.insert(0usize, select(flat, 0.0f32, nx / len));
+                    normal.insert(1usize, select(flat, 0.0f32, ny / len));
+                    normal.insert(2usize, select(flat, 1.0f32, nz / len));
+                    let out = ((at + t) * 6u32) as usize;
+                    #[unroll]
+                    for v in 0usize..3 {
+                        let mut position = Vector::<f32, Const<4>>::new(1.0f32);
+                        position.insert(0usize, corner[v * 3]);
+                        position.insert(1usize, corner[v * 3 + 1]);
+                        position.insert(2usize, corner[v * 3 + 2]);
+                        vertices[out + 2 * v] = position;
+                        vertices[out + 2 * v + 1] = normal;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Marching cubes over a TSDF volume, as the CPU backend's
+/// `tsdf_extract_mesh`: the same triangles in the same order, cell by cell
+/// along x, then y, then z, and the first `max_triangles` of them.
+///
+/// * `volume`: `[2 * depth, height, width]`, see [`tsdf_integrate`]
+///
+/// Returns three vertices per triangle with the normal of its plane. A cell
+/// with a corner no frame observed (weight 0) is skipped.
+///
+/// The first pass counts the triangles of each block of 256 cells, the host
+/// sums the counts, and the second pass visits only blocks with a surface and
+/// writes into a buffer of the exact size.
+pub fn tsdf_extract_mesh(
+    ctx: &AdvancedContext,
+    volume: &TensorHandle,
+    voxel_size: f32,
+    iso_level: f32,
+    max_triangles: u32,
+) -> crate::Result<Vec<Vertex>> {
+    let client = ctx.client();
+    let (vx, vy, vz) = expect_volume(volume, "tsdf_extract_mesh volume")?;
+    if vx < 2 || vy < 2 || vz < 2 || max_triangles == 0 {
+        return Ok(Vec::new());
+    }
+    let volume = proto::packed(client, volume);
+    let blocks_per_row = (vx - 1).div_ceil(MC_BLOCK);
+    let grid = [blocks_per_row, vy - 1, vz - 1];
+    if grid.iter().any(|&n| n > proto::MAX_CUBES_PER_DIM as usize) {
+        return invalid(format!(
+            "tsdf_extract_mesh volume is too large: {:?}",
+            volume.shape()
+        ));
+    }
+
+    let table = tensor_u32(client, &packed_triangle_table());
+    let counts = proto::empty(client, vec![grid.iter().product::<usize>()], u32_storage());
+    unsafe {
+        mesh::count_kernel::launch_unchecked(
+            client,
+            CubeCount::new_3d(grid[0] as u32, grid[1] as u32, grid[2] as u32),
+            CubeDim::new_1d(MC_BLOCK as u32),
+            volume.clone().into_arg(),
+            table.clone().into_arg(),
+            counts.clone().into_arg(),
+            vx,
+            vy,
+            blocks_per_row,
+            iso_level,
+        )
+    };
+
+    let mut blocks = Vec::new();
+    let mut total = 0u64;
+    for (block, count) in proto::tensor_to_slice_u32(client, &counts)?
+        .into_iter()
+        .enumerate()
+    {
+        if count > 0 && total < max_triangles as u64 {
+            blocks.extend([block as u32, total as u32]);
+        }
+        total += count as u64;
+    }
+    let total = total.min(max_triangles as u64) as usize;
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let bytes = total * 3 * size_of::<Vertex>();
+    let limit = client.properties().memory.max_page_size;
+    if bytes as u64 > limit {
+        return Err(crate::Error::MemoryError(format!(
+            "tsdf_extract_mesh: {total} triangles need {bytes} bytes, the device allocates at most {limit}"
+        )));
+    }
+
+    let num_blocks = blocks.len() / 2;
+    let vertices = proto::empty(client, vec![total * 3, 8], f32_storage());
+    unsafe {
+        mesh::emit_kernel::launch_unchecked(
+            client,
+            cube_grid(num_blocks),
+            CubeDim::new_1d(MC_BLOCK as u32),
+            volume.into_arg(),
+            table.into_arg(),
+            tensor_u32(client, &blocks).into_arg(),
+            vertices.clone().into_arg(),
+            num_blocks,
+            total as u32,
+            vx,
+            vy,
+            blocks_per_row,
+            voxel_size,
+            iso_level,
+        )
+    };
+    // Not `tensor_to_slice`, whose `Vec<f32>` would have to be copied again.
+    let bytes = client
+        .read_one(vertices.handle)
+        .map_err(|e| crate::Error::RuntimeError(format!("cubecl readback failed: {e:?}")))?;
+    Ok(bytemuck::pod_collect_to_vec(&bytes))
 }

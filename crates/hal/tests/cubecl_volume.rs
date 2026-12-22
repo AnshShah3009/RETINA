@@ -28,6 +28,7 @@ use cv_hal::gpu::GpuContext;
 use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
 use cv_hal::gpu_kernels::cubecl_proto as proto;
 use cv_hal::gpu_kernels::cubecl_volume as vol;
+use cv_hal::gpu_kernels::marching_cubes::{Vertex, extract_mesh_v2};
 use cv_hal::tensor_ext::TensorToGpu;
 
 /// Every runtime this build and machine offer: wgpu always, a missing wgpu
@@ -509,6 +510,134 @@ fn tsdf_arguments_are_checked() {
     assert_eq!(download(&ctx, &out), [0.0; 48]);
 }
 
+/// A volume of pseudo-random distances whose cells cover all 256 marching
+/// cubes cases, with an unobserved voxel now and then.
+fn ragged_volume(vx: usize, vy: usize, vz: usize) -> Vec<f32> {
+    let mut data = Vec::new();
+    for i in 0..vx * vy * vz {
+        let (x, y, z) = (i % vx, i / vx % vy, i / vx / vy);
+        let v = x * 73 + y * 151 + z * 211 + x * y * 17 + y * z * 29 + x * z * 41;
+        data.push(((v % 199) as f64 / 99.0 - 1.003) as f32);
+        let hole = (x * 5 + y * 11 + z * 3).is_multiple_of(53);
+        data.push(if hole { 0.0 } else { (1 + (x + y) % 3) as f32 });
+    }
+    data
+}
+
+/// Triangles, total area, sum of the area vectors (which gives the winding)
+/// and centre of area.
+fn mesh_measures(mesh: &[Vertex]) -> (usize, f64, [f64; 3], [f64; 3]) {
+    let (mut area, mut vector, mut centre) = (0.0, [0.0; 3], [0.0; 3]);
+    for t in mesh.chunks_exact(3) {
+        let p = |i: usize, a: usize| t[i].pos()[a] as f64;
+        let e = |i: usize| -> [f64; 3] { std::array::from_fn(|a| p(i, a) - p(0, a)) };
+        let (u, v) = (e(1), e(2));
+        let cross = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let size = 0.5 * cross.iter().map(|c| c * c).sum::<f64>().sqrt();
+        area += size;
+        for a in 0..3 {
+            vector[a] += 0.5 * cross[a];
+            centre[a] += size * (p(0, a) + p(1, a) + p(2, a)) / 3.0;
+        }
+    }
+    (mesh.len() / 3, area, vector, centre.map(|c| c / area))
+}
+
+/// `extract_triangle_mesh` of Open3D 0.20's `UniformTSDFVolume` with
+/// [`ragged_volume`] injected.
+///
+/// Open3D winds its triangles the other way round, so that the normals point
+/// out of the object. Every backend here follows the table as printed, which
+/// makes them point into it.
+#[test]
+fn tsdf_extract_mesh_matches_open3d() {
+    let data = ragged_volume(16, 16, 16);
+    for (rt, ctx) in runtimes() {
+        let volume = upload(&ctx, &data, &[32, 16, 16]);
+        let mesh = vol::tsdf_extract_mesh(&ctx, &volume, VOXEL, 0.0, 100_000).unwrap();
+        let (triangles, area, vector, centre) = mesh_measures(&mesh);
+        assert_eq!(triangles, 8929, "{rt}");
+        assert!((area - 8.210199).abs() < 1e-4, "{rt} area {area}");
+        for (got, want) in vector.iter().zip([-0.020431, 0.019988, 0.027826]) {
+            assert!((got - want).abs() < 1e-5, "{rt} area vector {vector:?}");
+        }
+        for (got, want) in centre.iter().zip([0.401058, 0.398833, 0.401431]) {
+            assert!((got - want).abs() < 1e-5, "{rt} centre {centre:?}");
+        }
+    }
+}
+
+#[test]
+fn tsdf_extract_mesh_matches_the_cpu_backend() {
+    let cpu = CpuBackend::new().unwrap();
+    for (rt, ctx) in runtimes() {
+        // One cell; a single row, and rows around the 256 cells of a block.
+        for (vx, vy, vz) in [
+            (2, 2, 2),
+            (300, 2, 2),
+            (2, 9, 31),
+            (257, 5, 4),
+            (258, 4, 5),
+            (17, 23, 12),
+        ] {
+            let mut data = ragged_volume(vx, vy, vz);
+            // Neither a NaN distance nor a NaN weight is a surface.
+            if vx > 100 {
+                data[2 * 7] = f32::NAN;
+                data[2 * 40 + 1] = f32::NAN;
+            }
+            let shape = [2 * vz, vy, vx];
+            let cpu_volume = cpu_tensor(&data, 2 * vz, vy, vx);
+            for (iso, limit) in [(0.0, 100_000), (0.31, 100_000), (0.0, 37), (0.0, 0)] {
+                let label = format!("{rt} {vx}x{vy}x{vz} iso {iso} limit {limit}");
+                let want = cpu
+                    .tsdf_extract_mesh(&cpu_volume, VOXEL, iso, limit)
+                    .unwrap();
+                for volume in [
+                    upload(&ctx, &data, &shape),
+                    upload_padded(&ctx, &data, &shape),
+                ] {
+                    let got = vol::tsdf_extract_mesh(&ctx, &volume, VOXEL, iso, limit).unwrap();
+                    assert_eq!(got.len(), want.len(), "{label}");
+                    // The same triangles in the same order.
+                    let values = |mesh: &[Vertex], normal: bool| -> Vec<f32> {
+                        let part = |v: &Vertex| if normal { *v.norm() } else { *v.pos() };
+                        mesh.iter().flat_map(part).collect()
+                    };
+                    assert_close(&label, &values(&got, false), &values(&want, false), 5e-6);
+                    // The normal of a sliver is mostly rounding.
+                    for (g, w) in got.chunks(3).zip(want.chunks(3)) {
+                        if mesh_measures(w).1 > 1e-6 {
+                            assert_close(&label, &values(g, true), &values(w, true), 2e-2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_volume_without_a_cell_has_no_mesh() {
+    let (_, ctx) = runtimes().remove(0);
+    let mesh = |shape: &[usize], iso: f32| {
+        let data = vec![1.0; shape.iter().product()];
+        vol::tsdf_extract_mesh(&ctx, &upload(&ctx, &data, shape), VOXEL, iso, 100)
+    };
+    for shape in [[2, 1, 1], [4, 1, 5], [4, 5, 1], [2, 5, 5], [8, 4, 4]] {
+        assert!(mesh(&shape, 0.0).unwrap().is_empty(), "{shape:?}");
+    }
+    assert!(mesh(&[8, 4, 4], f32::NAN).unwrap().is_empty());
+    let none = proto::empty(ctx.client(), vec![0, 3, 3], proto::f32_storage());
+    let none = vol::tsdf_extract_mesh(&ctx, &none, VOXEL, 0.0, 100).unwrap();
+    assert!(none.is_empty());
+    assert!(mesh(&[8, 4], 0.0).is_err());
+}
+
 /// A 256^3 volume and a VGA camera, the setting of KinectFusion.
 #[test]
 #[ignore = "prints timings, asserts nothing"]
@@ -583,4 +712,58 @@ fn timings_tsdf() {
         }),
     ));
     race("tsdf_integrate 640x480 into 256^3", 40, &mut contenders);
+}
+
+/// A sphere of about 100,000 triangles in a 256^3 volume.
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_mesh() {
+    let wgsl = wgsl_context();
+    let runtimes = runtimes();
+    let n = 256usize;
+    let voxel = 2.0 / n as f32;
+    let data = sphere_volume(n, [1.0; 3], 0.4, voxel, 4.0 * voxel);
+    let wgsl_volume = cpu_tensor(&data, 2 * n, n, n).to_gpu_ctx(wgsl).unwrap();
+    let volumes: Vec<_> = runtimes
+        .iter()
+        .map(|(_, ctx)| upload(ctx, &data, &[2 * n, n, n]))
+        .collect();
+    let mut contenders: Vec<Contender> = Vec::new();
+    for ((rt, ctx), volume) in runtimes.iter().zip(&volumes) {
+        let run = move |calls| {
+            for _ in 0..calls {
+                let mesh = vol::tsdf_extract_mesh(ctx, volume, voxel, 0.0, 1_000_000).unwrap();
+                black_box(mesh.len());
+            }
+        };
+        contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+    }
+    // The trait method, which appends through an atomic counter, and the
+    // two-pass version.
+    contenders.push((
+        "WGSL".into(),
+        Box::new(|calls| {
+            for _ in 0..calls {
+                let mesh = wgsl.tsdf_extract_mesh(&wgsl_volume, voxel, 0.0, 1_000_000);
+                black_box(mesh.unwrap().len());
+            }
+        }),
+    ));
+    contenders.push((
+        "WGSL two-pass".into(),
+        Box::new(|calls| {
+            for _ in 0..calls {
+                let mesh = extract_mesh_v2(wgsl, &wgsl_volume, voxel, 0.0).unwrap();
+                black_box(mesh.len());
+            }
+        }),
+    ));
+    println!(
+        "{} triangles",
+        extract_mesh_v2(wgsl, &wgsl_volume, voxel, 0.0)
+            .unwrap()
+            .len()
+            / 3
+    );
+    race("tsdf_extract_mesh of 256^3", 20, &mut contenders);
 }
