@@ -1,0 +1,37 @@
+# CubeCL parity
+
+The GPU kernels exist twice: hand-written WGSL on `develop`, and CubeCL on
+`research/cubecl`. The two lines should offer the same operations, give the same
+results and be about equally fast. This table tracks that. Update it whenever a
+GPU kernel is added or changed on either side.
+
+"Same" means that one test holds both to the same reference. Timings are in
+[performance.md](performance.md#cubecl-against-hand-written-wgsl).
+
+| Operation (`ComputeContext`) | CubeCL | State |
+| --- | --- | --- |
+| `bilateral_filter` | `bilateral_filter_opencv` | same results, CubeCL faster |
+| `gaussian_blur` | `gaussian_blur_sigma` | same results, CubeCL faster |
+| `sobel` | `sobel` | same results, CubeCL faster in batches |
+| `subtract` | `sub` | same results |
+| `convolve_2d` | `conv2d`, `conv2d_tiled` | CubeCL has no border modes |
+| `optical_flow_lk` | `lucas_kanade_flow` | CubeCL is dense and single-level |
+| `icp_correspondences`, `icp_accumulate` | `icp_correspondences`, `icp_normal_equations` | same results, WGSL far slower |
+| k-NN (`knn_bruteforce.wgsl`) | `knn` | same results, CubeCL faster; k up to 32, WGSL 128 |
+| voxel grid, Morton codes | `voxel_coordinates`, `morton_codes` | no shared test |
+| `pyramid_down` | inside `GaussianPyramidPlan` | different kernel |
+| `cvt_color`, `threshold`, `morphology` | none | missing |
+| `resize`, `resize_with`, `warp`, `remap`, `undistort` | none | missing |
+| `canny`, `hough_lines`, `hough_circles`, `match_template` | none | missing |
+| `fast_detect`, `nms`, `nms_boxes`, ORB orientation and BRIEF | none | missing |
+| `match_descriptors` | none | missing |
+| `sift_extrema`, `compute_sift_descriptors`, `akaze_*` | none | missing |
+| `stereo_match` | none | missing |
+| Farneback and TV-L1 flow, `mog2_update` | none | missing |
+| `tsdf_integrate`, `tsdf_raycast`, `tsdf_extract_mesh` | none | missing |
+| `pointcloud_transform`, `pointcloud_normals` | none | missing |
+| `spmv`, `triangulate_points`, radix sort, LBVH | none | missing |
+
+Only in CubeCL: `matmul`, pooling, activations, depthwise and transposed
+convolution, reductions along an axis, histogram, `argmax`, graph replay of the
+Gaussian pyramid.

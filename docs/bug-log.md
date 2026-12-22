@@ -1441,6 +1441,15 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | `pointcloud_transform` read rows of three values four at a time | a (1, 5, 3) cloud | `InvalidInput` on both backends |
 | `cast_rays_mesh_ctx` with a GPU runner returned triangle 0 and barycentric weights (0, 0, 0) for every hit | comparison with `cast_ray_mesh` on a grid mesh | always uses the CPU BVH, which reports both |
 
+### CubeCL kernels
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| Every CubeCL kernel with a rank-2 or higher output was wrong on CUDA: `TensorHandle::empty` lets the runtime pad rows, the kernels write packed ones. wgpu never pads, which hid it. Padded inputs were misread on every runtime | running the kernel suite on CUDA: 19 of 40 tests failed | `cubecl_proto::empty` allocates packed and `cubecl_proto::packed` packs inputs; the suite runs on CUDA with `CUBECL_TEST_RUNTIME=cuda` |
+| `sum`, `max`, `min` and `mean` of a vector returned a rank-0 tensor, which CubeCL 0.11.4 panics on reading and wgpu rejects | a reduction test on a plain vector | the result has shape `[1]` |
+| Histogram, argmax and Morton codes were wrong for NaN and out-of-range values: converted to integers without clamping, and a leading NaN was never displaced | tests with NaN and outliers | clamp before converting, leave NaN out |
+| Point-to-plane ICP added rows for points without a correspondence, against target 0 with a made-up normal | clouds with NaN and with points beyond `1e5` | such points get a zero row |
+
 ## Counted
 
 | | |

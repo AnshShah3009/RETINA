@@ -90,7 +90,7 @@ Operations that have both CPU and GPU implementations are methods of the
 | CPU | `crates/hal/src/cpu/` | The reference implementation. Rayon-parallel, SIMD via `wide`. |
 | GPU (wgpu) | `crates/hal/src/gpu/`, `src/gpu_kernels/`, `shaders/*.wgsl` | Vulkan, Metal, DX12. Kernels are tested against the CPU, many bit-for-bit. |
 | MLX | `crates/hal/src/mlx.rs` | Apple MLX; most operations fall back to the CPU. |
-| CubeCL | `crates/hal/src/gpu_kernels/cubecl_*.rs`, feature `cubecl` | Kernels written in Rust with CubeCL, run on wgpu. |
+| CubeCL | `crates/hal/src/gpu_kernels/cubecl_*.rs`, feature `cubecl` | Kernels written in Rust with CubeCL, run on wgpu or, with feature `cubecl-cuda`, on CUDA. See [CUBECL_PARITY.md](CUBECL_PARITY.md). |
 
 `ComputeDevice` (`crates/hal/src/compute.rs`) is an enum over the backends, so
 callers can hold "some device" and dispatch through it. `cv-runtime` adds the
@@ -127,6 +127,7 @@ which GPU to use (`DeviceSelector`).
 | --- | --- | --- |
 | `cv-core`, `cv-hal` | `full-precision` (default), `half-precision`, `all-precision` | Which float types tensors and kernels support |
 | `cv-hal` | `cubecl` | CubeCL kernels and their tests |
+| `cv-hal` | `cubecl-cuda` | The same kernels on CUDA |
 | `cv-hal` | `mlx` | Apple MLX backend (macOS) |
 | `cv-hal` | `cpu`, `simd` | Backend selection in CI builds |
 | `cv-io` | `las`, `gltf` | LAS/LAZ point clouds, glTF meshes |

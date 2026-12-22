@@ -23,6 +23,20 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   hierarchy); `cv-calib3d`: `corner_subpix_with` (window, zero zone, criteria).
 - `cv-hal`: f16/bf16 GPU paths for threshold, FAST, bilateral, colour conversion
   and resize; GPU morphology; `GaussianPyramidPlan` with CubeCL graph replay.
+- `cv-hal` feature `cubecl-cuda` runs the CubeCL kernels natively on CUDA;
+  `cubecl_proto::default_device` picks CUDA when usable, otherwise wgpu, and
+  returns an error on a machine without a GPU.
+- `cubecl_advanced::bilateral_filter_opencv`, a CubeCL bilateral filter with
+  OpenCV's disc kernel, reflect-101 border and radius rule. At 1080p on an RTX
+  5070 Ti it is 3 to 6 times faster than the WGSL kernel for diameters 5 to 31,
+  when calls are batched.
+- `cubecl_advanced::gaussian_blur_sigma`, a CubeCL Gaussian blur with any sigma
+  and kernel size and a replicated border, as on the CPU and WGSL backends, 1.5
+  to 3 times faster than WGSL at 1080p through wgpu when calls are batched.
+- `cubecl_advanced::sobel`, CubeCL Sobel gradients with ksize 3 or 5 and a
+  replicated border, as on the CPU backend.
+- `cubecl_backend::voxel_coordinates`, a CubeCL kernel that returns exact integer
+  voxel coordinates.
 - Benchmarks: `crates/hal/benches/gpu_ops.rs`, `crates/features/benches/features_cpu.rs`.
 - CI runs on `research/cubecl`, tests CubeCL and f16/bf16 kernels on the macOS
   Metal runner, triggers on shader and fixture changes, and fails on any warning.
@@ -255,6 +269,22 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - `cv_3d::raycasting::cast_rays_mesh` reports the triangle and barycentric
   weights of every hit. With a GPU runner it returned triangle 0 and zero
   weights.
+- CubeCL elementwise ops, `matmul` and `conv2d` returned shifted values when run
+  on CUDA, and read through the padding of non-contiguous input tensors on every
+  runtime.
+- CubeCL `sum`, `max`, `min` and `mean` of a vector return a one-element tensor;
+  the rank-0 result they returned before panicked when read.
+- The CubeCL kernels in `cubecl_advanced` (ICP residuals, gradients,
+  Lucas-Kanade, depth normals, blur, bilateral, pooling, pyramid plan) returned
+  shifted or zero values on CUDA, and on any runtime when given a tensor with
+  padded rows.
+- CubeCL k-NN, pairwise-distance and other cubecl_optimized outputs were
+  scrambled on CUDA, because the kernels wrote packed rows into buffers with
+  padded rows.
+- CubeCL histogram, argmax and Morton codes gave wrong results for NaN and
+  out-of-range input.
+- CubeCL point-to-plane ICP: points without a correspondence no longer add NaN
+  or stray rows, and large sums no longer lose precision.
 - Hundreds of defects (420 `fix` commits since 0.2.0), each with a test that failed before the fix; see
   [docs/bug-log.md](docs/bug-log.md). Highlights: SIFT scale space, ChArUco
   corners one square off, `solve_pnp_dlt` on planar targets, stereo rectification
@@ -267,6 +297,14 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - TV-L1 optical flow −47% (fused primal/dual dispatch); ORB detect+compute 4x and
   FAST suppression 7x at 1080p; brute-force matching 3–4x; k-NN matching 3–6x;
   CubeCL conv2d autotuning −25..−44%; GPU uploads −27..−49% (wgpu 30).
+- CubeCL tensor uploads and read-backs copy host data once; about 3 to 10 times
+  faster.
+- CubeCL `sum`, `max`, `min` and `mean` run on the GPU instead of reading the
+  tensor back; reducing an empty tensor is now an error.
+- The CubeCL k-NN search is 1.2 to 5 times faster than the hand-written WGSL
+  shader at 10k to 1M points. It was slower than the shader before.
+- CubeCL point-to-plane ICP builds its normal equations on the device; a
+  100k-point step takes about 10 ms against 536 ms for the WGSL path.
 - CPU Gaussian blur and Sobel are about 1.6 times faster on one thread and 1.3
   to 1.7 times on eight, with bit-identical output.
 - The CPU bilateral filter is two to nearly three times faster on images with

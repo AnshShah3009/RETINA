@@ -1451,42 +1451,39 @@ be falsified before the real shape emerged.
 The test still reports rather than asserts, the diagnostic probes are deleted, and
 this is left as a known defect with its shape documented.
 
-## `research/cubecl`: ported, and honestly marked as untrusted
+## CubeCL against hand-written WGSL
 
-**Git parity: yes.** 0 commits behind `master`, carrying its own work.
+December 2026, RTX 5070 Ti laptop GPU, medians after a warm-up, taken while
+other jobs used the machine. Every kernel below is checked against the CPU
+backend, OpenCV or Open3D, on wgpu and on CUDA. [CUBECL_PARITY.md](CUBECL_PARITY.md)
+lists which operations exist on which side.
 
-**The dead modules are now built.** Three files totalling ~1,973 lines were
-committed and compiled by nothing - not declared in `gpu_kernels/mod.rs`, not
-under the `cubecl` feature, not reachable from any API. `cargo build -p cv-hal
---features cubecl` succeeded while compiling strictly less than it appeared to.
+| Operation | CubeCL on CUDA | CubeCL on wgpu | WGSL |
+| --- | ---: | ---: | ---: |
+| bilateral, d 9, 1080p, batched | 0.195 ms | 0.171 ms | 0.897 ms |
+| bilateral, d 31, 1080p, batched | 4.38 ms | 2.69 ms | 11.4 ms |
+| Gaussian blur, 7 taps, 1080p, batched | 0.069 ms | 0.125 ms | 0.307 ms |
+| Sobel 3x3, 1080p, batched | 0.035 ms | 0.062 ms | 0.092 ms |
+| Sobel 3x3, 640x480, sync per call | 0.128 ms | 0.258 ms | 0.208 ms |
+| k-NN, 100k points and queries, k 8 | 17.1 ms | 18.8 ms | 50.8 ms |
+| ICP normal equations, 100k pairs | 0.72 ms | 1.89 ms | 371 ms |
+| 5x5 convolution, 1080p | 0.152 ms | 0.193 ms | 0.272 ms |
+| first kernel launch, compilation included | 18.7 ms | 4.5 ms | 1.8 ms |
 
-All three now build under `#[cfg(feature = "cubecl")]`, with the feature off
-still clean. Declaring them produced **159 errors**; after the port, zero. The
-0.9 API, for the record:
+Most of these gains come from the algorithm: shared-memory tiles, unrolled taps
+and tree reductions. WGSL can use the same ones, and on wgpu CubeCL emits WGSL
+itself. What CubeCL adds is specialisation in a few lines and the same source on
+CUDA, which has about half the launch overhead of wgpu.
 
-- No `CubeContext` trait; a `ComputeClient<R>` *is* the context
-- No `ExecutionDims`; launches take `CubeCount` and `CubeDim`
-- Kernels are `#[cube(launch_unchecked)]`
-- `Tensor<T>` indexes **flat `usize` only** - no `t[[i, j]]`, so every kernel
-  computes its own row-major offset from `shape(d)`
-- Early exit is `terminate!()`, not `return`
-- `#[const]` is invalid; `#[comptime]` is broken in cubecl-macros 0.9.0 (it
-  passes a raw Rust `u32` where an `ExpandElement` is expected), so those became
-  plain runtime parameters
+Its costs: a longer first launch, up to 0.6 s for an unrolled bilateral; a CUDA
+build that needs `CUDARC_CUDA_VERSION=13040` with a toolkit newer than 13.4; and
+`GaussianPyramidPlan::capture`, which fails while another thread uses the same
+CUDA device. A process that links both runtimes sometimes crashed at exit, in
+the NVIDIA driver (3 runs in one session; not explained).
 
-**They are not correct.** The files were written against an imagined API and had
-never been compiled, so they also carry logic defects independent of the port.
-**32 `BUG(original)` markers** record them at each site, and they are not
-cosmetic - a batched convolution wrote every channel to channel 0, and a
-"transposed" convolution never referenced `ky`/`kx` so every tap read the same
-input pixel. A file that compiles and is documented as wrong is worth more than
-one that compiles and claims to work.
-
-**What "in parity" now means.** The branch builds and its tests pass, and its
-own three modules now exist in the build graph rather than beside it. It does not
-provide working CubeCL kernels, and no kernel is numerically verified against a
-reference. That is the outstanding work, and claiming parity on behaviour would
-be false.
+Reproduce with
+`cargo test -p cv-hal --features cubecl-cuda --test cubecl_image -- --ignored --nocapture`,
+and the same for `cubecl_3d` and `cubecl_runtime`.
 
 ## Why the shader element-type class was contained, and where it could still bite
 

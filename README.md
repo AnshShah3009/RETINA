@@ -121,7 +121,7 @@ how the backends fit together, and where new code belongs.
 | Feature | Crate | Enables |
 | --- | --- | --- |
 | `half-precision` | `cv-core`, `cv-hal` | `f16` / `bf16` tensors and GPU kernels |
-| `cubecl` | `cv-hal` | CubeCL kernels |
+| `cubecl`, `cubecl-cuda` | `cv-hal` | CubeCL kernels on wgpu, and on CUDA |
 | `mlx` | `cv-hal` | Apple MLX backend |
 | `las`, `gltf` | `cv-io` | LAS/LAZ and glTF formats |
 | `ffmpeg` | `cv-videoio` | FFmpeg capture (needs FFmpeg libraries) |
