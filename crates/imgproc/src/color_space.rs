@@ -340,6 +340,22 @@ pub(crate) fn load_words<S: Simd>(simd: S, pixels: &[[u8; 3]; LANES]) -> u32x8<S
     u32x8::from_bytes(low.combine(high).swizzle_dyn_within_blocks(unpack))
 }
 
+/// The first three bytes of every word.
+#[inline(always)]
+pub(crate) fn store_words<S: Simd>(simd: S, words: u32x8<S>, pixels: &mut [[u8; 3]; LANES]) {
+    // Pixels 0 to 3 at the start of a block, pixels 4 to 7 at its end.
+    #[rustfmt::skip]
+    const PACK: [u8; 32] = [
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 15, 15, 15,
+        0, 0, 0, 0, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14,
+    ];
+    let pack = u8x32::load_array_ref(simd, &PACK);
+    let (low, high) = words.to_bytes().swizzle_dyn_within_blocks(pack).split();
+    let bytes = pixels.as_flattened_mut();
+    high.store_slice(&mut bytes[8..]);
+    bytes[..12].copy_from_slice(&low.as_slice()[..12]);
+}
+
 impl Interleaved for u8 {
     #[inline(always)]
     fn load<S: Simd>(simd: S, pixels: &[[u8; 3]; LANES]) -> [f32x8<S>; 3] {
@@ -354,18 +370,11 @@ impl Interleaved for u8 {
     /// Saturated, and halves rounded to even.
     #[inline(always)]
     fn store<S: Simd>(simd: S, [a, b, c]: [f32x8<S>; 3], pixels: &mut [[u8; 3]; LANES]) {
-        // Pixels 0 to 3 at the start of a block, pixels 4 to 7 at its end.
-        #[rustfmt::skip]
-        const PACK: [u8; 32] = [
-            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 15, 15, 15,
-            0, 0, 0, 0, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14,
-        ];
-        let words = to_byte(a) | to_byte(b) << 8 | to_byte(c) << 16;
-        let pack = u8x32::load_array_ref(simd, &PACK);
-        let (low, high) = words.to_bytes().swizzle_dyn_within_blocks(pack).split();
-        let bytes = pixels.as_flattened_mut();
-        high.store_slice(&mut bytes[8..]);
-        bytes[..12].copy_from_slice(&low.as_slice()[..12]);
+        store_words(
+            simd,
+            to_byte(a) | to_byte(b) << 8 | to_byte(c) << 16,
+            pixels,
+        );
     }
 }
 

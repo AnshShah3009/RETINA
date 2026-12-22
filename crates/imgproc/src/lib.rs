@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod alpha;
 pub mod approx;
 pub mod bayer;
 pub mod bilateral;
@@ -33,6 +34,7 @@ pub mod threshold;
 pub mod transform;
 pub mod yuv;
 
+pub use alpha::*;
 pub use bayer::*;
 pub use bilateral::*;
 pub use color::*;
