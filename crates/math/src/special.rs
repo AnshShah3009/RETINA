@@ -1,7 +1,7 @@
 use std::f64::consts::PI;
 
 /// `2/sqrt(pi)`, the leading coefficient of the `erf` Maclaurin series.
-const TWO_OVER_SQRT_PI: f64 = 1.128_379_167_095_512_6;
+const TWO_OVER_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
 
 /// `ln Gamma(1/2) = ln sqrt(pi)`, needed by the `erfc` continued fraction.
 const LN_GAMMA_HALF: f64 = 0.572_364_942_924_700_1;
@@ -742,7 +742,7 @@ pub fn bessel_k0(x: f64) -> f64 {
         // The log singular term is -ln(x/2)*I0(x); the polynomial below is
         // paired with ln(x/2).
         -(x / 2.0).ln() * bessel_i0(x)
-            + (-0.57721566
+            + (-std::f64::consts::EULER_GAMMA
                 + y * (0.42278420
                     + y * (0.23069756 + y * (0.3488590e-1 + y * (0.262698e-2 + y * 0.10750e-3)))))
     } else {
@@ -896,7 +896,7 @@ pub fn spherical_yn(n: i32, x: f64) -> f64 {
 /// error**, and one that *shrinks* as `x` grows, so it hides in any test that
 /// does not probe the small-`x` end.
 fn exp1_series(x: f64) -> f64 {
-    const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+    const EULER_GAMMA: f64 = std::f64::consts::EULER_GAMMA;
     let mut sum = -EULER_GAMMA - x.ln();
     let mut term = 1.0_f64; // (-x)^k / k!, seeded at k = 0
     for k in 1..500 {
@@ -989,7 +989,7 @@ pub fn expi(x: f64) -> f64 {
     if x <= 10.0 {
         // Series: Ei(x) = gamma + ln(x) + sum_{k>=1} x^k/(k*k!)
         // A previous revision dropped the ln(x) term and alternated signs.
-        let mut sum = 0.5772156649015329 + x.ln();
+        let mut sum = std::f64::consts::EULER_GAMMA + x.ln();
         let mut term = 1.0;
         for k in 1..500u32 {
             term *= x / f64::from(k);
