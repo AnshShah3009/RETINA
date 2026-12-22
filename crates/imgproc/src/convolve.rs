@@ -336,20 +336,7 @@ fn gaussian_blur_gpu<P: Pixel<Subpixel = u8>>(
 
     let size = ((sigma * 6.0).ceil() as usize) | 1;
 
-    // The shader only knows a constant border of 0. The kernel sums to 1, so
-    // blurring `image - v` with it and adding `v` back is a border of `v`.
-    let offset = f32::from(border_value(border));
-    let mut input = to_planes::<P, f32>(image)?;
-    if offset != 0.0 {
-        let samples = input
-            .storage
-            .as_mut_slice()
-            .ok_or_else(|| cv_hal::Error::MemoryError("Failed to get CPU slice".into()))?;
-        for v in samples {
-            *v -= offset;
-        }
-    }
-    let input_gpu = input.to_gpu_ctx(gpu)?;
+    let input_gpu = to_planes::<P, f32>(image)?.to_gpu_ctx(gpu)?;
 
     // Use the HAL's separable gaussian_blur shader for ~3.5x speedup over convolve_2d
     let output_gpu = cv_hal::gpu_kernels::convolve::gaussian_blur_with_border(
@@ -365,7 +352,7 @@ fn gaussian_blur_gpu<P: Pixel<Subpixel = u8>>(
         output_cpu.storage.as_slice().unwrap(),
         image.width(),
         image.height(),
-        |v| round_to_u8(v + offset),
+        round_to_u8,
     )
 }
 
