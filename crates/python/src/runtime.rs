@@ -92,8 +92,7 @@ pub fn group() -> Result<Arc<ResourceGroup>> {
     })
 }
 
-/// The CPU group, for functions whose GPU version does not work.
-pub fn cpu_group() -> Result<Arc<ResourceGroup>> {
+fn cpu_group() -> Result<Arc<ResourceGroup>> {
     Ok(scheduler()?.get_default_group()?)
 }
 

@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from cv_native import slam
+from cv_native import runtime, slam
 
 CAMERA = np.array([[400.0, 0, 160], [0, 400, 120], [0, 0, 1]])
 
@@ -47,8 +47,12 @@ def render(center, angle):
     return np.uint8(image), depth.astype(np.float32), pose
 
 
-def test_rgbd_tracking_follows_the_camera():
-    tracker = slam.Slam((320, 240), CAMERA)
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_rgbd_tracking_follows_the_camera(device):
+    if device == "gpu" and not runtime.gpu_available():
+        pytest.skip("no GPU")
+    with runtime.use_device(device):
+        tracker = slam.Slam((320, 240), CAMERA)
     for i in range(20):
         center = np.array([0.02 * i, 0.01 * np.sin(i / 4), 0.01 * i])
         image, depth, truth = render(center, 0.004 * i)
