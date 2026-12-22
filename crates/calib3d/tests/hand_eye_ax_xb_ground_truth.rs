@@ -16,12 +16,10 @@
 //!     `crates/hal/src/gpu_kernels/icp.rs` (a different crate) where it *is*
 //     used. Had no use here; deleted.
 //!   * `gamma_to_rotation` (line 139) - **dead.** A correct, self-contained
-//!     gamma -> rotation-matrix converter, but every hand-eye variant resolves
-//!     to the one quaternion Q-method estimator, so no caller needed it.
-//!     Deleted rather than wired up: see `hand_eye_ax_xb_ground_truth.md`
-//!     reasoning - `HandEyeMethod` is a documented no-op selector, and giving
-//!     `gamma_to_rotation` a caller would have meant changing that documented
-//!     contract.
+//!     gamma -> rotation-matrix converter, but at that time every hand-eye
+//!     variant ran the one quaternion Q-method estimator, so no caller needed
+//!     it. Deleted. Each method has its own solver since; see
+//!     `hand_eye_methods.rs`.
 //!
 //! The tests that matter are the ones below: they drive the *public* estimator
 //! `cv_calib3d::calibrate_hand_eye` and prove it recovers a planted rigid
@@ -208,6 +206,7 @@ fn calibrate_hand_eye_recovers_planted_transform_across_all_method_variants() {
         HandEyeMethod::Park,
         HandEyeMethod::Horaud,
         HandEyeMethod::Andreff,
+        HandEyeMethod::Daniilidis,
     ] {
         let (r_x, t_x) = calibrate_hand_eye(&r_g2b, &t_g2b, &r_t2c, &t_t2c, method)
             .unwrap_or_else(|| panic!("calibrate_hand_eye returned None for {method:?}"));
