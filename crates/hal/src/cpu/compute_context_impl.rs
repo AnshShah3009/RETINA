@@ -92,7 +92,7 @@ impl ComputeContext for CpuBackend {
         })
     }
 
-    fn sobel<
+    fn sobel_with_border<
         T: Float + bytemuck::Pod + std::fmt::Debug + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
     >(
@@ -101,6 +101,7 @@ impl ComputeContext for CpuBackend {
         dx: i32,
         dy: i32,
         ksize: usize,
+        border: BorderMode<T>,
     ) -> Result<(Tensor<T, S>, Tensor<T, S>)> {
         let src = input
             .storage
@@ -171,10 +172,10 @@ impl ComputeContext for CpuBackend {
         {
             let src = &src[k * plane..(k + 1) * plane];
             if dx > 0 {
-                self.convolve_separable(src, gx_plane, w, h, &kx_deriv, &kx_smooth)?;
+                self.convolve_separable(src, gx_plane, w, h, &kx_deriv, &kx_smooth, border)?;
             }
             if dy > 0 {
-                self.convolve_separable(src, gy_plane, w, h, &kx_smooth, &kx_deriv)?;
+                self.convolve_separable(src, gy_plane, w, h, &kx_smooth, &kx_deriv, border)?;
             }
         }
 
@@ -4114,7 +4115,7 @@ impl ComputeContext for CpuBackend {
         })
     }
 
-    fn gaussian_blur<
+    fn gaussian_blur_with_border<
         T: Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
     >(
@@ -4122,6 +4123,7 @@ impl ComputeContext for CpuBackend {
         input: &Tensor<T, S>,
         sigma: T,
         k_size: usize,
+        border: BorderMode<T>,
     ) -> Result<Tensor<T, S>> {
         let src = input
             .storage
@@ -4142,8 +4144,9 @@ impl ComputeContext for CpuBackend {
         let kernel = gaussian_kernel_1d(sigma, k_size);
         // One CHW plane at a time: index = c*(H*W) + y*W + x.
         let mut intermediate = vec![T::ZERO; w * h * c];
-        separable::filter_rows(&src[..w * h * c], &mut intermediate, w, &kernel);
-        separable::filter_columns(&intermediate, dst, w, h, &kernel);
+        separable::filter_rows(&src[..w * h * c], &mut intermediate, w, &kernel, border);
+        let border = separable::after_rows(border, &kernel);
+        separable::filter_columns(&intermediate, dst, w, h, &kernel, border);
 
         Ok(Tensor {
             storage: output_storage,

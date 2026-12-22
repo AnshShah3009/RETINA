@@ -127,7 +127,8 @@ pub trait ComputeContext: Send + Sync {
         typ: ThresholdType,
     ) -> Result<Tensor<T, S>>;
 
-    /// Execute a Sobel operator
+    /// Execute a Sobel operator, repeating the edge pixel outside the image.
+    /// See [`sobel_with_border`](Self::sobel_with_border).
     fn sobel<
         T: Float + bytemuck::Pod + std::fmt::Debug + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
@@ -137,6 +138,35 @@ pub trait ComputeContext: Send + Sync {
         dx: i32,
         dy: i32,
         ksize: usize,
+    ) -> Result<(Tensor<T, S>, Tensor<T, S>)> {
+        self.sobel_with_border(input, dx, dy, ksize, BorderMode::Replicate)
+    }
+
+    /// First derivatives in x and y, each plane on its own, reading outside the
+    /// image as `border` says. `BorderMode::Reflect101` is OpenCV's default.
+    ///
+    /// The GPU does `ksize` 3 with `dx = dy = 1` and returns
+    /// [`Error::NotSupported`](crate::Error::NotSupported) otherwise.
+    ///
+    /// ```
+    /// use cv_core::{CpuTensor, TensorShape, storage::Storage};
+    /// use cv_hal::context::{BorderMode, ComputeContext};
+    ///
+    /// let row = CpuTensor::from_vec(vec![1.0f32, 2.0, 4.0], TensorShape::new(1, 1, 3)).unwrap();
+    /// let cpu = cv_hal::cpu::CpuBackend::new().unwrap();
+    /// let (gx, _) = cpu.sobel_with_border(&row, 1, 1, 3, BorderMode::Wrap).unwrap();
+    /// assert_eq!(gx.storage.as_slice().unwrap(), [-8.0, 12.0, -4.0]);
+    /// ```
+    fn sobel_with_border<
+        T: Float + bytemuck::Pod + std::fmt::Debug + 'static,
+        S: Storage<T> + cv_core::StorageFactory<T> + 'static,
+    >(
+        &self,
+        input: &Tensor<T, S>,
+        dx: i32,
+        dy: i32,
+        ksize: usize,
+        border: BorderMode<T>,
     ) -> Result<(Tensor<T, S>, Tensor<T, S>)>;
 
     /// Execute Canny edge detection
@@ -416,7 +446,8 @@ pub trait ComputeContext: Send + Sync {
         non_max_suppression: bool,
     ) -> Result<Tensor<T, S>>;
 
-    /// Gaussian Blur
+    /// Gaussian blur, repeating the edge pixel outside the image. See
+    /// [`gaussian_blur_with_border`](Self::gaussian_blur_with_border).
     fn gaussian_blur<
         T: Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
@@ -425,6 +456,34 @@ pub trait ComputeContext: Send + Sync {
         input: &Tensor<T, S>,
         sigma: T,
         k_size: usize,
+    ) -> Result<Tensor<T, S>> {
+        self.gaussian_blur_with_border(input, sigma, k_size, BorderMode::Replicate)
+    }
+
+    /// Gaussian blur of each plane, reading outside the image as `border` says.
+    /// `BorderMode::Reflect101` is OpenCV's default.
+    ///
+    /// ```
+    /// use cv_core::{CpuTensor, TensorShape, storage::Storage};
+    /// use cv_hal::context::{BorderMode, ComputeContext};
+    ///
+    /// let flat = CpuTensor::from_vec(vec![9.0f32; 12], TensorShape::new(1, 3, 4)).unwrap();
+    /// let cpu = cv_hal::cpu::CpuBackend::new().unwrap();
+    /// let blur = |border| cpu.gaussian_blur_with_border(&flat, 1.0, 5, border).unwrap();
+    /// let mirrored = blur(BorderMode::Reflect101);
+    /// assert!(mirrored.storage.as_slice().unwrap().iter().all(|v| (v - 9.0).abs() < 1e-5));
+    /// let black_outside = blur(BorderMode::Constant(0.0));
+    /// assert!(black_outside.storage.as_slice().unwrap()[0] < 5.0);
+    /// ```
+    fn gaussian_blur_with_border<
+        T: Float + bytemuck::Pod + 'static,
+        S: Storage<T> + cv_core::StorageFactory<T> + 'static,
+    >(
+        &self,
+        input: &Tensor<T, S>,
+        sigma: T,
+        k_size: usize,
+        border: BorderMode<T>,
     ) -> Result<Tensor<T, S>>;
 
     /// Elementwise Subtraction (A - B)
@@ -719,6 +778,30 @@ pub enum BorderMode<T: Float> {
     /// This is OpenCV's `BORDER_REFLECT_101` and its default border mode.
     Reflect101,
     Wrap,
+}
+
+impl<T: Float> BorderMode<T> {
+    /// The same mode with its constant as `f32`, for shaders.
+    pub(crate) fn to_f32(self) -> BorderMode<f32> {
+        match self {
+            Self::Constant(v) => BorderMode::Constant(v.to_f32()),
+            Self::Replicate => BorderMode::Replicate,
+            Self::Reflect => BorderMode::Reflect,
+            Self::Reflect101 => BorderMode::Reflect101,
+            Self::Wrap => BorderMode::Wrap,
+        }
+    }
+
+    /// Number of the mode in the shaders, and the value outside the image.
+    pub(crate) fn shader_parameters(self) -> (u32, f32) {
+        match self {
+            Self::Constant(v) => (0, v.to_f32()),
+            Self::Replicate => (1, 0.0),
+            Self::Reflect => (2, 0.0),
+            Self::Wrap => (3, 0.0),
+            Self::Reflect101 => (4, 0.0),
+        }
+    }
 }
 
 /// Non-linear diffusion types for AKAZE scale-space construction

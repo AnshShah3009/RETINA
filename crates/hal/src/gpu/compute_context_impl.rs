@@ -202,7 +202,7 @@ impl ComputeContext for GpuContext {
         }
     }
 
-    fn sobel<
+    fn sobel_with_border<
         T: cv_core::Float + bytemuck::Pod + std::fmt::Debug + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
     >(
@@ -211,6 +211,7 @@ impl ComputeContext for GpuContext {
         dx: i32,
         dy: i32,
         ksize: usize,
+        border: BorderMode<T>,
     ) -> crate::Result<(Tensor<T, S>, Tensor<T, S>)> {
         use crate::storage::GpuStorage;
         use std::any::TypeId;
@@ -225,8 +226,14 @@ impl ComputeContext for GpuContext {
                     _phantom: PhantomData,
                 };
 
-                let (gx_gpu, gy_gpu) =
-                    crate::gpu_kernels::sobel::sobel(self, &input_gpu, dx, dy, ksize)?;
+                let (gx_gpu, gy_gpu) = crate::gpu_kernels::sobel::sobel_with_border(
+                    self,
+                    &input_gpu,
+                    dx,
+                    dy,
+                    ksize,
+                    border.to_f32(),
+                )?;
                 let gx_s = gx_gpu
                     .storage
                     .as_any()
@@ -1599,7 +1606,7 @@ impl ComputeContext for GpuContext {
         }
     }
 
-    fn gaussian_blur<
+    fn gaussian_blur_with_border<
         T: cv_core::Float + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
     >(
@@ -1607,6 +1614,7 @@ impl ComputeContext for GpuContext {
         input: &Tensor<T, S>,
         sigma: T,
         k_size: usize,
+        border: BorderMode<T>,
     ) -> crate::Result<Tensor<T, S>> {
         use crate::storage::GpuStorage;
         use std::any::TypeId;
@@ -1621,11 +1629,12 @@ impl ComputeContext for GpuContext {
                     _phantom: PhantomData,
                 };
 
-                let blurred_f32 = crate::gpu_kernels::convolve::gaussian_blur(
+                let blurred_f32 = crate::gpu_kernels::convolve::gaussian_blur_with_border(
                     self,
                     &input_gpu,
                     sigma.to_f32(),
                     k_size,
+                    border.to_f32(),
                 )?;
 
                 let storage_any = blurred_f32.storage.as_any();
