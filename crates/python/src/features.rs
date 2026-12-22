@@ -452,15 +452,18 @@ fn orb_detect_and_compute<'py>(
 
 /// Find and describe keypoints with SIFT, `cv2.SIFT_create(...).detectAndCompute`.
 ///
-/// Unlike OpenCV it does not enlarge the image first, so it finds fewer small keypoints.
+/// The result is that of OpenCV with `enable_precise_upscale=True`, up to rounding, when
+/// `n_octaves` is large enough: OpenCV derives it from the image size.
 ///
 /// Args:
 ///     image: (H, W) uint8.
-///     n_octaves: number of times the image is halved.
+///     n_features: keep only this many keypoints, the strongest first; 0 keeps all.
 ///     n_layers: number of scales per octave.
 ///     contrast_threshold: drop points weaker than this; higher finds fewer.
 ///     edge_threshold: drop points on edges longer than this ratio; higher finds more.
 ///     sigma: blur of the first scale in pixels.
+///     n_octaves: number of image sizes to search, each half of the one before.
+///     upsample: also search the image at twice its size, for the finest detail.
 ///
 /// Returns:
 ///     (keypoints, descriptors): KeyPoints and (N, 128) uint8 to match with the "l2" norm.
@@ -475,16 +478,21 @@ fn orb_detect_and_compute<'py>(
 ///     True
 #[pyfunction]
 #[pyo3(signature = (
-    image, n_octaves=4, n_layers=3, contrast_threshold=0.04, edge_threshold=10.0, sigma=1.6
+    image, n_features=0, n_layers=3, contrast_threshold=0.04, edge_threshold=10.0, sigma=1.6,
+    n_octaves=4, upsample=true
 ))]
+// One argument per argument of the Python function.
+#[expect(clippy::too_many_arguments)]
 fn sift_detect_and_compute<'py>(
     py: Python<'py>,
     image: &Bound<'py, PyAny>,
-    n_octaves: usize,
+    n_features: usize,
     n_layers: usize,
     contrast_threshold: f32,
     edge_threshold: f32,
     sigma: f32,
+    n_octaves: usize,
+    upsample: bool,
 ) -> PyResult<Features<'py>> {
     let sift = cv_features::Sift {
         n_octaves: require(
@@ -502,10 +510,16 @@ fn sift_detect_and_compute<'py>(
         sigma: positive("sigma", sigma)?,
         contrast_threshold: positive("contrast_threshold", contrast_threshold)?,
         edge_threshold: positive("edge_threshold", edge_threshold)?,
-        ..Default::default()
+        upsample,
+        n_features,
     };
     detect_and_compute(py, "sift_detect_and_compute", image, 128, |image| {
-        Ok(sift.detect_and_compute(&compute_device()?, image)?)
+        let (mut keypoints, descriptors) = sift.detect_and_compute(&compute_device()?, image)?;
+        // cv-features reports the sigma of the scale; `KeyPoint.size` is a diameter.
+        for k in &mut keypoints.keypoints {
+            k.size *= 2.0;
+        }
+        Ok((keypoints, descriptors))
     })
 }
 

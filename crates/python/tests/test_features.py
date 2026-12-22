@@ -132,6 +132,39 @@ def test_orb_agrees_with_opencv(cv2):
     assert np.median(bits) <= 6, "of 256 bits"
 
 
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_sift_agrees_with_opencv(cv2, device):
+    if device == "gpu" and not runtime.gpu_available():
+        pytest.skip("no GPU")
+    with runtime.use_device(device):
+        keypoints, descriptors = features.sift_detect_and_compute(SCENE, n_octaves=8)
+    want, want_descriptors = cv2.SIFT_create(enable_precise_upscale=True).detectAndCompute(
+        SCENE, None
+    )
+    assert abs(len(keypoints) - len(want)) <= 0.01 * len(want)
+
+    def table(x, y, size, angle):  # one unit is the tolerance
+        return np.column_stack([10 * x, 10 * y, 20 * np.log(size), angle])
+
+    got = table(*keypoints.xy.T, keypoints.size, keypoints.angle)
+    reference = table(*np.array([(*k.pt, k.size, k.angle) for k in want]).T)
+    distance = np.array([np.abs(reference - row).max(axis=1) for row in got])
+    nearest = distance.argmin(axis=1)
+    same = distance.min(axis=1) < 1
+    assert same.mean() > 0.97
+    difference = descriptors[same] - want_descriptors[nearest[same]]
+    # Descriptors have length 512.
+    assert np.median(np.linalg.norm(difference, axis=1)) < 10
+
+
+def test_sift_options():
+    everything, _ = features.sift_detect_and_compute(SCENE)
+    strongest, descriptors = features.sift_detect_and_compute(SCENE, 50)
+    assert len(strongest) == len(descriptors) == 50
+    assert strongest.response.min() >= np.sort(everything.response)[-60]
+    assert len(features.sift_detect_and_compute(SCENE, upsample=False)[0]) < len(everything)
+
+
 def describe_brief(image):
     points = features.gftt_detect(image, 400, 0.005)
     return features.brief_compute(image, points)
@@ -310,8 +343,9 @@ BAD_ARGUMENTS = [
     ("gftt_detect", (FLAT, 10, 0.1, -1), "min_distance: "),
     ("orb_detect_and_compute", (FLAT, 500, 1.0), "scale_factor: expected 1.2 to 2, got 1"),
     ("orb_detect_and_compute", (FLAT, 500, 1.2, 0), "n_levels: "),
-    ("sift_detect_and_compute", (FLAT, 0), "n_octaves: "),
-    ("sift_detect_and_compute", (FLAT, 4, 3, 0.04, 10, NAN), "sigma: "),
+    ("sift_detect_and_compute", (FLAT, 0, 0), "n_layers: "),
+    ("sift_detect_and_compute", (FLAT, 0, 3, 0.04, 10, NAN), "sigma: "),
+    ("sift_detect_and_compute", (FLAT, 0, 3, 0.04, 10, 1.6, 0), "n_octaves: "),
     ("akaze_detect_and_compute", (FLAT, 0.0), "threshold: "),
     ("akaze_detect_and_compute", (FLAT, 0.1, 4, 4, "pm"), "diffusivity: expected one of"),
     ("brief_compute", (FLAT, POINTS, 20), "n_bytes: expected 16, 32 or 64, got 20"),

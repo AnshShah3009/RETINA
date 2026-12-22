@@ -94,11 +94,13 @@ def orb_detect_and_compute(
 ) -> tuple[KeyPoints, _U8]: ...
 def sift_detect_and_compute(
     image: _U8,
-    n_octaves: int = 4,
+    n_features: int = 0,
     n_layers: int = 3,
     contrast_threshold: float = 0.04,
     edge_threshold: float = 10.0,
     sigma: float = 1.6,
+    n_octaves: int = 4,
+    upsample: bool = True,
 ) -> tuple[KeyPoints, _U8]: ...
 def akaze_detect_and_compute(
     image: _U8,
