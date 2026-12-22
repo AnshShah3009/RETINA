@@ -78,7 +78,7 @@ a `NotImplementedError`, everything else a `RuntimeError`. A panic inside RETINA
 `runtime.set_device("auto" | "cpu" | "gpu")`, or `with runtime.use_device("cpu"):` for
 one block. `runtime.devices()` lists what there is. Where the GPU version of a function
 gives another result than the CPU version, the binding uses the CPU and a comment says why:
-warps, some borders, and `slam.Slam`.
+warps and `slam.Slam`.
 
 **Differences from OpenCV.** The docstring names the OpenCV function that a function
 stands for, and says where the two differ. The reference is OpenCV 5; the tests also accept
