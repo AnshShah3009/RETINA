@@ -4,6 +4,7 @@ use super::{LoadOptions, ModelSource};
 use crate::tensor::{ElementType, NamedTensor, TensorData, TensorSpec, with_data};
 use cv_core::{Error, Result};
 use std::sync::Arc;
+use tract_linalg::multithread::{Executor, multithread_tract_scope};
 use tract_onnx::prelude::*;
 use tract_onnx::tract_core::internal::{DimLike, SimplePlan, bail};
 
@@ -11,6 +12,7 @@ pub(crate) struct TractBackend {
     model: Arc<SimplePlan<TypedFact, Box<dyn TypedOp>>>,
     inputs: Vec<TensorSpec>,
     outputs: Vec<TensorSpec>,
+    threads: Executor,
 }
 
 fn failed(what: &str) -> impl Fn(TractError) -> Error + '_ {
@@ -49,6 +51,21 @@ fn spec(name: String, fact: &TypedFact) -> Result<TensorSpec> {
 
 impl TractBackend {
     pub(crate) fn load(source: ModelSource<'_>, options: &LoadOptions) -> Result<Self> {
+        let threads = match options.threads {
+            // Whichever rayon pool `run` is called from.
+            None => Executor::RayonGlobal,
+            Some(1) => Executor::SingleThread,
+            Some(n) => {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .thread_name(|i| format!("cv-dnn-{i}"))
+                    .build()
+                    .map_err(|e| {
+                        Error::RuntimeError(format!("Failed to start {n} threads: {e}"))
+                    })?;
+                Executor::MultiThread(Arc::new(pool))
+            }
+        };
         let onnx = tract_onnx::onnx();
         let mut model = match source {
             ModelSource::File(path) => onnx.model_for_path(path),
@@ -106,6 +123,7 @@ impl TractBackend {
             inputs: specs(input_names, &model.model().inputs)?,
             outputs: specs(output_names, &model.model().outputs)?,
             model,
+            threads,
         })
     }
 
@@ -126,14 +144,15 @@ impl TractBackend {
             .map_err(failed("Failed to create an input tensor"))?;
         // `SimplePlan::run` would forget what the free dimensions stood for in
         // this run, and an output computed from a shape still refers to them.
-        let mut forward = || {
+        let forward = || {
             let mut state = self.model.spawn()?;
             state.run_reuse(&mut inputs)?;
             let outputs = state.outputs()?;
             let dims = std::mem::take(&mut state.turn_state.resolved_symbols);
             TractResult::Ok((outputs, dims))
         };
-        let (outputs, dims) = forward().map_err(failed("Model forward pass failed"))?;
+        let (outputs, dims) = multithread_tract_scope(self.threads.clone(), forward)
+            .map_err(failed("Model forward pass failed"))?;
         self.outputs
             .iter()
             .zip(outputs)

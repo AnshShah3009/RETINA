@@ -50,6 +50,38 @@ fn tensor(name: &str, shape: &[usize], first: f32) -> NamedTensor {
     NamedTensor::new(name, shape, data).unwrap()
 }
 
+/// Large enough for tract to split its matrix products between threads.
+#[test]
+fn the_thread_count_does_not_change_the_outputs() {
+    let model = common::networks::mobilenet();
+    let input = [tensor("", &[1, 3, 224, 224], 0.0)].map(|t| {
+        let data: Vec<f32> = t
+            .as_slice::<f32>()
+            .unwrap()
+            .iter()
+            .map(|v| (v * 0.7).sin())
+            .collect();
+        NamedTensor::new("image", t.shape(), data).unwrap()
+    });
+    let on = |options: LoadOptions| {
+        let net = DnnNet::from_bytes(&model, &options).unwrap();
+        let out = net.run(&input).unwrap().remove(0);
+        out.as_slice::<f32>()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    };
+    let one = on(LoadOptions::new().threads(1));
+    assert!(
+        one.iter().any(|&v| v != one[0]),
+        "the outputs are all the same"
+    );
+    assert_eq!(on(LoadOptions::new().threads(5)), one);
+    assert_eq!(on(LoadOptions::new()), one);
+    assert_eq!(on(LoadOptions::new().threads(0)), one);
+}
+
 /// The documentation loads these two files. `RETINA_WRITE_FIXTURES=1` rewrites
 /// them.
 #[test]

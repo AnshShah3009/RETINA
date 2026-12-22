@@ -15,6 +15,9 @@ cv-imgproc = { workspace = true }
 image = { workspace = true }
 rayon = { workspace = true }
 tract-onnx = { workspace = true }
+# Also a dependency of tract-onnx, named here to switch on its rayon support:
+# without `multithread-mm` tract runs every matrix product on one thread.
+tract-linalg = { version = "0.23.9", features = ["multithread-mm"] }
 
 [features]
 default = []

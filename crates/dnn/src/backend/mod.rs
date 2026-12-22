@@ -25,6 +25,7 @@ pub(crate) enum ModelSource<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct LoadOptions {
     pub(crate) input_shapes: Vec<(String, Vec<usize>)>,
+    pub(crate) threads: Option<usize>,
 }
 
 impl LoadOptions {
@@ -39,6 +40,17 @@ impl LoadOptions {
     /// lets the engine plan ahead, and some models only load with one.
     pub fn input_shape(mut self, input: impl Into<String>, shape: impl Into<Vec<usize>>) -> Self {
         self.input_shapes.push((input.into(), shape.into()));
+        self
+    }
+
+    /// Run the network on `threads` threads of its own.
+    ///
+    /// Without this it uses the rayon pool that [`crate::DnnNet::run`] is
+    /// called from, so `ResourceGroup::run(|| net.run(..))` keeps it on the
+    /// threads of that group. The outputs do not depend on the thread count.
+    /// Zero counts as one.
+    pub fn threads(mut self, threads: usize) -> Self {
+        self.threads = Some(threads.max(1));
         self
     }
 }

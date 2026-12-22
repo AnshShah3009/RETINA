@@ -1,3 +1,4 @@
+pub mod networks;
 pub mod onnx;
 
 /// Write a model to cargo's scratch folder for this crate's tests.
