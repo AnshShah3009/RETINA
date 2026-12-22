@@ -2597,8 +2597,21 @@ impl ComputeContext for CpuBackend {
         // Step size for ray marching (half a voxel)
         let step = vs * 0.5;
 
+        // Planar CHW, the same layout as every other multichannel tensor:
+        // channel c of pixel p lives at c*(H*W) + p.
+        let plane = img_h * img_w;
+        let (out_depth, out_normals) = out_data.split_at_mut(plane);
+        let (out_nx, out_ny_nz) = out_normals.split_at_mut(plane);
+        let (out_ny, out_nz) = out_ny_nz.split_at_mut(plane);
+        let row_len = img_w.max(1);
+        let rows = out_depth
+            .par_chunks_mut(row_len)
+            .zip(out_nx.par_chunks_mut(row_len))
+            .zip(out_ny.par_chunks_mut(row_len))
+            .zip(out_nz.par_chunks_mut(row_len));
+
         // For each pixel, cast a ray
-        for v in 0..img_h {
+        rows.enumerate().for_each(|(v, (((row_depth, row_nx), row_ny), row_nz))| {
             for u in 0..img_w {
                 // Compute ray direction in camera space
                 let dx = (u as f32 - cx) / fx;
@@ -2654,7 +2667,6 @@ impl ComputeContext for CpuBackend {
                     t += step;
                 }
 
-                let pix = v * img_w + u;
                 if found {
                     // Compute normal via central differences of TSDF
                     let eps = vs * 0.5;
@@ -2670,17 +2682,14 @@ impl ComputeContext for CpuBackend {
                     } else {
                         (0.0, 0.0, 1.0)
                     };
-                    // Planar CHW, the same layout as every other multichannel
-                    // tensor: channel c of pixel p lives at c*(H*W) + p.
-                    let plane = img_h * img_w;
-                    out_data[pix] = T::from_f32(hit_depth);
-                    out_data[plane + pix] = T::from_f32(nx);
-                    out_data[2 * plane + pix] = T::from_f32(ny);
-                    out_data[3 * plane + pix] = T::from_f32(nz);
+                    row_depth[u] = T::from_f32(hit_depth);
+                    row_nx[u] = T::from_f32(nx);
+                    row_ny[u] = T::from_f32(ny);
+                    row_nz[u] = T::from_f32(nz);
                 }
                 // else: all zeros (no hit)
             }
-        }
+        });
 
         let out_shape = TensorShape::new(4, img_h, img_w);
         Tensor::from_vec(out_data, out_shape)
