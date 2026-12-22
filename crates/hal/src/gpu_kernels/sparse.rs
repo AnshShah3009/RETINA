@@ -141,20 +141,12 @@ pub fn spmv(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(rows as u32, 256);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        crate::gpu_kernels::dispatch_1d(rows as u32, 256),
+        values.len().div_ceil(rows) as u64,
+    );
 
     Ok(Tensor {
         storage: GpuStorage::from_buffer(Arc::new(output_buffer), size),
@@ -224,22 +216,15 @@ pub fn dot(
     });
 
     let lower = empty_lower_groups(ctx, &pipeline, 2);
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        for (g, bg) in lower.iter().enumerate() {
-            pass.set_bind_group(g as u32, bg, &[]);
-        }
-        // `dot_product` declares its bindings in @group(2); binding them
-        // at index 0 failed wgpu validation on every call.
-        pass.set_bind_group(2, &bind_group, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(num_groups);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    ctx.submit(encoder);
+    // `dot_product` declares its bindings in @group(2); binding them
+    // at index 0 failed wgpu validation on every call.
+    let bind_groups: Vec<_> = lower.iter().chain([&bind_group]).collect();
+    ctx.run_kernel(
+        &pipeline,
+        &bind_groups,
+        crate::gpu_kernels::dispatch_groups_1d(num_groups),
+        1,
+    );
 
     let partial_sums: Vec<f32> =
         pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
@@ -291,17 +276,13 @@ pub fn axpy(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(len as u32, 256);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        crate::gpu_kernels::dispatch_1d(len as u32, 256),
+        1,
+    );
+
     Ok(())
 }
 
@@ -335,21 +316,14 @@ pub fn vec_scale(ctx: &GpuContext, alpha: f32, v: &mut Tensor<f32, GpuStorage<f3
     });
 
     let lower = empty_lower_groups(ctx, &pipeline, 3);
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        for (g, bg) in lower.iter().enumerate() {
-            pass.set_bind_group(g as u32, bg, &[]);
-        }
-        // `vec_scale` declares its bindings in @group(3).
-        pass.set_bind_group(3, &bind_group, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(len as u32, 256);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    ctx.submit(encoder);
+    // `vec_scale` declares its bindings in @group(3).
+    let bind_groups: Vec<_> = lower.iter().chain([&bind_group]).collect();
+    ctx.run_kernel(
+        &pipeline,
+        &bind_groups,
+        crate::gpu_kernels::dispatch_1d(len as u32, 256),
+        1,
+    );
     Ok(())
 }
 

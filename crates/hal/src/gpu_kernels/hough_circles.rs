@@ -105,20 +105,16 @@ pub fn hough_circles<T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static>(
 
     // Clear accumulator
     encoder.clear_buffer(&accumulator_buffer, 0, None);
-
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Hough Circle Vote"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&vote_pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let wg_x = (w as u32).div_ceil(16);
-        let wg_y = (h as u32).div_ceil(16);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
-    }
-
     ctx.submit(encoder);
+
+    let wg_x = (w as u32).div_ceil(16);
+    let wg_y = (h as u32).div_ceil(16);
+    ctx.run_kernel(
+        &vote_pipeline,
+        &[&bind_group],
+        (wg_x, wg_y, 1),
+        num_radii.into(),
+    );
 
     // Download accumulator
     let acc_data: Vec<u32> = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(

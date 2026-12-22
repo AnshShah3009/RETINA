@@ -151,18 +151,12 @@ pub fn extract_mesh(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("MC Dispatch"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(vx.div_ceil(8), vy.div_ceil(8), vz.div_ceil(4));
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        (vx.div_ceil(8), vy.div_ceil(8), vz.div_ceil(4)),
+        1,
+    );
 
     let count_bytes: Vec<u32> = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
         ctx.device.clone(),
@@ -284,22 +278,16 @@ pub fn extract_mesh_v2(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("MC2 Count"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&count_pipeline);
-        pass.set_bind_group(0, &count_bg, &[]);
-        pass.dispatch_workgroups(
+    ctx.run_kernel(
+        &count_pipeline,
+        &[&count_bg],
+        (
             (vx - 1).div_ceil(8),
             (vy - 1).div_ceil(8),
             (vz - 1).div_ceil(4),
-        );
-    }
-    ctx.submit(encoder);
+        ),
+        1,
+    );
 
     // Read back counts
     let counts: Vec<u32> = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
@@ -388,22 +376,16 @@ pub fn extract_mesh_v2(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("MC2 Emit"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&emit_pipeline);
-        pass.set_bind_group(0, &emit_bg, &[]);
-        pass.dispatch_workgroups(
+    ctx.run_kernel(
+        &emit_pipeline,
+        &[&emit_bg],
+        (
             (vx - 1).div_ceil(8),
             (vy - 1).div_ceil(8),
             (vz - 1).div_ceil(4),
-        );
-    }
-    ctx.submit(encoder);
+        ),
+        1,
+    );
 
     // Read exact-size result
     let vert_data: Vec<Vertex> =

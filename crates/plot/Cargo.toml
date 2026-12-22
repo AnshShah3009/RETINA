@@ -11,6 +11,8 @@ description = "Plotting and visualization (matplotlib/plotly equivalent)"
 
 [dependencies]
 thiserror = { workspace = true }
+# Writes PNG figures. Already in the workspace graph through `image`.
+png = "0.18.1"
 
 [dev-dependencies]
 tempfile = { workspace = true }

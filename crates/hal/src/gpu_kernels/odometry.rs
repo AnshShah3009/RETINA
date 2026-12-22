@@ -154,17 +154,12 @@ pub fn compute_odometry(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&preprocess_pipeline);
-        pass.set_bind_group(0, &preprocess_bg0, &[]);
-        pass.set_bind_group(1, &preprocess_bg1, &[]);
-        pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &preprocess_pipeline,
+        &[&preprocess_bg0, &preprocess_bg1],
+        (width.div_ceil(16), height.div_ceil(16), 1),
+        1,
+    );
 
     // ── Step 2: Source depth buffer (constant across iterations) ─────────
     let source_depth_buf = ctx
@@ -266,17 +261,12 @@ pub fn compute_odometry(
             ],
         });
 
-        let mut encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&odometry_pipeline);
-            pass.set_bind_group(0, &bg0, &[]);
-            pass.set_bind_group(1, &bg1, &[]);
-            pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
-        }
-        ctx.submit(encoder);
+        ctx.run_kernel(
+            &odometry_pipeline,
+            &[&bg0, &bg1],
+            (width.div_ceil(16), height.div_ceil(16), 1),
+            1,
+        );
 
         // ── 3b. Parallel reduction to sum the 27-element vectors ──────────
         let mut current_elements = num_pixels as u32;
@@ -322,17 +312,12 @@ pub fn compute_odometry(
                 ],
             });
 
-            let mut enc = ctx
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                pass.set_pipeline(&reduce_pipeline);
-                pass.set_bind_group(0, &reduce_bg, &[]);
-                let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(workgroups);
-                pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-            }
-            ctx.submit(enc);
+            ctx.run_kernel(
+                &reduce_pipeline,
+                &[&reduce_bg],
+                crate::gpu_kernels::dispatch_groups_1d(workgroups),
+                1,
+            );
 
             owned_buffers.push(out_buffer);
             current_input = owned_buffers.last().unwrap();
@@ -460,17 +445,12 @@ pub fn compute_odometry(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&odometry_pipeline);
-        pass.set_bind_group(0, &bg0, &[]);
-        pass.set_bind_group(1, &bg1, &[]);
-        pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &odometry_pipeline,
+        &[&bg0, &bg1],
+        (width.div_ceil(16), height.div_ceil(16), 1),
+        1,
+    );
 
     // Reduce one last time for final metrics
     let mut current_elements = num_pixels as u32;
@@ -516,17 +496,12 @@ pub fn compute_odometry(
             ],
         });
 
-        let mut enc = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&reduce_pipeline);
-            pass.set_bind_group(0, &reduce_bg, &[]);
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(workgroups);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
-        ctx.submit(enc);
+        ctx.run_kernel(
+            &reduce_pipeline,
+            &[&reduce_bg],
+            crate::gpu_kernels::dispatch_groups_1d(workgroups),
+            1,
+        );
 
         owned_buffers.push(out_buffer);
         current_input_ref = owned_buffers.last().unwrap();

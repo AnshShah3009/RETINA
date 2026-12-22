@@ -4726,70 +4726,66 @@ impl ComputeContext for CpuBackend {
             let norm_f32: &[f32] = unsafe {
                 std::slice::from_raw_parts(norm_slice.as_ptr() as *const f32, norm_slice.len())
             };
-            let mut transform_f32 = nalgebra::Matrix4::<f32>::zeros();
-            for i in 0..16 {
-                transform_f32[i] = transform[i].to_f32();
-            }
+            let transform = transform.map(|v| f64::from(v.to_f32()));
 
-            let mut ata = nalgebra::Matrix6::<f32>::zeros();
-            let mut atb = nalgebra::Vector6::<f32>::zeros();
+            // The system over some of the correspondences. The points are f32,
+            // the arithmetic is f64: a running f32 total stops resolving its
+            // addends, and `J^T J` far from the origin was not even positive
+            // definite.
+            let accumulate = |pairs: &[(u32, u32)]| {
+                let mut ata = nalgebra::Matrix6::<f64>::zeros();
+                let mut atb = nalgebra::Vector6::<f64>::zeros();
+                for &(src_idx, tgt_idx) in pairs {
+                    let src_idx = src_idx as usize;
+                    let tgt_idx = tgt_idx as usize;
 
-            for &(src_idx, tgt_idx) in correspondences {
-                let src_idx = src_idx as usize;
-                let tgt_idx = tgt_idx as usize;
+                    // The correspondence indices come from the correspondence
+                    // search, which counts points from the tensor it was handed.
+                    // If the two were built from different clouds - or the search
+                    // ran against a different tensor than this accumulate - the
+                    // indices run past the end and the indexing below panics with
+                    // "index out of bounds". Skip rather than read past the buffer;
+                    // a bad correspondence costs an inlier, not the whole call.
+                    let src_ok = src_idx.saturating_mul(4).saturating_add(3) < src_f32.len();
+                    // The target's normal is read at the target's index too: an
+                    // empty (or short) normal set skips the pair as well.
+                    let tgt_ok = tgt_idx.saturating_mul(4).saturating_add(3)
+                        < tgt_f32.len().min(norm_f32.len());
+                    if !src_ok || !tgt_ok {
+                        continue;
+                    }
 
-                // The correspondence indices come from the correspondence
-                // search, which counts points from the tensor it was handed.
-                // If the two were built from different clouds - or the search
-                // ran against a different tensor than this accumulate - the
-                // indices run past the end and the indexing below panics with
-                // "index out of bounds". Skip rather than read past the buffer;
-                // a bad correspondence costs an inlier, not the whole call.
-                let src_ok = src_idx.saturating_mul(4).saturating_add(3) < src_f32.len();
-                // The target's normal is read at the target's index too: an
-                // empty (or short) normal set skips the pair as well.
-                let tgt_ok = tgt_idx.saturating_mul(4).saturating_add(3)
-                    < tgt_f32.len().min(norm_f32.len());
-                if !src_ok || !tgt_ok {
-                    continue;
+                    let xyz = |data: &[f32], i: usize| {
+                        nalgebra::Vector3::new(data[i * 4], data[i * 4 + 1], data[i * 4 + 2])
+                            .cast::<f64>()
+                    };
+                    let p_trans = transform.transform_point(&xyz(src_f32, src_idx).into());
+                    let n_tgt = xyz(norm_f32, tgt_idx);
+                    let residual = (p_trans.coords - xyz(tgt_f32, tgt_idx)).dot(&n_tgt);
+
+                    let cross = p_trans.coords.cross(&n_tgt);
+                    let jacobian = nalgebra::Vector6::new(
+                        n_tgt.x, n_tgt.y, n_tgt.z, cross.x, cross.y, cross.z,
+                    );
+
+                    ata += jacobian * jacobian.transpose();
+                    atb += jacobian * residual;
                 }
+                (ata, atb)
+            };
+            // Fixed chunks, added up in order, so the result does not depend on
+            // the thread count.
+            let partials: Vec<_> = correspondences
+                .par_chunks(4096)
+                .map(accumulate)
+                .collect();
+            let (ata, atb) = partials.into_iter().fold(
+                (nalgebra::Matrix6::zeros(), nalgebra::Vector6::zeros()),
+                |sum, part| (sum.0 + part.0, sum.1 + part.1),
+            );
 
-                let p_src = nalgebra::Point3::new(
-                    src_f32[src_idx * 4],
-                    src_f32[src_idx * 4 + 1],
-                    src_f32[src_idx * 4 + 2],
-                );
-                let p_tgt = nalgebra::Point3::new(
-                    tgt_f32[tgt_idx * 4],
-                    tgt_f32[tgt_idx * 4 + 1],
-                    tgt_f32[tgt_idx * 4 + 2],
-                );
-                let n_tgt = nalgebra::Vector3::new(
-                    norm_f32[tgt_idx * 4],
-                    norm_f32[tgt_idx * 4 + 1],
-                    norm_f32[tgt_idx * 4 + 2],
-                );
-
-                let p_trans = transform_f32.transform_point(&p_src);
-                let diff = p_trans - p_tgt;
-                let residual = diff.dot(&n_tgt);
-
-                let cross = p_trans.coords.cross(&n_tgt);
-                let jacobian =
-                    nalgebra::Vector6::new(n_tgt.x, n_tgt.y, n_tgt.z, cross.x, cross.y, cross.z);
-
-                ata += jacobian * jacobian.transpose();
-                atb += jacobian * residual;
-            }
-
-            let mut ata_t = nalgebra::Matrix6::<T>::zeros();
-            for i in 0..36 {
-                ata_t[i] = T::from_f32(ata[i]);
-            }
-            let mut atb_t = nalgebra::Vector6::<T>::zeros();
-            for i in 0..6 {
-                atb_t[i] = T::from_f32(atb[i]);
-            }
+            let ata_t = ata.map(|v| T::from_f32(v as f32));
+            let atb_t = atb.map(|v| T::from_f32(v as f32));
             Ok((ata_t, atb_t))
         } else {
             Err(crate::Error::NotSupported(

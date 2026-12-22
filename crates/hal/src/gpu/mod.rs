@@ -10,6 +10,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::util::DeviceExt;
 use wgpu::{Backends, Device, Instance, PowerPreference, Queue, RequestAdapterOptions};
 
+mod launch;
+mod pacing;
+mod slice_shader;
+
+pub use launch::KernelBatch;
+pub use pacing::{ComputeKernel, LaunchReport};
+use pacing::{KernelCost, Pacer};
+
 static GLOBAL_CONTEXT: OnceLock<crate::Result<GpuContext>> = OnceLock::new();
 /// Serializes first-time global init without holding a lock across `.await`.
 static GLOBAL_INIT_LOCK: Mutex<()> = Mutex::new(());
@@ -17,7 +25,7 @@ static NEXT_GPU_ID: AtomicU32 = AtomicU32::new(1);
 
 /// Which adapter to initialise the global context on.
 ///
-/// `GpuContext::new` and `init_global` take whatever wgpu picks as the
+/// `GpuContext::new` and `init_global` take what wgpu picks as the fastest
 /// default adapter, which on a machine with more than one GPU is not
 /// controllable — a discrete GPU and an integrated one are both present,
 /// and results then depend on enumeration order. This makes the choice
@@ -28,7 +36,8 @@ static NEXT_GPU_ID: AtomicU32 = AtomicU32::new(1);
 /// silent fallback, so a typo cannot quietly measure the wrong device.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum DeviceSelector {
-    /// Let wgpu choose (the historical behaviour).
+    /// The fastest GPU: a discrete one if there is any, so that the GPU which
+    /// draws the desktop is not chosen just for being listed first.
     #[default]
     Default,
     /// A discrete GPU.
@@ -39,6 +48,16 @@ pub enum DeviceSelector {
     NameContains(String),
     /// The n-th adapter in enumeration order (0-based).
     Index(usize),
+}
+
+/// Order in which [`DeviceSelector::Default`] prefers the kinds of adapter.
+fn default_rank(kind: wgpu::DeviceType) -> u32 {
+    match kind {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu | wgpu::DeviceType::Other => 2,
+        wgpu::DeviceType::Cpu => 3,
+    }
 }
 
 /// The limits [`GpuContext`] requests from an adapter with `adapter` limits.
@@ -52,6 +71,9 @@ pub enum DeviceSelector {
 ///   corpus is validated against (`tests/shader_bindings_limits.rs`): a device
 ///   that allowed more would accept a non-portable shader here and fail on a
 ///   smaller adapter.
+/// * Immediate data is the exception: 32 bytes where the adapter has any,
+///   which [`GpuContext::run_kernel`] uses to split dispatches. Kernels do not
+///   declare it themselves.
 /// * Nothing is ever requested beyond the adapter, on any axis:
 ///   `request_device` refuses that outright. On adapters below downlevel
 ///   (WebGL2-class) the adapter's own, lower, values are used.
@@ -59,6 +81,7 @@ pub fn requested_device_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits {
         max_storage_buffer_binding_size: adapter.max_storage_buffer_binding_size,
         max_buffer_size: adapter.max_buffer_size,
+        max_immediate_size: slice_shader::IMMEDIATE_BYTES,
         ..wgpu::Limits::downlevel_defaults()
     }
     .or_worse_values_from(adapter)
@@ -109,8 +132,9 @@ pub struct GpuContext {
     pub queue: Arc<Queue>,
     gpu_index: u32,
     is_unified: bool,
-    pipeline_cache: Arc<std::sync::Mutex<hashbrown::HashMap<PipelineKey, wgpu::ComputePipeline>>>,
+    pipeline_cache: Arc<std::sync::Mutex<hashbrown::HashMap<PipelineKey, ComputeKernel>>>,
     last_submission: Arc<AtomicU64>,
+    pacer: Arc<Pacer>,
 }
 
 impl GpuContext {
@@ -302,20 +326,12 @@ impl GpuContext {
             ],
         });
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_kps as u32, 64);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
-        self.submit(encoder);
+        self.run_kernel(
+            &pipeline,
+            &[&bind_group],
+            crate::gpu_kernels::dispatch_1d(num_kps as u32, 64),
+            1,
+        );
 
         let orientations: Vec<f32> =
             pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
@@ -431,8 +447,16 @@ impl GpuContext {
         if adapter.features().contains(wgpu::Features::SHADER_F16) {
             features |= wgpu::Features::SHADER_F16;
         }
-
-        let limits = requested_device_limits(&adapter.limits());
+        // Lets `run_kernel` tell a shader which slice of a dispatch it runs.
+        let mut limits = requested_device_limits(&adapter.limits());
+        if adapter.features().contains(wgpu::Features::IMMEDIATES)
+            && limits.max_immediate_size >= slice_shader::IMMEDIATE_BYTES
+        {
+            features |= wgpu::Features::IMMEDIATES;
+        } else {
+            limits.max_immediate_size = 0;
+            tracing::warn!("this GPU cannot split long compute work; the desktop may stutter");
+        }
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -459,6 +483,10 @@ impl GpuContext {
             is_unified,
             pipeline_cache: Arc::new(std::sync::Mutex::new(hashbrown::HashMap::new())),
             last_submission: Arc::new(AtomicU64::new(0)),
+            pacer: Arc::new(Pacer::new(pacing::default_budget(
+                info.device_type,
+                is_unified,
+            ))),
         })
     }
 
@@ -512,7 +540,10 @@ impl GpuContext {
             .collect();
 
         let pick = match selector {
-            DeviceSelector::Default => described.first().map(|(a, _, _)| a.clone()),
+            DeviceSelector::Default => described
+                .iter()
+                .min_by_key(|(_, _, k)| default_rank(*k))
+                .map(|(a, _, _)| a.clone()),
             DeviceSelector::Discrete => described
                 .iter()
                 .find(|(_, _, k)| *k == wgpu::DeviceType::DiscreteGpu)
@@ -642,12 +673,9 @@ impl GpuContext {
         SubmissionIndex(index)
     }
 
-    /// Create a simplified compute pipeline.
-    pub fn create_compute_pipeline(
-        &self,
-        shader_source: &str,
-        entry_point: &str,
-    ) -> wgpu::ComputePipeline {
+    /// Create a compute kernel from WGSL, to be launched by
+    /// [`Self::run_kernel`]. Cached by source and entry point.
+    pub fn create_compute_pipeline(&self, shader_source: &str, entry_point: &str) -> ComputeKernel {
         // Looked up by reference: a hit allocates and copies nothing (the key
         // used to be `format!("{source}:{entry}")`, a copy of the whole
         // shader on every call).
@@ -669,11 +697,21 @@ impl GpuContext {
             }
         }
 
+        let rewritten = self
+            .device
+            .features()
+            .contains(wgpu::Features::IMMEDIATES)
+            .then(|| slice_shader::rewrite(shader_source))
+            .flatten();
+        let sliceable = rewritten.is_some();
         let shader = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Compute Shader"),
-                source: wgpu::ShaderSource::Wgsl(shader_source.into()),
+                source: match rewritten {
+                    Some(module) => wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(module)),
+                    None => wgpu::ShaderSource::Wgsl(shader_source.into()),
+                },
             });
 
         let pipeline = self
@@ -686,6 +724,11 @@ impl GpuContext {
                 compilation_options: Default::default(),
                 cache: None,
             });
+        let pipeline = ComputeKernel {
+            pipeline,
+            sliceable,
+            cost: KernelCost::default(),
+        };
 
         // Try to insert into cache
         match self.pipeline_cache.lock() {
@@ -780,6 +823,29 @@ mod tests {
 #[cfg(test)]
 mod selector_tests {
     use super::*;
+
+    /// The integrated GPU usually draws the desktop. Only chosen without a
+    /// selector when there is no other GPU, whatever the enumeration order.
+    #[test]
+    fn default_selector_leaves_the_integrated_gpu_alone() {
+        let adapters = futures::executor::block_on(GpuContext::enumerate_adapters());
+        let Ok(chosen) =
+            futures::executor::block_on(GpuContext::select_adapter(&DeviceSelector::Default))
+        else {
+            assert!(adapters.is_empty());
+            return;
+        };
+        let has_discrete = adapters
+            .iter()
+            .any(|a| a.get_info().device_type == wgpu::DeviceType::DiscreteGpu);
+        if has_discrete {
+            let kind = chosen.get_info().device_type;
+            assert_eq!(kind, wgpu::DeviceType::DiscreteGpu);
+        }
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
+        assert!(default_rank(DiscreteGpu) < default_rank(IntegratedGpu));
+        assert!(default_rank(IntegratedGpu) < default_rank(Cpu));
+    }
 
     /// A name matching nothing must fail, not fall back: a run that believes it
     /// measured the integrated GPU while actually using the discrete one

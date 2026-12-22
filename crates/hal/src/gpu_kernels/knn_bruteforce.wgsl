@@ -10,11 +10,16 @@
 // The list is capped at K_MAX entries: the host refuses k > 128 rather than
 // silently doing something else.
 
+// The points are visited in several passes, because one invocation cannot be
+// interrupted: over a million of them it would hold the GPU for a noticeable
+// time (see gpu_kernels::run_in_passes). The list so far is kept in `results`.
+
 struct Params {
-    num_points: u32,
+    // Points `first..end` are visited in this pass.
+    first: u32,
+    end: u32,
     k: u32,
     num_queries: u32,
-    _pad: u32,
 }
 
 @group(0) @binding(0) var<storage, read> points: array<vec4<f32>>;
@@ -42,8 +47,16 @@ fn main(
     var best_i: array<u32, 128>;
     var count: u32 = 0u;
 
+    let base = q * k * 2u;
+    // Earlier passes have filled one slot per point they visited, up to k.
+    count = min(params.first, k);
+    for (var i = 0u; i < count; i = i + 1u) {
+        best_d[i] = results[base + 2u * i];
+        best_i[i] = u32(results[base + 2u * i + 1u]);
+    }
+
     let query = queries[q].xyz;
-    for (var j = 0u; j < params.num_points; j = j + 1u) {
+    for (var j = params.first; j < params.end; j = j + 1u) {
         let dv = points[j].xyz - query;
         let dist = dot(dv, dv);
 
@@ -71,7 +84,6 @@ fn main(
 
     // Out: interleaved (distance, index) pairs, ascending distance. Slots
     // beyond `min(k, num_points)` stay zero; the host trims them.
-    let base = q * k * 2u;
     for (var i = 0u; i < count; i = i + 1u) {
         results[base + 2u * i] = best_d[i];
         results[base + 2u * i + 1u] = f32(best_i[i]);
