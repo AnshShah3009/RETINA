@@ -124,8 +124,8 @@ fn main(
                 let diff  = shared_pts[j].xyz - point;
                 let dist2 = dot(diff, diff);
 
-                // Threshold: ignore coincident points; insert if closer than current worst.
-                if dist2 > 0.0001 && dist2 < nb_dist2[k - 1u] {
+                // Ignore coincident points; insert if closer than current worst.
+                if dist2 > 0.0 && dist2 < nb_dist2[k - 1u] {
                     // Insertion sort into ascending nb_dist2[0..k).
                     var pos = k - 1u;
                     while pos > 0u && dist2 < nb_dist2[pos - 1u] {

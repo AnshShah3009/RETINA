@@ -51,7 +51,10 @@ struct RaycastParams {
 
 @group(1) @binding(0) var<uniform> params: RaycastParams;
 
-const EPSILON: f32 = 0.00001;
+// Same thresholds as the CPU path (`ray_triangle_intersection` in cv-3d).
+const PARALLEL_EPS: f32 = 1e-6;
+const MIN_T: f32 = 1e-6;
+const MAX_F32: f32 = 3.40282346e38;
 
 // Möller-Trumbore ray-triangle intersection
 fn ray_triangle_intersect(
@@ -66,7 +69,12 @@ fn ray_triangle_intersect(
     let h = cross(dir, edge2);
     let a = dot(edge1, h);
     
-    if (abs(a) < EPSILON) {
+    // `a` is twice the area of the triangle projected along the ray, so it goes
+    // with the square of the mesh scale: compared with a constant, every ray
+    // through a mesh of 1 mm triangles missed. Relative to the lengths in it,
+    // it is the sine of the angle between the ray and the triangle's plane.
+    let scale = length(dir) * length(edge1) * length(edge2);
+    if (scale == 0.0 || abs(a) < PARALLEL_EPS * scale) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0); // Parallel
     }
     
@@ -87,7 +95,7 @@ fn ray_triangle_intersect(
     
     let t = f * dot(edge2, q);
     
-    if (t > EPSILON) {
+    if (t > MIN_T) {
         return vec4<f32>(t, u, v, 1.0);
     }
     
@@ -110,9 +118,11 @@ fn main(
     
     let ray = rays[ray_idx];
     let orig = ray.origin;
-    let dir = normalize(ray.dir);
+    // Not normalised: like the CPU path and Open3D, the distance is in units of
+    // the direction's length, so that hit = origin + direction * distance.
+    let dir = ray.dir;
     
-    var closest_t = 999999.0;
+    var closest_t = MAX_F32;
     var hit_found = false;
     var hit_u = 0.0;
     var hit_v = 0.0;
