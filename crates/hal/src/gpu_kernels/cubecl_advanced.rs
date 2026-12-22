@@ -22,7 +22,8 @@
 //! that way should not be trusted.
 
 use cubecl::prelude::*;
-use cubecl::std::tensor::TensorHandle;
+use cubecl::std::tensor::{TensorHandle, into_contiguous};
+use cubecl::zspace::Shape;
 
 use crate::gpu_kernels::cubecl_proto as proto;
 
@@ -154,16 +155,16 @@ pub fn icp_residuals(
         ));
     }
 
-    let residuals = TensorHandle::empty(client, vec![num_points], f32_storage());
+    let residuals = empty(client, vec![num_points]);
 
     unsafe {
         icp::icp_residual_kernel::launch_unchecked(
             client,
             cubes_for(num_points),
             CubeDim::new_1d(CUBE_DIM),
-            source.clone().into_arg(),
-            target.clone().into_arg(),
-            transform.clone().into_arg(),
+            packed(client, source).into_arg(),
+            packed(client, target).into_arg(),
+            packed(client, transform).into_arg(),
             residuals.clone().into_arg(),
             num_points as u32,
             num_target as u32,
@@ -171,6 +172,32 @@ pub fn icp_residuals(
     };
 
     Ok(residuals)
+}
+
+/// Allocate an uninitialised `f32` tensor with densely packed rows.
+///
+/// Not `TensorHandle::empty`, which lets the runtime choose the strides: CUDA
+/// pads the rows of rank-2 and higher tensors (a 5x7 `f32` gets 8 elements per
+/// row). Every kernel here indexes flat and row-major, so it would write one
+/// layout and the read-back would take another. wgpu never pads.
+fn empty(client: &Client, shape: impl Into<Shape>) -> TensorHandle {
+    let shape: Shape = shape.into();
+    let bytes = shape.iter().product::<usize>() * size_of::<f32>();
+    TensorHandle::new_contiguous(shape, client.empty(bytes), f32_storage())
+}
+
+/// `tensor` itself when its elements are densely packed in row-major order,
+/// otherwise a packed copy, which is what a kernel that indexes flat can read.
+fn packed(client: &Client, tensor: &TensorHandle) -> TensorHandle {
+    let mut dense = 1;
+    for (&len, &stride) in tensor.shape().iter().zip(tensor.strides().iter()).rev() {
+        // The stride of a one-element axis is never used.
+        if len != 1 && stride != dense {
+            return into_contiguous(client, tensor.clone().binding(), tensor.dtype);
+        }
+        dense *= len;
+    }
+    tensor.clone()
 }
 
 fn expect_points(tensor: &TensorHandle, what: &str) -> crate::Result<usize> {
@@ -374,8 +401,8 @@ pub fn compute_gradients(
     let client = ctx.client();
     let (h, w) = expect_image(image, "compute_gradients image")?;
 
-    let grad_x = TensorHandle::empty(client, vec![h, w], f32_storage());
-    let grad_y = TensorHandle::empty(client, vec![h, w], f32_storage());
+    let grad_x = empty(client, vec![h, w]);
+    let grad_y = empty(client, vec![h, w]);
     launch_gradients_into(client, image, &grad_x, &grad_y);
     Ok((grad_x, grad_y))
 }
@@ -394,7 +421,7 @@ fn launch_gradients_into(
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            image.clone().into_arg(),
+            packed(client, image).into_arg(),
             grad_x.clone().into_arg(),
             grad_y.clone().into_arg(),
             w as u32,
@@ -434,15 +461,15 @@ pub fn lucas_kanade_flow(
 
     let (grad_x, grad_y) = compute_gradients(ctx, prev)?;
 
-    let flow = TensorHandle::empty(client, vec![2, h, w], f32_storage());
+    let flow = empty(client, vec![2, h, w]);
 
     unsafe {
         optical_flow::lk_flow_kernel::launch_unchecked(
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            prev.clone().into_arg(),
-            next.clone().into_arg(),
+            packed(client, prev).into_arg(),
+            packed(client, next).into_arg(),
             grad_x.clone().into_arg(),
             grad_y.clone().into_arg(),
             flow.clone().into_arg(),
@@ -671,14 +698,14 @@ pub fn depth_to_normals(
         )));
     }
 
-    let normals = TensorHandle::empty(client, vec![h, w, 3], f32_storage());
+    let normals = empty(client, vec![h, w, 3]);
 
     unsafe {
         normals::depth_to_normal_kernel::launch_unchecked(
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            depth.clone().into_arg(),
+            packed(client, depth).into_arg(),
             normals.clone().into_arg(),
             w as u32,
             h as u32,
@@ -813,11 +840,14 @@ mod image {
 /// * `input` — `[height, width]`
 ///
 /// Returns `[height, width]`. Borders within 2 pixels are copied through.
+///
+/// This is the smoothing step of [`GaussianPyramidPlan`], not the workspace's
+/// `gaussian_blur`.
 pub fn gaussian_blur(ctx: &AdvancedContext, input: &TensorHandle) -> crate::Result<TensorHandle> {
     let client = ctx.client();
     let (h, w) = expect_image(input, "gaussian_blur input")?;
 
-    let output = TensorHandle::empty(client, vec![h, w], f32_storage());
+    let output = empty(client, vec![h, w]);
     launch_gaussian_blur_into(client, input, &output);
     Ok(output)
 }
@@ -831,7 +861,7 @@ fn launch_gaussian_blur_into(client: &Client, input: &TensorHandle, output: &Ten
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
+            packed(client, input).into_arg(),
             output.clone().into_arg(),
             w as u32,
             h as u32,
@@ -839,7 +869,10 @@ fn launch_gaussian_blur_into(client: &Client, input: &TensorHandle, output: &Ten
     };
 }
 
-/// 7x7 bilateral filter.
+/// 7x7 bilateral filter over the whole square; pixels within 3 of a border are
+/// copied through.
+///
+/// Neither OpenCV nor the CPU and WGSL backends filter this way.
 ///
 /// * `sigma_space`, `sigma_range` must be non-zero; they are divisors.
 pub fn bilateral_filter(
@@ -856,14 +889,14 @@ pub fn bilateral_filter(
         )));
     }
 
-    let output = TensorHandle::empty(client, vec![h, w], f32_storage());
+    let output = empty(client, vec![h, w]);
 
     unsafe {
         image::bilateral_filter_kernel::launch_unchecked(
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
+            packed(client, input).into_arg(),
             output.clone().into_arg(),
             w as u32,
             h as u32,
@@ -1037,14 +1070,14 @@ pub fn max_pool2d(
     let (h, w) = expect_image(input, "max_pool2d input")?;
     let (out_h, out_w) = pooled_shape(w, h, pool_size, stride)?;
 
-    let output = TensorHandle::empty(client, vec![out_h, out_w], f32_storage());
+    let output = empty(client, vec![out_h, out_w]);
 
     unsafe {
         pooling::max_pool2d_kernel::launch_unchecked(
             client,
             cubes_for(out_w * out_h),
             CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
+            packed(client, input).into_arg(),
             output.clone().into_arg(),
             w,
             h,
@@ -1070,7 +1103,7 @@ pub fn avg_pool2d(
     let (h, w) = expect_image(input, "avg_pool2d input")?;
     let (out_h, out_w) = pooled_shape(w, h, pool_size, stride)?;
 
-    let output = TensorHandle::empty(client, vec![out_h, out_w], f32_storage());
+    let output = empty(client, vec![out_h, out_w]);
     launch_avg_pool2d_into(client, input, &output, pool_size, stride);
     Ok(output)
 }
@@ -1092,7 +1125,7 @@ fn launch_avg_pool2d_into(
             client,
             cubes_for(out_w * out_h),
             CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
+            packed(client, input).into_arg(),
             output.clone().into_arg(),
             w,
             h,
@@ -1200,8 +1233,7 @@ impl GaussianPyramidPlan {
             let (h, w) = *shapes.last().expect("non-empty");
             shapes.push(((h - 1) / 2 + 1, (w - 1) / 2 + 1));
         }
-        let alloc =
-            |&(h, w): &(usize, usize)| TensorHandle::empty(&client, vec![h, w], f32_storage());
+        let alloc = |&(h, w): &(usize, usize)| empty(&client, vec![h, w]);
         let level_tensors = shapes.iter().map(alloc).collect();
         let blurred = shapes[..levels - 1].iter().map(alloc).collect();
         let grad_x = shapes.iter().map(alloc).collect();
@@ -1289,6 +1321,11 @@ impl GaussianPyramidPlan {
     /// outputs reflect the current input afterwards. On a backend without
     /// graph support this returns the error and the plan keeps launching
     /// eagerly.
+    ///
+    /// On CUDA nothing else may use the device meanwhile. CubeCL 0.11.4 opens
+    /// the capture in `CU_STREAM_CAPTURE_MODE_GLOBAL`, and until it closes a
+    /// read or sync on any other stream fails with
+    /// `cuEventSynchronize failed with status 900`.
     pub fn capture(&mut self) -> crate::Result<()> {
         let err = |e| crate::Error::RuntimeError(format!("pyramid capture failed: {e:?}"));
         self.graph = None;
