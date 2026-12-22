@@ -348,3 +348,96 @@ fn test_haar_cascade_size_validation() {
     // Should detect the matching region
     assert!(!detections.is_empty());
 }
+
+/// A cascade with one feature: the right half of a 20x20 window minus the
+/// left half, in units of the window's standard deviation. A perfect edge
+/// scores 400.
+fn edge_cascade(threshold: f32) -> HaarCascade {
+    let feature = HaarFeature {
+        rects: vec![
+            (Rect::new(0.0, 0.0, 20.0, 20.0), -1.0),
+            (Rect::new(10.0, 0.0, 10.0, 20.0), 2.0),
+        ],
+        threshold,
+        left_val: -1.0,
+        right_val: 1.0,
+    };
+    HaarCascade {
+        stages: vec![CascadeStage {
+            threshold: 0.5,
+            features: vec![feature],
+        }],
+        size: (20, 20),
+    }
+}
+
+/// An image enlarged twice looks the same to the doubled window as the
+/// original does to the original window, so the detections are the same. The
+/// scaled rectangle sums were compared with the thresholds of the unscaled
+/// window: four times too large at scale 2, so weaker edges passed there.
+#[test]
+fn detections_do_not_depend_on_the_size_of_the_object() {
+    let mut state = 7u32;
+    let small = GrayImage::from_fn(60, 60, |x, y| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let blob = 60.0 * ((x as f32 * 0.21).sin() + (y as f32 * 0.13).cos());
+        Luma([(128.0 + blob) as u8 / 2 + (state >> 25) as u8])
+    });
+    let big = GrayImage::from_fn(120, 120, |x, y| *small.get_pixel(x / 2, y / 2));
+
+    let cascade = edge_cascade(100.0);
+    let at = |img: &GrayImage, side: f32| -> Vec<(f32, f32)> {
+        let k = side / 20.0;
+        cascade
+            .detect(img, 2.0, 0)
+            .unwrap()
+            .iter()
+            .filter(|r| r.w == side)
+            .map(|r| (r.x / k, r.y / k))
+            .collect()
+    };
+    let expected = at(&small, 20.0);
+    let windows = 21 * 21;
+    assert!(expected.len() > windows / 10 && expected.len() < windows / 2);
+    assert_eq!(at(&big, 40.0), expected);
+}
+
+/// At a scale of 1.35 the 10-pixel half is cut to 13 pixels and the 20-pixel
+/// window to 27, so the two rectangles no longer cancel and a flat image had a
+/// response.
+#[test]
+fn a_flat_image_has_no_response_at_any_scale() {
+    let img = GrayImage::from_pixel(64, 64, Luma([200]));
+    for threshold in [0.5, -0.5] {
+        let found = edge_cascade(threshold).detect(&img, 1.35, 0).unwrap();
+        // Response 0: below 0.5 everywhere, above -0.5 everywhere.
+        assert_eq!(found.is_empty(), threshold > 0.0, "threshold {threshold}");
+        if threshold < 0.0 {
+            assert!(found.iter().any(|r| r.w == 20.0) && found.iter().any(|r| r.w == 27.0));
+            let at_second_scale = found.iter().filter(|r| r.w == 27.0).count();
+            assert_eq!(at_second_scale, 19 * 19);
+        }
+    }
+}
+
+/// OpenCV asserts `scaleFactor > 1`. A factor of 1 or less never left the
+/// first scale: `detect` appended the same detections until memory ran out.
+#[test]
+fn a_scale_factor_that_does_not_grow_is_an_error() {
+    let img = GrayImage::new(40, 40);
+    for factor in [1.0, 0.5, 0.0, -2.0, f32::NAN] {
+        assert!(
+            edge_cascade(100.0).detect(&img, factor, 0).is_err(),
+            "{factor}"
+        );
+    }
+}
+
+/// An image exactly the size of the window holds one window.
+#[test]
+fn an_image_of_the_window_size_is_evaluated() {
+    let img = GrayImage::from_fn(20, 20, |x, _| Luma([if x < 10 { 0 } else { 255 }]));
+    let found = edge_cascade(300.0).detect(&img, 1.1, 0).unwrap();
+    let found: Vec<_> = found.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
+    assert_eq!(found, [(0.0, 0.0, 20.0, 20.0)]);
+}

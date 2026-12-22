@@ -43,11 +43,11 @@ impl Default for BilateralFilterParams {
 ///
 /// * `radius = kernel_size / 2` for `kernel_size > 0`, otherwise
 ///   `cvRound(1.5 * sigma_space)`; never below 1.
-/// * A non-positive `sigma_space` is replaced by 1, as OpenCV does.
+/// * `sigma_space` must be positive; see [`sigmas_are_positive`].
 /// * Weights are `exp(-r² / (2 sigma_space²))` evaluated in f64 and stored as
 ///   f32, like OpenCV's `space_weight` table.
 fn disc_taps(kernel_size: i32, sigma_space: f32) -> Vec<(i32, i32, f32)> {
-    let sigma_space = if sigma_space > 0.0 { sigma_space } else { 1.0 } as f64;
+    let sigma_space = sigma_space as f64;
     let radius = if kernel_size <= 0 {
         // cvRound: round half to even.
         (sigma_space * 1.5).round_ties_even() as i32
@@ -70,10 +70,29 @@ fn disc_taps(kernel_size: i32, sigma_space: f32) -> Vec<(i32, i32, f32)> {
     taps
 }
 
-/// `-0.5 / sigma²`, with OpenCV's replacement of a non-positive sigma by 1.
+/// `cv::bilateralFilter` (OpenCV 4.13) returns a copy of the input when either
+/// sigma is `<= 0`, and so does every filter in this module. NaN is treated the
+/// same way.
+fn sigmas_are_positive(sigma_color: f32, sigma_space: f32) -> bool {
+    sigma_color > 0.0 && sigma_space > 0.0
+}
+
+/// `-0.5 / sigma²` for a positive sigma.
 fn gauss_color_coeff(sigma_color: f32) -> f64 {
-    let sigma_color = if sigma_color > 0.0 { sigma_color } else { 1.0 } as f64;
+    let sigma_color = sigma_color as f64;
     -0.5 / (sigma_color * sigma_color)
+}
+
+/// OpenCV's range weight for 3-channel `u8` colour: `exp(-L1² / (2 sigma²))`,
+/// indexed by the L1 distance `|d0| + |d1| + |d2|`, which spans 0..=765.
+fn color_weights_l1(sigma_color: f32) -> Vec<f32> {
+    let color_coeff = gauss_color_coeff(sigma_color);
+    (0..3 * 256)
+        .map(|i| {
+            let d = i as f64;
+            (d * d * color_coeff).exp() as f32
+        })
+        .collect()
 }
 
 /// OpenCV's `borderInterpolate(p, len, BORDER_REFLECT_101)`: `gfedcb|abcdefgh|gfedcba`.
@@ -91,6 +110,65 @@ fn reflect_101(mut p: i32, len: i32) -> usize {
     p as usize
 }
 
+/// Where each tap reads, for an image of interleaved `channels`-sample pixels.
+///
+/// [`TapRows::load`] lays out the `2 radius + 1` source rows that an output row
+/// needs, extended by the radius on both sides (reflect-101). A tap is then a
+/// fixed offset into that window instead of two border lookups per pixel.
+struct TapRows {
+    radius: usize,
+    height: i32,
+    channels: usize,
+    row_len: usize,
+    /// Source columns of the `radius` pixels left and right of a row.
+    left: Vec<usize>,
+    right: Vec<usize>,
+    /// Offset into the window of the first sample a tap reads for the output
+    /// row, and the tap's spatial weight, in tap order.
+    taps: Vec<(usize, f32)>,
+}
+
+impl TapRows {
+    fn new(taps: &[(i32, i32, f32)], width: u32, height: u32, channels: usize) -> Self {
+        // The disc is in raster order, so its last tap is `(radius, 0)`.
+        let radius = taps.last().map_or(0, |&(dy, _, _)| dy);
+        let w = width as i32;
+        let columns = |range: std::ops::Range<i32>| range.map(|p| reflect_101(p, w)).collect();
+        let stride = (w + 2 * radius) as usize * channels;
+        Self {
+            radius: radius as usize,
+            height: height as i32,
+            channels,
+            row_len: width as usize * channels,
+            left: columns(-radius..0),
+            right: columns(w..w + radius),
+            taps: taps
+                .iter()
+                .map(|&(dy, dx, weight)| {
+                    let (dy, dx) = ((dy + radius) as usize, (dx + radius) as usize);
+                    (dy * stride + dx * channels, weight)
+                })
+                .collect(),
+        }
+    }
+
+    /// Fill `window` with the source rows around output row `y`.
+    fn load<T: Copy>(&self, image: &[T], y: usize, window: &mut Vec<T>) {
+        window.clear();
+        for i in 0..=2 * self.radius {
+            let sy = reflect_101((y + i) as i32 - self.radius as i32, self.height);
+            let row = &image[sy * self.row_len..][..self.row_len];
+            for &x in &self.left {
+                window.extend_from_slice(&row[x * self.channels..][..self.channels]);
+            }
+            window.extend_from_slice(row);
+            for &x in &self.right {
+                window.extend_from_slice(&row[x * self.channels..][..self.channels]);
+            }
+        }
+    }
+}
+
 /// `cv::bilateralFilter` on an 8-bit single-channel image (OpenCV's
 /// `bilateralFilter_8u`, `cn = 1`), byte for byte.
 ///
@@ -104,9 +182,8 @@ fn reflect_101(mut p: i32, len: i32) -> usize {
 ///   `cvRound(1.5 * sigma_space)`, and never below 1.
 /// * The image is extended with `BORDER_DEFAULT` (reflect-101), so every
 ///   output pixel averages the full disc.
-/// * A non-positive sigma is replaced by 1, as `bilateralFilter_8u` does.
-///   (OpenCV 4.13's `cv::bilateralFilter` returns a copy of the input before
-///   reaching that rule; this function keeps the documented replacement.)
+/// * With either sigma `<= 0` the result is a copy of the input, as in
+///   OpenCV 4.13.
 /// * The range weight is a 256-entry table `exp(-diff² / (2 sigma_color²))`;
 ///   weights and sums are `f32`, accumulated in OpenCV's tap order, and the
 ///   mean is rounded with `cvRound` (half to even).
@@ -123,6 +200,9 @@ pub fn bilateral_filter_gray(
     if width == 0 || height == 0 {
         return dst;
     }
+    if !sigmas_are_positive(sigma_color, sigma_space) {
+        return src.clone();
+    }
     let taps = disc_taps(d, sigma_space);
     let color_coeff = gauss_color_coeff(sigma_color);
     // u8 intensities differ by 0..=255, so the range weight is a table.
@@ -134,26 +214,31 @@ pub fn bilateral_filter_gray(
 
     let raw = src.as_raw();
     let stride = width as usize;
-    let (w, h) = (width as i32, height as i32);
-    dst.par_chunks_mut(stride).enumerate().for_each(|(y, row)| {
-        let y = y as i32;
-        for (x, out) in row.iter_mut().enumerate() {
-            let center = raw[y as usize * stride + x];
-            let mut sum = 0.0f32;
-            let mut weight_sum = 0.0f32;
-            for &(dy, dx, space_w) in &taps {
-                let ny = reflect_101(y + dy, h);
-                let nx = reflect_101(x as i32 + dx, w);
-                let val = raw[ny * stride + nx];
-                let weight = space_w * color_w[val.abs_diff(center) as usize];
-                sum += val as f32 * weight;
-                weight_sum += weight;
+    let tap_rows = TapRows::new(&taps, width, height, 1);
+    dst.par_chunks_mut(stride).enumerate().for_each_init(
+        || (Vec::new(), vec![(0.0f32, 0.0f32); stride]),
+        |(window, sums), (y, row)| {
+            tap_rows.load(raw, y, window);
+            sums.fill((0.0, 0.0));
+            let centers = &raw[y * stride..][..stride];
+            // One tap over the whole row at a time: every pixel still adds its
+            // taps in OpenCV's order, but the sums no longer wait on each other.
+            for &(offset, space_w) in &tap_rows.taps {
+                let values = &window[offset..][..stride];
+                for (((sum, weight_sum), &val), &center) in sums.iter_mut().zip(values).zip(centers)
+                {
+                    let weight = space_w * color_w[val.abs_diff(center) as usize];
+                    *sum += val as f32 * weight;
+                    *weight_sum += weight;
+                }
             }
-            // The centre tap has weight `space_w(0) * 1 = 1`, so
-            // `weight_sum >= 1`.
-            *out = (sum / weight_sum).round_ties_even().clamp(0.0, 255.0) as u8;
-        }
-    });
+            for (out, (sum, weight_sum)) in row.iter_mut().zip(sums.iter()) {
+                // The centre tap has weight `space_w(0) * 1 = 1`, so
+                // `weight_sum >= 1`.
+                *out = (sum / weight_sum).round_ties_even().clamp(0.0, 255.0) as u8;
+            }
+        },
+    );
     dst
 }
 
@@ -212,7 +297,8 @@ pub fn bilateral_filter_depth(
 ///
 /// Depth-specific on top of OpenCV: a centre that is `<= 0` or NaN (no
 /// measurement) is passed through, and such neighbours are left out of the
-/// average.
+/// average. With either sigma `<= 0` the result is a copy of `depth`, as in
+/// OpenCV.
 #[allow(clippy::needless_range_loop)]
 fn bilateral_filter_depth_internal(
     depth: &[f32],
@@ -222,6 +308,10 @@ fn bilateral_filter_depth_internal(
     params: BilateralFilterParams,
 ) {
     if width == 0 || height == 0 {
+        return;
+    }
+    if !sigmas_are_positive(params.sigma_range, params.sigma_space) {
+        output.copy_from_slice(depth);
         return;
     }
     let taps = disc_taps(params.kernel_size, params.sigma_space);
@@ -317,7 +407,8 @@ pub fn bilateral_filter_rgb(
 /// intensity). The range weight is OpenCV's: a table over the **L1** colour
 /// distance `|d0| + |d1| + |d2|`, `exp(-L1² / (2 sigmaColor²))`. Taps are
 /// the disc of [`disc_taps`] over a reflect-101 border, accumulated in f32 in
-/// OpenCV's order and rounded with `cvRound`.
+/// OpenCV's order and rounded with `cvRound`. With either sigma `<= 0` the
+/// result is a copy of `image`.
 fn bilateral_filter_rgb_internal(
     image: &[u8],
     output: &mut [u8],
@@ -328,56 +419,48 @@ fn bilateral_filter_rgb_internal(
     if width == 0 || height == 0 {
         return;
     }
+    if !sigmas_are_positive(params.sigma_range, params.sigma_space) {
+        output.copy_from_slice(image);
+        return;
+    }
     let taps = disc_taps(params.kernel_size, params.sigma_space);
-    let color_coeff = gauss_color_coeff(params.sigma_range * 255.0);
-    // L1 distance over three u8 channels spans 0..=765.
-    let color_w: Vec<f32> = (0..3 * 256)
-        .map(|i| {
-            let d = i as f64;
-            (d * d * color_coeff).exp() as f32
-        })
-        .collect();
+    let color_w = color_weights_l1(params.sigma_range * 255.0);
 
     let channels = 3;
     let stride = width as usize * channels;
-    let (w, h) = (width as i32, height as i32);
+    let tap_rows = TapRows::new(&taps, width, height, channels);
 
     output
         .par_chunks_mut(stride)
+        .take(height as usize)
         .enumerate()
-        .for_each(|(y, row)| {
-            let y = y as i32;
-            for x in 0..width as usize {
-                let idx = (y as usize * width as usize + x) * channels;
-                let c0 = image[idx];
-                let c1 = image[idx + 1];
-                let c2 = image[idx + 2];
-
+        .for_each_init(Vec::new, |window, (y, row)| {
+            tap_rows.load(image, y, window);
+            let centers = &image[y * stride..][..stride];
+            for (x, (out, c)) in row
+                .chunks_exact_mut(channels)
+                .zip(centers.chunks_exact(channels))
+                .enumerate()
+            {
                 let mut sum0 = 0.0f32;
                 let mut sum1 = 0.0f32;
                 let mut sum2 = 0.0f32;
                 let mut weight_sum = 0.0f32;
 
-                for &(dy, dx, space_w) in &taps {
-                    let ny = reflect_101(y + dy, h);
-                    let nx = reflect_101(x as i32 + dx, w);
-                    let nidx = (ny * width as usize + nx) * channels;
-                    let n0 = image[nidx];
-                    let n1 = image[nidx + 1];
-                    let n2 = image[nidx + 2];
-                    let l1 = n0.abs_diff(c0) as usize
-                        + n1.abs_diff(c1) as usize
-                        + n2.abs_diff(c2) as usize;
+                for &(offset, space_w) in &tap_rows.taps {
+                    let n = &window[offset + x * channels..][..channels];
+                    let l1 = n[0].abs_diff(c[0]) as usize
+                        + n[1].abs_diff(c[1]) as usize
+                        + n[2].abs_diff(c[2]) as usize;
                     let weight = space_w * color_w[l1];
                     weight_sum += weight;
-                    sum0 += n0 as f32 * weight;
-                    sum1 += n1 as f32 * weight;
-                    sum2 += n2 as f32 * weight;
+                    sum0 += n[0] as f32 * weight;
+                    sum1 += n[1] as f32 * weight;
+                    sum2 += n[2] as f32 * weight;
                 }
 
                 // The centre tap always has weight `space_w(0) * 1 = 1`, so
                 // `weight_sum >= 1`.
-                let out = &mut row[x * channels..x * channels + channels];
                 out[0] = (sum0 / weight_sum).round_ties_even().clamp(0.0, 255.0) as u8;
                 out[1] = (sum1 / weight_sum).round_ties_even().clamp(0.0, 255.0) as u8;
                 out[2] = (sum2 / weight_sum).round_ties_even().clamp(0.0, 255.0) as u8;
@@ -432,8 +515,11 @@ pub fn joint_bilateral_filter(
 /// Uses the same kernel geometry as [`bilateral_filter_depth`] and
 /// `cv::bilateralFilter` (disc taps from [`disc_taps`], reflect-101 border,
 /// radius never below 1); the range weight is the Gaussian of the guidance's
-/// L2 colour distance with `sigma = sigma_range * 255`. Invalid depth (`<= 0`
-/// or NaN) is passed through at the centre and skipped as a neighbour.
+/// L1 colour distance `|d0| + |d1| + |d2|` with `sigma = sigma_range * 255`,
+/// the distance [`bilateral_filter_rgb`], `cv::bilateralFilter` and
+/// `cv::ximgproc::jointBilateralFilter` use. Invalid depth (`<= 0` or NaN) is
+/// passed through at the centre and skipped as a neighbour. With either sigma
+/// `<= 0` the result is a copy of `depth`.
 #[allow(clippy::needless_range_loop)]
 fn joint_bilateral_filter_internal(
     depth: &[f32],
@@ -446,8 +532,12 @@ fn joint_bilateral_filter_internal(
     if width == 0 || height == 0 {
         return;
     }
+    if !sigmas_are_positive(params.sigma_range, params.sigma_space) {
+        output.copy_from_slice(depth);
+        return;
+    }
     let taps = disc_taps(params.kernel_size, params.sigma_space);
-    let color_coeff = gauss_color_coeff(params.sigma_range * 255.0) as f32;
+    let color_w = color_weights_l1(params.sigma_range * 255.0);
     let (w, h) = (width as i32, height as i32);
     let channels = 3;
 
@@ -466,11 +556,9 @@ fn joint_bilateral_filter_internal(
                 }
 
                 let gidx = idx * channels;
-                let center_gi = [
-                    guidance[gidx] as f32,
-                    guidance[gidx + 1] as f32,
-                    guidance[gidx + 2] as f32,
-                ];
+                let g0 = guidance[gidx];
+                let g1 = guidance[gidx + 1];
+                let g2 = guidance[gidx + 2];
 
                 let mut sum = 0.0f32;
                 let mut weight_sum = 0.0f32;
@@ -486,12 +574,11 @@ fn joint_bilateral_filter_internal(
                     }
 
                     let ngidx = nidx * channels;
-                    let range_dist_sq = (center_gi[0] - guidance[ngidx] as f32).powi(2)
-                        + (center_gi[1] - guidance[ngidx + 1] as f32).powi(2)
-                        + (center_gi[2] - guidance[ngidx + 2] as f32).powi(2);
-                    let range_weight = (range_dist_sq * color_coeff).exp();
+                    let l1 = guidance[ngidx].abs_diff(g0) as usize
+                        + guidance[ngidx + 1].abs_diff(g1) as usize
+                        + guidance[ngidx + 2].abs_diff(g2) as usize;
 
-                    let weight = space_w * range_weight;
+                    let weight = space_w * color_w[l1];
                     sum += neighbor_depth * weight;
                     weight_sum += weight;
                 }
@@ -679,8 +766,6 @@ mod tests {
         let width = src.width() as usize;
         let height = src.height() as usize;
         let mut dst = GrayImage::new(src.width(), src.height());
-        let sigma_color = if sigma_color > 0.0 { sigma_color } else { 1.0 };
-        let sigma_space = if sigma_space > 0.0 { sigma_space } else { 1.0 };
         let radius = if d <= 0 {
             (sigma_space * 1.5).round_ties_even() as i32
         } else {

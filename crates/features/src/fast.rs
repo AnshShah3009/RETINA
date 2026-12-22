@@ -280,9 +280,9 @@ const CIRCLE_OFFSETS: [(i32, i32); 16] = [
 ///   `octave = 0` and `response` = the score with suppression on, `0` with it
 ///   off - what OpenCV reports.
 ///
-/// This is not the greedy 5-pixel-radius [`non_max_suppression`] that
-/// [`crate::orb`] uses; see `tests/fast_opencv_parity.rs` for the comparison
-/// with `cv2.FastFeatureDetector`.
+/// This is not the greedy 5-pixel-radius [`non_max_suppression`]; see
+/// `tests/fast_opencv_parity.rs` for the comparison with
+/// `cv2.FastFeatureDetector`. [`crate::orb`] detects with this function.
 pub fn fast_detect_opencv(image: &GrayImage, threshold: u8, nonmax_suppression: bool) -> KeyPoints {
     let corners = fast_detect(image, threshold, usize::MAX).keypoints;
     let keypoint = |x: usize, y: usize, response: f64| {
@@ -331,8 +331,8 @@ pub fn fast_detect_opencv(image: &GrayImage, threshold: u8, nonmax_suppression: 
 /// kept lies closer than 5 pixels.
 ///
 /// This is *not* OpenCV's FAST suppression, which keeps a corner only if its
-/// score beats its 8 neighbours; that is [`fast_detect_opencv`]. ORB's
-/// detector uses this one.
+/// score beats its 8 neighbours; that is [`fast_detect_opencv`], which is what
+/// ORB's detector uses. Use this one to spread corners out.
 pub fn non_max_suppression(keypoints: KeyPoints, image: &GrayImage, threshold: u8) -> KeyPoints {
     // Each score depends only on its own keypoint, so scoring in parallel and
     // collecting in order gives exactly the serial list.

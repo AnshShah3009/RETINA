@@ -98,7 +98,163 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - `cv_pointcloud::voxel_down_sample` treated an infinite voxel size as valid and
   merged every point into one voxel; it now returns the cloud unchanged, as for
   other invalid sizes.
-
+- TSDF integration (CPU and GPU) no longer drifts after a voxel has been seen 50
+  times: the running mean is divided by the true weight and only the stored
+  weight is capped.
+- TSDF integration (CPU and GPU) skips NaN depth pixels instead of writing NaN
+  into the volume.
+- rgb_to_gray_simd uses OpenCV's 15-bit fixed-point weights and matches
+  cv2.cvtColor for every 8-bit colour; it is also about four times faster.
+- A Gaussian blur with a non-positive sigma now derives sigma from the kernel
+  size, as OpenCV does, instead of always using 1.
+- Non-maximum suppression (CPU and GPU) ignores boxes, rotated boxes and
+  polygons whose score is NaN, as OpenCV does.
+- CPU TSDF raycasting interpolates the surface crossing on the correct side;
+  depths were up to one voxel too large.
+- CPU TSDF raycasting returns camera Z, as the GPU and depth-map integration do,
+  instead of the distance along the ray.
+- GPU remap and undistort now read and write their f32 images as f32 instead of
+  as packed bytes, match OpenCV for nearest, linear and cubic interpolation, and
+  report Lanczos as not supported instead of running it as linear.
+- GPU ray casting, mesh vertex normals, depth normal maps and tiled point-cloud
+  normals no longer depend on the unit of the geometry: absolute thresholds made
+  them miss, or return a fixed vector, for millimetre-sized triangles and pixel
+  spacings. Casting rays at an empty mesh now returns misses instead of
+  panicking.
+- GPU descriptor matching handles descriptors of any byte length, including the
+  61 bytes of AKAZE, and drops ambiguous matches with two candidates at distance
+  zero, as the CPU does.
+- GPU stereo matching returns -1 for pixels where no disparity can be tested, as
+  the CPU does, instead of reporting the minimum disparity as a match.
+- GPU TSDF mesh extraction truncates the mesh at max_triangles as the CPU does,
+  instead of panicking, and no longer returns a zero triangle at the limit.
+- The spatial_gpu radius search returns every point within the radius; it
+  silently stopped at the 1024 nearest.
+- sobel_ex and scharr_ex now apply scale and delta to the signed gradient before
+  saturating, as cv2.Sobel does, use the correct kernels for second and higher
+  derivatives, and reject orders OpenCV rejects.
+- tonemap_drago normalises by the largest mapped value without first clamping to
+  1, so highlights keep their detail and the result matches
+  cv2.createTonemapDrago.
+- inpaint_ns seeds the hole layer by layer from its rim, so the values of the
+  masked pixels no longer influence the result.
+- The bilateral filters of `cv-imgproc` and `cv-hal` (CPU and GPU) return a copy
+  of the input when either sigma is not positive, as OpenCV 4.13 does, and
+  `joint_bilateral_filter` measures guidance colour by the L1 distance like
+  OpenCV's 3-channel bilateral filters.
+- ORB detection now uses OpenCV's 3x3 non-maximum suppression and Harris
+  response (3x3 Sobel, 7x7 window) instead of a 5-pixel exclusion radius and
+  central differences; on the reference scene it finds exactly cv2.ORB's
+  corners.
+- **Breaking:** ORB on the CPU describes each keypoint on the pyramid level it
+  was found on, with OpenCV's 7x7 blur and rounded centroid patch. Descriptors
+  are bit-identical to `cv2.ORB` for the same keypoints, and correct matches on
+  33 warped photo pairs rose from 2730 to 6773 (cv2: 7968). ORB and AKAZE
+  descriptors stored by earlier versions, such as those in saved maps, are not
+  compatible and must be computed again.
+- GPU ORB descriptors are computed from the blurred pyramid level like the CPU
+  ones, so features from one device match those from the other (mean difference
+  44.5 to 10.1 of 256 bits).
+- AKAZE uses Fast Explicit Diffusion steps inside the stability limit and works
+  on grey levels scaled to 0..1, so the default threshold no longer fires on
+  sensor noise. It also works when a GPU is present, where every call used to
+  return an error.
+- SIFT detection and description work on machines with a GPU, where they always
+  returned an error, and images too small for the requested number of octaves no
+  longer panic.
+- aruco::estimate_marker_pose works on detected corners: it refines the pose by
+  least squares like OpenCV's estimatePoseSingleMarkers, where it used to refuse
+  any corners not exact to 1e-6 of the marker size. Markers turned by 180
+  degrees now get a correct rotation vector.
+- HaarCascade::detect gives the same decision for an object at any scale,
+  evaluates an image exactly the size of the window, and rejects a scale_factor
+  of 1 or less, which used to loop until memory ran out.
+- ArUco and ChArUco detection on float images decide between the 0-to-1 and
+  0-to-255 range once per image instead of per pixel, so near-black pixels of a
+  0-to-255 image no longer turn white.
+- The FLANN matcher's ratio test rejects a query with two identical nearest
+  neighbours, as the brute-force matcher does, and LineMatcher no longer matches
+  descriptors of different lengths on their shared prefix.
+- Hand-eye and robot-world calibration no longer return a wrong transform when
+  the relative rotations are large. The two quaternions of each motion pair are
+  now compared with matching signs.
+- EPnP now solves measurements that carry noise, with errors close to OpenCV's.
+  It used to accept only exact projections and reported everything else as
+  degenerate. Coplanar points are also solved.
+- P3P and PnP RANSAC no longer depend on the length unit of the object points. A
+  target a few millimetres wide given in metres used to yield no pose.
+- USAC keeps a model when refitting it to its inliers gives a worse score. The
+  refit used to replace the model whatever it scored.
+- Stereo rectification no longer returns NaN matrices when the two cameras are
+  parallel up to roundoff.
+- Structure-from-motion bundle adjustment now handles cameras whose rotation is
+  almost the identity or exactly a half turn. The first could stop the
+  adjustment through NaN parameters, and the second silently changed the
+  camera's rotation.
+- Semi-global stereo matching no longer reports the largest disparity for pixels
+  near the left border whose match would lie outside the right image. Those
+  columns are now NaN, as OpenCV marks them invalid.
+- BVH ray casting no longer misses triangles when the ray runs exactly along a
+  face of a bounding box, as axis-aligned rays on grid-aligned meshes do.
+- `compute_normals_hybrid`, and `compute_normals` when a GPU is attached, find
+  exact nearest neighbours in sparse regions as the CPU path does. They used to
+  return (0, 0, 1) there, so results changed once the GPU had finished starting
+  up. NaN and infinite points are ignored on all of these paths.
+- `TSDFVolume::extract_point_cloud` returns the interpolated zero crossings with
+  gradient normals, as Open3D does. It used to return voxel centres close to the
+  surface, which gave no points at all for some flat walls and normals that were
+  wrong at block borders.
+- TSDF colour fusion rounds the running mean instead of truncating it, so camera
+  noise no longer darkens the model frame by frame.
+- RGB-D odometry and `gpu::tsdf::integrate_depth` treat NaN and infinite depth
+  as missing measurements. One NaN pixel used to make the odometry RMSE NaN and
+  leave NaN voxels in the volume for good.
+- `gpu::tsdf::integrate_depth` rounds a voxel's projection to the nearest pixel,
+  as `TSDFVolume` and the GPU kernel do, instead of truncating it.
+- Point-to-plane and colored ICP converge for clouds far from the origin and
+  onto flat targets at any angle. The normal equations are now built in double
+  precision about the centre of the source and solved with an explicit rank
+  test, on the CPU and GPU paths.
+- Polygon and rotated-box IoU no longer depend on position and scale: two boxes
+  with a true IoU of 0.535 gave 0.328 at a size of 1e-3, and 0.538 for 10-pixel
+  boxes near (4000, 3000).
+- Polygon area and centroid are now accurate far from the origin: at UTM
+  coordinates the centroid of a 1.3 m2 polygon was 138 m off.
+- eigsh returns every copy of a repeated eigenvalue, works at any matrix scale
+  and reports non-finite input as an error instead of panicking;
+  eigs_inverse_power no longer gets stuck on the wrong eigenvalue when the
+  all-ones vector is an eigenvector.
+- minimize without a gradient no longer reports the starting point as converged
+  when a coordinate is very close to zero; it now uses SciPy's 3-point step.
+- cv_math KDTree no longer panics or misses neighbours when some of its points
+  are NaN; such points are left out of the tree.
+- Pipelines that write the same buffer twice no longer give earlier readers the
+  later value, and `add_barrier` now separates the nodes on either side of it.
+  The execution graph only tracked read-after-write dependencies before.
+- Dropping, moving or failing to upload an auto-reserving `UnifiedBuffer` now
+  releases only that buffer's VRAM reservation, not everything the process had
+  reserved on the device. `release_device_memory` was added to the coordinator
+  and the scheduler.
+- Resizing an executor, or changing its core affinity, no longer deadlocks with
+  a job that submits more work to the same executor.
+- PCD files with `COUNT 0`, overflowing `COUNT` values or zero-size compressed
+  points, and PLY files with overflowing vertex counts, now return an error
+  instead of panicking, hanging or decoding a missing field as zero.
+- The ASCII STL reader returns the triangles of every solid in the file. It used
+  to stop at the first `endsolid` and drop the rest without an error.
+- STL files written from meshes with zero-area triangles now carry a `0 0 0`
+  normal for them instead of `NaN NaN NaN`.
+- Plot titles, axis labels, series labels and colours are escaped in SVG and
+  HTML output, so a title such as `a < b & c` no longer produces an unreadable
+  file and a label cannot inject markup.
+- Dropping a shared-memory coordinator or stopping its heartbeat no longer
+  blocks for up to a full heartbeat interval.
+- `match_descriptors` (CPU and GPU) returns an error for descriptor sets of
+  different widths, and `pointcloud_transform` for points without a `w`; both
+  could read out of bounds on the CPU.
+- `cv_3d::raycasting::cast_rays_mesh` reports the triangle and barycentric
+  weights of every hit. With a GPU runner it returned triangle 0 and zero
+  weights.
 - Hundreds of defects (420 `fix` commits since 0.2.0), each with a test that failed before the fix; see
   [docs/bug-log.md](docs/bug-log.md). Highlights: SIFT scale space, ChArUco
   corners one square off, `solve_pnp_dlt` on planar targets, stereo rectification
@@ -111,6 +267,54 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - TV-L1 optical flow −47% (fused primal/dual dispatch); ORB detect+compute 4x and
   FAST suppression 7x at 1080p; brute-force matching 3–4x; k-NN matching 3–6x;
   CubeCL conv2d autotuning −25..−44%; GPU uploads −27..−49% (wgpu 30).
+- CPU Gaussian blur and Sobel are about 1.6 times faster on one thread and 1.3
+  to 1.7 times on eight, with bit-identical output.
+- The CPU bilateral filter is two to nearly three times faster on images with
+  integer values, with bit-identical output.
+- CPU TSDF raycasting uses all worker threads and is about seven times faster on
+  eight, with identical output.
+- GPU TSDF integration, TSDF raycasting, mesh extraction and Hough circles
+  compile their shader once instead of on every call, saving about 0.5 to 2 ms
+  per call.
+- bilateral_filter_gray is about twice as fast and bilateral_filter_rgb about
+  1.4 times as fast, with identical output.
+- Cubic and Lanczos resizing is 1.6 to 3.3 times faster, with identical output.
+- KCF and MOSSE tracker updates are 12 to 15 times faster, with identical
+  results.
+- Harris and GFTT corner detection are about 2.5 times faster on a 1280x720
+  image (114 to 44 ms and 140 to 55 ms on 24 threads), with bit-identical
+  results.
+- PnP refinement is about 3 to 9 times faster on small and very large point sets
+  (little change near 2000 points), and PnP RANSAC is 1.3 to 3 times faster. The
+  perturbed poses are built once per step instead of once per point, and a
+  RANSAC pose is dropped as soon as it cannot reach the best inlier count.
+- USAC with its default sampling is about 3 times faster at 500 points and 9 to
+  13 times faster from 2000 to 5000 points, because it no longer sorts every
+  pairwise distance to find eight neighbours.
+- BVH ray casting visits the nearer child first and skips boxes behind the
+  closest hit so far: 3 to 4 times faster on scenes with several surfaces along
+  a ray.
+- The Gaussian splat renderer is 8 to 14 times faster on a 24-core machine and
+  its backward pass 1.6 to 3 times faster at 640x480, with bit-identical
+  results.
+- TSDF meshing runs in parallel (3 to 5 times faster) and returns its triangles
+  in the same order every time; depth integration takes 26 to 36 percent less
+  time.
+- `gpu::point_cloud::transform` runs on all cores (4 to 7 times faster from
+  100000 points up). Its documentation now says that it does not use the GPU,
+  because moving the points there takes longer than transforming them.
+- Bundle adjustment builds its sparse normal equations about 20 times faster,
+  with bit-identical results.
+- welch and stft are about 4 to 5 times faster because the FFT is planned once
+  per call instead of once per segment; spectrogram shares the change.
+- The continuous wavelet transform is 13 to 26 times faster on a 2000-sample
+  signal, with bit-identical results.
+- Incremental iSAM2 updates are up to 3 times faster on a 1000-pose chain
+  because numerical differentiation no longer copies every variable for each
+  step.
+- `chamfer_distance` searches a k-d tree instead of comparing every pair of
+  points. Two 20,000-point clouds take about 20 ms instead of 2.2 s, with
+  bit-identical results.
 
 ## [0.2.0] - 2026-03-08
 

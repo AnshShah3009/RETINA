@@ -83,7 +83,12 @@ pub fn remap(
             Interpolation::Nearest => 0,
             Interpolation::Linear => 1,
             Interpolation::Cubic => 2,
-            Interpolation::Lanczos => 1, // Fallback
+            // Declined, not run as bilinear, as `undistort` does.
+            Interpolation::Lanczos => {
+                return Err(crate::Error::NotSupported(
+                    "GPU remap supports Nearest, Linear and Cubic; got Lanczos".into(),
+                ));
+            }
         },
         border_mode: b_mode,
         border_val: b_val,
@@ -139,7 +144,7 @@ pub fn remap(
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
-        let x = (dst_w as u32).div_ceil(4).div_ceil(16);
+        let x = (dst_w as u32).div_ceil(16);
         let y = (dst_h as u32).div_ceil(16);
         pass.dispatch_workgroups(x, y, 1);
     }

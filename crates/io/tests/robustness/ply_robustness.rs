@@ -389,3 +389,16 @@ fn ply_list_property_inside_vertex_element_is_handled() {
         other => assert!(other.is_ok_or_err()),
     }
 }
+
+/// Two vertex blocks whose counts add up past `usize::MAX`. A wrapped sum is a
+/// small count, so this would read as a complete one-point cloud.
+#[test]
+fn ply_vertex_block_counts_that_overflow_are_an_error() {
+    let file = b"ply\nformat ascii 1.0\nelement vertex 18446744073709551615\n\
+        property float x\nproperty float y\nproperty float z\n\
+        element vertex 2\nproperty float x\nproperty float y\nproperty float z\n\
+        end_header\n1 2 3\n"
+        .to_vec();
+    let err = parse_hostile_err(run_ply, &file, "vertex block count overflow");
+    assert!(err.contains("EOF"), "got: {err}");
+}

@@ -120,12 +120,11 @@ pub fn nms_boxes(
         box_bytes,
     ))?;
 
-    let mut order: Vec<usize> = (0..num_boxes).collect();
-    order.sort_by(|&a, &b| {
-        box_data[b * 5 + 4]
-            .partial_cmp(&box_data[a * 5 + 4])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let order: Vec<usize> =
+        crate::cpu::utils::nms_order((0..num_boxes).map(|i| box_data[i * 5 + 4]))
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
 
     let mut kept = Vec::new();
     let mut suppressed = vec![false; num_boxes];

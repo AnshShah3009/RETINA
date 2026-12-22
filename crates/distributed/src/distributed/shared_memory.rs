@@ -683,7 +683,56 @@ impl ShmCoordinator {
         Ok(())
     }
 
-    /// Release a device reservation held by this process.
+    /// Release `memory_mb` of the reservation held by this process and keep the
+    /// rest. Releases at most what the process holds.
+    pub fn release_device_memory(&self, device_idx: u8, memory_mb: u32) -> io::Result<()> {
+        let idx = device_idx as usize;
+        let dev = Self::device_ptr(&self.mmap, idx).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid device index: {}", device_idx),
+            )
+        })?;
+
+        // Take the amount out of our slot first, so that two releases racing
+        // for the same megabytes cannot both subtract them from the device.
+        let slot = self.my_slot();
+        let budget = &slot.memory_budget_mb[idx];
+        let mut held = budget.load(Ordering::Acquire);
+        let released = loop {
+            let released = held.min(memory_mb);
+            match budget.compare_exchange_weak(
+                held,
+                held - released,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break released,
+                Err(actual) => held = actual,
+            }
+        };
+
+        saturating_sub_atomic(&dev.used_memory_mb, released);
+
+        if released > 0 && released == held {
+            // Nothing is left: this process no longer owns part of the device.
+            let bit = Self::slot_bit(self.slot_index);
+            dev.owner_mask.fetch_and(!bit, Ordering::AcqRel);
+            slot.compute_budget_pct[idx].store(0, Ordering::Release);
+            slot.device_mask.fetch_and(!(1u64 << idx), Ordering::AcqRel);
+            // Unless another thread has reserved again in the meantime.
+            if budget.load(Ordering::Acquire) > 0 {
+                dev.owner_mask.fetch_or(bit, Ordering::AcqRel);
+                slot.device_mask.fetch_or(1u64 << idx, Ordering::AcqRel);
+            }
+        }
+
+        self.bump_epoch();
+        Ok(())
+    }
+
+    /// Release a device reservation held by this process: all of it, whoever
+    /// in the process reserved it.
     pub fn release_device(&self, device_idx: u8) -> io::Result<()> {
         let idx = device_idx as usize;
         let dev = Self::device_ptr(&self.mmap, idx).ok_or_else(|| {
@@ -1078,7 +1127,16 @@ impl ShmCoordinator {
                 };
 
                 while stop.load(Ordering::Relaxed) == 0 {
-                    std::thread::sleep(interval);
+                    // Wait out the interval, or until `stop_heartbeat` unparks
+                    // us. A park can also end early for no reason.
+                    let waiting = std::time::Instant::now();
+                    while stop.load(Ordering::Acquire) == 0 {
+                        let left = interval.saturating_sub(waiting.elapsed());
+                        if left.is_zero() {
+                            break;
+                        }
+                        std::thread::park_timeout(left);
+                    }
 
                     if stop.load(Ordering::Relaxed) != 0 {
                         break;
@@ -1121,6 +1179,8 @@ impl ShmCoordinator {
         if let Ok(mut guard) = self.heartbeat_thread.lock()
             && let Some(handle) = guard.take()
         {
+            // It may be waiting for its next beat.
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }
@@ -1349,6 +1409,10 @@ impl LoadCoordinator for ShmCoordinator {
 
     fn release_device(&self, device_idx: u8) -> io::Result<()> {
         ShmCoordinator::release_device(self, device_idx)
+    }
+
+    fn release_device_memory(&self, device_idx: u8, memory_mb: u32) -> io::Result<()> {
+        ShmCoordinator::release_device_memory(self, device_idx, memory_mb)
     }
 
     fn join_group(&self, group_id: u32) -> io::Result<()> {
@@ -1688,6 +1752,32 @@ mod tests {
     }
 
     #[test]
+    fn test_partial_release_keeps_the_rest_of_the_reservation() {
+        let name = unique_name("partial_release");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        coord.init_device(0, 2048).unwrap();
+        coord.reserve_device(0, 1024, 0).unwrap();
+        coord.reserve_device(0, 512, 0).unwrap();
+        let held = || {
+            let slot = coord.my_slot();
+            (
+                coord.device_memory_usage()[0].1,
+                slot.memory_budget_mb[0].load(Ordering::Acquire),
+                slot.device_mask.load(Ordering::Acquire) & 1,
+            )
+        };
+
+        coord.release_device_memory(0, 512).unwrap();
+        assert_eq!(held(), (1024, 1024, 1));
+
+        // More than the process holds releases what it holds.
+        coord.release_device_memory(0, u32::MAX).unwrap();
+        assert_eq!(held(), (0, 0, 0));
+
+        assert!(coord.release_device_memory(MAX_DEVICES as u8, 1).is_err());
+    }
+
+    #[test]
     fn test_stale_reap() {
         let name = unique_name("reap");
         let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
@@ -1934,6 +2024,42 @@ mod tests {
         // which proves Drop ran to completion (including thread join).
         let path = ShmCoordinator::get_shm_path(&name);
         assert!(!path.exists(), "SHM file should be gone after drop");
+    }
+
+    #[test]
+    fn test_stopping_the_heartbeat_does_not_wait_out_the_interval() {
+        let name = unique_name("hb_stop");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        coord.start_heartbeat_thread(Duration::from_secs(5));
+        // Let the thread reach its wait.
+        std::thread::sleep(Duration::from_millis(100));
+
+        let start = std::time::Instant::now();
+        coord.stop_heartbeat();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "stop took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_the_heartbeat_keeps_beating() {
+        let name = unique_name("hb_beats");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        let beat = || coord.my_slot().heartbeat_ns.load(Ordering::Acquire);
+        coord.start_heartbeat_thread(Duration::from_millis(20));
+        for _ in 0..3 {
+            let last = beat();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while beat() == last {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the heartbeat stopped"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     #[test]

@@ -13,8 +13,8 @@ use image::GrayImage;
 ///   every output pixel averages the full disc.
 /// * `radius = d / 2` for `d > 0`, otherwise `cvRound(sigma_space * 1.5)`,
 ///   and never below 1.
-/// * A non-positive sigma is replaced by 1, as OpenCV's `bilateralFilter_8u`
-///   does.
+/// * With either sigma `<= 0` the result is a copy of the input, as in
+///   OpenCV 4.13.
 /// * The output is rounded with `cvRound`, as OpenCV's `saturate_cast` does.
 ///
 /// See `tests/bilateral_opencv_parity.rs` for the OpenCV reference values.

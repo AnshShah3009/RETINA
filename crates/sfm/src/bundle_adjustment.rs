@@ -107,8 +107,10 @@ impl SfMState {
         let mut params = DVector::zeros(6 * n_cam + 3 * n_lm);
 
         for (i, cam) in self.cameras.iter().enumerate() {
-            let rotation = cam.rotation.to_rotation_matrix();
-            let axis_angle = rotation.scaled_axis();
+            // Read from the quaternion itself. The axis-angle of its rotation
+            // matrix is NaN when the trace rounds above 3 and loses the axis
+            // of a half turn.
+            let axis_angle = cam.rotation.scaled_axis();
             params[6 * i] = axis_angle.x;
             params[6 * i + 1] = axis_angle.y;
             params[6 * i + 2] = axis_angle.z;
@@ -299,7 +301,7 @@ impl SfMState {
                 //   dR/dw_i = 2(da/dw_i)K + 2a(dK/dw_i) + 2(dK/dw_i * K + K * dK/dw_i)
                 // and d(p_cam)/d(w_i) = dR/dw_i * p, p being the landmark in
                 // world coordinates.
-                let w = cam.rotation.to_rotation_matrix().scaled_axis();
+                let w = cam.rotation.scaled_axis();
                 let theta = w.norm();
                 let half = 0.5 * theta;
                 let (a, da_dt, s, ds_dt): (f64, f64, f64, f64) = if theta < 1e-12 {

@@ -283,6 +283,56 @@ pub fn inpaint_telea<T: Float + Default + 'static>(
     CpuTensor::<T>::from_vec(out_data, TensorShape::new(channels, height, width))
 }
 
+/// Fill the masked pixels of every channel layer by layer from the hole's rim
+/// inwards, each with the mean of its 4-neighbours that are already known.
+///
+/// The value a masked pixel holds on entry is never read, so the damaged
+/// content cannot reach the result: seeding only the outermost layer let it
+/// diffuse back out, and left it in place for good on the image edge, which
+/// the diffusion does not visit. With no known pixel at all there is nothing
+/// to propagate and the hole is left as it is.
+fn seed_hole(channels: &mut [Vec<f64>], hole: &[bool], height: usize, width: usize) {
+    let neighbours = |idx: usize| {
+        let (y, x) = (idx / width, idx % width);
+        [
+            (y > 0).then(|| idx - width),
+            (y + 1 < height).then(|| idx + width),
+            (x > 0).then(|| idx - 1),
+            (x + 1 < width).then(|| idx + 1),
+        ]
+        .into_iter()
+        .flatten()
+    };
+
+    let mut known: Vec<bool> = hole.iter().map(|&h| !h).collect();
+    let mut layer: Vec<usize> = (0..hole.len())
+        .filter(|&i| hole[i] && neighbours(i).any(|n| known[n]))
+        .collect();
+    while !layer.is_empty() {
+        for channel in channels.iter_mut() {
+            for &i in &layer {
+                let (mut sum, mut count) = (0.0, 0);
+                for n in neighbours(i).filter(|&n| known[n]) {
+                    sum += channel[n];
+                    count += 1;
+                }
+                channel[i] = sum / count as f64;
+            }
+        }
+        for &i in &layer {
+            known[i] = true;
+        }
+        let mut next: Vec<usize> = layer
+            .iter()
+            .flat_map(|&i| neighbours(i))
+            .filter(|&n| !known[n])
+            .collect();
+        next.sort_unstable();
+        next.dedup();
+        layer = next;
+    }
+}
+
 /// Navier-Stokes inpainting using iterative PDE diffusion.
 ///
 /// Propagates image structure (isophote directions) into the masked region
@@ -340,31 +390,7 @@ pub fn inpaint_ns<T: Float + Default + 'static>(
     let inpaint_mask: Vec<bool> = mask_data.iter().map(|&v| v != 0).collect();
 
     // Initialize masked pixels with average of known neighbors (simple seed).
-    for c in 0..channels {
-        for y in 0..height {
-            for x in 0..width {
-                let idx = y * width + x;
-                if inpaint_mask[idx] {
-                    let mut sum = 0.0;
-                    let mut count = 0;
-                    for &(dy, dx) in &[(-1i32, 0), (1, 0), (0, -1i32), (0, 1)] {
-                        let ny = y as i32 + dy;
-                        let nx = x as i32 + dx;
-                        if ny >= 0 && ny < height as i32 && nx >= 0 && nx < width as i32 {
-                            let nidx = ny as usize * width + nx as usize;
-                            if !inpaint_mask[nidx] {
-                                sum += result[c][nidx];
-                                count += 1;
-                            }
-                        }
-                    }
-                    if count > 0 {
-                        result[c][idx] = sum / count as f64;
-                    }
-                }
-            }
-        }
-    }
+    seed_hole(&mut result, &inpaint_mask, height, width);
 
     let dt = 0.1; // Time step for diffusion.
 

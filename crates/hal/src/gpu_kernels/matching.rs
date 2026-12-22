@@ -32,6 +32,13 @@ pub fn match_descriptors(
         });
     }
 
+    if train.shape.width != d_size {
+        return Err(crate::Error::InvalidInput(format!(
+            "query descriptors have {d_size} bytes and train descriptors {}",
+            train.shape.width
+        )));
+    }
+
     // Output buffer: one vec4<f32> per query point
     let byte_size = (q_len * 16) as u64;
     let output_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -113,7 +120,11 @@ pub fn match_descriptors(
         let dist = res[1];
         let second_dist = res[2];
 
-        if dist <= ratio_threshold * second_dist {
+        // As on the CPU: a second-best distance of 0 is ambiguous, although
+        // `0 <= ratio * 0` holds, and a single train descriptor has no second
+        // best for the ratio test to compare with.
+        let single = t_len == 1;
+        if second_dist != 0.0 && (single || dist <= ratio_threshold * second_dist) {
             matches.push(FeatureMatch::new(i as i32, train_idx, dist));
         }
     }

@@ -282,7 +282,7 @@ pub fn read_ply<R: BufRead>(reader: R) -> Result<PointCloud> {
     // it. Replacing the count is what `element vertex 1` followed by
     // `element vertex 40000000000` did - the second block's properties were also
     // unioned onto the first's, giving a row width no real row has.
-    let total_vertices = num_vertices + vertex_blocks_after;
+    let total_vertices = num_vertices.saturating_add(vertex_blocks_after);
 
     for _ in 0..total_vertices {
         let line = lines

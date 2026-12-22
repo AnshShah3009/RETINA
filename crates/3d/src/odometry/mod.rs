@@ -5,6 +5,7 @@
 
 use nalgebra::{Matrix4, Matrix6, Point3, Vector3, Vector6};
 use rayon::prelude::*;
+use std::borrow::Cow;
 
 use cv_hal::compute::ComputeDevice;
 use cv_runtime::orchestrator::RuntimeRunner;
@@ -30,6 +31,16 @@ pub enum OdometryMethod {
 /// which that kernel never does.
 fn geometric_gpu_kernel_applies(method: OdometryMethod) -> bool {
     matches!(method, OdometryMethod::PointToPlane)
+}
+
+/// The depth map with NaN and infinite samples, which mean "no measurement",
+/// replaced by the zero every check below looks for: NaN passes `depth <= 0.0`.
+fn missing_as_zero(depth: &[f32]) -> Cow<'_, [f32]> {
+    if depth.iter().all(|d| d.is_finite()) {
+        return Cow::Borrowed(depth);
+    }
+    let zeroed = |&d: &f32| if d.is_finite() { d } else { 0.0 };
+    Cow::Owned(depth.iter().map(zeroed).collect())
 }
 
 /// Compute RGBD odometry between two frames using best available runner
@@ -71,6 +82,9 @@ pub fn compute_rgbd_odometry_ctx(
     method: OdometryMethod,
     group: &RuntimeRunner,
 ) -> Option<OdometryResult> {
+    let source_depth = &*missing_as_zero(source_depth);
+    let target_depth = &*missing_as_zero(target_depth);
+
     // Multi-scale pyramid
     let transformation = Matrix4::identity();
 

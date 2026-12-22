@@ -6,7 +6,6 @@ use crate::mesh::TriangleMesh;
 use crate::spatial::bvh::Bvh;
 use nalgebra::{Point3, Vector3};
 
-use cv_hal::compute::ComputeDevice;
 use cv_runtime::orchestrator::RuntimeRunner;
 
 /// Ray representation
@@ -126,44 +125,17 @@ pub fn cast_rays_mesh(rays: &[Ray], mesh: &TriangleMesh) -> Vec<Option<RayHit>> 
     cast_rays_mesh_ctx(rays, mesh, &runner)
 }
 
-/// Cast multiple rays against a mesh with explicit context
+/// Cast multiple rays against a mesh on the thread pool of `group`.
+///
+/// This runs on the CPU for a GPU group too. The GPU kernel
+/// (`cv_hal::gpu_kernels::raycasting_gpu::cast_rays`) tests every triangle and
+/// returns neither the triangle nor the barycentric weights of a hit, which
+/// [`RayHit`] promises.
 pub fn cast_rays_mesh_ctx(
     rays: &[Ray],
     mesh: &TriangleMesh,
     group: &RuntimeRunner,
 ) -> Vec<Option<RayHit>> {
-    // GPU Path
-    if let Ok(ComputeDevice::Gpu(gpu)) = group.device() {
-        let rays_tuples: Vec<(Point3<f32>, Vector3<f32>)> =
-            rays.iter().map(|r| (r.origin, r.direction)).collect();
-        let gpu_faces: Vec<[u32; 3]> = mesh
-            .faces
-            .iter()
-            .map(|f| [f[0] as u32, f[1] as u32, f[2] as u32])
-            .collect();
-        if let Ok(gpu_hits) = cv_hal::gpu_kernels::raycasting_gpu::cast_rays(
-            gpu,
-            &rays_tuples,
-            &mesh.vertices,
-            &gpu_faces,
-        ) {
-            return gpu_hits
-                .into_iter()
-                .map(|hit| {
-                    hit.map(|(dist, point, normal)| {
-                        RayHit {
-                            distance: dist,
-                            point,
-                            normal,
-                            triangle_index: 0, // GPU doesn't return index yet
-                            barycentric: (0.0, 0.0, 0.0), // GPU doesn't return barycentric yet
-                        }
-                    })
-                })
-                .collect();
-        }
-    }
-
     use rayon::prelude::*;
     let bvh = Bvh::build(&mesh.vertices, &mesh.faces);
     group.run(|| {

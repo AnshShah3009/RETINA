@@ -46,3 +46,19 @@ pub(crate) fn hamming_dist(a: &[u8], b: &[u8]) -> u32 {
     }
     dist
 }
+
+/// `(index, score)` of every candidate of a greedy NMS, strongest first; equal
+/// scores keep their input order.
+///
+/// Candidates with a NaN score are left out, as `cv::dnn::NMSBoxes`'s
+/// `score > score_threshold` leaves them out. Compared as `Equal` to every
+/// other score, a NaN box could be selected first and suppress a real one, and
+/// `sort_by` may panic on an order that is not total.
+pub(crate) fn nms_order<T: PartialOrd>(scores: impl Iterator<Item = T>) -> Vec<(usize, T)> {
+    let mut order: Vec<(usize, T)> = scores
+        .enumerate()
+        .filter(|(_, s)| s.partial_cmp(s).is_some())
+        .collect();
+    order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    order
+}

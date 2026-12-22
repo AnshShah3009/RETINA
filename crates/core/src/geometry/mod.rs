@@ -121,16 +121,7 @@ impl Polygon {
     }
 
     pub fn area(&self) -> f32 {
-        if self.points.len() < 3 {
-            return 0.0;
-        }
-        let mut area = 0.0;
-        for i in 0..self.points.len() {
-            let p1 = self.points[i];
-            let p2 = self.points[(i + 1) % self.points.len()];
-            area += p1[0] * p2[1] - p2[0] * p1[1];
-        }
-        area * 0.5 // Keep signed area for winding check
+        ring_area(&to_local(&self.points, self.origin())) as f32 // Keep signed area for winding check
     }
 
     pub fn is_clockwise(&self) -> bool {
@@ -146,6 +137,28 @@ impl Polygon {
     pub fn unsigned_area(&self) -> f32 {
         self.area().abs()
     }
+
+    /// Reference point for area sums: the first vertex.
+    fn origin(&self) -> [f32; 2] {
+        self.points.first().copied().unwrap_or([0.0, 0.0])
+    }
+}
+
+/// `points` relative to `origin`, in `f64`.
+///
+/// Shoelace terms and edge crossings are products of coordinates. In `f32` at
+/// `(4000, 3000)` each one is ~1.2e7 and only good to about 1 px^2, which moved
+/// the IoU of two 10 px boxes from 0.5347 to 0.5385.
+fn to_local(points: &[[f32; 2]], origin: [f32; 2]) -> Vec<[f64; 2]> {
+    points
+        .iter()
+        .map(|p| {
+            [
+                p[0] as f64 - origin[0] as f64,
+                p[1] as f64 - origin[1] as f64,
+            ]
+        })
+        .collect()
 }
 
 /// Calculates the Intersection over Union (IoU) of two rotated rectangles.
@@ -159,14 +172,17 @@ pub fn rotated_iou(r1: &RotatedRect, r2: &RotatedRect) -> f32 {
 
 /// Calculates the Intersection over Union (IoU) of two polygons.
 pub fn polygon_iou(p1: &Polygon, p2: &Polygon) -> f32 {
-    let inter_area = intersection_area_polygons(p1, p2);
-    let a1 = p1.unsigned_area();
-    let a2 = p2.unsigned_area();
+    let origin = p1.origin();
+    let pts1 = to_local(&p1.points, origin);
+    let pts2 = to_local(&p2.points, origin);
+    let a1 = ring_area(&pts1).abs();
+    let a2 = ring_area(&pts2).abs();
+    let inter_area = clip_area(pts1, pts2);
     if inter_area <= 0.0 {
         return 0.0;
     }
     let union_area = a1 + a2 - inter_area;
-    inter_area / union_area
+    (inter_area / union_area) as f32
 }
 
 /// Calculates the intersection area of two convex polygons using Sutherland-Hodgman clipping.
@@ -178,21 +194,24 @@ pub fn polygon_iou(p1: &Polygon, p2: &Polygon) -> f32 {
 /// allocation cost of the general path matters; use
 /// `cv_math::geometry::polygon_iou` when the shapes may be concave.
 pub fn intersection_area_polygons(p1: &Polygon, p2: &Polygon) -> f32 {
+    let origin = p1.origin();
+    clip_area(to_local(&p1.points, origin), to_local(&p2.points, origin)) as f32
+}
+
+/// Area of `pts1` clipped to `pts2`, both convex rings in a common local frame.
+fn clip_area(mut pts1: Vec<[f64; 2]>, mut pts2: Vec<[f64; 2]>) -> f64 {
     // Sutherland-Hodgman clipping for generic convex polygons.
-    // `is_inside` assumes the clip ring is counter-clockwise, so normalize both
+    // The inside test assumes the clip ring is counter-clockwise, so normalize both
     // input rings to CCW (by signed area) before clipping — otherwise a
     // clockwise polygon yields a wrong/zero intersection.
-    let mut pts1 = p1.points.clone();
-    let mut pts2 = p2.points.clone();
-
     if pts1.len() < 3 || pts2.len() < 3 {
         return 0.0;
     }
 
-    if signed_area(&pts1) < 0.0 {
+    if ring_area(&pts1) < 0.0 {
         pts1.reverse();
     }
-    if signed_area(&pts2) < 0.0 {
+    if ring_area(&pts2) < 0.0 {
         pts2.reverse();
     }
 
@@ -212,35 +231,31 @@ pub fn intersection_area_polygons(p1: &Polygon, p2: &Polygon) -> f32 {
             let cur = poly[j];
             let prev = poly[(j + poly.len() - 1) % poly.len()];
 
-            let is_cur_inside = is_inside(edge_p1, edge_p2, cur);
-            let is_prev_inside = is_inside(edge_p1, edge_p2, prev);
+            let side_cur = edge_side(edge_p1, edge_p2, cur);
+            let side_prev = edge_side(edge_p1, edge_p2, prev);
+            let is_cur_inside = side_cur >= 0.0;
+            let is_prev_inside = side_prev >= 0.0;
 
             if is_cur_inside {
                 if !is_prev_inside {
-                    next_poly.push(intersect(prev, cur, edge_p1, edge_p2));
+                    next_poly.push(crossing(prev, side_prev, cur, side_cur));
                 }
                 next_poly.push(cur);
             } else if is_prev_inside {
-                next_poly.push(intersect(prev, cur, edge_p1, edge_p2));
+                next_poly.push(crossing(prev, side_prev, cur, side_cur));
             }
         }
         poly = next_poly;
     }
 
-    if poly.len() < 3 {
-        return 0.0;
-    }
-    let mut area = 0.0;
-    for i in 0..poly.len() {
-        let p1 = poly[i];
-        let p2 = poly[(i + 1) % poly.len()];
-        area += p1[0] * p2[1] - p2[0] * p1[1];
-    }
-    area.abs() * 0.5
+    ring_area(&poly).abs()
 }
 
 /// Signed (shoelace) area of a polygon ring; positive for counter-clockwise.
-fn signed_area(pts: &[[f32; 2]]) -> f32 {
+fn ring_area(pts: &[[f64; 2]]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
     let mut area = 0.0;
     for i in 0..pts.len() {
         let p1 = pts[i];
@@ -250,24 +265,21 @@ fn signed_area(pts: &[[f32; 2]]) -> f32 {
     area * 0.5
 }
 
-fn is_inside(p1: [f32; 2], p2: [f32; 2], p: [f32; 2]) -> bool {
-    (p2[0] - p1[0]) * (p[1] - p1[1]) - (p2[1] - p1[1]) * (p[0] - p1[0]) >= 0.0
+/// Which side of the directed line `p1 -> p2` the point `p` is on: positive to
+/// the left, proportional to the distance.
+fn edge_side(p1: [f64; 2], p2: [f64; 2], p: [f64; 2]) -> f64 {
+    (p2[0] - p1[0]) * (p[1] - p1[1]) - (p2[1] - p1[1]) * (p[0] - p1[0])
 }
 
-fn intersect(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> [f32; 2] {
-    let a1 = b[1] - a[1];
-    let b1 = a[0] - b[0];
-    let c1 = a1 * a[0] + b1 * a[1];
-
-    let a2 = d[1] - c[1];
-    let b2 = c[0] - d[0];
-    let c2 = a2 * c[0] + b2 * c[1];
-
-    let det = a1 * b2 - a2 * b1;
-    if det.abs() < 1e-6 {
-        return a; // Parallel
-    }
-    [(b2 * c1 - b1 * c2) / det, (a1 * c2 - a2 * c1) / det]
+/// Where the segment `a -> b` crosses the line its ends were measured against.
+///
+/// Called only when exactly one of the two sides is negative, so the divisor is
+/// non-zero and needs no threshold. The old determinant was a length^2 compared
+/// with an absolute 1e-6, which declared every edge pair of a box smaller than
+/// ~1e-3 (normalised coordinates) parallel.
+fn crossing(a: [f64; 2], side_a: f64, b: [f64; 2], side_b: f64) -> [f64; 2] {
+    let t = side_a / (side_a - side_b);
+    [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
 }
 
 /// A line in Hesse normal form (rho, theta).

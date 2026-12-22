@@ -1927,14 +1927,8 @@ impl ComputeContext for CpuBackend {
             return Ok(Vec::new());
         }
 
-        let mut boxes: Vec<(usize, f32)> = (0..rows)
-            .map(|i| {
-                (i, data[i * 5 + 4].to_f32()) // (index, score)
-            })
-            .collect();
-
-        // Sort by score descending
-        boxes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // (index, score), by score descending
+        let boxes = utils::nms_order((0..rows).map(|i| data[i * 5 + 4].to_f32()));
 
         let mut kept = Vec::new();
         let mut suppressed = vec![false; rows];
@@ -1999,13 +1993,8 @@ impl ComputeContext for CpuBackend {
             return Ok(Vec::new());
         }
 
-        let mut boxes: Vec<(usize, T)> = (0..rows)
-            .map(|i| {
-                (i, data[i * 6 + 5]) // (index, score)
-            })
-            .collect();
-
-        boxes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // (index, score), by score descending
+        let boxes = utils::nms_order((0..rows).map(|i| data[i * 6 + 5]));
 
         let mut kept = Vec::new();
         let mut suppressed = vec![false; rows];
@@ -2065,13 +2054,12 @@ impl ComputeContext for CpuBackend {
             ));
         }
 
-        let mut items: Vec<(usize, T)> = (0..n).map(|i| (i, scores[i])).collect();
-        items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let items = utils::nms_order(scores.iter().copied());
 
         let mut kept = Vec::new();
         let mut suppressed = vec![false; n];
 
-        for i in 0..n {
+        for i in 0..items.len() {
             let (idx1, _) = items[i];
             if suppressed[idx1] {
                 continue;
@@ -2080,7 +2068,7 @@ impl ComputeContext for CpuBackend {
             kept.push(idx1);
             let p1 = &polygons[idx1];
 
-            for j in (i + 1)..n {
+            for j in (i + 1)..items.len() {
                 let (idx2, _) = items[j];
                 if suppressed[idx2] {
                     continue;
@@ -2112,6 +2100,7 @@ impl ComputeContext for CpuBackend {
         if points.shape.len() == 0 {
             return zeros_tensor(points.shape, points.dtype);
         }
+        crate::context::check_homogeneous_points(&points.shape)?;
         let num_points = points.shape.height;
         let mut output_storage =
             S::new(num_points * 4, T::ZERO).map_err(crate::Error::MemoryError)?;
@@ -2438,7 +2427,9 @@ impl ComputeContext for CpuBackend {
                             }
 
                             let d = depth_f32[v as usize * img_w + u as usize];
-                            if d <= 0.0 || d > 10.0 {
+                            // Written so that a NaN depth, a missing
+                            // measurement, fails it and is skipped too.
+                            if !(d > 0.0 && d <= 10.0) {
                                 continue;
                             }
 
@@ -2453,9 +2444,13 @@ impl ComputeContext for CpuBackend {
                             let old_v = plane[v_idx];
                             let old_w = plane[v_idx + 1];
 
-                            let new_w = (old_w + 1.0).min(50.0);
-                            plane[v_idx] = (old_v * old_w + tsdf_val) / new_w;
-                            plane[v_idx + 1] = new_w;
+                            // The mean is over the weight summed here; only
+                            // the stored weight is capped. Dividing by the
+                            // capped one added `tsdf_val / 50` on every
+                            // frame once the voxel was full.
+                            let sum_w = old_w + 1.0;
+                            plane[v_idx] = (old_v * old_w + tsdf_val) / sum_w;
+                            plane[v_idx + 1] = sum_w.min(50.0);
                         }
                     }
                 });
@@ -2603,8 +2598,21 @@ impl ComputeContext for CpuBackend {
         // Step size for ray marching (half a voxel)
         let step = vs * 0.5;
 
+        // Planar CHW, the same layout as every other multichannel tensor:
+        // channel c of pixel p lives at c*(H*W) + p.
+        let plane = img_h * img_w;
+        let (out_depth, out_normals) = out_data.split_at_mut(plane);
+        let (out_nx, out_ny_nz) = out_normals.split_at_mut(plane);
+        let (out_ny, out_nz) = out_ny_nz.split_at_mut(plane);
+        let row_len = img_w.max(1);
+        let rows = out_depth
+            .par_chunks_mut(row_len)
+            .zip(out_nx.par_chunks_mut(row_len))
+            .zip(out_ny.par_chunks_mut(row_len))
+            .zip(out_nz.par_chunks_mut(row_len));
+
         // For each pixel, cast a ray
-        for v in 0..img_h {
+        rows.enumerate().for_each(|(v, (((row_depth, row_nx), row_ny), row_nz))| {
             for u in 0..img_w {
                 // Compute ray direction in camera space
                 let dx = (u as f32 - cx) / fx;
@@ -2638,15 +2646,19 @@ impl ComputeContext for CpuBackend {
 
                     // Detect zero-crossing (positive to negative)
                     if prev_tsdf > 0.0 && tsdf_val < 0.0 {
-                        // Linear interpolation to find exact crossing
-                        let t_cross = t - step * tsdf_val / (prev_tsdf - tsdf_val);
+                        // Linear interpolation to find exact crossing. It
+                        // lies before `t`, whose sample is negative.
+                        let t_cross = t + step * tsdf_val / (prev_tsdf - tsdf_val);
                         // Clamp to avoid going backwards
                         let t_cross = if t_cross < t - step {
                             t - step
                         } else {
                             t_cross
                         };
-                        hit_depth = t_cross;
+                        // Depth is camera-frame Z, as `tsdf_integrate` reads
+                        // it and the GPU writes it; `t_cross` is the distance
+                        // along the unit ray `(dx, dy, 1) / dir_len`.
+                        hit_depth = t_cross / dir_len;
                         hit_pos = [
                             cam_origin[0] + dir[0] * t_cross,
                             cam_origin[1] + dir[1] * t_cross,
@@ -2660,7 +2672,6 @@ impl ComputeContext for CpuBackend {
                     t += step;
                 }
 
-                let pix = v * img_w + u;
                 if found {
                     // Compute normal via central differences of TSDF
                     let eps = vs * 0.5;
@@ -2676,17 +2687,14 @@ impl ComputeContext for CpuBackend {
                     } else {
                         (0.0, 0.0, 1.0)
                     };
-                    // Planar CHW, the same layout as every other multichannel
-                    // tensor: channel c of pixel p lives at c*(H*W) + p.
-                    let plane = img_h * img_w;
-                    out_data[pix] = T::from_f32(hit_depth);
-                    out_data[plane + pix] = T::from_f32(nx);
-                    out_data[2 * plane + pix] = T::from_f32(ny);
-                    out_data[3 * plane + pix] = T::from_f32(nz);
+                    row_depth[u] = T::from_f32(hit_depth);
+                    row_nx[u] = T::from_f32(nx);
+                    row_ny[u] = T::from_f32(ny);
+                    row_nz[u] = T::from_f32(nz);
                 }
                 // else: all zeros (no hit)
             }
-        }
+        });
 
         let out_shape = TensorShape::new(4, img_h, img_w);
         Tensor::from_vec(out_data, out_shape)
@@ -3854,39 +3862,50 @@ impl ComputeContext for CpuBackend {
             .as_mut_slice()
             .ok_or_else(|| crate::Error::MemoryError("Output not on CPU".into()))?;
 
+        // OpenCV returns a copy for a sigma that is not positive. NaN is
+        // treated the same way.
+        if !(sigma_color > T::ZERO && sigma_space > T::ZERO) {
+            dst.copy_from_slice(&src[..h * w]);
+            return Ok(Tensor {
+                storage: output_storage,
+                shape: input.shape,
+                dtype: input.dtype,
+                _phantom: std::marker::PhantomData,
+            });
+        }
+
         let radius = crate::context::bilateral_radius(d, sigma_space.to_f32());
-        // Guard degenerate sigmas: sigma == 0 yields -inf coefficients and
-        // NaN weights (0 * -inf) whenever a neighbor equals the center.
-        // OpenCV derives sigma from the kernel size when sigma <= 0; use
-        // unit sigma here.
-        let one = T::ONE;
-        let sigma_color_eff = if sigma_color > T::ZERO {
-            sigma_color
-        } else {
-            one
-        };
-        let sigma_space_eff = if sigma_space > T::ZERO {
-            sigma_space
-        } else {
-            one
-        };
-        let color_coeff = T::from_f32(-0.5) / (sigma_color_eff * sigma_color_eff);
-        let space_coeff = T::from_f32(-0.5) / (sigma_space_eff * sigma_space_eff);
+        let color_coeff = T::from_f32(-0.5) / (sigma_color * sigma_color);
+        let space_coeff = T::from_f32(-0.5) / (sigma_space * sigma_space);
         // The disc of offsets, in OpenCV's raster order, each with its spatial
         // factor. Rows and columns are offset by `radius` so they index the
         // border tables below. Integer intensity
         // gaps reuse the same `d² * color_coeff` product. The exp stays
         // `exp(space_term + range_term)`: `exp(a) * exp(b)` is a different
         // f32 and would change output bytes.
+        let mut dist_sqs = Vec::new();
         let mut taps = Vec::new();
         for (jy, j) in (-radius..=radius).enumerate() {
             for (ix, i) in (-radius..=radius).enumerate() {
                 let dist_sq = i * i + j * j;
                 if dist_sq <= radius * radius {
-                    taps.push((jy, ix, T::from_f32(dist_sq as f32) * space_coeff));
+                    taps.push((jy, ix, dist_sq));
+                    dist_sqs.push(dist_sq);
                 }
             }
         }
+        // Taps at the same distance share a spatial factor: the index into
+        // `space_terms` replaces the squared distance.
+        dist_sqs.sort_unstable();
+        dist_sqs.dedup();
+        let space_terms: Vec<T> = dist_sqs
+            .iter()
+            .map(|&d2| T::from_f32(d2 as f32) * space_coeff)
+            .collect();
+        let taps: Vec<(usize, usize, usize)> = taps
+            .into_iter()
+            .map(|(jy, ix, d2)| (jy, ix, dist_sqs.partition_point(|&v| v < d2)))
+            .collect();
         // Source index of each coordinate in `-radius..len + radius`, under
         // OpenCV's default border (reflect-101).
         let border = |len: usize| -> Vec<usize> {
@@ -3906,28 +3925,45 @@ impl ComputeContext for CpuBackend {
             range_term[gap] = T::from_f32((gap * gap) as f32) * color_coeff;
         }
 
+        // On an integer-valued image (the usual u8-derived input) a weight
+        // depends only on the distance and a gap in 0..=255, so each `exp` is
+        // evaluated once: `weights[distance * 256 + gap]`. Filling the table
+        // pays off from about 8 taps per entry.
+        let int_gap = |gap: f32| -> Option<usize> {
+            // A NaN or infinite gap fails the round trip.
+            let i = gap as i32;
+            (i <= 255 && i as f32 == gap).then_some(i as usize)
+        };
+        let entries = space_terms.len() * 256;
+        let weights: Option<Vec<T>> = ((h * w).saturating_mul(taps.len()) >= 8 * entries
+            && src.iter().all(|v| {
+                let v = Float::to_f32(*v);
+                v == v.trunc()
+            }))
+        .then(|| {
+            space_terms
+                .iter()
+                .flat_map(|&space| range_term.iter().map(move |&range| (space + range).exp()))
+                .collect()
+        });
+
         dst.par_chunks_mut(w).enumerate().for_each(|(y, row_out)| {
+            let tap_rows: Vec<&[T]> = (0..=2 * radius as usize)
+                .map(|jy| &src[rows[y + jy] * w..][..w])
+                .collect();
             for x in 0..w {
                 let center_val = src[y * w + x];
                 let mut sum = T::ZERO;
                 let mut norm = T::ZERO;
 
-                for &(jy, ix, space_term) in &taps {
-                    let val = src[rows[y + jy] * w + cols[x + ix]];
-                    let diff = (val - center_val).to_f32();
-                    let range = if diff.is_finite() {
-                        let gap = diff.abs();
-                        let rounded = gap.round();
-                        if gap == rounded && rounded <= 255.0 {
-                            range_term[rounded as usize]
-                        } else {
-                            (val - center_val) * (val - center_val) * color_coeff
-                        }
-                    } else {
-                        (val - center_val) * (val - center_val) * color_coeff
+                for &(jy, ix, space) in &taps {
+                    let val = tap_rows[jy][cols[x + ix]];
+                    let diff = val - center_val;
+                    let weight = match (int_gap(diff.to_f32().abs()), &weights) {
+                        (Some(gap), Some(weights)) => weights[space * 256 + gap],
+                        (Some(gap), None) => (space_terms[space] + range_term[gap]).exp(),
+                        (None, _) => (space_terms[space] + diff * diff * color_coeff).exp(),
                     };
-
-                    let weight = (space_term + range).exp();
                     sum += val * weight;
                     norm += weight;
                 }
@@ -4078,7 +4114,6 @@ impl ComputeContext for CpuBackend {
         })
     }
 
-    #[allow(clippy::needless_range_loop)]
     fn gaussian_blur<
         T: Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
@@ -4105,50 +4140,10 @@ impl ComputeContext for CpuBackend {
             .ok_or_else(|| crate::Error::MemoryError("Output not on CPU".into()))?;
 
         let kernel = gaussian_kernel_1d(sigma, k_size);
-        let rx = kernel.len() / 2;
-        let ry = kernel.len() / 2;
-        let kx = &kernel;
-        let ky = &kernel;
-
+        // One CHW plane at a time: index = c*(H*W) + y*W + x.
         let mut intermediate = vec![T::ZERO; w * h * c];
-
-        // Horizontal pass, one CHW plane at a time: index = c*(H*W) + y*W + x.
-        intermediate
-            .par_chunks_mut(w)
-            .enumerate()
-            .for_each(|(row_idx, row_inter)| {
-                let ch = row_idx / h;
-                let y = row_idx % h;
-                let plane = &src[ch * h * w..(ch + 1) * h * w];
-                let row_src = &plane[y * w..(y + 1) * w];
-                for x in 0..w {
-                    let mut sum = T::ZERO;
-                    for i in 0..kx.len() {
-                        let sx = (x as isize + i as isize - rx as isize).clamp(0, w as isize - 1)
-                            as usize;
-                        sum += row_src[sx] * kx[i];
-                    }
-                    row_inter[x] = sum;
-                }
-            });
-
-        // Vertical pass
-        dst.par_chunks_mut(w)
-            .enumerate()
-            .for_each(|(row_idx, row_dst)| {
-                let ch = row_idx / h;
-                let y = row_idx % h;
-                let plane = &intermediate[ch * h * w..(ch + 1) * h * w];
-                for x in 0..w {
-                    let mut sum = T::ZERO;
-                    for j in 0..ky.len() {
-                        let sy = (y as isize + j as isize - ry as isize).clamp(0, h as isize - 1)
-                            as usize;
-                        sum += plane[sy * w + x] * ky[j];
-                    }
-                    row_dst[x] = sum;
-                }
-            });
+        separable::filter_rows(&src[..w * h * c], &mut intermediate, w, &kernel);
+        separable::filter_columns(&intermediate, dst, w, h, &kernel);
 
         Ok(Tensor {
             storage: output_storage,
@@ -4325,6 +4320,12 @@ impl ComputeContext for CpuBackend {
         let q_len = query.shape.height;
         let t_len = train.shape.height;
         let d_size = query.shape.width; // Desc size in bytes
+        if train.shape.width != d_size {
+            return Err(crate::Error::InvalidInput(format!(
+                "query descriptors have {d_size} bytes and train descriptors {}",
+                train.shape.width
+            )));
+        }
 
         let matches: Vec<cv_core::FeatureMatch> = (0..q_len)
             .into_par_iter()

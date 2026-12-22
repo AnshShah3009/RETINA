@@ -17,7 +17,9 @@ fn cross(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
 
 fn normalize_safe(v: vec3<f32>) -> vec3<f32> {
     let len = sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
-    if (len > 0.0001) {
+    // The length is an area, so how short it is says nothing about the
+    // direction: a constant threshold rejects small or finely sampled surfaces.
+    if (len > 0.0) {
         return v / len;
     }
     return vec3<f32>(0.0, 1.0, 0.0);

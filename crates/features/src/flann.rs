@@ -385,8 +385,11 @@ impl FlannMatcher {
                 && knn.len() >= 2
             {
                 let second_match = knn[1];
+                // Two distances of 0 are fully ambiguous, and `0 / 0` is NaN,
+                // which no comparison rejects. `Matcher` has the
+                // same rule.
                 let ratio_calc = best_match.1 as f32 / second_match.1 as f32;
-                if ratio_calc > ratio {
+                if second_match.1 == 0 || ratio_calc > ratio {
                     continue;
                 }
             }
@@ -499,6 +502,20 @@ mod tests {
             matches.len() <= query.len(),
             "Should not have more matches than queries"
         );
+    }
+
+    /// Two training descriptors equal to the query are the most ambiguous
+    /// match there is. `0 / 0` is NaN and `NaN > ratio` is false, so the ratio
+    /// test kept it.
+    #[test]
+    fn ratio_test_rejects_two_exact_copies() {
+        let mut train = create_test_descriptors(6);
+        train.push(train.descriptors[2].clone());
+        let mut matcher = FlannMatcher::new().with_ratio_test(0.8);
+        matcher.train(&train);
+        let matches = matcher.match_descriptors(&create_test_descriptors(6));
+        let queries: Vec<i32> = matches.matches.iter().map(|m| m.query_idx).collect();
+        assert_eq!(queries, [0, 1, 3, 4, 5]);
     }
 
     /// An 8-byte query must not match a 32-byte descriptor that shares its prefix.

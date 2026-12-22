@@ -406,24 +406,44 @@ fn residual_ok(a: &CsrMatrix, lambda: f64, v: &DVector<f64>, tol: f64) -> bool {
     r <= tol.max(f64::EPSILON) * scale
 }
 
-/// A deterministic unit vector orthogonal (to working precision) to `v`.
-fn orthogonal_perturbation(v: &DVector<f64>, n: usize, seed: u64) -> DVector<f64> {
-    // Folding the bits via rotation instead of a plain sum: summing f64 bit
-    // patterns overflows u64 (and therefore panics under overflow checks).
-    let mut mix = seed;
-    for x in v.iter() {
-        mix = mix.rotate_left(7) ^ x.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+/// Removes from `w` its components along the orthonormal `basis`, and returns
+/// the norm of what is left.
+///
+/// One Gram-Schmidt pass leaves an error of the order of the rounding of the
+/// *original* `w`. When most of `w` cancels, that error is no longer small
+/// against the rest, so a second pass is made (Kahan's "twice is enough").
+fn orthogonalize(w: &mut DVector<f64>, basis: &[DVector<f64>]) -> f64 {
+    let mut before = w.norm();
+    for _ in 0..2 {
+        for qi in basis {
+            let proj = qi.dot(w);
+            w.axpy(-proj, qi, 1.0);
+        }
+        let after = w.norm();
+        if after > 0.7 * before {
+            return after;
+        }
+        before = after;
     }
-    let mut w = deterministic_start(n, mix);
-    let d = w.dot(v);
-    w -= v * d;
-    let norm = w.norm();
-    if norm > 1e-12 {
-        w /= norm;
-    } else {
-        w = deterministic_start(n, seed.wrapping_add(1));
+    before
+}
+
+/// A deterministic unit vector orthogonal to the whole orthonormal `basis`, or
+/// `None` when the basis leaves no room for one.
+fn direction_outside(basis: &[DVector<f64>], n: usize) -> Option<DVector<f64>> {
+    // The start vector is a unit vector, so for a basis of fewer than n vectors
+    // what remains is tiny only by accident; other seeds then succeed.
+    for attempt in 0..4 {
+        let seed = 0xd1b5_4a32_d192_ed03_u64
+            .wrapping_add((basis.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .wrapping_add(attempt);
+        let mut w = deterministic_start(n, seed);
+        let norm = orthogonalize(&mut w, basis);
+        if norm > 1e-6 {
+            return Some(w / norm);
+        }
     }
-    w
+    None
 }
 
 /// Inverse power iteration for finding the eigenvalue closest to `sigma`.
@@ -449,7 +469,10 @@ pub fn eigs_inverse_power(
     let mut b = a.clone();
     b.add_identity(-sigma);
 
-    let mut v = DVector::from_element(n, 1.0 / (n as f64).sqrt());
+    // Not the all-ones vector, for the reason given at `deterministic_start`:
+    // it is an eigenvector of [[2,-1],[-1,2]], so a shift of 2.9 returned 1
+    // instead of 3.
+    let mut v = deterministic_start(n, 0x2545_f491_4f6c_dd1d);
     let mut eigenvalue = 0.0;
     let anorm = matrix_inf_norm(a).max(1e-300);
     let res_tol = (tol / anorm).max(1e-8);
@@ -491,7 +514,11 @@ pub fn eigs_inverse_power(
 /// Returns `(eigenvalues, eigenvectors)` where eigenvalues is a vector of
 /// length `k` and eigenvectors is an `n x k` matrix. Eigenvalues are sorted
 /// by the criterion specified in `which` (descending for `Largest`, ascending
-/// for `Smallest`).
+/// for `Smallest`). An eigenvalue that repeats is returned as many times as it
+/// occurs, given a `max_iters` that lets the iteration reach the copies.
+///
+/// `Err` when the matrix holds a non-finite entry, or when a returned pair would
+/// not satisfy `||A v - lambda v|| <= tol * ||A|| * ||v||`.
 pub fn eigsh(
     a: &CsrMatrix,
     k: usize,
@@ -505,8 +532,17 @@ pub fn eigsh(
         return Err(format!("k={} must be in [1, n={}]", k, n));
     }
 
+    let anorm = matrix_inf_norm(a);
+    if !anorm.is_finite() || !a.values.iter().all(|v| v.is_finite()) {
+        return Err("Matrix holds a non-finite entry, or its norm overflows".into());
+    }
+
     // Number of Lanczos vectors to compute (use more than k for better convergence)
-    let m = max_iters.min(n).max(k + 1);
+    let m = max_iters.max(k + 1).min(n);
+
+    // An off-diagonal this small is rounding: the Krylov space is invariant.
+    // It is measured against the matrix, so the scale of A does not matter.
+    let breakdown = 16.0 * f64::EPSILON * anorm;
 
     // Lanczos vectors (stored as columns)
     let mut q_vecs: Vec<DVector<f64>> = Vec::with_capacity(m + 1);
@@ -534,45 +570,32 @@ pub fn eigsh(
             w -= &q_vecs[j - 1] * beta[j - 1];
         }
 
-        // Re-orthogonalize (full, for numerical stability)
-        for qi in &q_vecs {
-            let proj = qi.dot(&w);
-            w -= qi * proj;
+        if j + 1 == m {
+            break;
         }
 
-        let b_j = w.norm();
-        if b_j < tol {
-            if j + 1 < k {
-                // An invariant subspace was reached before k Ritz values
-                // existed. Falling through here used to silently return fewer
-                // than k eigenvalues as Ok; restart the chain from a fresh
-                // direction so the caller either gets k values or an error.
-                let trial = orthogonal_perturbation(&q_vecs[j], n, 0xd1b5_4a32_d192_ed03);
-                if q_vecs.iter().all(|qi| trial.dot(qi).abs() < 1e-8) {
-                    // A zero off-diagonal block is an exact (block-diagonal)
-                    // invariant subspace, so the Ritz values of the restarted
-                    // chain ARE eigenvalues of T. Give it a small but
-                    // non-degenerate coupling so the restarted block converges
-                    // to the true eigenvectors instead of stalling on a
-                    // half-normalised Ritz vector.
-                    let coupling = b_j.max(1e-4 * alpha[j].abs()).max(1e-12);
-                    beta.push(coupling);
-                    q_vecs.push(trial);
-                } else {
-                    return Err(format!(
-                        "Lanczos broke down after {} vector(s) before reaching k={} \
-                         eigenvalues",
-                        j + 1,
-                        k
-                    ));
-                }
-            } else {
-                // Invariant subspace found; k Ritz values are available.
-                break;
-            }
-        } else {
+        // Re-orthogonalize (full, for numerical stability)
+        let b_j = orthogonalize(&mut w, &q_vecs);
+        if !b_j.is_finite() {
+            return Err("Lanczos overflowed".into());
+        }
+        if b_j > breakdown {
             beta.push(b_j);
             q_vecs.push(w / b_j);
+            continue;
+        }
+
+        // An invariant subspace was reached. A Krylov space holds only one
+        // vector per distinct eigenvalue, so stopping here would drop the other
+        // copies of a repeated one (diag(3,3,1) gave 3, 1). Go on in the
+        // orthogonal complement. A maps the subspace into itself, so the new
+        // block is not coupled to it: the off-diagonal is exactly 0.
+        match direction_outside(&q_vecs, n) {
+            Some(q) => {
+                beta.push(0.0);
+                q_vecs.push(q);
+            }
+            None => break,
         }
     }
 
@@ -599,16 +622,16 @@ pub fn eigsh(
     let mut indices: Vec<usize> = (0..vals.len()).collect();
     match which {
         EigWhich::Largest => {
-            indices.sort_by(|&i, &j| vals[j].partial_cmp(&vals[i]).unwrap());
+            indices.sort_by(|&i, &j| vals[j].total_cmp(&vals[i]));
         }
         EigWhich::Smallest => {
-            indices.sort_by(|&i, &j| vals[i].partial_cmp(&vals[j]).unwrap());
+            indices.sort_by(|&i, &j| vals[i].total_cmp(&vals[j]));
         }
         EigWhich::NearSigma(sigma) => {
             indices.sort_by(|&i, &j| {
                 let di = (vals[i] - sigma).abs();
                 let dj = (vals[j] - sigma).abs();
-                di.partial_cmp(&dj).unwrap()
+                di.total_cmp(&dj)
             });
         }
     }
@@ -641,7 +664,7 @@ pub fn eigsh(
 
     // Verify the returned pairs really are eigenpairs of the ORIGINAL matrix
     // before reporting success.
-    let scale = matrix_inf_norm(a);
+    let scale = anorm;
     for c in 0..k_actual {
         let v = result_vecs.column(c).clone_owned();
         let av = a.spmv(&v);

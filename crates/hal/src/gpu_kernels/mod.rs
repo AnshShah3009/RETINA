@@ -1497,8 +1497,7 @@ pub mod spatial_gpu {
     /// GPU buffer and brute-forces there. O(queries * points), no `k` cap.
     ///
     /// This is the loop `batch_nearest_neighbors` used to run while claiming
-    /// to be a GPU kernel. It stays because `batch_radius_search` wants
-    /// `k = num_points` and the GPU path caps `k` at 128.
+    /// to be a GPU kernel. It stays because the GPU path caps `k` at 128.
     pub fn batch_nearest_neighbors_cpu(
         gpu: &crate::gpu::GpuContext,
         kdtree: &GpuKDTree,
@@ -1554,20 +1553,36 @@ pub mod spatial_gpu {
     ) -> crate::Result<Vec<Vec<(u32, f32)>>> {
         let radius_sq = radius * radius;
 
-        // Use the CPU brute-force path and filter: radius search wants
-        // k = num_points (up to 1024 here), beyond the GPU kernel's k <= 128
-        // cap, and the CPU variant is named for exactly this.
-        let k = kdtree.num_points.min(1024); // Limit search
-        let all_neighbors = batch_nearest_neighbors_cpu(gpu, kdtree, queries, k)?;
+        // On the CPU: the GPU kernel returns at most 128 neighbours, and any
+        // limit silently drops points that are within the radius. Filtered
+        // before the sort, so only the neighbours are sorted and kept.
+        let points: Vec<[f32; 4]> = pollster::block_on(read_buffer(
+            kdtree.device.clone(),
+            &gpu.queue,
+            &kdtree.points_buffer,
+            0,
+            kdtree.num_points as usize * 16,
+        ))?;
 
-        let results: Vec<Vec<(u32, f32)>> = all_neighbors
-            .into_iter()
-            .map(|neighbors| {
+        let results: Vec<Vec<(u32, f32)>> = queries
+            .iter()
+            .map(|q| {
+                let mut neighbors: Vec<(u32, f32)> = points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        (
+                            i as u32,
+                            (Vector3::new(p[0], p[1], p[2]) - q).norm_squared(),
+                        )
+                    })
+                    .filter(|&(_, dist)| dist <= radius_sq)
+                    .collect();
+                neighbors.sort_by(|a, b| a.1.total_cmp(&b.1));
+                for (_, dist) in &mut neighbors {
+                    *dist = dist.sqrt();
+                }
                 neighbors
-                    .into_iter()
-                    .filter(|(_, dist)| *dist <= radius_sq)
-                    .map(|(idx, dist)| (idx, dist.sqrt()))
-                    .collect()
             })
             .collect();
 

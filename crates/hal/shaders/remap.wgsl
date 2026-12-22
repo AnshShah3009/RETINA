@@ -11,11 +11,26 @@ struct Params {
     border_val: f32,
 }
 
-@group(0) @binding(0) var<storage, read> input_data: array<u32>; // Packed u8
+// The host binds f32 tensors, one element per pixel. These bindings were
+// `array<u32>` read as four packed bytes per word, so every sample was a byte
+// of some f32's bit pattern.
+@group(0) @binding(0) var<storage, read> input_data: array<f32>;
 @group(0) @binding(1) var<storage, read> map_x: array<f32>;
 @group(0) @binding(2) var<storage, read> map_y: array<f32>;
-@group(0) @binding(3) var<storage, read_write> output_data: array<u32>; // Packed u8
+@group(0) @binding(3) var<storage, read_write> output_data: array<f32>;
 @group(0) @binding(4) var<uniform> params: Params;
+
+// Coordinates beyond this many pixels, and NaN, fold onto it: `i32()` of them is
+// not defined, and the interpolation weights would be NaN. The bit test is there
+// because a shader compiler may assume `c != c` is false.
+const FAR: f32 = 1048576.0;
+
+fn finite_coord(c: f32) -> f32 {
+    if ((bitcast<u32>(c) & 0x7FFFFFFFu) > 0x7F800000u) {
+        return -FAR;
+    }
+    return clamp(c, -FAR, FAR);
+}
 
 fn map_coord(coord: i32, len: u32, mode: u32) -> i32 {
     let n = i32(len);
@@ -50,7 +65,7 @@ fn map_coord(coord: i32, len: u32, mode: u32) -> i32 {
     return -1;
 }
 
-fn get_u8(x: i32, y: i32) -> f32 {
+fn get_pixel(x: i32, y: i32) -> f32 {
     let ix = map_coord(x, params.src_w, params.border_mode);
     let iy = map_coord(y, params.src_h, params.border_mode);
     
@@ -58,14 +73,11 @@ fn get_u8(x: i32, y: i32) -> f32 {
         return params.border_val;
     }
     
-    let idx = u32(iy) * params.src_w + u32(ix);
-    let u32_idx = idx >> 2u;
-    let shift = (idx & 3u) << 3u;
-    return f32((input_data[u32_idx] >> shift) & 0xFFu);
+    return input_data[u32(iy) * params.src_w + u32(ix)];
 }
 
 fn sample_nearest(x: f32, y: f32) -> f32 {
-    return get_u8(i32(round(x)), i32(round(y)));
+    return get_pixel(i32(round(x)), i32(round(y)));
 }
 
 fn sample_bilinear(x: f32, y: f32) -> f32 {
@@ -77,17 +89,18 @@ fn sample_bilinear(x: f32, y: f32) -> f32 {
     let dx = x - f32(x0);
     let dy = y - f32(y0);
     
-    let p00 = get_u8(x0, y0);
-    let p10 = get_u8(x1, y0);
-    let p01 = get_u8(x0, y1);
-    let p11 = get_u8(x1, y1);
+    let p00 = get_pixel(x0, y0);
+    let p10 = get_pixel(x1, y0);
+    let p01 = get_pixel(x0, y1);
+    let p11 = get_pixel(x1, y1);
     
     return mix(mix(p00, p10, dx), mix(p01, p11, dx), dy);
 }
 
+// Keys' kernel with OpenCV's a = -0.75, as `cv-imgproc` uses.
 fn bicubic_weight(x: f32) -> f32 {
     let abs_x = abs(x);
-    let a = -0.5;
+    let a = -0.75;
     if (abs_x <= 1.0) {
         return (a + 2.0) * abs_x * abs_x * abs_x - (a + 3.0) * abs_x * abs_x + 1.0;
     } else if (abs_x < 2.0) {
@@ -107,7 +120,7 @@ fn sample_bicubic(x: f32, y: f32) -> f32 {
         let wy = bicubic_weight(f32(m) - dy);
         for (var n = -1; n <= 2; n++) {
             let wx = bicubic_weight(f32(n) - dx);
-            val += get_u8(xi + n, yi + m) * wx * wy;
+            val += get_pixel(xi + n, yi + m) * wx * wy;
         }
     }
     return val;
@@ -115,34 +128,26 @@ fn sample_bicubic(x: f32, y: f32) -> f32 {
 
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let x_u32 = global_id.x; // Processes 4 pixels
+    let x_dst = global_id.x;
     let y_dst = global_id.y;
     
-    if (x_u32 * 4u >= params.dst_w || y_dst >= params.dst_h) {
+    if (x_dst >= params.dst_w || y_dst >= params.dst_h) {
         return;
     }
 
-    var res_combined = 0u;
-    for (var i = 0u; i < 4u; i++) {
-        let x_dst = x_u32 * 4u + i;
-        if (x_dst >= params.dst_w) { break; }
+    let idx = y_dst * params.dst_w + x_dst;
+    let sx = finite_coord(map_x[idx]);
+    let sy = finite_coord(map_y[idx]);
 
-        let idx = y_dst * params.dst_w + x_dst;
-        let sx = map_x[idx];
-        let sy = map_y[idx];
-        
-        var val_f = 0.0;
-        if (params.interpolation == 0u) {
-            val_f = sample_nearest(sx, sy);
-        } else if (params.interpolation == 1u) {
-            val_f = sample_bilinear(sx, sy);
-        } else if (params.interpolation == 2u) {
-            val_f = sample_bicubic(sx, sy);
-        }
-        
-        let val = u32(clamp(val_f + 0.5, 0.0, 255.0));
-        res_combined = res_combined | (val << (i * 8u));
+    var val = 0.0;
+    if (params.interpolation == 0u) {
+        val = sample_nearest(sx, sy);
+    } else if (params.interpolation == 1u) {
+        val = sample_bilinear(sx, sy);
+    } else if (params.interpolation == 2u) {
+        val = sample_bicubic(sx, sy);
     }
 
-    output_data[y_dst * ((params.dst_w + 3u) / 4u) + x_u32] = res_combined;
+    // Not clamped to [0, 255]: the tensor is f32, as in `warp.wgsl`.
+    output_data[idx] = val;
 }

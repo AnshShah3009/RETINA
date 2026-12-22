@@ -21,9 +21,7 @@
 //! loads); intensity is the mean of the three channels. With 0-255 colours the
 //! photometric term is weighted ~65000x more heavily than `lambda` suggests.
 
-use super::{
-    SimpleNN, exponential_map_se3, find_correspondences, fitness_and_rmse, point_to_plane_row,
-};
+use super::{SimpleNN, SolveFrame, find_correspondences, fitness_and_rmse, point_to_plane_row};
 use cv_core::point_cloud::PointCloud;
 use nalgebra::{Matrix3, Matrix4, Point3, Vector3, Vector6};
 use rayon::prelude::*;
@@ -96,6 +94,7 @@ pub fn registration_colored_icp(
     let lambda_photometric = 1.0 - lambda_geometric;
 
     let mut transformation = *init_transformation;
+    let mut frame = SolveFrame::new(source, init_transformation);
     let mut correspondences = find_correspondences(
         source,
         &target_nn,
@@ -115,8 +114,8 @@ pub fn registration_colored_icp(
         let mut atb = Vector6::<f64>::zeros();
 
         for &(s, t, _) in &correspondences {
-            let p = transformation.transform_point(&source.points[s]);
-            let q = target.points[t];
+            let p = frame.source_point(&source.points[s]);
+            let q = frame.target_point(&target.points[t]);
             let n = target_normals[t];
 
             // Geometric term: shared with point-to-plane ICP.
@@ -142,17 +141,10 @@ pub fn registration_colored_icp(
             atb += j_g * (f64::from(r_g) * lg) + j_i * (f64::from(r_i) * lp);
         }
 
-        // Exact inverse when the system is well posed, pseudo-inverse for the
-        // partially-constrained cases (a plane with a weak texture, lambda at
-        // either end); `None` if neither yields a finite step.
-        let delta = match ata.try_inverse() {
-            Some(inv) => -(inv * atb),
-            None => -(ata.pseudo_inverse(1e-12).ok()? * atb),
-        };
-        if !delta.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        transformation = exponential_map_se3(&delta.cast::<f32>()) * transformation;
+        // Partially-constrained cases (a plane with a weak texture, lambda at
+        // either end) move only along the directions that are constrained;
+        // `None` if there are none.
+        transformation = frame.step(&ata, &atb)?;
 
         let next = find_correspondences(
             source,

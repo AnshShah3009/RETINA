@@ -60,6 +60,11 @@ pub fn extract_mesh(
         (vol_shape.channels / 2) as u32,
     );
 
+    // Nothing may be returned, and a zero-size buffer cannot be bound.
+    if max_triangles == 0 {
+        return Ok(Vec::new());
+    }
+
     let params = McParams {
         vol_x: vx,
         vol_y: vy,
@@ -116,93 +121,12 @@ pub fn extract_mesh(
         .write_buffer(&counter_buffer, 0, bytemuck::bytes_of(&0u32));
 
     let shader_source = include_str!("../../shaders/marching_cubes.wgsl");
-    let shader = ctx
-        .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("MC Shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-        });
-
-    let bgl = ctx
-        .device
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("MC BGL"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-    let pipeline_layout = ctx
-        .device
-        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("MC Layout"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-
-    let pipeline = ctx
-        .device
-        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("MC Pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+    // Cached by the context, so the shader is compiled once.
+    let pipeline = ctx.create_compute_pipeline(shader_source, "main");
 
     let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("MC Bind Group"),
-        layout: &bgl,
+        layout: &pipeline.get_bind_group_layout(0),
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
@@ -247,7 +171,8 @@ pub fn extract_mesh(
         0,
         4,
     ))?;
-    let num_verts = count_bytes[0] as u64;
+    // The counter also counts the triangles that did not fit.
+    let num_verts = (count_bytes[0] as u64).min(max_triangles as u64 * 3);
 
     if num_verts == 0 {
         return Ok(Vec::new());
@@ -331,25 +256,10 @@ pub fn extract_mesh_v2(
     });
 
     // ======================= PASS 1: Count =======================
-    let count_shader = ctx
-        .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("MC2 Count Shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!("../../shaders/marching_cubes_count.wgsl").into(),
-            ),
-        });
-
-    let count_pipeline = ctx
-        .device
-        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("MC2 Count Pipeline"),
-            layout: None,
-            module: &count_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+    let count_pipeline = ctx.create_compute_pipeline(
+        include_str!("../../shaders/marching_cubes_count.wgsl"),
+        "main",
+    );
 
     let count_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("MC2 Count BG"),
@@ -446,25 +356,10 @@ pub fn extract_mesh_v2(
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-    let emit_shader = ctx
-        .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("MC2 Emit Shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!("../../shaders/marching_cubes_emit.wgsl").into(),
-            ),
-        });
-
-    let emit_pipeline = ctx
-        .device
-        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("MC2 Emit Pipeline"),
-            layout: None,
-            module: &emit_shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+    let emit_pipeline = ctx.create_compute_pipeline(
+        include_str!("../../shaders/marching_cubes_emit.wgsl"),
+        "main",
+    );
 
     let emit_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("MC2 Emit BG"),

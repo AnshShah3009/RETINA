@@ -118,7 +118,8 @@ fn separable_matches_full_2d_convolution() {
 fn sobel_ex_matches_the_2d_reference_for_a_constant_border() {
     // End-to-end: `sobel_ex` is documented as a Sobel derivative with a
     // selectable border, so it must equal the same linear transform applied to
-    // the 2-D convolution with the Sobel kernel. It is routed through
+    // the signed 2-D convolution with the Sobel kernel, saturated once at the
+    // end as `cv2.Sobel(..., CV_8U, scale, delta)` does. It is routed through
     // `separable_convolve`, which used to under-weight the constant border for
     // exactly this kernel (Σ = 0 for the derivative pair).
     let deriv: Vec<f32> = vec![-1.0, 0.0, 1.0];
@@ -129,13 +130,28 @@ fn sobel_ex_matches_the_2d_reference_for_a_constant_border() {
         for height in [1u32, 2, 3, 5, 9] {
             let img = low_range_image(width, height, width * 31 + height);
             for border in [BorderMode::Constant(0), BorderMode::Constant(77)] {
-                let two_d =
-                    cv_imgproc::convolve_with_border(&img, &outer_product(&deriv, &smooth), border);
-                let expected: Vec<u8> = two_d
-                    .as_raw()
-                    .iter()
-                    .map(|&v| (v as f32 * scale + delta).clamp(0.0, 255.0) as u8)
-                    .collect();
+                let BorderMode::Constant(fill) = border else {
+                    unreachable!()
+                };
+                let at = |x: i64, y: i64| -> f32 {
+                    if x < 0 || y < 0 || x >= width as i64 || y >= height as i64 {
+                        fill as f32
+                    } else {
+                        img.get_pixel(x as u32, y as u32)[0] as f32
+                    }
+                };
+                let mut expected = Vec::with_capacity((width * height) as usize);
+                for y in 0..height as i64 {
+                    for x in 0..width as i64 {
+                        let mut g = 0.0f32;
+                        for (j, ky) in smooth.iter().enumerate() {
+                            for (i, kx) in deriv.iter().enumerate() {
+                                g += kx * ky * at(x + i as i64 - 1, y + j as i64 - 1);
+                            }
+                        }
+                        expected.push((g * scale + delta).clamp(0.0, 255.0) as u8);
+                    }
+                }
 
                 let got = cv_imgproc::sobel_ex(&img, 1, 0, 3, scale, delta, border).unwrap();
                 assert_eq!(

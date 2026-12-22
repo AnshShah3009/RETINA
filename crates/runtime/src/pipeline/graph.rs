@@ -22,10 +22,21 @@ pub struct ExecutionGraph {
 }
 
 impl ExecutionGraph {
+    /// Order the nodes so that running them in `topology_order` gives the same
+    /// result as running them in the order they were added.
+    ///
+    /// Buffers are ids that may be written more than once, so three kinds of
+    /// edge are needed: a read waits for the write before it, a write waits for
+    /// every read of the value it replaces, and, when nothing read that value, a
+    /// write waits for the write before it. A barrier waits for every node added
+    /// before it, and every node added after it waits for the barrier.
     pub fn build(pipeline_nodes: &[PipelineNode]) -> Result<Self> {
         let nodes: Vec<NodeId> = (0..pipeline_nodes.len()).map(NodeId).collect();
 
         let mut buffer_producers: HashMap<BufferId, NodeId> = HashMap::new();
+        // Nodes that read a buffer since it was last written.
+        let mut buffer_readers: HashMap<BufferId, Vec<NodeId>> = HashMap::new();
+        let mut last_barrier: Option<NodeId> = None;
         let mut dependencies = Vec::new();
         let mut adjacency: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         let mut predecessors: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
@@ -39,6 +50,25 @@ impl ExecutionGraph {
 
         for (idx, node) in pipeline_nodes.iter().enumerate() {
             let node_id = NodeId(idx);
+
+            // Barrier edges carry no buffer, so they order the graph without
+            // appearing in `dependencies`. Nodes before the previous barrier
+            // are already ordered by it.
+            let barrier_predecessors: Vec<NodeId> = match (node, last_barrier) {
+                (PipelineNode::Barrier, last) => {
+                    (last.map_or(0, |b| b.0)..idx).map(NodeId).collect()
+                }
+                (_, Some(barrier)) => vec![barrier],
+                (_, None) => Vec::new(),
+            };
+            for from in barrier_predecessors {
+                adjacency.entry(from).or_default().push(node_id);
+                predecessors.entry(node_id).or_default().push(from);
+                *in_degree.entry(node_id).or_insert(0) += 1;
+            }
+            if matches!(node, PipelineNode::Barrier) {
+                last_barrier = Some(node_id);
+            }
 
             static EMPTY: Vec<BufferId> = Vec::new();
             let inputs: &Vec<BufferId> = match node {
@@ -59,6 +89,10 @@ impl ExecutionGraph {
                     predecessors.entry(node_id).or_default().push(producer_id);
                     *in_degree.entry(node_id).or_insert(0) += 1;
                 }
+                buffer_readers
+                    .entry(input_buffer)
+                    .or_default()
+                    .push(node_id);
             }
 
             let outputs: &Vec<BufferId> = match node {
@@ -68,7 +102,28 @@ impl ExecutionGraph {
             };
 
             for &output_buffer in outputs {
-                buffer_producers.insert(output_buffer, node_id);
+                let previous_producer = buffer_producers.insert(output_buffer, node_id);
+                let readers = buffer_readers.remove(&output_buffer).unwrap_or_default();
+                // Every reader already waits for the previous producer.
+                let must_finish_first = if readers.is_empty() {
+                    previous_producer.into_iter().collect()
+                } else {
+                    readers
+                };
+                for from in must_finish_first {
+                    // A node may read and write the same buffer.
+                    if from == node_id {
+                        continue;
+                    }
+                    dependencies.push(NodeDependency {
+                        from,
+                        to: node_id,
+                        buffer: output_buffer,
+                    });
+                    adjacency.entry(from).or_default().push(node_id);
+                    predecessors.entry(node_id).or_default().push(from);
+                    *in_degree.entry(node_id).or_insert(0) += 1;
+                }
             }
         }
 
@@ -279,5 +334,56 @@ mod tests {
         let graph = result.unwrap();
         // The topological order should be valid since there's no actual cycle
         assert_eq!(graph.topology_order.len(), 2);
+    }
+
+    fn kernel(inputs: &[u32], outputs: &[u32]) -> PipelineNode {
+        PipelineNode::Kernel {
+            name: "k".into(),
+            inputs: inputs.iter().copied().map(BufferId).collect(),
+            outputs: outputs.iter().copied().map(BufferId).collect(),
+            params: vec![],
+        }
+    }
+
+    fn order(graph: &ExecutionGraph) -> Vec<usize> {
+        graph.topology_order.iter().map(|n| n.0).collect()
+    }
+
+    #[test]
+    fn a_second_write_waits_for_the_readers_of_the_first() {
+        let graph = ExecutionGraph::build(&[
+            kernel(&[], &[0]),
+            kernel(&[0], &[1]),
+            kernel(&[], &[0]),
+            kernel(&[0], &[2]),
+        ])
+        .unwrap();
+        assert_eq!(order(&graph), [0, 1, 2, 3]);
+        assert_eq!(graph.max_level(), 4);
+    }
+
+    #[test]
+    fn in_place_nodes_do_not_depend_on_themselves() {
+        let graph =
+            ExecutionGraph::build(&[kernel(&[], &[0]), kernel(&[0], &[0]), kernel(&[0, 0], &[0])])
+                .unwrap();
+        assert_eq!(order(&graph), [0, 1, 2]);
+        assert!(graph.dependencies.iter().all(|d| d.from != d.to));
+    }
+
+    #[test]
+    fn a_barrier_is_a_level_of_its_own() {
+        let graph = ExecutionGraph::build(&[
+            kernel(&[], &[0]),
+            kernel(&[0], &[1]),
+            PipelineNode::Barrier,
+            kernel(&[], &[2]),
+            kernel(&[], &[3]),
+            PipelineNode::Barrier,
+        ])
+        .unwrap();
+        assert_eq!(order(&graph), [0, 1, 2, 3, 4, 5]);
+        let levels: Vec<usize> = (0..6).map(|i| graph.get_level(NodeId(i))).collect();
+        assert_eq!(levels, [1, 2, 3, 4, 4, 5]);
     }
 }

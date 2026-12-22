@@ -36,6 +36,7 @@ pub fn pointcloud_transform(
     if len == 0 {
         return Ok(super::zeros_tensor(ctx, input.shape, input.dtype));
     }
+    crate::context::check_homogeneous_points(&input.shape)?;
     let byte_size = (len * std::mem::size_of::<f32>()) as u64;
 
     // Create output buffer

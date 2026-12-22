@@ -534,12 +534,28 @@ pub fn separable_convolve_into(
     }
 }
 
-#[allow(clippy::needless_range_loop)]
 pub fn separable_convolve_into_ctx(
     image: &GrayImage,
     out: &mut GrayImage,
     kx: &[f32],
     ky: &[f32],
+    border: BorderMode,
+    group: &RuntimeRunner,
+) {
+    separable_convolve_linear_into_ctx(image, out, kx, ky, 1.0, 0.0, border, group);
+}
+
+/// [`separable_convolve_into_ctx`] storing `sum * scale + delta`, applied to
+/// the signed filter response before it is rounded and saturated to `u8`
+/// (`cv2.sepFilter2D`'s `delta`, and `cv2.Sobel`'s `scale` and `delta`).
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+pub(crate) fn separable_convolve_linear_into_ctx(
+    image: &GrayImage,
+    out: &mut GrayImage,
+    kx: &[f32],
+    ky: &[f32],
+    scale: f32,
+    delta: f32,
     border: BorderMode,
     group: &RuntimeRunner,
 ) {
@@ -620,7 +636,8 @@ pub fn separable_convolve_into_ctx(
                         }
                         let res: [f32; 8] = sum_v.into();
                         for i in 0..8 {
-                            row_out[x + i] = res[i].round_ties_even().clamp(0.0, 255.0) as u8;
+                            row_out[x + i] =
+                                (res[i] * scale + delta).round_ties_even().clamp(0.0, 255.0) as u8;
                         }
                     } else {
                         for cx in x..width {
@@ -633,7 +650,8 @@ pub fn separable_convolve_into_ctx(
                                 };
                                 sum += val * ky[k];
                             }
-                            row_out[cx] = sum.round_ties_even().clamp(0.0, 255.0) as u8;
+                            row_out[cx] =
+                                (sum * scale + delta).round_ties_even().clamp(0.0, 255.0) as u8;
                         }
                     }
                 }

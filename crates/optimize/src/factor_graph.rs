@@ -233,6 +233,18 @@ pub trait Factor: Send + Sync {
 
 /// Numerical Jacobians via central differences.
 pub fn numerical_jacobians(factor: &dyn Factor, values: &Values) -> Vec<DMatrix<f64>> {
+    numerical_jacobians_in(factor, &mut values.clone())
+}
+
+/// [`numerical_jacobians`] on a set of values it may change: each variable is
+/// perturbed in place and put back, so `values` is the same afterwards.
+///
+/// A solver makes one copy of its values and passes it for every factor. A copy
+/// per perturbation made one linearisation cost factors x variables.
+pub(crate) fn numerical_jacobians_in(
+    factor: &dyn Factor,
+    values: &mut Values,
+) -> Vec<DMatrix<f64>> {
     let eps = 1e-5;
     let keys = factor.keys().to_vec();
     let r0 = factor.error(values);
@@ -240,7 +252,7 @@ pub fn numerical_jacobians(factor: &dyn Factor, values: &Values) -> Vec<DMatrix<
 
     let mut jacobians = Vec::with_capacity(keys.len());
     for key in &keys {
-        let var = values.get(key).expect("variable not found for key");
+        let var = values.get(key).expect("variable not found for key").clone();
         let n = var.dim();
         let mut jac = DMatrix::zeros(m, n);
 
@@ -250,17 +262,16 @@ pub fn numerical_jacobians(factor: &dyn Factor, values: &Values) -> Vec<DMatrix<
             delta_plus[j] = eps;
             delta_minus[j] = -eps;
 
-            let mut vals_plus = values.clone();
-            vals_plus.insert(*key, var.retract(&delta_plus));
-            let r_plus = factor.error(&vals_plus);
+            values.insert(*key, var.retract(&delta_plus));
+            let r_plus = factor.error(values);
 
-            let mut vals_minus = values.clone();
-            vals_minus.insert(*key, var.retract(&delta_minus));
-            let r_minus = factor.error(&vals_minus);
+            values.insert(*key, var.retract(&delta_minus));
+            let r_minus = factor.error(values);
 
             let col = (r_plus - r_minus) / (2.0 * eps);
             jac.set_column(j, &col);
         }
+        values.insert(*key, var);
         jacobians.push(jac);
     }
     jacobians
@@ -449,6 +460,8 @@ impl FactorGraph {
 
         let mut h = DMatrix::zeros(total_dim, total_dim);
         let mut b = DVector::zeros(total_dim);
+        // Copied only once a factor has no analytic Jacobians.
+        let mut scratch: Option<Values> = None;
 
         for factor in &self.factors {
             let keys = factor.keys();
@@ -459,9 +472,10 @@ impl FactorGraph {
             }
 
             let sqrt_info = factor.noise_model().sqrt_information();
-            let raw_jacs = factor
-                .jacobians(values)
-                .unwrap_or_else(|| numerical_jacobians(factor.as_ref(), values));
+            let raw_jacs = factor.jacobians(values).unwrap_or_else(|| {
+                let scratch = scratch.get_or_insert_with(|| values.clone());
+                numerical_jacobians_in(factor.as_ref(), scratch)
+            });
             let r = factor.error(values);
 
             // Whiten Jacobians and residual

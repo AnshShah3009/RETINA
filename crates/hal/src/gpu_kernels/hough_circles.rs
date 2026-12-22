@@ -76,23 +76,7 @@ pub fn hough_circles<T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static>(
         });
 
     let shader_source = include_str!("../../shaders/hough_circles.wgsl");
-    let shader_module = ctx
-        .device
-        .create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Hough Circle Shader"),
-            source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-        });
-
-    let vote_pipeline = ctx
-        .device
-        .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Hough Circle Vote"),
-            layout: None,
-            module: &shader_module,
-            entry_point: Some("vote"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+    let vote_pipeline = ctx.create_compute_pipeline(shader_source, "vote");
 
     let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Hough Circle BG"),

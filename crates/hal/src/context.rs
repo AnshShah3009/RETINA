@@ -43,6 +43,19 @@ pub enum Interpolation {
     Lanczos,
 }
 
+/// Checks that each row of a point tensor holds the four values of a
+/// homogeneous point.
+pub(crate) fn check_homogeneous_points(shape: &cv_core::TensorShape) -> Result<()> {
+    if shape.len() != shape.height * 4 {
+        return Err(crate::Error::InvalidInput(format!(
+            "expected N homogeneous points of 4 values, got {} points in {} values",
+            shape.height,
+            shape.len()
+        )));
+    }
+    Ok(())
+}
+
 /// OpenCV's bilateral kernel radius: `d / 2` for `d > 0`, otherwise
 /// `cvRound(1.5 * sigma_space)` (half to even), and never below 1. As in
 /// OpenCV, a non-positive (or NaN) `sigma_space` counts as 1 here too.
@@ -227,7 +240,8 @@ pub trait ComputeContext: Send + Sync {
         iou_threshold: T,
     ) -> Result<Vec<usize>>;
 
-    /// Transform a point cloud
+    /// Transform a point cloud of homogeneous points: `(1, N, 4)`, each row
+    /// `(x, y, z, w)`. Rows of another length are an `InvalidInput` error.
     fn pointcloud_transform<
         T: Float + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
@@ -268,6 +282,12 @@ pub trait ComputeContext: Send + Sync {
         threshold: T,
     ) -> Result<Vec<cv_core::Detection>>;
 
+    /// Render a TSDF volume from `camera_pose` (world to camera).
+    ///
+    /// Returns a planar `(4, height, width)` tensor: the camera-frame Z of the
+    /// surface, as `tsdf_integrate` takes it, then the world-frame normal. A
+    /// ray without a surface is 0 in every plane. `depth_range` bounds the
+    /// march along the ray.
     #[allow(clippy::too_many_arguments)]
     fn tsdf_raycast<T: Float + 'static, S: Storage<T> + cv_core::StorageFactory<T> + 'static>(
         &self,
@@ -371,8 +391,8 @@ pub trait ComputeContext: Send + Sync {
     /// The kernel is the disc of offsets within the radius: `d / 2`, or
     /// `cvRound(1.5 * sigma_space)` when `d <= 0`, and at least 1. The border is
     /// reflect-101 and the result is not rounded. `sigma_color` is in the
-    /// image's own units. A non-positive sigma is replaced by 1; OpenCV 4.13
-    /// returns a copy of the input instead.
+    /// image's own units. With a sigma that is not positive the result is a copy
+    /// of the input, as in OpenCV 4.13.
     fn bilateral_filter<
         T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,

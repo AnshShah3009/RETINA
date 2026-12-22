@@ -205,6 +205,9 @@ impl KDTree {
     ///
     /// All points must have the same dimensionality. Returns an error if the
     /// input is empty or dimensions are inconsistent.
+    ///
+    /// A point with a NaN or infinite coordinate keeps its index but is never
+    /// returned by a query: it has no finite distance to anything.
     pub fn new(points: &[Vec<f64>]) -> Result<Self, String> {
         if points.is_empty() {
             return Err("Cannot build KD-tree from empty point set".into());
@@ -224,7 +227,13 @@ impl KDTree {
             }
         }
 
-        let indices: Vec<usize> = (0..points.len()).collect();
+        // Non-finite points stay out of the tree. A NaN has no place in the
+        // median sort: the sort panicked ("does not correctly implement a total
+        // order") or left the halves unordered, and queries then missed finite
+        // neighbours.
+        let indices: Vec<usize> = (0..points.len())
+            .filter(|&i| is_finite_point(&points[i]))
+            .collect();
         let mut tree = KDTree {
             nodes: Vec::new(),
             dimension,
@@ -416,6 +425,9 @@ impl KDTree {
     pub fn query_pairs(&self, radius: f64) -> Vec<(usize, usize)> {
         let mut pairs = Vec::new();
         for i in 0..self.points.len() {
+            if !is_finite_point(&self.points[i]) {
+                continue;
+            }
             let neighbors = self.query_ball(&self.points[i], radius);
             for j in neighbors {
                 if j > i {
@@ -427,6 +439,11 @@ impl KDTree {
         pairs.dedup();
         pairs
     }
+}
+
+/// True when every coordinate is finite.
+fn is_finite_point(p: &[f64]) -> bool {
+    p.iter().all(|v| v.is_finite())
 }
 
 /// Euclidean distance between two slices.
