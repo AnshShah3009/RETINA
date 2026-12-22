@@ -48,8 +48,10 @@
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 
+use crate::gpu_kernels::cubecl_optimized as opt;
 use crate::gpu_kernels::cubecl_proto as proto;
 
+use opt::{empty_contiguous, expect_points};
 use proto::{CUBE_DIM, cubes_for, f32_storage, u32_storage};
 
 // ============================================================================
@@ -362,101 +364,6 @@ pub(crate) fn launch_conv2d_into(
 mod pointcloud {
     use super::*;
 
-    /// Squared Euclidean distance between all pairs of points.
-    ///
-    /// `points` is `[num_points, 3]`, output is `[num_points, num_points]`.
-    #[cube(launch_unchecked)]
-    pub fn pairwise_distance_kernel(
-        points: &Tensor<f32>,
-        output: &mut Tensor<f32>,
-        num_points: u32,
-    ) {
-        let idx = ABSOLUTE_POS;
-        let n = num_points as usize;
-        if idx >= n * n {
-            terminate!();
-        }
-
-        let i = idx / n;
-        let j = idx % n;
-
-        let dx = points[i * 3] - points[j * 3];
-        let dy = points[i * 3 + 1] - points[j * 3 + 1];
-        let dz = points[i * 3 + 2] - points[j * 3 + 2];
-
-        output[idx] = dx * dx + dy * dy + dz * dz;
-    }
-
-    /// K-nearest-neighbours, one unit per query.
-    ///
-    /// Insertion sort into a fixed-size register array of capacity 32.
-    /// BUG(original): the original computed `dists[k_idx]` for `k_idx` in
-    /// `0..k` but only ever shifted/inserted within that range, and returned
-    /// distances for slots that were never filled when fewer than `k` points
-    /// existed. Here slots are initialised to `+inf` and the caller is
-    /// required to pass `k <= 32`; with `k > num_points` the trailing entries
-    /// stay `+inf` and index 0, which is the honest answer.
-    #[cube(launch_unchecked)]
-    pub fn knn_kernel(
-        points: &Tensor<f32>,
-        queries: &Tensor<f32>,
-        distances: &mut Tensor<f32>,
-        indices: &mut Tensor<u32>,
-        k: u32,
-        num_points: u32,
-        num_queries: u32,
-    ) {
-        let q = ABSOLUTE_POS;
-        if q >= num_queries as usize {
-            terminate!();
-        }
-
-        let kk = k as usize;
-        let n = num_points as usize;
-
-        // Fill with +inf so unfilled slots are distinguishable.
-        let mut dists = Array::new(32usize);
-        let mut idxs = Array::new(32usize);
-        for t in 0..32usize {
-            dists[t] = 1e30f32;
-            idxs[t] = 0u32;
-        }
-
-        let qx = queries[q * 3];
-        let qy = queries[q * 3 + 1];
-        let qz = queries[q * 3 + 2];
-
-        for p in 0..n {
-            let dx = qx - points[p * 3];
-            let dy = qy - points[p * 3 + 1];
-            let dz = qz - points[p * 3 + 2];
-            let d = dx * dx + dy * dy + dz * dz;
-
-            // Insertion into the sorted prefix.
-            let mut j = 0usize;
-            while j < kk {
-                if d < dists[j] {
-                    // Shift right.
-                    let mut s = kk - 1;
-                    while s > j {
-                        dists[s] = dists[s - 1];
-                        idxs[s] = idxs[s - 1];
-                        s -= 1;
-                    }
-                    dists[j] = d;
-                    idxs[j] = p as u32;
-                    break;
-                }
-                j += 1;
-            }
-        }
-
-        for j in 0..kk {
-            distances[q * kk + j] = dists[j];
-            indices[q * kk + j] = idxs[j];
-        }
-    }
-
     /// Voxel grid hashing.
     ///
     /// BUG(original): the original wrote the hash into column 0 and the point
@@ -466,6 +373,14 @@ mod pointcloud {
     /// voxel coordinates by large literals, which overflows in debug builds.
     /// Here the output is `[n, 2]` u32 (hash, point index) with reduced
     /// multipliers, and the caller re-scans the hashes to group points.
+    ///
+    /// BUG(original): the hash does not identify a voxel. The conversion to
+    /// `i32` rounds towards zero, so the cells on either side of each
+    /// coordinate plane are one cell of twice the width, and the reduced
+    /// multipliers collide. A 20k-point surface in `[-2, 2)^2` occupies 423
+    /// voxels of edge 0.25 and gets 299 hashes. The output is unchanged because
+    /// `cubecl_kernels_test.rs` pins it; group by [`voxel_coordinates_kernel`]
+    /// instead.
     #[cube(launch_unchecked)]
     pub fn voxel_hash_kernel(
         points: &Tensor<f32>,
@@ -494,87 +409,125 @@ mod pointcloud {
         voxel_keys[idx * 2] = h;
         voxel_keys[idx * 2 + 1] = idx as u32;
     }
+
+    /// `floor((points[i] - origin) / voxel_size)` per axis, as `i32` bits.
+    ///
+    /// The conversion of NaN or of a value outside `i32` is up to the backend,
+    /// so both are settled first: NaN becomes `i32::MIN`, the rest is clamped.
+    #[cube(launch_unchecked)]
+    pub fn voxel_coordinates_kernel(
+        points: &Tensor<f32>,
+        origin: &Tensor<f32>,
+        coordinates: &mut Tensor<i32>,
+        num_values: usize,
+        voxel_size: f32,
+    ) {
+        let idx = ABSOLUTE_POS;
+        if idx >= num_values {
+            terminate!();
+        }
+        let cell = ((points[idx] - origin[idx % 3]) / voxel_size).floor();
+        // The largest f32 below 2^31.
+        let top = 2147483520.0f32;
+        if cell >= top {
+            coordinates[idx] = top as i32;
+        } else if cell > -2147483648.0f32 {
+            coordinates[idx] = cell as i32;
+        } else {
+            coordinates[idx] = i32::MIN;
+        }
+    }
 }
 
 /// Compute pairwise squared distances between all points.
 ///
-/// `points` is `[num_points, 3]`.
+/// `points` is `[num_points, 3]`; a `num_points` that disagrees with the tensor
+/// is an error, because the launch is unchecked and would read past its end.
+/// Runs [`opt::pairwise_squared_distance`].
 pub fn pairwise_squared_distance(
     ctx: &CubeCLContext,
     points: &TensorHandle,
     num_points: usize,
 ) -> crate::Result<TensorHandle> {
-    let client = &ctx.client;
-    let output = TensorHandle::empty(client, vec![num_points, num_points], f32_storage());
-
-    unsafe {
-        pointcloud::pairwise_distance_kernel::launch_unchecked(
-            client,
-            cubes_for(num_points * num_points),
-            CubeDim::new_1d(CUBE_DIM),
-            points.clone().into_arg(),
-            output.clone().into_arg(),
-            num_points as u32,
-        )
-    };
-
-    Ok(output)
+    if expect_points(points, "points")? != num_points {
+        return Err(crate::Error::InvalidInput(format!(
+            "num_points is {num_points}, but points is {:?}",
+            points.shape()
+        )));
+    }
+    opt::pairwise_squared_distance(
+        &opt::OptimizedContext::new(ctx.client.clone(), false),
+        points,
+    )
 }
 
-/// K-nearest-neighbours search.
+/// K-nearest-neighbours search: [`opt::knn`] without a search radius.
 ///
-/// `k` must be <= 32 (the register-array capacity compiled into the kernel).
+/// `k` must be <= 32.
+///
+/// BUG(original): the original computed `dists[k_idx]` for `k_idx` in
+/// `0..k` but only ever shifted/inserted within that range, and returned
+/// distances for slots that were never filled when fewer than `k` points
+/// existed. With `k > num_points` the trailing entries are `1e30` and index 0,
+/// which is the honest answer.
 pub fn knn(
     ctx: &CubeCLContext,
     points: &TensorHandle,
     queries: &TensorHandle,
     k: usize,
 ) -> crate::Result<(TensorHandle, TensorHandle)> {
+    let ctx = opt::OptimizedContext::new(ctx.client.clone(), false);
+    opt::knn(&ctx, points, queries, k, 0.0)
+}
+
+/// Voxel of every point: `floor((p - origin) / voxel_size)` per axis.
+///
+/// Returns `[num_points, 3]`, the bits of an `i32` in each `u32`. Two points are
+/// in the same voxel exactly when their triples are equal, which [`voxel_hash`]
+/// does not guarantee. Open3D's `voxel_down_sample` uses the minimum corner
+/// minus half a voxel as `origin`. A NaN coordinate becomes `i32::MIN`.
+pub fn voxel_coordinates(
+    ctx: &CubeCLContext,
+    points: &TensorHandle,
+    origin: [f32; 3],
+    voxel_size: f32,
+) -> crate::Result<TensorHandle> {
     let client = &ctx.client;
-
-    if k == 0 || k > 32 {
-        return Err(crate::Error::InvalidInput(
-            "knn requires 1 <= k <= 32".into(),
-        ));
+    if !(voxel_size > 0.0) {
+        return Err(crate::Error::InvalidInput(format!(
+            "voxel_size must be > 0, got {voxel_size}"
+        )));
     }
-    if points.shape().len() != 2 || points.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(
-            "knn points must be [n, 3]".into(),
-        ));
+    let num_points = expect_points(points, "voxel_coordinates points")?;
+    let output = empty_contiguous(client, vec![num_points, 3], u32_storage());
+    if num_points == 0 {
+        return Ok(output);
     }
-    if queries.shape().len() != 2 || queries.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(
-            "knn queries must be [n, 3]".into(),
-        ));
-    }
-
-    let num_points = points.shape()[0];
-    let num_queries = queries.shape()[0];
-
-    let distances = TensorHandle::empty(client, vec![num_queries, k], f32_storage());
-    let indices = TensorHandle::empty(client, vec![num_queries, k], u32_storage());
+    let origin = tensor_from_slice(client, &origin, vec![3])?;
 
     unsafe {
-        pointcloud::knn_kernel::launch_unchecked(
+        pointcloud::voxel_coordinates_kernel::launch_unchecked(
             client,
-            cubes_for(num_queries),
+            cubes_for(num_points * 3),
             CubeDim::new_1d(CUBE_DIM),
             points.clone().into_arg(),
-            queries.clone().into_arg(),
-            distances.clone().into_arg(),
-            indices.clone().into_arg(),
-            k as u32,
-            num_points as u32,
-            num_queries as u32,
+            origin.into_arg(),
+            output.clone().into_arg(),
+            num_points * 3,
+            voxel_size,
         )
     };
 
-    Ok((distances, indices))
+    Ok(output)
 }
 
 /// Voxel grid hashing for downsampling.
 ///
 /// Returns a `[num_points, 2]` u32 tensor of `(hash, point_index)`.
+///
+/// BUG(original): distinct voxels share hashes, on both sides of every
+/// coordinate plane and by collision; see [`pointcloud::voxel_hash_kernel`].
+/// Use [`voxel_coordinates`] to group points.
 pub fn voxel_hash(
     ctx: &CubeCLContext,
     points: &TensorHandle,
@@ -585,14 +538,11 @@ pub fn voxel_hash(
     if voxel_size <= 0.0 {
         return Err(crate::Error::InvalidInput("voxel_size must be > 0".into()));
     }
-    if points.shape().len() != 2 || points.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(
-            "voxel_hash points must be [n, 3]".into(),
-        ));
+    let num_points = expect_points(points, "voxel_hash points")?;
+    let output = empty_contiguous(client, vec![num_points, 2], u32_storage());
+    if num_points == 0 {
+        return Ok(output);
     }
-
-    let num_points = points.shape()[0];
-    let output = TensorHandle::empty(client, vec![num_points, 2], u32_storage());
 
     unsafe {
         pointcloud::voxel_hash_kernel::launch_unchecked(

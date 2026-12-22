@@ -20,7 +20,9 @@
 //! | fused kernels | **true**, trivially — see [`element_wise_opt`] |
 //! | fp16 / tensor-core paths | **false** — `half::from_f32` is not a CubeCL type and `Tensor<half>` cannot be instantiated. Removed; see [`fp16_is_not_implemented`] |
 //!
-//! `conv2d` is the tiled kernel. The others are still correct scalar reference
+//! `conv2d` is the tiled kernel, and `knn` and the ICP normal equations are
+//! tuned too; `crates/hal/tests/cubecl_3d.rs` times both against the
+//! hand-written WGSL. The others are still correct scalar reference
 //! implementations, no faster than [`crate::gpu_kernels::cubecl_backend`].
 //! Where a defect in the original survived the port it is called out with a
 //! `BUG(original)` comment, and where it is reachable from Rust the wrapper
@@ -89,6 +91,43 @@ impl OptimizedContext {
     pub fn tile_size(&self) -> usize {
         self.tile_size
     }
+}
+
+/// An uninitialised tensor with row-major strides.
+///
+/// `TensorHandle::empty` asks the runtime for its preferred layout, and CUDA
+/// pads the rows of a rank-2 or higher tensor to a pitch. Every kernel here
+/// writes at a flat row-major offset, so on CUDA a read-back through the padded
+/// strides returned rows from the wrong place and uninitialised memory after
+/// them. wgpu never pads, which is why the same code was right there.
+pub(crate) fn empty_contiguous(
+    client: &Client,
+    shape: impl Into<cubecl::zspace::Shape>,
+    storage: ElemType,
+) -> TensorHandle {
+    let shape = shape.into();
+    let len: usize = shape.iter().product();
+    TensorHandle::new_contiguous(shape, client.empty(len * storage.size()), storage)
+}
+
+/// Point count of a `[n, 3]` tensor the kernels can index as flat `xyz` triples.
+///
+/// Padded rows are refused: CUDA pads the rows of `TensorHandle::empty`, and
+/// reading such a tensor at `3 * i` would mix the padding into the points.
+pub(crate) fn expect_points(t: &TensorHandle, what: &str) -> crate::Result<usize> {
+    if t.shape().len() != 2 || t.shape()[1] != 3 {
+        return Err(crate::Error::InvalidInput(format!(
+            "{what} must be [n, 3], got {:?}",
+            t.shape()
+        )));
+    }
+    if t.shape()[0] > 1 && t.strides()[..] != [3, 1] {
+        return Err(crate::Error::InvalidInput(format!(
+            "{what} must be contiguous, got strides {:?}",
+            t.strides()
+        )));
+    }
+    Ok(t.shape()[0])
 }
 
 /// Whether this device can do `Atomic<f32>` add.
@@ -269,7 +308,7 @@ fn fused_binary(
         )));
     }
     let n: usize = lhs.shape().iter().product();
-    let output = TensorHandle::empty(client, lhs.shape().clone(), f32_storage());
+    let output = empty_contiguous(client, lhs.shape().clone(), f32_storage());
 
     let op_code = match op {
         FusedOp::AddRelu => 0u32,
@@ -299,7 +338,7 @@ fn fused_unary(
 ) -> crate::Result<TensorHandle> {
     let client = ctx.client();
     let n: usize = input.shape().iter().product();
-    let output = TensorHandle::empty(client, input.shape().clone(), f32_storage());
+    let output = empty_contiguous(client, input.shape().clone(), f32_storage());
 
     unsafe {
         fused::fused_unary_kernel::launch_unchecked(
@@ -821,7 +860,7 @@ pub fn conv2d(
 
     let client = ctx.client();
     let (batch, c_out, out_h, out_w) = conv2d_output_shape(input, weights, stride, padding)?;
-    let output = TensorHandle::empty(client, vec![batch, c_out, out_h, out_w], f32_storage());
+    let output = empty_contiguous(client, vec![batch, c_out, out_h, out_w], f32_storage());
     if batch == 0 || c_out == 0 || out_h == 0 || out_w == 0 {
         return Ok(output);
     }
@@ -886,7 +925,7 @@ pub fn conv2d_tiled(
 ) -> crate::Result<TensorHandle> {
     let client = ctx.client();
     let (batch, c_out, out_h, out_w) = conv2d_output_shape(input, weights, stride, padding)?;
-    let output = TensorHandle::empty(client, vec![batch, c_out, out_h, out_w], f32_storage());
+    let output = empty_contiguous(client, vec![batch, c_out, out_h, out_w], f32_storage());
     if batch == 0 || c_out == 0 || out_h == 0 || out_w == 0 {
         return Ok(output);
     }
@@ -967,7 +1006,7 @@ pub fn depthwise_conv2d(
     let out_h = conv_output_extent(h, k, stride, padding)?;
     let out_w = conv_output_extent(w, k, stride, padding)?;
 
-    let output = TensorHandle::empty(client, vec![batch, channels, out_h, out_w], f32_storage());
+    let output = empty_contiguous(client, vec![batch, channels, out_h, out_w], f32_storage());
 
     unsafe {
         conv2d_opt::depthwise_conv2d_kernel::launch_unchecked(
@@ -1029,7 +1068,7 @@ pub fn transposed_conv2d(
     let out_h = out_h - 2 * padding + output_padding;
     let out_w = out_w - 2 * padding + output_padding;
 
-    let output = TensorHandle::empty(client, vec![batch, c_out, out_h, out_w], f32_storage());
+    let output = empty_contiguous(client, vec![batch, c_out, out_h, out_w], f32_storage());
 
     unsafe {
         conv2d_opt::transposed_conv2d_kernel::launch_unchecked(
@@ -1135,14 +1174,22 @@ mod reduction_opt {
             terminate!();
         }
 
+        // NaN has no bin. It is dropped here because the result of converting
+        // it to an integer is up to the backend.
+        if val.is_nan() {
+            terminate!();
+        }
+
         let scaled = (val - min_val) / span * num_bins as f32;
         // Values at or above `max_val` belong in the last bin; anything below
-        // `min_val` is clamped into the first.
-        let bin = scaled as usize;
-        if bin < num_bins {
-            bins[bin].fetch_add(1u32);
-        } else if bin == num_bins {
+        // `min_val` is clamped into the first. Clamping before the conversion
+        // keeps the infinities and values far outside the range in their bin.
+        if scaled >= num_bins as f32 {
             bins[num_bins - 1].fetch_add(1u32);
+        } else if scaled > 0.0 {
+            bins[scaled as usize].fetch_add(1u32);
+        } else {
+            bins[0].fetch_add(1u32);
         }
     }
 
@@ -1176,8 +1223,9 @@ mod reduction_opt {
 
     /// Per-block argmax. Each unit owns `block_size` consecutive elements and
     /// writes the largest value and its flat index. Ties keep the smaller
-    /// index. The host finishes the reduction; CubeCL 0.9 has no portable
-    /// float `fetch_max`.
+    /// index, and NaN is written only for a block that holds nothing else. The
+    /// host finishes the reduction; CubeCL 0.9 has no portable float
+    /// `fetch_max`.
     #[cube(launch_unchecked)]
     pub fn block_argmax_kernel(
         input: &Tensor<f32>,
@@ -1198,7 +1246,9 @@ mod reduction_opt {
             let pos = start + i;
             if pos < len {
                 let v = input[pos];
-                if v > best_v {
+                // No comparison with NaN succeeds, so a leading NaN has to be
+                // displaced explicitly or it hides the rest of the block.
+                if v > best_v || (best_v.is_nan() && !v.is_nan()) {
                     best_v = v;
                     best_i = pos;
                 }
@@ -1230,7 +1280,7 @@ pub fn partial_block_sum(
     }
     let blocks = (len + block_size - 1) / block_size;
 
-    let output = TensorHandle::empty(client, vec![blocks], f32_storage());
+    let output = empty_contiguous(client, vec![blocks], f32_storage());
 
     unsafe {
         reduction_opt::block_sum_kernel::launch_unchecked(
@@ -1257,9 +1307,9 @@ fn zeroed_u32(client: &Client, len: usize) -> TensorHandle {
 
 /// Histogram of `input` into `num_bins` equal-width bins over `[min, max]`.
 ///
-/// Values are clamped into range; `max` falls into the last bin. The
-/// accumulator starts zeroed — `u32` counters, because an f32 atomic add would
-/// make the counts inexact past 2^24.
+/// Values are clamped into range; `max` falls into the last bin. NaN is not
+/// counted. The accumulator starts zeroed — `u32` counters, because an f32
+/// atomic add would make the counts inexact past 2^24.
 ///
 /// Requires the device to support `Atomic<u32>` add; otherwise returns
 /// [`crate::Error::NotSupported`] rather than silently producing a racy result.
@@ -1310,12 +1360,11 @@ pub fn histogram(
     Ok(bins)
 }
 
-/// Index and value of the largest finite element.
+/// Value and index of the largest element that is not NaN.
 ///
 /// Each unit reduces a block on the device; the host reduces those partials.
 /// Ties keep the smaller index, which is what a left-to-right scan does.
-/// NaN never wins a `>` comparison, so a NaN does not hide a real maximum
-/// unless every element is NaN.
+/// NaN is skipped; an input that is NaN throughout returns `(NaN, 0)`.
 ///
 /// This is the reduction [`element_values_and_indices`] is not. That function
 /// copies the input and was the original `argmax_kernel`.
@@ -1327,8 +1376,8 @@ pub fn argmax(ctx: &OptimizedContext, input: &TensorHandle) -> crate::Result<(f3
     }
     let block_size = 256usize;
     let blocks = (len + block_size - 1) / block_size;
-    let values = TensorHandle::empty(client, vec![blocks], f32_storage());
-    let indices = TensorHandle::empty(client, vec![blocks], u32_storage());
+    let values = empty_contiguous(client, vec![blocks], f32_storage());
+    let indices = empty_contiguous(client, vec![blocks], u32_storage());
 
     unsafe {
         reduction_opt::block_argmax_kernel::launch_unchecked(
@@ -1348,7 +1397,7 @@ pub fn argmax(ctx: &OptimizedContext, input: &TensorHandle) -> crate::Result<(f3
     let mut best_v = vals[0];
     let mut best_i = idxs[0];
     for (&v, &i) in vals.iter().zip(&idxs) {
-        if v > best_v || (v == best_v && i < best_i) {
+        if v > best_v || (v == best_v && i < best_i) || (best_v.is_nan() && !v.is_nan()) {
             best_v = v;
             best_i = i;
         }
@@ -1371,8 +1420,8 @@ pub fn element_values_and_indices(
         return Err(crate::Error::InvalidInput("input must be non-empty".into()));
     }
 
-    let values = TensorHandle::empty(client, vec![len], f32_storage());
-    let indices = TensorHandle::empty(client, vec![len], u32_storage());
+    let values = empty_contiguous(client, vec![len], f32_storage());
+    let indices = empty_contiguous(client, vec![len], u32_storage());
 
     unsafe {
         reduction_opt::values_and_indices_kernel::launch_unchecked(
@@ -1391,6 +1440,10 @@ pub fn element_values_and_indices(
 // ============================================================================
 // Point Cloud Operations
 // ============================================================================
+
+/// Four-component vectors in the shared tile of [`pointcloud_opt::knn_kernel`]:
+/// one block of three per unit, 3 KiB.
+const KNN_TILE_VECTORS: usize = proto::CUBE_DIM as usize * 3;
 
 mod pointcloud_opt {
     use super::*;
@@ -1432,6 +1485,22 @@ mod pointcloud_opt {
         output[idx] = dx * dx + dy * dy + dz * dz;
     }
 
+    /// Truncates a scaled coordinate to a cell in `0..=levels`; NaN goes to 0.
+    ///
+    /// The clamp happens before the conversion. A cell past `levels` has bits
+    /// above `num_bits`, and the interleave drops them: a point just past the
+    /// upper bound was given a code near 0, at the other end of the curve.
+    #[cube]
+    fn morton_cell(scaled: f32, levels: f32) -> u32 {
+        if scaled >= levels {
+            levels as u32
+        } else if scaled > 0.0 {
+            scaled as u32
+        } else {
+            0u32
+        }
+    }
+
     /// Morton (Z-order) code for each point, normalised into `[0, 2^bits)`.
     ///
     /// `bits <= 10` — the interleaved code is `3 * bits` wide and must fit in a
@@ -1462,9 +1531,9 @@ mod pointcloud_opt {
         let range = max_bound - min_bound;
         let levels = ((1u32 << num_bits) - 1) as f32;
 
-        let nx = (((px - min_bound) / range) * levels) as u32;
-        let ny = (((py - min_bound) / range) * levels) as u32;
-        let nz = (((pz - min_bound) / range) * levels) as u32;
+        let nx = morton_cell((px - min_bound) / range * levels, levels);
+        let ny = morton_cell((py - min_bound) / range * levels, levels);
+        let nz = morton_cell((pz - min_bound) / range * levels, levels);
 
         let mut code = 0u32;
         let mut i = 0u32;
@@ -1478,10 +1547,61 @@ mod pointcloud_opt {
         morton_codes[idx] = code;
     }
 
-    /// k-NN with a distance-based early rejection.
+    #[cube]
+    fn norm_sq(x: f32, y: f32, z: f32) -> f32 {
+        x * x + y * y + z * z
+    }
+
+    /// Insert `(dist, index)` into the ascending list `dists`/`indices`.
     ///
-    /// `distances`/`indices` are `[num_queries, k]`. `k` must be <= 32 (the
-    /// register-array capacity compiled into the kernel).
+    /// Every slot is rewritten through a select, with the loop over the
+    /// compile-time `k` unrolled. All indices are constants, so the list lives
+    /// in registers, and units of a subgroup that insert at different positions
+    /// do not diverge. The strict comparison puts an equal distance after the
+    /// ones already there.
+    #[cube]
+    fn insert_neighbour(
+        dists: &mut Array<f32>,
+        indices: &mut Array<u32>,
+        dist: f32,
+        index: u32,
+        #[comptime] k: usize,
+    ) {
+        #[unroll]
+        for s in 1..k {
+            let slot = k - s;
+            let shift = dist < dists[slot - 1];
+            let place = dist < dists[slot];
+            dists[slot] = select(shift, dists[slot - 1], select(place, dist, dists[slot]));
+            indices[slot] = select(
+                shift,
+                indices[slot - 1],
+                select(place, index, indices[slot]),
+            );
+        }
+        let first = dist < dists[0];
+        dists[0] = select(first, dist, dists[0]);
+        indices[0] = select(first, index, indices[0]);
+    }
+
+    /// Brute-force k-NN, one unit per query. `distances`/`indices` are
+    /// `[num_queries, k]`, ascending.
+    ///
+    /// The points are visited in blocks of four: `blocks` is `points` bound a
+    /// second time as four-component vectors, and three of those hold four
+    /// points. Every unit of a cube scans the same blocks, so each stages one
+    /// in shared memory and all of them read the staged tile. The four
+    /// distances of a block are tested against the current k-th best together,
+    /// and a block that improves nothing costs no more than its arithmetic. The
+    /// zero to three points after the last whole block are read through
+    /// `points`.
+    ///
+    /// Units past the last query still stage their block and reach every
+    /// `sync_cube`.
+    ///
+    /// Only points with a squared distance strictly below `limit` count. A NaN
+    /// distance fails that test and is never returned. Slots nothing fills get
+    /// `empty_dist` and `empty_index`.
     ///
     /// BUG(original): the early-rejection test was dead code with an
     /// arithmetic slip. It computed
@@ -1496,89 +1616,172 @@ mod pointcloud_opt {
     /// but the branch body was `continue`, a statement CubeCL does not have,
     /// and more importantly the *name* is a lie: nothing about it stops early.
     /// The full `num_points` loop body always ran; only the insertion was
-    /// skipped. Worse, `for shift in (j + 1..k).rev()` is a Rust-1.26+ reversed
-    /// range syntax that has no CubeCL equivalent at all, so the insertion-sort
-    /// shift could not have expanded.
-    ///
-    /// The rejection test is kept (it does save the insertion work) and
-    /// expressed as a guarded block instead of `continue`. Everything else is
-    /// the same insertion sort as
-    /// [`crate::gpu_kernels::cubecl_backend::knn`].
+    /// skipped. The first port lost the comparison with `worst` altogether, so
+    /// every point was compared with up to `k` slots; it is back.
     #[cube(launch_unchecked)]
-    pub fn knn_early_stop_kernel(
+    pub fn knn_kernel(
         points: &Tensor<f32>,
+        blocks: &Tensor<Vector<f32, Const<4>>>,
         queries: &Tensor<f32>,
         distances: &mut Tensor<f32>,
         indices: &mut Tensor<u32>,
-        k: usize,
-        num_points: usize,
-        num_queries: usize,
-        max_search_radius: f32,
+        num_points: u32,
+        num_queries: u32,
+        limit: f32,
+        empty_dist: f32,
+        empty_index: u32,
+        #[comptime] k: usize,
     ) {
         let q_idx = ABSOLUTE_POS;
-        if q_idx >= num_queries {
-            terminate!();
+        let live = q_idx < num_queries as usize;
+        let mut qx = 0.0f32;
+        let mut qy = 0.0f32;
+        let mut qz = 0.0f32;
+        if live {
+            qx = queries[q_idx * 3];
+            qy = queries[q_idx * 3 + 1];
+            qz = queries[q_idx * 3 + 2];
         }
 
-        let qx = queries[q_idx * 3];
-        let qy = queries[q_idx * 3 + 1];
-        let qz = queries[q_idx * 3 + 2];
-
-        let mut local_dists = Array::new(32usize);
-        let mut local_indices = Array::new(32usize);
-        let mut t = 0usize;
-        while t < 32usize {
-            local_dists[t] = 1e30f32;
-            local_indices[t] = 0u32;
-            t += 1usize;
+        let mut best_d = Array::<f32>::new(k);
+        let mut best_i = Array::<u32>::new(k);
+        #[unroll]
+        for t in 0..k {
+            best_d[t] = limit;
+            best_i[t] = empty_index;
         }
+        let mut worst = limit;
 
-        let enabled = max_search_radius > 0.0;
-        let mut radius_sq = 1e30f32;
-        if enabled {
-            radius_sq = max_search_radius * max_search_radius;
-        }
+        // One block per unit: x0 y0 z0 x1 | y1 z1 x2 y2 | z2 x3 y3 z3
+        let mut tile = Shared::<[Vector<f32, Const<4>>]>::new_slice(KNN_TILE_VECTORS);
+        let num_blocks = num_points / 4;
+        let mut first = 0u32;
+        while first < num_blocks {
+            let own = first + UNIT_POS;
+            if own < num_blocks {
+                let from = own as usize * 3;
+                let to = UNIT_POS as usize * 3;
+                tile[to] = blocks[from];
+                tile[to + 1] = blocks[from + 1];
+                tile[to + 2] = blocks[from + 2];
+            }
+            sync_cube();
 
-        for p_idx in 0..num_points {
-            let px = points[p_idx * 3];
-            let py = points[p_idx * 3 + 1];
-            let pz = points[p_idx * 3 + 2];
-
-            let dx = qx - px;
-            let dy = qy - py;
-            let dz = qz - pz;
-            let dist = dx * dx + dy * dy + dz * dz;
-
-            // Reject anything outside the search radius outright.
-            if dist > radius_sq {
-                // Outside the radius: skip this point entirely.
-            } else {
-                let mut j = 0usize;
-                while j < k {
-                    if dist < local_dists[j] {
-                        // Shift the sorted tail right by one.
-                        let mut shift = k - 1;
-                        while shift > j {
-                            local_dists[shift] = local_dists[shift - 1];
-                            local_indices[shift] = local_indices[shift - 1];
-                            shift -= 1;
-                        }
-                        local_dists[j] = dist;
-                        local_indices[j] = p_idx as u32;
-                        break;
+            if live {
+                let mut staged = num_blocks - first;
+                if staged > CUBE_DIM {
+                    staged = CUBE_DIM;
+                }
+                for b in 0..staged {
+                    let at = b as usize * 3;
+                    let u = tile[at];
+                    let v = tile[at + 1];
+                    let w = tile[at + 2];
+                    let d0 = norm_sq(
+                        qx - u.extract(0usize),
+                        qy - u.extract(1usize),
+                        qz - u.extract(2usize),
+                    );
+                    let d1 = norm_sq(
+                        qx - u.extract(3usize),
+                        qy - v.extract(0usize),
+                        qz - v.extract(1usize),
+                    );
+                    let d2 = norm_sq(
+                        qx - v.extract(2usize),
+                        qy - v.extract(3usize),
+                        qz - w.extract(0usize),
+                    );
+                    let d3 = norm_sq(
+                        qx - w.extract(1usize),
+                        qy - w.extract(2usize),
+                        qz - w.extract(3usize),
+                    );
+                    if d0 < worst || d1 < worst || d2 < worst || d3 < worst {
+                        // Each insertion is a no-op for a distance that does not
+                        // beat the list, so only the block as a whole branches.
+                        let p = (first + b) * 4;
+                        insert_neighbour(&mut best_d, &mut best_i, d0, p, k);
+                        insert_neighbour(&mut best_d, &mut best_i, d1, p + 1, k);
+                        insert_neighbour(&mut best_d, &mut best_i, d2, p + 2, k);
+                        insert_neighbour(&mut best_d, &mut best_i, d3, p + 3, k);
+                        worst = best_d[k - 1];
                     }
-                    j += 1;
                 }
             }
+            sync_cube();
+            first += CUBE_DIM;
         }
 
-        let mut j = 0usize;
-        while j < k {
-            distances[q_idx * k + j] = local_dists[j];
-            indices[q_idx * k + j] = local_indices[j];
-            j += 1;
+        if live {
+            for p in num_blocks * 4..num_points {
+                let at = p as usize * 3;
+                let d = norm_sq(qx - points[at], qy - points[at + 1], qz - points[at + 2]);
+                insert_neighbour(&mut best_d, &mut best_i, d, p, k);
+            }
+
+            #[unroll]
+            for t in 0..k {
+                let filled = best_d[t] < limit;
+                distances[q_idx * k + t] = select(filled, best_d[t], empty_dist);
+                indices[q_idx * k + t] = best_i[t];
+            }
         }
     }
+}
+
+/// Distance written to a k-NN slot that no point fills. Its index is 0.
+const EMPTY_NEIGHBOUR: f32 = 1e30;
+
+/// The bound to compare squared distances against with `<`, so that a distance
+/// of exactly `radius` is still inside.
+fn below_radius(radius: f32) -> f32 {
+    (radius * radius).next_up()
+}
+
+/// Launch [`pointcloud_opt::knn_kernel`] on validated clouds.
+fn launch_knn(
+    client: &Client,
+    points: &TensorHandle,
+    queries: &TensorHandle,
+    k: usize,
+    limit: f32,
+    empty_index: u32,
+) -> (TensorHandle, TensorHandle) {
+    let num_queries = queries.shape()[0];
+    let distances = empty_contiguous(client, vec![num_queries, k], f32_storage());
+    let indices = empty_contiguous(client, vec![num_queries, k], u32_storage());
+    if num_queries == 0 {
+        return (distances, indices);
+    }
+    // A cloud without one whole block never reads `blocks`, but wgpu refuses to
+    // bind fewer bytes than one vector.
+    let blocks = if points.shape()[0] < 4 {
+        empty_contiguous(client, vec![4], f32_storage())
+    } else {
+        points.clone()
+    };
+
+    unsafe {
+        pointcloud_opt::knn_kernel::launch_unchecked(
+            client,
+            cubes_for(num_queries),
+            CubeDim::new_1d(CUBE_DIM),
+            points.clone().into_arg(),
+            blocks.into_arg(),
+            queries.clone().into_arg(),
+            distances.clone().into_arg(),
+            indices.clone().into_arg(),
+            points.shape()[0] as u32,
+            num_queries as u32,
+            limit,
+            EMPTY_NEIGHBOUR,
+            empty_index,
+            k,
+        )
+    };
+
+    (distances, indices)
 }
 
 /// Pairwise squared distance between all point pairs.
@@ -1593,21 +1796,18 @@ pub fn pairwise_squared_distance(
     points: &TensorHandle,
 ) -> crate::Result<TensorHandle> {
     let client = ctx.client();
-    if points.shape().len() != 2 || points.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(format!(
-            "points must be [n, 3], got {:?}",
-            points.shape()
-        )));
-    }
-    let num_points = points.shape()[0];
-    let total = num_points * num_points;
-    if (total as u64) > (u32::MAX as u64) {
-        return Err(crate::Error::InvalidInput(
-            "n^2 exceeds the addressable size of a 1D launch".into(),
-        ));
-    }
+    let num_points = expect_points(points, "points")?;
+    let total = num_points
+        .checked_mul(num_points)
+        .filter(|&total| total as u64 <= u32::MAX as u64)
+        .ok_or_else(|| {
+            crate::Error::InvalidInput("n^2 exceeds the addressable size of a 1D launch".into())
+        })?;
 
-    let output = TensorHandle::empty(client, vec![num_points, num_points], f32_storage());
+    let output = empty_contiguous(client, vec![num_points, num_points], f32_storage());
+    if num_points == 0 {
+        return Ok(output);
+    }
 
     unsafe {
         pointcloud_opt::pairwise_distance_kernel::launch_unchecked(
@@ -1627,6 +1827,8 @@ pub fn pairwise_squared_distance(
 ///
 /// * `points` — `[num_points, 3]`
 /// * `num_bits` — 1..=10; the code is `3 * num_bits` bits wide
+/// * coordinates outside `[min_bound, max_bound]` are clamped to it, as in
+///   `pointcloud_morton.wgsl`
 /// * returns `[num_points]` u32
 pub fn morton_codes(
     ctx: &OptimizedContext,
@@ -1636,12 +1838,6 @@ pub fn morton_codes(
     num_bits: u32,
 ) -> crate::Result<TensorHandle> {
     let client = ctx.client();
-    if points.shape().len() != 2 || points.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(format!(
-            "points must be [n, 3], got {:?}",
-            points.shape()
-        )));
-    }
     if num_bits == 0 || num_bits > 10 {
         return Err(crate::Error::InvalidInput(format!(
             "num_bits must be in 1..=10, got {num_bits}"
@@ -1652,9 +1848,12 @@ pub fn morton_codes(
             "max_bound ({max_bound}) must exceed min_bound ({min_bound})"
         )));
     }
-    let num_points = points.shape()[0];
+    let num_points = expect_points(points, "points")?;
 
-    let codes = TensorHandle::empty(client, vec![num_points], u32_storage());
+    let codes = empty_contiguous(client, vec![num_points], u32_storage());
+    if num_points == 0 {
+        return Ok(codes);
+    }
 
     unsafe {
         pointcloud_opt::morton_code_kernel::launch_unchecked(
@@ -1673,15 +1872,20 @@ pub fn morton_codes(
     Ok(codes)
 }
 
-/// k-NN with a distance-based early rejection.
+/// Exact k-NN by brute force on the device.
 ///
 /// * `points` — `[num_points, 3]`
 /// * `queries` — `[num_queries, 3]`
-/// * `k` — 1..=32
+/// * `k` — 1..=32; a kernel is compiled per `k`
 /// * `max_search_radius` — points further than this are skipped entirely;
 ///   `<= 0` disables the rejection
 ///
-/// BUG(original): see [`pointcloud_opt::knn_early_stop_kernel`] — the
+/// Returns squared distances and indices, both `[num_queries, k]`, ascending;
+/// the smaller index comes first on a tie. When fewer than `k` points qualify
+/// the remaining slots hold distance `1e30` and index 0. A point or a query
+/// with a NaN coordinate has no neighbours.
+///
+/// BUG(original): see [`pointcloud_opt::knn_kernel`] — the
 /// "early stop" never stopped anything and the insertion sort could not have
 /// expanded.
 pub fn knn(
@@ -1691,61 +1895,106 @@ pub fn knn(
     k: usize,
     max_search_radius: f32,
 ) -> crate::Result<(TensorHandle, TensorHandle)> {
-    let client = ctx.client();
     if k == 0 || k > 32 {
         return Err(crate::Error::InvalidInput(
             "knn requires 1 <= k <= 32".into(),
         ));
     }
-    if points.shape().len() != 2 || points.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(format!(
-            "points must be [n, 3], got {:?}",
-            points.shape()
-        )));
-    }
-    if queries.shape().len() != 2 || queries.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(format!(
-            "queries must be [n, 3], got {:?}",
-            queries.shape()
-        )));
-    }
-    let num_points = points.shape()[0];
-    let num_queries = queries.shape()[0];
-
-    let distances = TensorHandle::empty(client, vec![num_queries, k], f32_storage());
-    let indices = TensorHandle::empty(client, vec![num_queries, k], u32_storage());
-
-    unsafe {
-        pointcloud_opt::knn_early_stop_kernel::launch_unchecked(
-            client,
-            cubes_for(num_queries),
-            CubeDim::new_1d(CUBE_DIM),
-            points.clone().into_arg(),
-            queries.clone().into_arg(),
-            distances.clone().into_arg(),
-            indices.clone().into_arg(),
-            k,
-            num_points,
-            num_queries,
-            max_search_radius,
-        )
+    expect_points(points, "points")?;
+    expect_points(queries, "queries")?;
+    let limit = if max_search_radius > 0.0 {
+        below_radius(max_search_radius)
+    } else {
+        f32::INFINITY
     };
-
-    Ok((distances, indices))
+    Ok(launch_knn(ctx.client(), points, queries, k, limit, 0))
 }
 
 // ============================================================================
 // ICP with analytical Jacobians
 // ============================================================================
 
+/// Columns of one partial sum: the 28 distinct entries of the outer product of
+/// the 7-vector `[J | r]` with itself, then the number of rows.
+const ICP_SUMS: usize = 29;
+
+/// Shared values that hold the sums of every unit of a cube, 7.25 KiB.
+const ICP_SHARED_LEN: usize = ICP_SUMS * proto::CUBE_DIM as usize;
+
+/// Cubes that reduce the normal equations, at most. Every unit sums an equal
+/// share of the rows, and the host adds up one partial per cube, so this bounds
+/// the read-back at 29 KiB.
+const ICP_MAX_CUBES: usize = 256;
+
+/// Index written for a source point without a correspondence.
+pub const NO_CORRESPONDENCE: u32 = u32::MAX;
+
 mod icp_opt {
     use super::*;
 
-    /// Point-to-plane ICP residual with the analytic point-to-plane Jacobian.
+    /// `output[i] = R * points[i] + t`, with `[R | t]` in `transform` as three
+    /// row-major rows of four.
+    #[cube(launch_unchecked)]
+    pub fn transform_kernel(
+        points: &Tensor<f32>,
+        transform: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        num_points: usize,
+    ) {
+        let idx = ABSOLUTE_POS;
+        if idx >= num_points {
+            terminate!();
+        }
+        let x = points[idx * 3];
+        let y = points[idx * 3 + 1];
+        let z = points[idx * 3 + 2];
+        #[unroll]
+        for row in 0usize..3 {
+            output[idx * 3 + row] = transform[row * 4] * x
+                + transform[row * 4 + 1] * y
+                + transform[row * 4 + 2] * z
+                + transform[row * 4 + 3];
+        }
+    }
+
+    /// The point-to-plane row of source point `s` against target point `t`:
+    /// the Jacobian in `row[0..6]` and the residual in `row[6]`.
     ///
-    /// One unit per source point; writes `residuals[i]`. The caller applies
-    /// `transform` before calling this, so `source` is expected to already be
-    /// in the target frame.
+    /// For a point-to-plane residual `r = n^T (R p + t - q)` the Jacobian with
+    /// respect to the left-multiplied twist `(v, w)` is `J = [n, p x n]`, with
+    /// `p` the *transformed* source point.
+    #[cube]
+    fn point_to_plane_row(
+        source: &Tensor<f32>,
+        target: &Tensor<f32>,
+        target_normals: &Tensor<f32>,
+        s: usize,
+        t: usize,
+        row: &mut Array<f32>,
+    ) {
+        let px = source[s * 3];
+        let py = source[s * 3 + 1];
+        let pz = source[s * 3 + 2];
+        let nx = target_normals[t * 3];
+        let ny = target_normals[t * 3 + 1];
+        let nz = target_normals[t * 3 + 2];
+        row[0] = nx;
+        row[1] = ny;
+        row[2] = nz;
+        row[3] = py * nz - pz * ny;
+        row[4] = pz * nx - px * nz;
+        row[5] = px * ny - py * nx;
+        // r = n^T (p - q)
+        row[6] = (px - target[t * 3]) * nx
+            + (py - target[t * 3 + 1]) * ny
+            + (pz - target[t * 3 + 2]) * nz;
+    }
+
+    /// Point-to-plane ICP rows, one unit per source point, for the target
+    /// points found by [`super::pointcloud_opt::knn_kernel`]. A source point
+    /// without a correspondence gets a zero row.
+    ///
+    /// `first..first + width` selects the columns of `[J | r]` to write.
     ///
     /// BUG(original): the residual used the wrong correspondence. The kernel
     /// searched the target cloud for the nearest point and remembered that
@@ -1756,266 +2005,510 @@ mod icp_opt {
     /// residual was `n^T (p_i - q_i)` with an unrelated `q_i` — in general not
     /// the distance to the surface at all. The search result is now carried
     /// forward: the nearest target index is tracked and used.
+    ///
+    /// BUG(port): the first port started that search at a squared distance of
+    /// `1e10` with the normal `(0, 0, 1)`. A source point further than `1e5`
+    /// from every target, or one with a NaN coordinate, kept both, and so
+    /// entered the normal equations against target 0 with a made-up normal.
     #[cube(launch_unchecked)]
-    pub fn point_to_plane_icp_kernel(
+    pub fn icp_rows_kernel(
         source: &Tensor<f32>,
         target: &Tensor<f32>,
         target_normals: &Tensor<f32>,
-        residuals: &mut Tensor<f32>,
+        nearest: &Tensor<u32>,
+        output: &mut Tensor<f32>,
         num_points: usize,
-        num_target: usize,
+        #[comptime] first: usize,
+        #[comptime] width: usize,
     ) {
         let idx = ABSOLUTE_POS;
         if idx >= num_points {
             terminate!();
         }
-
-        let tx = source[idx * 3];
-        let ty = source[idx * 3 + 1];
-        let tz = source[idx * 3 + 2];
-
-        // Nearest target point and its normal.
-        let mut min_dist = 1e10f32;
-        let mut closest = 0u32;
-        let mut nx = 0.0f32;
-        let mut ny = 0.0f32;
-        let mut nz = 1.0f32;
-
-        for t_idx in 0..num_target {
-            let dx = tx - target[t_idx * 3];
-            let dy = ty - target[t_idx * 3 + 1];
-            let dz = tz - target[t_idx * 3 + 2];
-            let dist = dx * dx + dy * dy + dz * dz;
-
-            if dist < min_dist {
-                min_dist = dist;
-                closest = t_idx as u32;
-                nx = target_normals[t_idx * 3];
-                ny = target_normals[t_idx * 3 + 1];
-                nz = target_normals[t_idx * 3 + 2];
-            }
+        let mut row = Array::<f32>::new(7usize);
+        #[unroll]
+        for c in 0usize..7 {
+            row[c] = 0.0f32;
         }
-
-        let qx = target[closest as usize * 3];
-        let qy = target[closest as usize * 3 + 1];
-        let qz = target[closest as usize * 3 + 2];
-
-        // Point-to-plane residual: r = n^T (p - q).
-        residuals[idx] = (tx - qx) * nx + (ty - qy) * ny + (tz - qz) * nz;
+        let t = nearest[idx];
+        if t != NO_CORRESPONDENCE {
+            point_to_plane_row(source, target, target_normals, idx, t as usize, &mut row);
+        }
+        #[unroll]
+        for c in 0..width {
+            output[idx * width + c] = row[first + c];
+        }
     }
 
-    /// The analytic point-to-plane Jacobian row for one correspondence.
+    /// Add the outer product of `row` with itself to `sums`, upper triangle row
+    /// by row, and count it.
+    #[cube]
+    fn add_row(sums: &mut Array<f32>, row: &Array<f32>) {
+        #[unroll]
+        for a in 0usize..7 {
+            #[unroll]
+            for b in a..7 {
+                sums[a * 7 - a * (a + 1) / 2 + b] += row[a] * row[b];
+            }
+        }
+        sums[28] += 1.0f32;
+    }
+
+    /// Add the sums of all units of the cube and write them as row `CUBE_POS`
+    /// of `partials`. Every unit has to call this.
+    #[cube]
+    fn write_partial(sums: &Array<f32>, partials: &mut Tensor<f32>) {
+        let units = CUBE_DIM as usize;
+        let mut shared = Shared::<[f32]>::new_slice(ICP_SHARED_LEN);
+        let unit = UNIT_POS as usize;
+        #[unroll]
+        for c in 0..ICP_SUMS {
+            shared[c * units + unit] = sums[c];
+        }
+        sync_cube();
+        // One unit per column.
+        if unit < ICP_SUMS {
+            let mut total = 0.0f32;
+            for u in 0..units {
+                total += shared[unit * units + u];
+            }
+            partials[CUBE_POS * ICP_SUMS + unit] = total;
+        }
+    }
+
+    /// Partial sums of the point-to-plane normal equations over
+    /// correspondences.
     ///
-    /// Writes six values: `jacobian[6 * i + 0..=5]`.
+    /// With a `stride` of 2, `correspondences` holds `[source, target]` index
+    /// pairs; with 1, entry `i` is the target of source point `i`. An index past
+    /// the end of its cloud, [`NO_CORRESPONDENCE`] included, drops the pair.
     ///
-    /// For a point-to-plane residual `r = n^T (R p + t - q)` the Jacobian with
-    /// respect to the left-multiplied twist `(w, v)` is
-    /// `J = [n, p x n]` — which is exactly what the original computed and got
-    /// right.
+    /// Units take every `units`-th correspondence, so neighbours in a subgroup
+    /// read neighbouring memory.
     ///
     /// BUG(original): the *output* was dropped. The kernel computed `j0..j5`
     /// into locals and then reached a comment — "In practice, would use atomic
     /// operations for parallel safety" — and fell off the end. No accumulation
     /// statement existed, so the caller's `jt_j` and `jt_r` were never written
     /// at all. That comment was not honest: it described an intention, and the
-    /// 6x6 normal equations were silently absent.
-    ///
-    /// The honest port exposes the per-point Jacobian, which is what the
-    /// original code actually computed and which is well-defined without
-    /// atomics. Reducing those rows into `jt_j`/`jt_r` on the host is exact and
-    /// single-threaded; doing it on the device would need either a float
-    /// `fetch_add` the runtime may not have or a two-pass tree reduction, and
-    /// is left as future work rather than shipped as a race.
+    /// 6x6 normal equations were silently absent. No atomics are needed: each
+    /// unit sums into registers, the cube adds those up in shared memory, and
+    /// the host adds one partial per cube.
     #[cube(launch_unchecked)]
-    pub fn jacobian_row_kernel(
+    pub fn icp_sums_kernel(
         source: &Tensor<f32>,
         target: &Tensor<f32>,
         target_normals: &Tensor<f32>,
-        jacobian: &mut Tensor<f32>,
-        num_points: usize,
-        num_target: usize,
+        correspondences: &Tensor<u32>,
+        partials: &mut Tensor<f32>,
+        count: usize,
+        num_source: u32,
+        num_target: u32,
+        units: usize,
+        #[comptime] stride: usize,
     ) {
-        let idx = ABSOLUTE_POS;
-        if idx >= num_points {
-            terminate!();
+        let mut sums = Array::<f32>::new(ICP_SUMS);
+        #[unroll]
+        for c in 0..ICP_SUMS {
+            sums[c] = 0.0f32;
         }
-
-        let tx = source[idx * 3];
-        let ty = source[idx * 3 + 1];
-        let tz = source[idx * 3 + 2];
-
-        let mut min_dist = 1e10f32;
-        let mut nx = 0.0f32;
-        let mut ny = 0.0f32;
-        let mut nz = 1.0f32;
-
-        for t_idx in 0..num_target {
-            let dx = tx - target[t_idx * 3];
-            let dy = ty - target[t_idx * 3 + 1];
-            let dz = tz - target[t_idx * 3 + 2];
-            let dist = dx * dx + dy * dy + dz * dz;
-
-            if dist < min_dist {
-                min_dist = dist;
-                nx = target_normals[t_idx * 3];
-                ny = target_normals[t_idx * 3 + 1];
-                nz = target_normals[t_idx * 3 + 2];
+        let mut row = Array::<f32>::new(7usize);
+        let mut i = ABSOLUTE_POS;
+        while i < count {
+            let mut s = i as u32;
+            if stride == 2usize {
+                s = correspondences[i * 2];
             }
+            let t = correspondences[i * stride + (stride - 1)];
+            if s < num_source && t < num_target {
+                point_to_plane_row(
+                    source,
+                    target,
+                    target_normals,
+                    s as usize,
+                    t as usize,
+                    &mut row,
+                );
+                add_row(&mut sums, &row);
+            }
+            i += units;
         }
+        write_partial(&sums, partials);
+    }
 
-        // J = [n, p x n]  (p is the *transformed* source point).
-        jacobian[idx * 6] = nx;
-        jacobian[idx * 6 + 1] = ny;
-        jacobian[idx * 6 + 2] = nz;
-        jacobian[idx * 6 + 3] = ty * nz - tz * ny;
-        jacobian[idx * 6 + 4] = tz * nx - tx * nz;
-        jacobian[idx * 6 + 5] = tx * ny - ty * nx;
+    /// Partial sums of the normal equations over given rows `[count, 6]` and
+    /// residuals `[count]`.
+    #[cube(launch_unchecked)]
+    pub fn row_sums_kernel(
+        jacobian: &Tensor<f32>,
+        residuals: &Tensor<f32>,
+        partials: &mut Tensor<f32>,
+        count: usize,
+        units: usize,
+    ) {
+        let mut sums = Array::<f32>::new(ICP_SUMS);
+        #[unroll]
+        for c in 0..ICP_SUMS {
+            sums[c] = 0.0f32;
+        }
+        let mut row = Array::<f32>::new(7usize);
+        let mut i = ABSOLUTE_POS;
+        while i < count {
+            #[unroll]
+            for c in 0usize..6 {
+                row[c] = jacobian[i * 6 + c];
+            }
+            row[6] = residuals[i];
+            add_row(&mut sums, &row);
+            i += units;
+        }
+        write_partial(&sums, partials);
     }
 }
 
-/// Point-to-plane ICP residuals.
+/// The Gauss-Newton system of a point-to-plane ICP step.
+///
+/// Parameters are ordered translation first: a row is `J = [n, p x n]`. The
+/// step is the solution of `jtj * x = -jtr`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IcpNormalEquations {
+    /// `J^T J`, 6x6, symmetric.
+    pub jtj: [f32; 36],
+    /// `J^T r`.
+    pub jtr: [f32; 6],
+    /// Sum of the squared point-to-plane residuals.
+    pub squared_error: f32,
+    /// Number of correspondences in the sums.
+    pub correspondences: usize,
+}
+
+impl IcpNormalEquations {
+    /// Add up per-cube partials, in `f64`: a cube sums few enough rows for
+    /// `f32`, the whole cloud does not.
+    fn from_partials(partials: &[f32]) -> Self {
+        let mut sums = [0.0f64; ICP_SUMS];
+        for partial in partials.chunks_exact(ICP_SUMS) {
+            for (sum, &v) in sums.iter_mut().zip(partial) {
+                *sum += v as f64;
+            }
+        }
+        let mut upper = sums.iter().map(|&v| v as f32);
+        let mut out = Self {
+            jtj: [0.0; 36],
+            jtr: [0.0; 6],
+            squared_error: sums[27] as f32,
+            correspondences: sums[28] as usize,
+        };
+        for a in 0..6 {
+            for b in a..6 {
+                let v = upper.next().unwrap_or_default();
+                out.jtj[a * 6 + b] = v;
+                out.jtj[b * 6 + a] = v;
+            }
+            out.jtr[a] = upper.next().unwrap_or_default();
+        }
+        out
+    }
+}
+
+/// Cubes, and units in all of them, that reduce `count` rows.
+fn icp_reduction_size(count: usize) -> (usize, usize) {
+    let cubes = count.div_ceil(CUBE_DIM as usize).clamp(1, ICP_MAX_CUBES);
+    (cubes, cubes * CUBE_DIM as usize)
+}
+
+fn expect_target(target: &TensorHandle, target_normals: &TensorHandle) -> crate::Result<usize> {
+    let num_target = expect_points(target, "target")?;
+    if target_normals.shape() != target.shape() {
+        return Err(crate::Error::InvalidInput(format!(
+            "target_normals {:?} must match target {:?}",
+            target_normals.shape(),
+            target.shape()
+        )));
+    }
+    expect_points(target_normals, "target_normals").map(|_| num_target)
+}
+
+/// Rows of [`icp_opt::icp_rows_kernel`], columns `first..first + width`.
+fn icp_rows(
+    ctx: &OptimizedContext,
+    source: &TensorHandle,
+    target: &TensorHandle,
+    target_normals: &TensorHandle,
+    first: usize,
+    shape: impl FnOnce(usize) -> Vec<usize>,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let num_points = expect_points(source, "source")?;
+    if expect_target(target, target_normals)? == 0 {
+        return Err(crate::Error::InvalidInput(
+            "target must be non-empty".into(),
+        ));
+    }
+    let output = empty_contiguous(client, shape(num_points), f32_storage());
+    if num_points == 0 {
+        return Ok(output);
+    }
+    let width = if first == 6 { 1 } else { 6 };
+    let (_, nearest) = launch_knn(client, target, source, 1, f32::INFINITY, NO_CORRESPONDENCE);
+
+    unsafe {
+        icp_opt::icp_rows_kernel::launch_unchecked(
+            client,
+            cubes_for(num_points),
+            CubeDim::new_1d(CUBE_DIM),
+            source.clone().into_arg(),
+            target.clone().into_arg(),
+            target_normals.clone().into_arg(),
+            nearest.into_arg(),
+            output.clone().into_arg(),
+            num_points,
+            first,
+            width,
+        )
+    };
+
+    Ok(output)
+}
+
+/// Point-to-plane ICP residuals, `[num_points]`.
 ///
 /// * `source` — `[num_points, 3]`, already transformed into the target frame
 /// * `target` — `[num_target, 3]`
 /// * `target_normals` — `[num_target, 3]`
 ///
+/// A source point with a NaN coordinate has no nearest target and a residual
+/// of 0. [`icp_normal_equations`] does the search once and never materialises
+/// the rows; use this to inspect them.
+///
 /// BUG(original): the original paired the residual against `target[idx]` rather
 /// than the target point it had actually found. See
-/// [`icp_opt::point_to_plane_icp_kernel`].
+/// [`icp_opt::icp_rows_kernel`].
 pub fn point_to_plane_icp(
     ctx: &OptimizedContext,
     source: &TensorHandle,
     target: &TensorHandle,
     target_normals: &TensorHandle,
 ) -> crate::Result<TensorHandle> {
-    let client = ctx.client();
-    let num_points = expect_points(source, "source")?;
-    let num_target = expect_points(target, "target")?;
-    if target_normals.shape() != target.shape() {
-        return Err(crate::Error::InvalidInput(format!(
-            "target_normals {:?} must match target {:?}",
-            target_normals.shape(),
-            target.shape()
-        )));
-    }
-    if num_target == 0 {
-        return Err(crate::Error::InvalidInput(
-            "target must be non-empty".into(),
-        ));
-    }
-
-    let residuals = TensorHandle::empty(client, vec![num_points], f32_storage());
-
-    unsafe {
-        icp_opt::point_to_plane_icp_kernel::launch_unchecked(
-            client,
-            cubes_for(num_points),
-            CubeDim::new_1d(CUBE_DIM),
-            source.clone().into_arg(),
-            target.clone().into_arg(),
-            target_normals.clone().into_arg(),
-            residuals.clone().into_arg(),
-            num_points,
-            num_target,
-        )
-    };
-
-    Ok(residuals)
+    icp_rows(ctx, source, target, target_normals, 6, |n| vec![n])
 }
 
-/// Per-correspondence point-to-plane Jacobian rows, `[num_points, 6]`.
+/// Per-correspondence point-to-plane Jacobian rows `[n, p x n]`,
+/// `[num_points, 6]`. A source point without a nearest target has a zero row.
 ///
 /// BUG(original): the original kernel computed these six values and then
 /// **discarded them** — the accumulation into `jt_j`/`jt_r` existed only as the
 /// comment "In practice, would use atomic operations for parallel safety", so
 /// the normal equations the caller allocated were never written. That comment
 /// was dishonest: it described work that was not done. This returns the rows
-/// themselves (no atomics needed) and documents that the reduction to `jt_j` /
-/// `jt_r` belongs on the host.
+/// themselves; [`accumulate_normal_equations`] reduces them.
 pub fn icp_jacobian_rows(
     ctx: &OptimizedContext,
     source: &TensorHandle,
     target: &TensorHandle,
     target_normals: &TensorHandle,
 ) -> crate::Result<TensorHandle> {
-    let client = ctx.client();
-    let num_points = expect_points(source, "source")?;
-    let num_target = expect_points(target, "target")?;
-    if target_normals.shape() != target.shape() {
-        return Err(crate::Error::InvalidInput(format!(
-            "target_normals {:?} must match target {:?}",
-            target_normals.shape(),
-            target.shape()
-        )));
-    }
-    if num_target == 0 {
-        return Err(crate::Error::InvalidInput(
-            "target must be non-empty".into(),
-        ));
-    }
-
-    let jacobian = TensorHandle::empty(client, vec![num_points, 6], f32_storage());
-
-    unsafe {
-        icp_opt::jacobian_row_kernel::launch_unchecked(
-            client,
-            cubes_for(num_points),
-            CubeDim::new_1d(CUBE_DIM),
-            source.clone().into_arg(),
-            target.clone().into_arg(),
-            target_normals.clone().into_arg(),
-            jacobian.clone().into_arg(),
-            num_points,
-            num_target,
-        )
-    };
-
-    Ok(jacobian)
+    icp_rows(ctx, source, target, target_normals, 0, |n| vec![n, 6])
 }
 
 /// Reduce `[num_points, 6]` Jacobian rows into the 6x6 `JTJ` and 6-vector `JTr`
-/// of the point-to-plane normal equations, on the host.
+/// of the point-to-plane normal equations, on the device.
 ///
 /// Exists so the caller that used to get two silently-zero tensors gets the
-/// real thing. The device-side reduction that the original comment promised is
-/// not attempted — see [`icp_opt::jacobian_row_kernel`].
+/// real thing.
 pub fn accumulate_normal_equations(
     client: &Client,
     jacobian: &TensorHandle,
     residuals: &TensorHandle,
 ) -> crate::Result<([f32; 36], [f32; 6])> {
-    let j = proto::tensor_to_slice(client, jacobian)?;
-    let r = proto::tensor_to_slice(client, residuals)?;
-    let n = r.len();
-    if j.len() != n * 6 {
+    let n: usize = residuals.shape().iter().product();
+    let values: usize = jacobian.shape().iter().product();
+    if values != n * 6 {
         return Err(crate::Error::InvalidInput(format!(
-            "jacobian has {} values, expected {} for {n} points",
-            j.len(),
+            "jacobian has {values} values, expected {} for {n} points",
             n * 6
         )));
     }
-
-    let mut jtj = [0.0f32; 36];
-    let mut jtr = [0.0f32; 6];
-    for i in 0..n {
-        for a in 0..6 {
-            jtr[a] += j[i * 6 + a] * r[i];
-            for b in 0..6 {
-                jtj[a * 6 + b] += j[i * 6 + a] * j[i * 6 + b];
-            }
-        }
+    if n == 0 {
+        return Ok(([0.0; 36], [0.0; 6]));
     }
-    Ok((jtj, jtr))
+
+    let (cubes, units) = icp_reduction_size(n);
+    let partials = empty_contiguous(client, vec![cubes, ICP_SUMS], f32_storage());
+    unsafe {
+        icp_opt::row_sums_kernel::launch_unchecked(
+            client,
+            CubeCount::new_1d(cubes as u32),
+            CubeDim::new_1d(CUBE_DIM),
+            jacobian.clone().into_arg(),
+            residuals.clone().into_arg(),
+            partials.clone().into_arg(),
+            n,
+            units,
+        )
+    };
+    let sums = IcpNormalEquations::from_partials(&proto::tensor_to_slice(client, &partials)?);
+    Ok((sums.jtj, sums.jtr))
 }
 
-fn expect_points(t: &TensorHandle, what: &str) -> crate::Result<usize> {
-    if t.shape().len() != 2 || t.shape()[1] != 3 {
+/// Nearest target of every source point within `max_dist`.
+///
+/// Returns squared distances and target indices, both `[num_source, 1]`. A
+/// source point without a target in range has distance `1e30` and index
+/// [`NO_CORRESPONDENCE`]. The smaller index wins a tie.
+pub fn icp_correspondences(
+    ctx: &OptimizedContext,
+    source: &TensorHandle,
+    target: &TensorHandle,
+    max_dist: f32,
+) -> crate::Result<(TensorHandle, TensorHandle)> {
+    expect_points(source, "source")?;
+    expect_points(target, "target")?;
+    if !(max_dist >= 0.0) {
         return Err(crate::Error::InvalidInput(format!(
-            "{what} must be [n, 3], got {:?}",
-            t.shape()
+            "max_dist must be >= 0, got {max_dist}"
         )));
     }
-    Ok(t.shape()[0])
+    Ok(launch_knn(
+        ctx.client(),
+        target,
+        source,
+        1,
+        below_radius(max_dist),
+        NO_CORRESPONDENCE,
+    ))
+}
+
+/// One point-to-plane ICP step on the device: transform `source`, find the
+/// nearest target of every point within `max_dist`, and reduce the normal
+/// equations. Only the per-cube partial sums are read back.
+///
+/// * `source` — `[num_source, 3]`
+/// * `target`, `target_normals` — `[num_target, 3]`
+/// * `transform` — current rigid estimate, source to target
+pub fn icp_normal_equations(
+    ctx: &OptimizedContext,
+    source: &TensorHandle,
+    target: &TensorHandle,
+    target_normals: &TensorHandle,
+    transform: &nalgebra::Matrix4<f32>,
+    max_dist: f32,
+) -> crate::Result<IcpNormalEquations> {
+    let count = expect_points(source, "source")?;
+    expect_target(target, target_normals)?;
+    let moved = transform_points(ctx.client(), source, transform);
+    let (_, nearest) = icp_correspondences(ctx, &moved, target, max_dist)?;
+    icp_sums(
+        ctx.client(),
+        &moved,
+        target,
+        target_normals,
+        &nearest,
+        count,
+        1,
+    )
+}
+
+/// The normal equations over given correspondences, the counterpart of
+/// `icp::icp_accumulate`.
+///
+/// `correspondences` is `[m, 2]` `u32`: source index, target index. As on the
+/// CPU, a pair with an index past the end of its cloud is skipped.
+pub fn icp_accumulate(
+    ctx: &OptimizedContext,
+    source: &TensorHandle,
+    target: &TensorHandle,
+    target_normals: &TensorHandle,
+    correspondences: &TensorHandle,
+    transform: &nalgebra::Matrix4<f32>,
+) -> crate::Result<IcpNormalEquations> {
+    expect_points(source, "source")?;
+    expect_target(target, target_normals)?;
+    if correspondences.shape().len() != 2
+        || correspondences.shape()[1] != 2
+        || correspondences.dtype != u32_storage()
+    {
+        return Err(crate::Error::InvalidInput(format!(
+            "correspondences must be [m, 2] u32, got {correspondences:?}"
+        )));
+    }
+    let moved = transform_points(ctx.client(), source, transform);
+    icp_sums(
+        ctx.client(),
+        &moved,
+        target,
+        target_normals,
+        correspondences,
+        correspondences.shape()[0],
+        2,
+    )
+}
+
+fn transform_points(
+    client: &Client,
+    points: &TensorHandle,
+    transform: &nalgebra::Matrix4<f32>,
+) -> TensorHandle {
+    let num_points = points.shape()[0];
+    let output = empty_contiguous(client, vec![num_points, 3], f32_storage());
+    if num_points == 0 {
+        return output;
+    }
+    let rows: [f32; 12] = std::array::from_fn(|i| transform[(i / 4, i % 4)]);
+    let rows = TensorHandle::new_contiguous(
+        vec![12],
+        client.create_from_slice(bytemuck::cast_slice(&rows)),
+        f32_storage(),
+    );
+    unsafe {
+        icp_opt::transform_kernel::launch_unchecked(
+            client,
+            cubes_for(num_points),
+            CubeDim::new_1d(CUBE_DIM),
+            points.clone().into_arg(),
+            rows.into_arg(),
+            output.clone().into_arg(),
+            num_points,
+        )
+    };
+    output
+}
+
+fn icp_sums(
+    client: &Client,
+    source: &TensorHandle,
+    target: &TensorHandle,
+    target_normals: &TensorHandle,
+    correspondences: &TensorHandle,
+    count: usize,
+    stride: usize,
+) -> crate::Result<IcpNormalEquations> {
+    let (num_source, num_target) = (source.shape()[0], target.shape()[0]);
+    if count == 0 || num_source == 0 || num_target == 0 {
+        return Ok(IcpNormalEquations::from_partials(&[]));
+    }
+    let (cubes, units) = icp_reduction_size(count);
+    let partials = empty_contiguous(client, vec![cubes, ICP_SUMS], f32_storage());
+    unsafe {
+        icp_opt::icp_sums_kernel::launch_unchecked(
+            client,
+            CubeCount::new_1d(cubes as u32),
+            CubeDim::new_1d(CUBE_DIM),
+            source.clone().into_arg(),
+            target.clone().into_arg(),
+            target_normals.clone().into_arg(),
+            correspondences.clone().into_arg(),
+            partials.clone().into_arg(),
+            count,
+            num_source as u32,
+            num_target as u32,
+            units,
+            stride,
+        )
+    };
+    Ok(IcpNormalEquations::from_partials(&proto::tensor_to_slice(
+        client, &partials,
+    )?))
 }
 
 // ============================================================================
@@ -2077,8 +2570,8 @@ pub fn calculate_launch_config(num_elements: usize) -> (u32, u32, u32) {
 
 /// Whether this device advertises atomic f32 add.
 ///
-/// Used to decide whether a device-side normal-equation accumulation is even
-/// possible. Requires a concrete runtime to answer, so this is the
+/// No kernel here depends on it: the normal equations are reduced in shared
+/// memory. Requires a concrete runtime to answer, so this is the
 /// runtime-generic form.
 pub fn has_float_atomic_add_on(client: &Client) -> bool {
     has_float_atomic_add(client)
