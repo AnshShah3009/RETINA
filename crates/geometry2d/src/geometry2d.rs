@@ -150,16 +150,21 @@ pub struct MultiPolygon(pub Vec<Polygon>);
 
 // ─── Ring helpers ────────────────────────────────────────────────────────────
 
+/// Shoelace area, summed relative to the first vertex as GEOS does. Over the
+/// absolute coordinates every product is of the order of the offset squared:
+/// at UTM coordinates (~5e5, 5e6) they cancelled to +-5e-4, enough to flip the
+/// sign, and so the orientation, of a small ring.
 fn ring_signed_area(ring: &[Point2D]) -> f64 {
     let n = ring.len();
     if n < 3 {
         return 0.0;
     }
+    let (x0, y0) = (ring[0].x, ring[0].y);
     let mut sum = 0.0;
     for i in 0..n {
         let j = (i + 1) % n;
-        sum += ring[i].x * ring[j].y;
-        sum -= ring[j].x * ring[i].y;
+        sum += (ring[i].x - x0) * (ring[j].y - y0);
+        sum -= (ring[j].x - x0) * (ring[i].y - y0);
     }
     sum * 0.5
 }
@@ -217,17 +222,23 @@ fn ring_centroid(ring: &[Point2D]) -> Point2D {
     // repeated closing vertex, returning (2.5e-6, 2.5e-6) instead of
     // (leg/3, leg/3). The same triangle of leg 1 never hit the cutoff.
     if a != 0.0 {
+        // Moments about the first vertex, like the area: about the origin they
+        // carry the offset cubed, and a 1.5 m polygon at UTM coordinates came
+        // back with its centroid 138 m away.
         let n = ring.len();
+        let (x0, y0) = (ring[0].x, ring[0].y);
         let mut cx = 0.0;
         let mut cy = 0.0;
         for i in 0..n {
             let j = (i + 1) % n;
-            let cross = ring[i].x * ring[j].y - ring[j].x * ring[i].y;
-            cx += (ring[i].x + ring[j].x) * cross;
-            cy += (ring[i].y + ring[j].y) * cross;
+            let (xi, yi) = (ring[i].x - x0, ring[i].y - y0);
+            let (xj, yj) = (ring[j].x - x0, ring[j].y - y0);
+            let cross = xi * yj - xj * yi;
+            cx += (xi + xj) * cross;
+            cy += (yi + yj) * cross;
         }
         let factor = 1.0 / (6.0 * a);
-        return Point2D::new(cx * factor, cy * factor);
+        return Point2D::new(x0 + cx * factor, y0 + cy * factor);
     }
     let verts = ring_without_repeated_close(ring);
     if verts.is_empty() {
