@@ -152,22 +152,8 @@ fn test_gpu_context_availability() {
     }
 }
 
-/// ORB must describe a corner the same way on both devices, up to the GPU
-/// shader's bilinear taps where the CPU (like OpenCV) reads the nearest pixel.
-///
-/// The GPU branch sampled the BRIEF pattern from the unblurred level, so its
-/// descriptors differed from the CPU's in about 45 of 256 bits: features from
-/// one device could not be matched against a map built on the other. It also
-/// returned descriptors for corners whose patch leaves the image, which the
-/// function documents as dropped.
-#[test]
-fn orb_gpu_descriptors_match_the_cpu_ones() {
-    use cv_features::{DescriptorExtractor, KeyPoints, detect_and_compute_ctx};
-    use cv_hal::compute::ComputeDevice;
-
-    let Some(ctx) = try_gpu_ctx() else {
-        return;
-    };
+/// Overlapping rectangles of random grey level, as an image and as a tensor.
+fn scene() -> (image::GrayImage, Tensor<u8, CpuStorage<u8>>) {
     let (w, h) = (256u32, 192u32);
     let mut state = 11u64;
     let mut next = move |m: u64| {
@@ -190,7 +176,55 @@ fn orb_gpu_descriptors_match_the_cpu_ones() {
         TensorShape::new(1, h as usize, w as usize),
     )
     .expect("tensor");
+    (img, tensor)
+}
 
+/// Every GPU call failed: the first blur was handed a host tensor, which
+/// `GpuContext` rejects. The two devices must find the same corners.
+#[test]
+fn akaze_runs_on_the_gpu_and_agrees_with_the_cpu() {
+    use cv_features::Akaze;
+    use cv_hal::compute::ComputeDevice;
+
+    let Some(ctx) = try_gpu_ctx() else {
+        return;
+    };
+    let (_, tensor) = scene();
+    let akaze = Akaze::new(AkazeParams::default());
+    let backend = cv_hal::cpu::CpuBackend::new().expect("CPU backend");
+    let cpu = akaze
+        .detect_ctx(&ComputeDevice::Cpu(&backend), &tensor)
+        .expect("CPU");
+    let gpu = akaze
+        .detect_ctx(&ComputeDevice::Gpu(ctx), &tensor)
+        .expect("GPU");
+    let key = |k: &cv_features::KeyPoint| (k.class_id, k.x as i32, k.y as i32);
+    let on_cpu: std::collections::HashSet<_> = cpu.iter().map(key).collect();
+    let shared = gpu.iter().filter(|k| on_cpu.contains(&key(k))).count();
+    println!("{} CPU, {} GPU, {shared} shared", cpu.len(), gpu.len());
+    assert!(cpu.len() > 100);
+    // Level 0 upwards accumulates f32 rounding differences between the devices.
+    assert!(shared * 10 > cpu.len().max(gpu.len()) * 8);
+}
+
+/// ORB must describe a corner the same way on both devices, up to the GPU
+/// shader's bilinear taps where the CPU (like OpenCV) reads the nearest pixel.
+///
+/// The GPU branch sampled the BRIEF pattern from the unblurred level, so its
+/// descriptors differed from the CPU's in about 45 of 256 bits: features from
+/// one device could not be matched against a map built on the other. It also
+/// returned descriptors for corners whose patch leaves the image, which the
+/// function documents as dropped.
+#[test]
+fn orb_gpu_descriptors_match_the_cpu_ones() {
+    use cv_features::{DescriptorExtractor, KeyPoints, detect_and_compute_ctx};
+    use cv_hal::compute::ComputeDevice;
+
+    let Some(ctx) = try_gpu_ctx() else {
+        return;
+    };
+    let (img, tensor) = scene();
+    let (w, h) = img.dimensions();
     let orb = Orb::new().with_n_levels(1).with_n_features(5000);
     let group = cv_runtime::scheduler()
         .and_then(|s| s.get_default_group())
