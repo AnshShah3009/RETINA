@@ -872,7 +872,8 @@ fn launch_gaussian_blur_into(client: &Client, input: &TensorHandle, output: &Ten
 /// 7x7 bilateral filter over the whole square; pixels within 3 of a border are
 /// copied through.
 ///
-/// Neither OpenCV nor the CPU and WGSL backends filter this way.
+/// Neither OpenCV nor the CPU and WGSL backends filter this way: use
+/// [`bilateral_filter_opencv`] for their result.
 ///
 /// * `sigma_space`, `sigma_range` must be non-zero; they are divisors.
 pub fn bilateral_filter(
@@ -905,6 +906,291 @@ pub fn bilateral_filter(
         )
     };
 
+    Ok(output)
+}
+
+// ============================================================================
+// Image filters with OpenCV / CPU-backend semantics
+// ============================================================================
+
+/// Output edge of one cube of the 2-D image kernels: 16x16 = 256 units, the
+/// most WebGPU guarantees per workgroup. One unit owns one output pixel.
+const TILE: usize = 16;
+
+/// Largest shared-memory allocation, in `f32`s, the tiled kernels ask for:
+/// the 16 KiB of workgroup storage WebGPU and Vulkan guarantee.
+const TILE_SMEM: usize = 4096;
+
+/// Largest bilateral radius whose `TILE + 2 * radius` square fits in
+/// [`TILE_SMEM`].
+const BILATERAL_MAX_TILED_RADIUS: usize = 24;
+
+/// Largest bilateral radius whose taps are unrolled. Unrolling runs 1.5 times
+/// as fast as the loop here, but the compile time grows with the disc: 0.1 to
+/// 0.6 s at radius 7, 0.4 to 1.4 s at 10 and 2 to 6 s at 15, against about
+/// 0.1 s for the loop at any radius.
+const BILATERAL_MAX_UNROLLED_RADIUS: usize = 8;
+
+const _: () = {
+    let bilateral = TILE + 2 * BILATERAL_MAX_TILED_RADIUS;
+    assert!(bilateral * bilateral <= TILE_SMEM);
+};
+
+/// Cubes of `TILE x TILE` units covering `planes` planes of `h x w` pixels.
+fn tile_cubes(planes: usize, h: usize, w: usize) -> CubeCount {
+    CubeCount::new_3d(
+        w.div_ceil(TILE) as u32,
+        h.div_ceil(TILE) as u32,
+        planes as u32,
+    )
+}
+
+/// The largest `m` with `m^2 + dy^2 <= radius^2`: `dy` rows from its centre,
+/// the disc of `radius` spans the columns `-m..=m`.
+fn disc_half_width(radius: usize, dy: usize) -> usize {
+    (radius * radius - dy * dy).isqrt()
+}
+
+mod filters {
+    use super::*;
+
+    /// BORDER_REFLECT_101, `gfedcb|abcdefgh|gfedcba`, for any distance
+    /// outside `0..n`.
+    #[cube]
+    fn reflect_101(p: i32, n: i32) -> i32 {
+        // `max` keeps the divisor at 1 or more for a one-pixel extent, whose
+        // only pixel is 0: `|p| % 1` is 0.
+        let period = max(2 * n - 2, 1);
+        // The extension is symmetric about 0, so |p| folds to the same pixel.
+        let c = p.abs() % period;
+        select(c >= n, period - c, c)
+    }
+
+    /// [`reflect_101`] for `-n < p < 2n - 1`, the coordinates a radius below
+    /// `n` reaches, without the division. Further out the result is still in
+    /// `0..n`, but is not the reflected pixel.
+    #[cube]
+    fn reflect_101_once(p: i32, n: i32) -> i32 {
+        let c = p.abs();
+        select(c >= n, max(2 * n - 2 - c, 0), c)
+    }
+
+    /// Bilateral filter over the disc of `radius`, one 16x16 tile per cube.
+    ///
+    /// The cube copies its tile plus a `radius` halo into shared memory,
+    /// which resolves the border once per staged pixel instead of once per
+    /// tap. `radius` is a compile-time constant: up to
+    /// [`BILATERAL_MAX_UNROLLED_RADIUS`] the disc is unrolled into one
+    /// straight run of taps with constant offsets and distances.
+    ///
+    /// `reflect_once` says that `radius` is smaller than both extents.
+    #[cube(launch_unchecked)]
+    pub fn bilateral_tile_kernel(
+        input: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        color_coeff: f32,
+        space_coeff: f32,
+        #[comptime] radius: usize,
+        #[comptime] reflect_once: bool,
+    ) {
+        let edge = comptime!(TILE + 2 * radius);
+        let mut tile = Shared::<[f32]>::new_slice(comptime!(edge * edge));
+
+        let ox = CUBE_POS_X as i32 * comptime!(TILE as i32) - comptime!(radius as i32);
+        let oy = CUBE_POS_Y as i32 * comptime!(TILE as i32) - comptime!(radius as i32);
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(edge * edge) {
+            let px = ox + (i % edge) as i32;
+            let py = oy + (i / edge) as i32;
+            if comptime!(reflect_once) {
+                let sx = reflect_101_once(px, width);
+                let sy = reflect_101_once(py, height);
+                tile[i] = input[(sy * width + sx) as usize];
+            } else {
+                let sx = reflect_101(px, width);
+                let sy = reflect_101(py, height);
+                tile[i] = input[(sy * width + sx) as usize];
+            }
+            i += comptime!(TILE * TILE);
+        }
+        sync_cube();
+
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x < width && y < height {
+            let base = UNIT_POS_Y as usize * edge + UNIT_POS_X as usize;
+            let center = tile[base + comptime!(radius * edge + radius)];
+            let mut sum = 0.0f32;
+            let mut norm = 0.0f32;
+            if comptime!(radius <= BILATERAL_MAX_UNROLLED_RADIUS) {
+                #[unroll]
+                for j in 0..comptime!(2 * radius + 1) {
+                    let half = comptime!(disc_half_width(radius, j.abs_diff(radius)));
+                    let row = base + comptime!(j * edge);
+                    #[unroll]
+                    for i in comptime!(radius - half)..comptime!(radius + half + 1) {
+                        let dist_sq =
+                            comptime!(j.abs_diff(radius).pow(2) + i.abs_diff(radius).pow(2));
+                        let val = tile[row + i];
+                        let diff = val - center;
+                        let weight = (comptime!(dist_sq as f32) * space_coeff
+                            + diff * diff * color_coeff)
+                            .exp();
+                        sum += val * weight;
+                        norm += weight;
+                    }
+                }
+            } else {
+                let r = comptime!(radius as i32);
+                for dy in -r..r + 1 {
+                    // `disc_half_width`. The half keeps the root of a square
+                    // from truncating to the integer below, and is too little
+                    // to lift any other root to the integer above.
+                    let half = ((r * r - dy * dy) as f32 + 0.5f32).sqrt() as i32;
+                    let row = (base + comptime!(radius * edge + radius)) as i32
+                        + dy * comptime!((TILE + 2 * radius) as i32);
+                    for dx in -half..half + 1 {
+                        let val = tile[(row + dx) as usize];
+                        let diff = val - center;
+                        let weight = ((dx * dx + dy * dy) as f32 * space_coeff
+                            + diff * diff * color_coeff)
+                            .exp();
+                        sum += val * weight;
+                        norm += weight;
+                    }
+                }
+            }
+            output[(y * width + x) as usize] = sum / norm;
+        }
+    }
+
+    /// Bilateral filter over the disc of `radius`, reading every tap from the
+    /// image: any radius, no shared memory. The loop `bilateral_f32.wgsl`
+    /// runs.
+    #[cube(launch_unchecked)]
+    pub fn bilateral_direct_kernel(
+        input: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        radius: i32,
+        color_coeff: f32,
+        space_coeff: f32,
+    ) {
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x >= width || y >= height {
+            terminate!();
+        }
+        let center = input[(y * width + x) as usize];
+        let mut sum = 0.0f32;
+        let mut norm = 0.0f32;
+        for j in -radius..radius + 1 {
+            let row = reflect_101(y + j, height) * width;
+            for i in -radius..radius + 1 {
+                let dist_sq = i * i + j * j;
+                if dist_sq <= radius * radius {
+                    let val = input[(row + reflect_101(x + i, width)) as usize];
+                    let diff = val - center;
+                    let weight = (dist_sq as f32 * space_coeff + diff * diff * color_coeff).exp();
+                    sum += val * weight;
+                    norm += weight;
+                }
+            }
+        }
+        output[(y * width + x) as usize] = sum / norm;
+    }
+}
+
+/// `(planes, height, width)` of a `[height, width]` image or a planar
+/// `[channels, height, width]` one.
+fn expect_planes(tensor: &TensorHandle, what: &str) -> crate::Result<(usize, usize, usize)> {
+    let (c, h, w) = match tensor.shape()[..] {
+        [h, w] => (1, h, w),
+        [c, h, w] => (c, h, w),
+        _ => {
+            return Err(crate::Error::InvalidInput(format!(
+                "{what} must be [height, width] or [channels, height, width], got {:?}",
+                tensor.shape()
+            )));
+        }
+    };
+    let len = c.saturating_mul(h).saturating_mul(w);
+    // The kernels index with i32 and dispatch one layer of cubes per plane.
+    if len == 0 || len > i32::MAX as usize || c > proto::MAX_CUBES_PER_DIM as usize {
+        return Err(crate::Error::InvalidInput(format!(
+            "{what} has an unsupported size: {:?}",
+            tensor.shape()
+        )));
+    }
+    Ok((c, h, w))
+}
+
+/// Bilateral filter with the kernel of `cv2.bilateralFilter` on a `CV_32FC1`
+/// image, as [`crate::context::ComputeContext::bilateral_filter`] defines it
+/// for the CPU and WGSL backends.
+///
+/// * `input`: `[height, width]`
+/// * `d`: kernel diameter; the radius is `d / 2`, or
+///   `cvRound(1.5 * sigma_space)` when `d <= 0`, and at least 1
+/// * `sigma_color` is in the image's own units; a sigma that is not positive
+///   counts as 1
+///
+/// The kernel is the disc of offsets within the radius, the border is
+/// reflect-101 and the result is not rounded. A shader is compiled per radius
+/// up to 24; wider discs share a slower one.
+pub fn bilateral_filter_opencv(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    d: i32,
+    sigma_color: f32,
+    sigma_space: f32,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    expect_image(input, "bilateral_filter_opencv input")?;
+    let (_, h, w) = expect_planes(input, "bilateral_filter_opencv input")?;
+
+    let radius = crate::context::bilateral_radius(d, sigma_space);
+    let coeff = |sigma: f32| {
+        let sigma = if sigma > 0.0 { sigma } else { 1.0 };
+        -0.5 / (sigma * sigma)
+    };
+    let output = empty(client, vec![h, w]);
+    let cube = CubeDim::new_2d(TILE as u32, TILE as u32);
+    if radius as usize <= BILATERAL_MAX_TILED_RADIUS {
+        unsafe {
+            filters::bilateral_tile_kernel::launch_unchecked(
+                client,
+                tile_cubes(1, h, w),
+                cube,
+                packed(client, input).into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                coeff(sigma_color),
+                coeff(sigma_space),
+                radius as usize,
+                (radius as usize) < h.min(w),
+            )
+        };
+    } else {
+        unsafe {
+            filters::bilateral_direct_kernel::launch_unchecked(
+                client,
+                tile_cubes(1, h, w),
+                cube,
+                packed(client, input).into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                radius,
+                coeff(sigma_color),
+                coeff(sigma_space),
+            )
+        };
+    }
     Ok(output)
 }
 
