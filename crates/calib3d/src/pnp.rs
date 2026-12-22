@@ -973,6 +973,13 @@ impl PnpSolver {
     ///
     /// Ref: Moreno-Noguer, F., Lepetit, V., & Fua, P. (2007).
     /// Accurate non-iterative O(n) solution to the PnP problem. ICCV.
+    ///
+    /// Needs at least 6 correspondences. The control points are combined from
+    /// up to four null-space vectors with the paper's three beta
+    /// approximations and Gauss-Newton, and the candidate with the smallest
+    /// reprojection error is returned, as OpenCV's `SOLVEPNP_EPNP` does.
+    /// Coplanar points are solved through their homography, like
+    /// [`solve_pnp_dlt`].
     #[allow(clippy::needless_range_loop)]
     pub fn estimate_epnp(
         object_points: &[Vector3<f64>],
@@ -1023,6 +1030,26 @@ impl PnpSolver {
         let v_t = svd
             .v_t
             .ok_or_else(|| cv_core::Error::AlgorithmError("SVD failed in EPnP".into()))?;
+        if !(svd.singular_values[1] > 1e-12 * svd.singular_values[0]) {
+            return Err(cv_core::Error::AlgorithmError(
+                "estimate_epnp: the object points are collinear".into(),
+            ));
+        }
+        // Coplanar points put the last control point on the centroid, and its
+        // coordinates would be a division by rounding error. The pose then
+        // follows from the plane's homography instead.
+        if svd.singular_values[2] <= 1e-12 * svd.singular_values[0] {
+            let object: Vec<Point3<f64>> = object_points.iter().map(|p| (*p).into()).collect();
+            let normalized: Vec<Point2<f64>> = image_points
+                .iter()
+                .map(|p| {
+                    let ray = model.unproject(&Point2::new(p[0], p[1]), 1.0);
+                    Point2::new(ray.x, ray.y)
+                })
+                .collect();
+            let unit = CameraIntrinsics::new(1.0, 1.0, 0.0, 0.0, 0, 0);
+            return solve_pnp_dlt(&object, &normalized, &unit);
+        }
 
         for i in 0..3 {
             let scale = (svd.singular_values[i] / n as f64).sqrt();
@@ -1048,6 +1075,7 @@ impl PnpSolver {
         // 3. Construct the Mx = 0 system
         // We work in normalized camera coordinates (f=1, c=0) to handle distortion properly.
         let mut m = nalgebra::DMatrix::<f64>::zeros(2 * n, 12);
+        let mut normalized = Vec::with_capacity(n);
 
         for i in 0..n {
             let pt_img = nalgebra::Point2::new(image_points[i][0], image_points[i][1]);
@@ -1061,6 +1089,7 @@ impl PnpSolver {
                     "EPnP: an image point does not unproject to a finite ray".into(),
                 ));
             }
+            normalized.push([u, v]);
 
             let a = &alphas[i];
 
@@ -1099,13 +1128,9 @@ impl PnpSolver {
         let v_t_m = svd_m
             .v_t
             .ok_or_else(|| cv_core::Error::AlgorithmError("SVD failed for M matrix".into()))?;
-        let lvec = v_t_m.row(11);
 
-        // 4b. **The non-planar case is not solved here, and the honest answer is
-        // to say so.** The old comment claimed "we use the 1D nullspace solution
-        // (best for non-planar)"; that is wrong. The null space of this system
-        // is not one-dimensional for the sample sizes this function accepts.
-        // Measured singular values of `M` (padded to 12 x 12):
+        // 4b. Refuse a system whose null space has more than one dimension on
+        // exact data. Measured singular values of `M` (padded to 12 x 12):
         //
         // | n | dim of null space |
         // | --: | --: |
@@ -1114,108 +1139,217 @@ impl PnpSolver {
         // | 6 | 1 |
         // | 8 | 1 |
         //
-        // A 12-unknown projection has a 4-dimensional null space for *any*
-        // input (12 - 8 = 4); adding a non-coplanar point only adds equations,
-        // and it takes 8 points before there are enough of them. The null
-        // vector the old code picked is one arbitrary member of that space -
-        // the one minimising `‖M x‖` alone, with nothing in the objective
-        // preferring an actual rigid pose. Extracting that is EPnP's `Dx = 0`
-        // gauge constraint (Moreno-Noguer et al. 2007, Sec. 4), and it is not
-        // implemented anywhere in this workspace.
+        // With n < 6 the correspondences do not single out one pose, and
+        // returning an arbitrary one is worse than refusing.
         //
-        // So: n < 6 is not a pose, and returning one is worse than refusing.
-        // Refuse, and name the reason.
-        let sigma_min = svd_m
-            .singular_values
-            .iter()
-            .fold(f64::INFINITY, |a, b| a.min(*b));
+        // The *smallest* singular value is not tested. It is zero only for
+        // exact projections and grows with the measurement noise, so requiring
+        // `sigma_min <= 1e-8 * sigma_max`, as this function used to, refused
+        // every real input: 0.001 px of noise on 10 points was "degenerate".
         let sigma_max = svd_m.singular_values.iter().fold(0.0f64, |a, b| a.max(*b));
         let nullity = svd_m
             .singular_values
             .iter()
             .filter(|s| **s <= 1e-10 * sigma_max)
             .count();
-        if nullity > 1 {
+        if nullity > 1 || !(sigma_max > 0.0) {
             return Err(cv_core::Error::AlgorithmError(format!(
                 "estimate_epnp: {} correspondences give a {}-dimensional null space \
                  for the 12-unknown projection system, so no unique pose exists; \
-                 the 1-D nullspace solution this function implements requires at \
-                 least 6 correspondences",
+                 at least 6 correspondences in general position are required",
                 n, nullity
             )));
         }
-        if !(sigma_min <= 1e-8 * sigma_max) || sigma_max <= 0.0 {
-            return Err(cv_core::Error::AlgorithmError(format!(
-                "estimate_epnp: degenerate system (sigma_min/sigma_max = {:.3e})",
-                sigma_min / sigma_max
-            )));
-        }
 
-        // 5. Recover control points in camera coordinates
-        let mut cc = [Vector3::zeros(); 4];
-        for i in 0..4 {
-            cc[i] = Vector3::new(lvec[3 * i], lvec[3 * i + 1], lvec[3 * i + 2]);
-        }
+        // 5. The control points in camera coordinates are a combination
+        // `sum beta_k v_k` of the four right singular vectors with the
+        // smallest singular values. On exact data `v_0` alone is enough; with
+        // noise the next ones mix in, and taking `v_0` alone was off by a
+        // median of 0.056 rad on 6 points with 0.5 px of noise, against 0.005
+        // for this solution and for OpenCV. The betas are the ones that keep
+        // the six distances between control points (paper, Sec. 3.3).
+        let null: [[Vector3<f64>; 4]; 4] = std::array::from_fn(|k| {
+            let row = v_t_m.row(11 - k);
+            std::array::from_fn(|c| Vector3::new(row[3 * c], row[3 * c + 1], row[3 * c + 2]))
+        });
+        let (l, rho) = epnp_distance_system(&null, &cw);
 
-        // Fix scale and sign (z must be positive)
-        let mut avg_z = 0.0;
-        for i in 0..4 {
-            avg_z += cc[i].z;
-        }
-        if avg_z < 0.0 {
-            for i in 0..4 {
-                cc[i] = -cc[i];
+        // 6. One pose per beta approximation, refined; keep the best.
+        let mut best: Option<(f64, Pose)> = None;
+        for betas in epnp_initial_betas(&l, &rho) {
+            let Some(betas) = epnp_refine_betas(&l, &rho, betas) else {
+                continue;
+            };
+            let mut cc = [Vector3::zeros(); 4];
+            for (k, v) in null.iter().enumerate() {
+                for c in 0..4 {
+                    cc[c] += v[c] * betas[k];
+                }
+            }
+            let mut camera: Vec<Vector3<f64>> = alphas
+                .iter()
+                .map(|a| cc[0] * a[0] + cc[1] * a[1] + cc[2] * a[2] + cc[3] * a[3])
+                .collect();
+            // The null space fixes the pose up to sign; the scene is in front.
+            if camera.iter().map(|p| p.z).sum::<f64>() < 0.0 {
+                for p in &mut camera {
+                    *p = -*p;
+                }
+            }
+            let Some(pose) = rigid_fit(object_points, &camera) else {
+                continue;
+            };
+            let error: f64 = object_points
+                .iter()
+                .zip(&normalized)
+                .map(|(p, uv)| {
+                    let c = pose.rotation * p + pose.translation;
+                    if c.z <= 0.0 {
+                        return f64::INFINITY;
+                    }
+                    (c.x / c.z - uv[0]).hypot(c.y / c.z - uv[1])
+                })
+                .sum();
+            if error.is_finite() && best.as_ref().is_none_or(|(e, _)| error < *e) {
+                best = Some((error, pose));
             }
         }
-
-        // To fix scale, we match the distance between control points in CW and CC
-        let mut dist_w = 0.0;
-        let mut dist_c = 0.0;
-        for i in 0..4 {
-            for j in i + 1..4 {
-                dist_w += (cw[i] - cw[j]).norm();
-                dist_c += (cc[i] - cc[j]).norm();
-            }
-        }
-        let scale = dist_w / dist_c;
-        for i in 0..4 {
-            cc[i] *= scale;
-        }
-
-        // 6. Recover R and t using Procrustes analysis between CW and CC
-        let mut centroid_w = Vector3::zeros();
-        let mut centroid_c = Vector3::zeros();
-        for i in 0..4 {
-            centroid_w += cw[i];
-            centroid_c += cc[i];
-        }
-        centroid_w /= 4.0;
-        centroid_c /= 4.0;
-
-        let mut h = nalgebra::Matrix3::zeros();
-        for i in 0..4 {
-            h += (cc[i] - centroid_c) * (cw[i] - centroid_w).transpose();
-        }
-
-        let svd_h = h.svd(true, true);
-        let u = svd_h
-            .u
-            .ok_or_else(|| cv_core::Error::AlgorithmError("Procrustes SVD failed".into()))?;
-        let v_t = svd_h
-            .v_t
-            .ok_or_else(|| cv_core::Error::AlgorithmError("Procrustes SVD failed".into()))?;
-
-        let mut r = u * v_t;
-        if r.determinant() < 0.0 {
-            let mut u_fixed = u;
-            u_fixed.set_column(2, &(-u.column(2)));
-            r = u_fixed * v_t;
-        }
-
-        let t = centroid_c - r * centroid_w;
-
-        Ok(Pose::new(r, t))
+        best.map(|(_, pose)| pose).ok_or_else(|| {
+            cv_core::Error::AlgorithmError(
+                "estimate_epnp: no candidate pose puts the points in front of the camera".into(),
+            )
+        })
     }
+}
+
+/// Products of betas in the order [`epnp_distance_system`] lays out its
+/// columns: `b00 b01 b11 b02 b12 b22 b03 b13 b23 b33`.
+const EPNP_BETA_PAIRS: [(usize, usize); 10] = [
+    (0, 0),
+    (0, 1),
+    (1, 1),
+    (0, 2),
+    (1, 2),
+    (2, 2),
+    (0, 3),
+    (1, 3),
+    (2, 3),
+    (3, 3),
+];
+
+/// The six equations `|c_a - c_b|^2 = |w_a - w_b|^2` between control points,
+/// linear in the ten products of betas.
+fn epnp_distance_system(
+    null: &[[Vector3<f64>; 4]; 4],
+    world: &[Vector3<f64>; 4],
+) -> (nalgebra::SMatrix<f64, 6, 10>, nalgebra::Vector6<f64>) {
+    let mut l = nalgebra::SMatrix::<f64, 6, 10>::zeros();
+    let mut rho = nalgebra::Vector6::zeros();
+    let edges = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+    for (row, &(a, b)) in edges.iter().enumerate() {
+        let d: [Vector3<f64>; 4] = std::array::from_fn(|k| null[k][a] - null[k][b]);
+        for (col, &(i, j)) in EPNP_BETA_PAIRS.iter().enumerate() {
+            l[(row, col)] = d[i].dot(&d[j]) * if i == j { 1.0 } else { 2.0 };
+        }
+        rho[row] = (world[a] - world[b]).norm_squared();
+    }
+    (l, rho)
+}
+
+/// Least squares on a selection of the columns of `l`.
+fn epnp_solve_columns(
+    l: &nalgebra::SMatrix<f64, 6, 10>,
+    rho: &nalgebra::Vector6<f64>,
+    columns: &[usize],
+) -> Option<nalgebra::DVector<f64>> {
+    let a = DMatrix::from_fn(6, columns.len(), |r, c| l[(r, columns[c])]);
+    let svd = a.svd(true, true);
+    let eps = 1e-14 * svd.singular_values.max();
+    let b = nalgebra::DVector::from_column_slice(rho.as_slice());
+    svd.solve(&b, eps).ok()
+}
+
+/// The paper's three starting points: the solution is dominated by one, two or
+/// three null vectors. Same linearisations as OpenCV's `find_betas_approx_*`.
+fn epnp_initial_betas(
+    l: &nalgebra::SMatrix<f64, 6, 10>,
+    rho: &nalgebra::Vector6<f64>,
+) -> Vec<nalgebra::Vector4<f64>> {
+    let mut out = Vec::with_capacity(3);
+    if let Some(x) = epnp_solve_columns(l, rho, &[0, 1, 3, 6]) {
+        let sign = if x[0] < 0.0 { -1.0 } else { 1.0 };
+        let b0 = x[0].abs().sqrt();
+        out.push(nalgebra::Vector4::new(
+            b0,
+            sign * x[1] / b0,
+            sign * x[2] / b0,
+            sign * x[3] / b0,
+        ));
+    }
+    for columns in [&[0usize, 1, 2][..], &[0, 1, 2, 3, 4][..]] {
+        let Some(x) = epnp_solve_columns(l, rho, columns) else {
+            continue;
+        };
+        let sign = if x[0] < 0.0 { -1.0 } else { 1.0 };
+        let mut b0 = x[0].abs().sqrt();
+        let b1 = (sign * x[2]).max(0.0).sqrt();
+        if x[1] < 0.0 {
+            b0 = -b0;
+        }
+        let b2 = if columns.len() > 3 { x[3] / b0 } else { 0.0 };
+        out.push(nalgebra::Vector4::new(b0, b1, b2, 0.0));
+    }
+    out
+}
+
+/// Gauss-Newton on the six distance equations over the four betas. `None` when
+/// the iteration leaves the finite numbers (a vanishing leading beta).
+fn epnp_refine_betas(
+    l: &nalgebra::SMatrix<f64, 6, 10>,
+    rho: &nalgebra::Vector6<f64>,
+    mut betas: nalgebra::Vector4<f64>,
+) -> Option<nalgebra::Vector4<f64>> {
+    for _ in 0..5 {
+        // Checked before the SVD, which does not return on non-finite input.
+        if !betas.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut jacobian = nalgebra::Matrix6x4::<f64>::zeros();
+        let mut residual = *rho;
+        for (col, &(i, j)) in EPNP_BETA_PAIRS.iter().enumerate() {
+            for row in 0..6 {
+                let v = l[(row, col)];
+                residual[row] -= v * betas[i] * betas[j];
+                jacobian[(row, i)] += v * betas[j];
+                jacobian[(row, j)] += v * betas[i];
+            }
+        }
+        let svd = jacobian.svd(true, true);
+        let eps = 1e-14 * svd.singular_values.max();
+        betas += svd.solve(&residual, eps).ok()?;
+    }
+    betas.iter().all(|v| v.is_finite()).then_some(betas)
+}
+
+/// Rotation and translation minimising `sum |R src + t - dst|^2`.
+fn rigid_fit(src: &[Vector3<f64>], dst: &[Vector3<f64>]) -> Option<Pose> {
+    let n = src.len() as f64;
+    let src_mean = src.iter().sum::<Vector3<f64>>() / n;
+    let dst_mean = dst.iter().sum::<Vector3<f64>>() / n;
+    let mut h = Matrix3::<f64>::zeros();
+    for (s, d) in src.iter().zip(dst) {
+        h += (d - dst_mean) * (s - src_mean).transpose();
+    }
+    if !h.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let svd = h.svd(true, true);
+    let (mut u, v_t) = (svd.u?, svd.v_t?);
+    if (u * v_t).determinant() < 0.0 {
+        u.column_mut(2).neg_mut();
+    }
+    let r = u * v_t;
+    Some(Pose::new(r, dst_mean - r * src_mean))
 }
 
 fn sample_unique_indices(n: usize, k: usize, seed: u64) -> Vec<usize> {

@@ -100,9 +100,10 @@ fn max_reproj_px(pose: &cv_core::Pose, obj: &[Vector3<f64>], img: &[[f64; 2]]) -
 /// stops the panic does not make the answer unique. Measured null-space
 /// dimensionality: n=4 -> 4, n=5 -> 2, n=6 -> 1.
 ///
-/// Extracting the right member needs EPnP's `Dx = 0` gauge constraint
-/// (Moreno-Noguer et al. 2007, Sec. 4), which is not implemented in this
-/// workspace. So below 6 the honest answer is to refuse.
+/// The control-point distances (Moreno-Noguer et al. 2007, Sec. 3.3), which
+/// `estimate_epnp` uses to combine null-space vectors, do not reliably single
+/// out the right member that far down. So below 6 the honest answer is to
+/// refuse.
 ///
 /// This test therefore asserts the **error**. An earlier version of it demanded a
 /// successful pose at n = 4 — which is exactly what must not happen, since that
