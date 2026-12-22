@@ -153,7 +153,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         let n = normalize(cross(p1_tri - p0_tri, p2_tri - p0_tri));
 
         let current_count = atomicAdd(&counter, 3u);
-        if (current_count + 3u < params.max_triangles * 3u) {
+        if (current_count + 3u <= params.max_triangles * 3u) {
             vertices[current_count] = Vertex(vec4<f32>(p0_tri, 1.0), vec4<f32>(n, 0.0));
             vertices[current_count + 1u] = Vertex(vec4<f32>(p1_tri, 1.0), vec4<f32>(n, 0.0));
             vertices[current_count + 2u] = Vertex(vec4<f32>(p2_tri, 1.0), vec4<f32>(n, 0.0));

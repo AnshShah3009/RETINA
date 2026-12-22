@@ -723,3 +723,163 @@ fn distance_field_empty_inputs_return_empty() {
     .unwrap();
     assert!(out.is_empty());
 }
+
+/// Edge lengths of a mesh stored in metres, from 1 m down to 10 um. Open3D
+/// 0.20 (`RaycastingScene`, `compute_vertex_normals`) gives a hit and a unit
+/// normal at every one of them.
+const EDGES: [f32; 4] = [1.0, 1e-3, 1e-4, 1e-5];
+
+/// Equilateral triangle in z = 0 centred on the origin, wound so that the
+/// normal is +z.
+fn equilateral(edge: f32) -> [Point3<f32>; 3] {
+    let h = edge * 0.577_350_26;
+    [
+        Point3::new(-edge / 2.0, -h, 0.0),
+        Point3::new(edge / 2.0, -h, 0.0),
+        Point3::new(0.0, 2.0 * h, 0.0),
+    ]
+}
+
+/// The parallel-ray test compared twice the projected triangle area with a
+/// constant 1e-5, so every ray through a mesh of 1 mm triangles missed.
+#[test]
+fn rays_hit_a_triangle_of_any_size() -> Result<(), Box<dyn Error>> {
+    let Some(ctx) = require_gpu()? else {
+        return Ok(());
+    };
+    let down = Vector3::new(0.0, 0.0, -1.0);
+    for edge in EDGES {
+        // The last ray starts past the old "no hit yet" distance of 999999.
+        let rays = [1.0f32, 0.25, 2e6].map(|z| (Point3::new(0.0, 0.0, z), down));
+        let hits = cv_hal::gpu_kernels::raycasting_gpu::cast_rays(
+            ctx,
+            &rays,
+            &equilateral(edge),
+            &[[0, 1, 2]],
+        )?;
+        for ((origin, _), hit) in rays.iter().zip(&hits) {
+            let Some((t, _, normal)) = hit else {
+                panic!("edge {edge:e}: the ray from z = {} missed", origin.z);
+            };
+            assert!((t / origin.z - 1.0).abs() < 1e-5, "edge {edge:e}: t = {t}");
+            assert!((normal - Vector3::z()).norm() < 1e-5, "{normal:?}");
+        }
+        // The distance is in units of the direction's length.
+        let long = [(Point3::new(0.0, 0.0, 1.0), Vector3::new(0.0, 0.0, -4.0))];
+        let hits = cv_hal::gpu_kernels::raycasting_gpu::cast_rays(
+            ctx,
+            &long,
+            &equilateral(edge),
+            &[[0, 1, 2]],
+        )?;
+        assert!((hits[0].unwrap().0 - 0.25).abs() < 1e-6, "{:?}", hits[0]);
+        // A ray in the triangle's plane is still parallel to it.
+        let grazing = [(Point3::new(-2.0 * edge, 0.0, 0.0), Vector3::x())];
+        let hits = cv_hal::gpu_kernels::raycasting_gpu::cast_rays(
+            ctx,
+            &grazing,
+            &equilateral(edge),
+            &[[0, 1, 2]],
+        )?;
+        assert!(hits[0].is_none(), "edge {edge:e}: {:?}", hits[0]);
+    }
+    Ok(())
+}
+
+/// A mesh with no faces or no vertices has a zero-size buffer, which cannot be
+/// bound: the call panicked in wgpu. Every ray misses it.
+#[test]
+fn rays_miss_an_empty_mesh() -> Result<(), Box<dyn Error>> {
+    let Some(ctx) = require_gpu()? else {
+        return Ok(());
+    };
+    let rays = [(Point3::new(0.0, 0.0, 1.0), Vector3::new(0.0, 0.0, -1.0)); 2];
+    let triangle = equilateral(1.0);
+    for (vertices, faces) in [
+        (&triangle[..], &[][..]),
+        (&[][..], &[[0u32, 1, 2]][..]),
+        (&[][..], &[][..]),
+    ] {
+        let hits = cv_hal::gpu_kernels::raycasting_gpu::cast_rays(ctx, &rays, vertices, faces)?;
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(Option::is_none), "{hits:?}");
+    }
+    Ok(())
+}
+
+/// The accumulated normal has the length of twice the area. It was replaced
+/// with (0, 1, 0) when shorter than 1e-4, that is for edges below 1 cm.
+#[test]
+fn vertex_normals_do_not_depend_on_the_mesh_scale() -> Result<(), Box<dyn Error>> {
+    let Some(ctx) = require_gpu()? else {
+        return Ok(());
+    };
+    for edge in EDGES {
+        let normals = cv_hal::gpu_kernels::mesh_gpu::compute_vertex_normals(
+            ctx,
+            &equilateral(edge),
+            &[[0, 1, 2]],
+        )?;
+        for n in &normals {
+            assert!((n - Vector3::z()).norm() < 1e-5, "edge {edge:e}: {n:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The normals of a plane seen by a 525-pixel-focal-length depth camera from
+/// 1 m. Neighbouring vertices are 2 mm apart, so the summed cross products
+/// were below the same 1e-4 and every normal came back as (0, 1, 0).
+#[test]
+fn normal_map_of_a_depth_camera_at_one_metre() -> Result<(), Box<dyn Error>> {
+    let Some(ctx) = require_gpu()? else {
+        return Ok(());
+    };
+    let (w, h) = (16u32, 12u32);
+    // z = 1 + 0.5 x: with x = u z, z = 1 / (1 - 0.5 u).
+    let vertices: Vec<Vector3<f32>> = (0..w * h)
+        .map(|i| {
+            let u = ((i % w) as f32 - 7.5) / 525.0;
+            let v = ((i / w) as f32 - 5.5) / 525.0;
+            let z = 1.0 / (1.0 - 0.5 * u);
+            Vector3::new(u * z, v * z, z)
+        })
+        .collect();
+    let normals = cv_hal::gpu_kernels::odometry_gpu::compute_normal_map(ctx, &vertices, w, h)?;
+    let want = Vector3::new(0.5f32, 0.0, -1.0).normalize();
+    for (i, n) in normals.iter().enumerate() {
+        assert!(
+            n.dot(&want).abs() > 0.9999,
+            "pixel {i}: {n:?}, want {want:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Tiled brute-force normals ignored every neighbour closer than 1 cm, so a
+/// cloud sampled at 1 mm had none and got the fallback (0, 0, 1).
+#[test]
+fn tiled_normals_use_neighbours_closer_than_a_centimetre() -> Result<(), Box<dyn Error>> {
+    let Some(ctx) = require_gpu()? else {
+        return Ok(());
+    };
+    for spacing in [1.0f32, 1e-3, 1e-4] {
+        // The plane z = x, 8 x 8 points.
+        let points: Vec<Vector3<f32>> = (0..64)
+            .map(|i| {
+                let x = (i % 8) as f32 * spacing;
+                Vector3::new(x, (i / 8) as f32 * spacing, x)
+            })
+            .collect();
+        let normals =
+            cv_hal::gpu_kernels::pointcloud_gpu::compute_normals_tiled_gpu(ctx, &points, 8)?;
+        let want = Vector3::new(1.0f32, 0.0, -1.0).normalize();
+        for (i, n) in normals.iter().enumerate() {
+            assert!(
+                n.dot(&want).abs() > 0.999,
+                "spacing {spacing:e}, {i}: {n:?}"
+            );
+        }
+    }
+    Ok(())
+}

@@ -77,12 +77,12 @@ remaining B source, `spatial.rs`, is not reachable through `dispatch`.
 
 ## Summary
 
-83 integer divisions or modulos, spread over 32 of the 115 sources that naga
-accepts (67 table rows):
+81 integer divisions or modulos, spread over 32 of the 115 sources that naga
+accepts (65 table rows):
 
 | class | sites | rows | before this audit |
 | --- | ---: | ---: | --- |
-| A, nonzero constant | 46 | 32 | 55 |
+| A, nonzero constant | 44 | 30 | 55 |
 | B, host-guaranteed | 2 | 2 | 4 (`feature_collection_f32.wgsl` moved to S) |
 | S, shader-proven | 35 | 33 | 8 |
 | C, needs a guard | 0 | 0 | 20 |
@@ -161,7 +161,6 @@ Each guard is in the shader, so it also covers the raw-uniform `dispatch` path.
 | `crates/hal/shaders/remap.wgsl` | `%` | `2 * n - 2` | 1 | S | Reflect101 branch runs only for `n != 1`. With `n >= 1` (guard added), `2n - 2 >= 2`. |
 | `crates/hal/shaders/remap.wgsl` | `%` | `2 * n` | 1 | S | Reflect branch, `n >= 1` (guard added), even |
 | `crates/hal/shaders/remap.wgsl` | `%` | `i32(len)` | 1 | S | Wrap branch, `n >= 1` (guard added) |
-| `crates/hal/shaders/remap.wgsl` | `/` | `4u` | 1 | A | literal |
 | `crates/hal/shaders/resize.wgsl` | `/` | `4u` | 1 | A | literal |
 | `crates/hal/shaders/sift_descriptor.wgsl` | `%` | `8` | 2 | A | literal (signed, not -1) |
 | `crates/hal/shaders/sift_extrema.wgsl` | `/` | `4u` | 1 | A | literal |
@@ -172,7 +171,6 @@ Each guard is in the shader, so it also covers the raw-uniform `dispatch` path.
 | `crates/hal/shaders/undistort.wgsl` | `%` | `2 * n - 2` | 1 | S | as `remap.wgsl`, the same `map_coord` (guard added) |
 | `crates/hal/shaders/undistort.wgsl` | `%` | `2 * n` | 1 | S | as `remap.wgsl` (guard added) |
 | `crates/hal/shaders/undistort.wgsl` | `%` | `i32(len)` | 1 | S | as `remap.wgsl` (guard added) |
-| `crates/hal/shaders/undistort.wgsl` | `/` | `4u` | 1 | A | literal |
 | `crates/hal/shaders/vector_ops.wgsl` | `/` | `2u` | 1 | A | literal |
 | `crates/hal/src/gpu_kernels/feature_collection.wgsl` | `%` | `params_2.width` | 1 | S | inside `total_idx < width * height`, which is false for width 0 (guard added: the division used to come before the check) |
 | `crates/hal/src/gpu_kernels/feature_collection.wgsl` | `/` | `params_2.width` | 1 | S | as above |

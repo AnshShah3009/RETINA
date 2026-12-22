@@ -176,3 +176,35 @@ fn gpu_two_pass_mesh_lies_on_the_integrated_wall() {
         cv_hal::gpu_kernels::marching_cubes::extract_mesh_v2(gpu, &vol, VOXEL, 0.0).unwrap();
     check_on_wall("gpu two-pass", &verts);
 }
+
+/// `max_triangles` truncates the mesh, on both backends. On the GPU the
+/// counter keeps counting past the limit, so reading that many vertices back
+/// ran off the end of the buffer (a wgpu panic); and the last triangle that
+/// fits was counted but never written.
+#[test]
+fn max_triangles_truncates_the_mesh() {
+    let vol = integrated_volume();
+    let cpu = CpuBackend::new().expect("cpu backend");
+    let full = cpu.tsdf_extract_mesh(&vol, VOXEL, 0.0, 100_000).unwrap();
+    let triangles = full.len() as u32 / 3;
+    let gpu = get_gpu_context();
+    let on_gpu = gpu.map(|g| vol.to_gpu_ctx(g).expect("upload volume"));
+    for max in [0, 1, triangles / 2, triangles - 1, triangles, triangles + 1] {
+        let want = max.min(triangles) as usize * 3;
+        let mut meshes = vec![("cpu", cpu.tsdf_extract_mesh(&vol, VOXEL, 0.0, max).unwrap())];
+        if let (Some(gpu), Some(on_gpu)) = (gpu, &on_gpu) {
+            meshes.push((
+                "gpu",
+                gpu.tsdf_extract_mesh(on_gpu, VOXEL, 0.0, max).unwrap(),
+            ));
+        }
+        for (label, mesh) in meshes {
+            assert_eq!(mesh.len(), want, "{label}, at most {max} triangles");
+            // `w` is 1 in every vertex the kernels write.
+            for v in &mesh {
+                assert_eq!(v.pos()[3], 1.0, "{label}, at most {max}: {v:?}");
+                assert!((v.pos()[2] - WALL_Z).abs() < 0.25 * VOXEL, "{label}: {v:?}");
+            }
+        }
+    }
+}

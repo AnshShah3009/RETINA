@@ -407,6 +407,33 @@ fn test_radius_search_all_within() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Only the 1024 nearest points were ever returned, without an error.
+#[test]
+fn test_radius_search_returns_more_than_1024_neighbours() -> Result<(), Box<dyn Error>> {
+    let Some(ctx) = require_gpu()? else {
+        return Ok(());
+    };
+
+    // 3000 points on a line, 1 apart, from far to near.
+    let points: Vec<Vector3<f32>> = (0..3000)
+        .rev()
+        .map(|i| Vector3::new(i as f32, 0.0, 0.0))
+        .collect();
+    let queries = vec![Vector3::zeros(), Vector3::new(1500.0, 0.0, 0.0)];
+    let kdtree = cv_hal::gpu_kernels::spatial_gpu::build_kdtree(ctx, &points)?;
+    let result =
+        cv_hal::gpu_kernels::spatial_gpu::batch_radius_search(ctx, &kdtree, &queries, 1100.0)?;
+
+    assert_eq!(result[0].len(), 1101);
+    assert_eq!(result[1].len(), 2201);
+    // Nearest first, with the distance and not its square.
+    for (i, &(index, distance)) in result[0].iter().enumerate() {
+        assert_eq!((index, distance), (2999 - i as u32, i as f32));
+    }
+
+    Ok(())
+}
+
 #[test]
 fn test_radius_search_none_within() -> Result<(), Box<dyn Error>> {
     let Some(ctx) = require_gpu()? else {

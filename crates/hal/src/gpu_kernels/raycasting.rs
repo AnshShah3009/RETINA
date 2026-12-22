@@ -74,6 +74,10 @@ const _: () = {
     assert!(std::mem::align_of::<GpuHit>() == 4);
 };
 
+/// Nearest hit of every ray as (distance, point, normal), `None` for a miss.
+///
+/// The distance is in units of the direction's length: the point is
+/// `origin + direction * distance`.
 #[allow(clippy::type_complexity)]
 pub fn cast_rays(
     ctx: &GpuContext,
@@ -84,6 +88,10 @@ pub fn cast_rays(
     let num_rays = rays.len();
     if num_rays == 0 {
         return Ok(Vec::new());
+    }
+    // Nothing to hit, and a zero-size buffer cannot be bound.
+    if vertices.is_empty() || faces.is_empty() {
+        return Ok(vec![None; num_rays]);
     }
 
     // 1. Prepare buffers with proper alignment (vec3 in storage = 16 bytes)

@@ -121,11 +121,11 @@ fn cases() -> Vec<Case> {
         ),
         // Params: src_w, src_h, dst_w, dst_h, interpolation (2 = cubic), border (2 = wrap).
         case(
-            "remap 4K u8 bicubic Wrap",
+            "remap 4K f32 bicubic Wrap",
             &read("shaders/remap.wgsl"),
             "main",
             &[W, H, W, H, 2, 2, 0],
-            ((W / 4).div_ceil(16), H.div_ceil(16), 1),
+            image_groups,
         ),
         // Params: width, height, low, high, l2, tg22.
         case(
