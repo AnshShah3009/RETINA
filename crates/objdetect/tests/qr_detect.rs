@@ -377,3 +377,55 @@ fn finds_nothing_where_there_is_nothing() {
     assert!(detector.detect(&colour).is_err());
     assert!(detector.detect_and_decode(&colour).is_err());
 }
+
+/// Scribbled, cropped and random pictures: no panic, and never a wrong text.
+#[test]
+fn spoilt_pictures_are_not_misread() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as usize % n
+    };
+    let detector = QrDetector::new();
+    for line in include_str!("fixtures/qr/views.txt").lines().take(5) {
+        let f: Vec<&str> = line.split(' ').collect();
+        let path = format!("{}/tests/fixtures/qr/{}", env!("CARGO_MANIFEST_DIR"), f[0]);
+        let img = image::open(&path).unwrap().into_luma8();
+        for _ in 0..40 {
+            let mut img = img.clone();
+            for _ in 0..below(6) {
+                let (x0, y0) = (below(img.width() as usize), below(img.height() as usize));
+                let (w, h, v) = (1 + below(60), 1 + below(60), below(256) as u8);
+                for y in y0..(y0 + h).min(img.height() as usize) {
+                    for x in x0..(x0 + w).min(img.width() as usize) {
+                        img.put_pixel(x as u32, y as u32, image::Luma([v]));
+                    }
+                }
+            }
+            let (w, h) = (
+                1 + below(img.width() as usize) as u32,
+                1 + below(img.height() as usize) as u32,
+            );
+            let whole = below(2) == 0;
+            let img = if whole {
+                img
+            } else {
+                image::imageops::crop_imm(&img, 0, 0, w, h).to_image()
+            };
+            let (w, h) = (img.width() as usize, img.height() as usize);
+            let found = detector
+                .detect_and_decode(&tensor(img.into_raw(), w, h))
+                .unwrap();
+            for code in found {
+                assert_eq!(code.code.text().as_deref(), Some(f[1]), "{}", f[0]);
+            }
+        }
+    }
+    for side in [1, 2, 7, 20, 21, 64, 200] {
+        let noise = (0..side * side).map(|_| below(256) as u8).collect();
+        let found = detector.detect_and_decode(&tensor(noise, side, side));
+        assert!(found.unwrap().is_empty());
+    }
+}

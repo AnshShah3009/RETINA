@@ -1461,6 +1461,22 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | `pointcloud_transform` read rows of three values four at a time | a (1, 5, 3) cloud | `InvalidInput` on both backends |
 | `cast_rays_mesh_ctx` with a GPU runner returned triangle 0 and barycentric weights (0, 0, 0) for every hit | comparison with `cast_ray_mesh` on a grid mesh | always uses the CPU BVH, which reports both |
 
+### Found while closing the gaps to OpenCV 5.1
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| AprilTags with a single wrong cell were lost: the AprilTag dictionaries had a correction capacity of 0, copied from OpenCV 4.13, and `hamming` was always 0 | 453 damaged markers read by OpenCV 5.1 and here: 24 lost | capacities from the families' minimum distance, as in 5.1; `hamming` holds the count |
+| `BlockMatcher::compute_gpu` ignored the metric and the uniqueness ratio, searched one disparity too few, and broke ties because the upload divides by 255 | GPU against CPU over all options | unsupported options go to the CPU; the full range; whole grey levels |
+| Motion refinement in `estimate_two_view_geometry` held the denominator of the Sampson distance constant and stopped beside the minimum | comparison with a SciPy least-squares fit | the complete Jacobian |
+| `orient_normals` spread the sign depth-first in search order and kept the arbitrary sign of the first point: up to 1604 of 2500 normals of a cube were on the wrong side | comparison with Open3D 0.20 and OpenCV 5.1 | a minimum spanning forest over `1 - abs(n_a . n_b)`, each part started at its highest point |
+| `cv_3d::is_gpu_available` and `gpu_info` created and dropped a GPU device on every call | reading the code | both ask the global context |
+| `draw_text` drew every character mirrored | parity review of the font's bit order | the lowest bit of a font row is the leftmost pixel |
+| `warp_affine` with nearest interpolation took the upper pixel at exact halves, and `corner_subpix` summed as OpenCV 4.13 did | comparison with OpenCV 5.1 | halves to even; the sum of 5.x |
+| `NativeFfmpegCapture` took every video for BT.601, so grey of a BT.709 clip was up to 26 levels off, and ignored a stored rotation | comparison with OpenCV 5.1 | a filter graph that knows the label and the rotation of each frame |
+| `cargo test -p cv-videoio --features v4l2` could switch the webcam on unasked | a test run that most likely did | the test needs `CV_VIDEOIO_V4L2_DEVICE` |
+| Two PCD memory probes failed in about 1 run of 30 | a full run on a busy machine | the waiting test's thread allocated its arena during the measurement; one test runs both now |
+| `cv-math` failed the clippy step of CI on Rust 1.100 | running that step | the standard library's constants |
+
 ## A crash after the last line of a program
 
 Now and then a program that used an NVIDIA GPU dies with a segmentation fault

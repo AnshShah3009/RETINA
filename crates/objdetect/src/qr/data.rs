@@ -409,6 +409,27 @@ pub(super) fn best_segments(data: &[u8], version: usize) -> Vec<QrSegment> {
 mod tests {
     use super::*;
 
+    /// A symbol with a valid error correction can hold any bits.
+    #[test]
+    fn random_bits_are_a_message_or_nothing() {
+        let mut seed = 1u64;
+        for i in 0..20_000 {
+            let bytes: Vec<u8> = (0..i % 60)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    (seed >> 56) as u8
+                })
+                .collect();
+            for version in [1, 10, 40] {
+                if let Some(message) = read_message(&bytes, version) {
+                    let read: usize = message.segments.iter().map(|s| s.data.len()).sum();
+                    // Digits are the densest: three in ten bits.
+                    assert!(read * 10 <= bytes.len() * 8 * 3 + 10);
+                }
+            }
+        }
+    }
+
     /// Packs a string of 0 and 1 (other characters are ignored) into bytes.
     fn pack(bits: &str) -> Vec<u8> {
         let bits: Vec<u8> = bits.bytes().filter(|b| b"01".contains(b)).collect();

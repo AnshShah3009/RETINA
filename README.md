@@ -94,7 +94,7 @@ python -c "import cv_native"
 | | `cv-math`, `cv-geometry2d` | Math primitives, special functions, sparse solvers, k-d tree; 2-D geometry |
 | Images | `cv-imgproc` | Filters, morphology, colour, thresholds, histograms, warps, contours, template matching |
 | | `cv-features` | FAST, ORB, SIFT, AKAZE, BRIEF, Harris, GFTT, LBD, matchers, FLANN, retrieval |
-| | `cv-objdetect` | ArUco, ChArUco and AprilTag markers, HOG, Haar cascades |
+| | `cv-objdetect` | ArUco, ChArUco and AprilTag markers, QR codes, HOG, Haar cascades |
 | | `cv-photo` | Bilateral filtering, HDR, denoising, inpainting |
 | | `cv-video` | Background subtraction, optical flow, Kalman filtering, tracking |
 | | `cv-dnn` | ONNX inference via `tract` with OpenCV-style pre-processing |
@@ -106,12 +106,12 @@ python -c "import cv_native"
 | | `cv-localization` | Retrieval + 2-D/3-D matching + PnP localization |
 | | `cv-optimize` | Factor graphs, sparse solvers, ISAM2, Levenberg–Marquardt, `curve_fit` |
 | Signals | `cv-signal` | Filters, FFT and resampling, SciPy-style |
-| I/O and tools | `cv-io` | PLY, PCD, OBJ, STL, LAS (feature), glTF (feature), datasets (EuRoC, TUM, KITTI, COLMAP) |
-| | `cv-videoio` | Video capture (FFmpeg, V4L2) |
-| | `cv-plot`, `cv-viewer`, `cv-rendering` | Plotting, a 3-D viewer, Gaussian splatting |
+| I/O and tools | `cv-io` | PLY, PCD, OBJ, STL, LAS (feature), glTF (feature), `.splat`, datasets (EuRoC, TUM, KITTI, COLMAP) |
+| | `cv-videoio` | Colour video in and out (the `ffmpeg` program, or FFmpeg linked), GIF, image folders, V4L2 cameras |
+| | `cv-plot`, `cv-viewer`, `cv-rendering` | Plotting, a 3-D viewer, Gaussian splatting, CPU mesh rendering |
 | | `cv-eval`, `cv-cli` | Trajectory, reconstruction and retrieval metrics; the `cv-bench` CLI |
 | | `cv-distributed` | Cross-process shared-memory and VRAM coordination |
-| | `cv-python` | Python bindings (PyO3) |
+| | `cv-python` | Python bindings on NumPy arrays, see [docs/PYTHON.md](docs/PYTHON.md) |
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) shows how they depend on each other,
 how the backends fit together, and where new code belongs.
@@ -124,7 +124,7 @@ how the backends fit together, and where new code belongs.
 | `cubecl` | `cv-hal` | CubeCL kernels |
 | `mlx` | `cv-hal` | Apple MLX backend |
 | `las`, `gltf` | `cv-io` | LAS/LAZ and glTF formats |
-| `ffmpeg` | `cv-videoio` | FFmpeg capture (needs FFmpeg libraries) |
+| `ffmpeg` | `cv-videoio` | Decoding in the process (needs FFmpeg libraries, whose licence depends on their build) |
 
 ## GPU support
 
