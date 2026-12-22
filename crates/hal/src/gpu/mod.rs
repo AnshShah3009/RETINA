@@ -11,7 +11,7 @@ use wgpu::util::DeviceExt;
 use wgpu::{Backends, Device, Instance, PowerPreference, Queue, RequestAdapterOptions};
 
 mod launch;
-mod pacing;
+pub(crate) mod pacing;
 mod slice_shader;
 
 pub use launch::KernelBatch;

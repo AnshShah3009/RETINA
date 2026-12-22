@@ -43,10 +43,10 @@ const MAX_GROWTH: u64 = 4;
 /// Launch it with [`GpuContext::run_kernel`](super::GpuContext::run_kernel).
 #[derive(Debug, Clone)]
 pub struct ComputeKernel {
-    pub(super) pipeline: wgpu::ComputePipeline,
+    pub(crate) pipeline: wgpu::ComputePipeline,
     /// Whether the shader was rewritten to take a workgroup offset.
-    pub(super) sliceable: bool,
-    pub(super) cost: KernelCost,
+    pub(crate) sliceable: bool,
+    pub(crate) cost: KernelCost,
 }
 
 impl std::ops::Deref for ComputeKernel {
@@ -59,33 +59,33 @@ impl std::ops::Deref for ComputeKernel {
 
 /// Measured time of a kernel, in nanoseconds per unit of work.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct UnitCost {
+pub(crate) struct UnitCost {
     /// Per workgroup when many run at once.
-    pub(super) group: f64,
+    pub(crate) group: f64,
     /// Of a workgroup that runs alone: no dispatch is faster than that.
-    pub(super) single: f64,
+    pub(crate) single: f64,
 }
 
 impl UnitCost {
-    pub(super) fn of_dispatch(self, groups: u64, work: f64) -> f64 {
+    pub(crate) fn of_dispatch(self, groups: u64, work: f64) -> f64 {
         work * self.single.max(self.group * groups as f64)
     }
 }
 
 /// The last [`UnitCost`] of a kernel, shared by all its clones.
 #[derive(Debug, Clone, Default)]
-pub(super) struct KernelCost(Arc<Mutex<Option<UnitCost>>>);
+pub(crate) struct KernelCost(Arc<Mutex<Option<UnitCost>>>);
 
 impl KernelCost {
-    pub(super) fn get(&self) -> Option<UnitCost> {
+    pub(crate) fn get(&self) -> Option<UnitCost> {
         *lock(&self.0)
     }
 
-    pub(super) fn set(&self, cost: Option<UnitCost>) {
+    pub(crate) fn set(&self, cost: Option<UnitCost>) {
         *lock(&self.0) = cost;
     }
 
-    pub(super) fn is(&self, other: &Self) -> bool {
+    pub(crate) fn is(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
@@ -103,13 +103,13 @@ pub struct LaunchReport {
 
 /// A box of workgroups inside a dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Slice {
-    pub(super) base: [u32; 3],
-    pub(super) size: [u32; 3],
+pub(crate) struct Slice {
+    pub(crate) base: [u32; 3],
+    pub(crate) size: [u32; 3],
 }
 
 impl Slice {
-    pub(super) fn groups(&self) -> u64 {
+    pub(crate) fn groups(&self) -> u64 {
         self.size.iter().map(|&n| u64::from(n)).product()
     }
 }
@@ -117,7 +117,7 @@ impl Slice {
 /// Splits one dispatch into boxes, sized by the measured time of the previous
 /// ones. Pure arithmetic: the caller submits and measures.
 #[derive(Debug)]
-pub(super) struct Slicer {
+pub(crate) struct Slicer {
     extent: [u64; 3],
     done: u64,
     /// Most workgroups the next slice may have.
@@ -134,7 +134,7 @@ pub(super) struct Slicer {
 
 impl Slicer {
     /// `cost` is the expected time of one workgroup in nanoseconds, if known.
-    pub(super) fn new(groups: (u32, u32, u32), budget_ns: f64, cost: Option<f64>) -> Self {
+    pub(crate) fn new(groups: (u32, u32, u32), budget_ns: f64, cost: Option<f64>) -> Self {
         let limit = match cost {
             // A quarter of the budget: the estimate comes from other data.
             Some(ns) if ns > 0.0 => (budget_ns / (4.0 * ns)) as u64,
@@ -152,7 +152,7 @@ impl Slicer {
     }
 
     /// The next box, or `None` when the dispatch is complete.
-    pub(super) fn next(&self) -> Option<Slice> {
+    pub(crate) fn next(&self) -> Option<Slice> {
         let [x, y, z] = self.extent;
         if self.done >= x * y * z {
             return None;
@@ -172,8 +172,15 @@ impl Slicer {
         })
     }
 
+    /// Record that the box from [`Self::next`] ran, but that its time says
+    /// nothing about the next ones.
+    #[cfg(feature = "cubecl")]
+    pub(crate) fn skip(&mut self, slice: Slice) {
+        self.done += slice.groups();
+    }
+
     /// Record that the box from [`Self::next`] took `elapsed_ns`.
-    pub(super) fn record(&mut self, slice: Slice, elapsed_ns: f64) {
+    pub(crate) fn record(&mut self, slice: Slice, elapsed_ns: f64) {
         let groups = slice.groups();
         self.done += groups;
         let cost = elapsed_ns.max(1.0) / groups as f64;
@@ -218,7 +225,7 @@ impl Slicer {
     /// What the slices tell about the kernel, for launches with `work` units
     /// per workgroup. The time per workgroup is that of the largest box, which
     /// is the least distorted by the fixed cost of a submission.
-    pub(super) fn cost(&self, work: f64) -> Option<UnitCost> {
+    pub(crate) fn cost(&self, work: f64) -> Option<UnitCost> {
         self.largest.map(|(_, group)| UnitCost {
             group: group / work,
             single: self.single_ns.unwrap_or(0.0) / work,
@@ -236,7 +243,7 @@ struct Queued {
 
 /// Per-device state behind [`GpuContext::run_kernel`](super::GpuContext::run_kernel).
 #[derive(Debug)]
-pub(super) struct Pacer {
+pub(crate) struct Pacer {
     /// Zero when pacing is off.
     budget_ns: AtomicU64,
     /// Held while a slice runs, so that threads take turns and each slice is
@@ -252,7 +259,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Pacer {
-    pub(super) fn new(budget: Option<Duration>) -> Self {
+    pub(crate) fn new(budget: Option<Duration>) -> Self {
         let pacer = Self {
             budget_ns: AtomicU64::new(0),
             turn: Mutex::new(()),
@@ -262,32 +269,32 @@ impl Pacer {
         pacer
     }
 
-    pub(super) fn budget(&self) -> Option<Duration> {
+    pub(crate) fn budget(&self) -> Option<Duration> {
         match self.budget_ns.load(Ordering::Relaxed) {
             0 => None,
             ns => Some(Duration::from_nanos(ns)),
         }
     }
 
-    pub(super) fn set_budget(&self, budget: Option<Duration>) {
+    pub(crate) fn set_budget(&self, budget: Option<Duration>) {
         let ns = budget.map_or(0, |b| u64::try_from(b.as_nanos()).unwrap_or(u64::MAX));
         self.budget_ns.store(ns, Ordering::Relaxed);
     }
 
-    pub(super) fn turn(&self) -> MutexGuard<'_, ()> {
+    pub(crate) fn turn(&self) -> MutexGuard<'_, ()> {
         lock(&self.turn)
     }
 
     /// Expected time, in nanoseconds, of the work submitted and not yet seen
     /// to finish.
-    pub(super) fn queued_ns(&self) -> f64 {
+    pub(crate) fn queued_ns(&self) -> f64 {
         self.queued.ns.load(Ordering::Acquire) as f64
     }
 
     /// Account for kernels submitted just now without waiting, expected to
     /// take `expected_ns` together. Their estimates are dropped if that turns
     /// out to be much too low, so that their next launch is measured again.
-    pub(super) fn track(&self, queue: &wgpu::Queue, costs: Vec<KernelCost>, expected_ns: f64) {
+    pub(crate) fn track(&self, queue: &wgpu::Queue, costs: Vec<KernelCost>, expected_ns: f64) {
         let expected = expected_ns.ceil() as u64;
         let budget = self.budget_ns.load(Ordering::Relaxed) as f64;
         self.queued.ns.fetch_add(expected, Ordering::AcqRel);
@@ -308,7 +315,7 @@ impl Pacer {
 
 /// The slice budget for a device: `CV_GPU_SLICE_MS` if set (0 turns pacing
 /// off), otherwise by the kind of GPU.
-pub(super) fn default_budget(kind: wgpu::DeviceType, shares_memory: bool) -> Option<Duration> {
+pub(crate) fn default_budget(kind: wgpu::DeviceType, shares_memory: bool) -> Option<Duration> {
     let automatic = match kind {
         // A software adapter runs on the CPU, which the system can preempt.
         wgpu::DeviceType::Cpu => None,

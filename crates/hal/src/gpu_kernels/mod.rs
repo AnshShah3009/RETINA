@@ -104,7 +104,7 @@ pub(crate) fn zeros_tensor<T: bytemuck::Pod + std::fmt::Debug + 'static>(
 
 /// Most items that one invocation visits in a pass of [`run_in_passes`]. A
 /// multiple of the 256-item tiles that some kernels stage.
-const ITEMS_PER_PASS: u32 = 1 << 14;
+pub(crate) const ITEMS_PER_PASS: u32 = 1 << 14;
 
 /// Launch a kernel in which every invocation loops over all of `items`, such as
 /// the targets of a brute-force search, a stretch of the items at a time.
@@ -190,6 +190,8 @@ pub mod convolve;
 pub mod cubecl_advanced;
 #[cfg(feature = "cubecl")]
 pub mod cubecl_backend;
+#[cfg(feature = "cubecl")]
+pub mod cubecl_launch;
 #[cfg(feature = "cubecl")]
 pub mod cubecl_optimized;
 #[cfg(feature = "cubecl")]
