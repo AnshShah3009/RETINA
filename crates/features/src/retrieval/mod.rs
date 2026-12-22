@@ -3,8 +3,9 @@
 //! This module adds the database-search half of a visual-localization system on
 //! top of the existing ORB/BRIEF descriptors and matching code. It provides:
 //!
-//! - [`Vocabulary`]: a binary-descriptor *vocabulary* (a set of visual words)
-//!   trained with k-medians under the Hamming distance.
+//! - [`Vocabulary`]: a *vocabulary* (a set of visual words) trained with
+//!   k-medians under the Hamming distance for binary descriptors, or k-means
+//!   under the Euclidean distance for 128-byte SIFT descriptors.
 //! - [`BowVector`]: sparse, TF-IDF weighted bag-of-words vectors with L1/L2
 //!   similarity scoring.
 //! - [`BowDatabase`]: an inverted-file image database that answers top-`k`
