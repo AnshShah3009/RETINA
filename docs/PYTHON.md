@@ -9,6 +9,22 @@ maturin develop --release          # build and install into the active environme
 python -c "import cv_native; print(cv_native.__version__)"
 ```
 
+| Module | Content |
+|---|---|
+| `imgproc` | filters, edges, morphology, resize and warps, thresholds, histograms, contours, Hough lines |
+| `features` | FAST, Harris, Shi-Tomasi, ORB, SIFT, AKAZE, BRIEF, LBD; matching |
+| `geometry` | `PointCloud`, `TriangleMesh`, `KDTree`, `TSDFVolume`; normals, registration, reconstruction |
+| `slam` | RGB-D and monocular camera tracking |
+| `optimize` | factor graphs, iSAM2, Nelder-Mead, conjugate gradients |
+| `signal` | Fourier transform, Welch, Butterworth, peaks |
+| `photo` | inpainting, denoising, tone mapping |
+| `video` | GIF files and image sequences |
+| `dnn` | ONNX networks |
+| `runtime` | device choice and shared GPU memory |
+
+`help(cv_native.imgproc.canny)` shows the arguments and an example of a function.
+[python_examples](../python_examples/README.md) has complete scripts.
+
 The package is not on PyPI. `maturin build --release` writes a wheel to
 `target/wheels`; one wheel serves every CPython from 3.10 on (`abi3`).
 
@@ -60,7 +76,13 @@ a `NotImplementedError`, everything else a `RuntimeError`. A panic inside RETINA
 
 **Devices.** Importing the package starts no GPU. Functions with a GPU version follow
 `runtime.set_device("auto" | "cpu" | "gpu")`, or `with runtime.use_device("cpu"):` for
-one block. `runtime.devices()` lists what there is.
+one block. `runtime.devices()` lists what there is. Where the GPU version of a function
+gives another result than the CPU version, the binding uses the CPU and a comment says why:
+warps, some borders, and `slam.Slam`.
+
+**Differences from OpenCV.** The docstring names the OpenCV function that a function
+stands for, and says where the two differ. The reference is OpenCV 5; the tests also accept
+OpenCV 4, whose warps round positions to 1/32 pixel.
 
 ## Adding a binding
 
@@ -108,7 +130,9 @@ pytest
 
 `test_package.py` holds the rules for the whole package: the stubs agree with the module
 (`mypy.stubtest`), every public function has a docstring that names each argument, every
-example in a docstring runs, and importing loads no GPU driver.
+example in a docstring runs, and importing loads no GPU driver. `test_examples.py` runs the
+scripts in `python_examples`. Tests that need a GPU, `cv2`, `open3d`, `scipy` or `PIL` are
+skipped when it is missing.
 
 The two Rust test groups run with `cargo`; the second needs a libpython to link to:
 
