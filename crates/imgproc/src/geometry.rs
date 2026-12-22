@@ -1,6 +1,6 @@
 use crate::channels::{Image8, border_value, from_planes, round_to_u8, to_planes};
 use crate::convolve::hal_border;
-use crate::sampling::{Coordinates, LANES, NearestRule, Sampling, sample_image};
+use crate::sampling::{Coordinates, LANES, Sampling, sample_image};
 use crate::{BorderMode, Interpolation};
 use cv_core::{CpuTensor, Tensor, TensorShape, storage::Storage};
 use cv_hal::compute::ComputeDevice;
@@ -139,29 +139,6 @@ pub fn warp_perspective_ex_ctx<P: Pixel<Subpixel = u8>>(
     border: BorderMode,
     group: &RuntimeRunner,
 ) -> Image8<P> {
-    warp_forward_matrix(
-        src,
-        matrix,
-        width,
-        height,
-        interpolation,
-        border,
-        group,
-        NearestRule::HalfEven,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn warp_forward_matrix<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
-    matrix: &Matrix3<f32>,
-    width: u32,
-    height: u32,
-    interpolation: Interpolation,
-    border: BorderMode,
-    group: &RuntimeRunner,
-    nearest: NearestRule,
-) -> Image8<P> {
     // Both public warp entry points take an OpenCV-style forward (src -> dst)
     // transform. The sampling below is an inverse map (dst -> src), so invert
     // the caller's matrix once here. `warp_affine_ex_ctx` delegates to this
@@ -189,7 +166,6 @@ fn warp_forward_matrix<P: Pixel<Subpixel = u8>>(
 
     let sampling = Sampling {
         interpolation,
-        nearest,
         border,
     };
     sample_image(src, width, height, sampling, Projection::new(inv))
@@ -366,17 +342,8 @@ pub fn warp_affine_ex_ctx<P: Pixel<Subpixel = u8>>(
         return result;
     }
 
-    // `warp_forward_matrix` inverts the forward matrix itself.
-    warp_forward_matrix(
-        src,
-        &matrix,
-        width,
-        height,
-        interpolation,
-        border,
-        group,
-        NearestRule::HalfUp,
-    )
+    // `warp_perspective_ex_ctx` inverts the forward matrix itself.
+    warp_perspective_ex_ctx(src, &matrix, width, height, interpolation, border, group)
 }
 
 pub fn remap_ex<P: Pixel<Subpixel = u8>>(
@@ -456,7 +423,6 @@ fn remap_cpu<P: Pixel<Subpixel = u8>>(
 ) -> Image8<P> {
     let sampling = Sampling {
         interpolation,
-        nearest: NearestRule::HalfEven,
         border,
     };
     let maps = Maps {

@@ -22,39 +22,10 @@ pub(crate) const LANES: usize = 8;
 /// Coordinates beyond this are as far outside any image as this one.
 const FAR: f32 = 1e9;
 
-/// How `INTER_NEAREST` turns a source coordinate into a pixel index. OpenCV
-/// is not consistent between its own warps, so each entry point names its
-/// rule:
-///
-/// * `warpAffine` computes `(X0 + adelta) >> AB_BITS` with a `+0.5` round
-///   delta, i.e. `floor(x + 0.5)`: halves round up, `-0.5` goes to 0;
-/// * `warpPerspective` and `remap` use `saturate_cast<int>` / `cvRound`, which
-///   rounds halves to even: `0.5 -> 0`, `1.5 -> 2`, `2.5 -> 2`.
-///
-/// `f32::round` (halves away from zero) matched neither: `2.5 -> 3` against
-/// cv2's 2 in `remap`/`warpPerspective`, and `-0.5 -> -1` (a border pixel)
-/// against cv2's 0 in `warpAffine`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NearestRule {
-    HalfUp,
-    HalfEven,
-}
-
-impl NearestRule {
-    #[inline(always)]
-    fn round<S: Simd>(self, v: f32x8<S>) -> f32x8<S> {
-        match self {
-            NearestRule::HalfUp => (v + 0.5).floor(),
-            NearestRule::HalfEven => v.round_ties_even(),
-        }
-    }
-}
-
 /// How [`sample_image`] reads its source.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sampling {
     pub(crate) interpolation: Interpolation,
-    pub(crate) nearest: NearestRule,
     pub(crate) border: BorderMode,
 }
 
@@ -378,7 +349,7 @@ trait Sampler<const C: usize>: Copy + Sync {
 }
 
 #[derive(Clone, Copy)]
-struct Nearest<'a, const C: usize>(Source<'a, 1, C>, NearestRule);
+struct Nearest<'a, const C: usize>(Source<'a, 1, C>);
 
 impl<const C: usize> Sampler<C> for Nearest<'_, C> {
     #[inline(always)]
@@ -390,8 +361,9 @@ impl<const C: usize> Sampler<C> for Nearest<'_, C> {
         y: f32x8<S>,
         out: &mut [[u8; C]; LANES],
     ) {
-        let Nearest(source, rule) = self;
-        let (x, y) = (rule.round(x), rule.round(y));
+        let source = &self.0;
+        // Halves to even, as `v_round` in OpenCV 5.1's warp_kernels.simd.hpp.
+        let (x, y) = (x.round_ties_even(), y.round_ties_even());
         if let Some(first) = source.inside(x, y) {
             for (out, first) in out.iter_mut().zip(first) {
                 let first = first as usize;
@@ -504,7 +476,7 @@ fn sample_image_at<P: Pixel<Subpixel = u8>>(
                     level,
                     dst,
                     coordinates,
-                    Nearest(Source::<1, C>::new(src, border), sampling.nearest),
+                    Nearest(Source::<1, C>::new(src, border)),
                 );
             }
             // Area averaging is a resize of a rectangle, not a sample at one
@@ -621,10 +593,7 @@ mod tests {
         };
         let value = match sampling.interpolation {
             Interpolation::Nearest => {
-                let index = |v: f32| match sampling.nearest {
-                    NearestRule::HalfUp => (v + 0.5).floor() as isize,
-                    NearestRule::HalfEven => v.round_ties_even() as isize,
-                };
+                let index = |v: f32| v.round_ties_even() as isize;
                 return source.pixel(index(x), index(y));
             }
             Interpolation::Linear | Interpolation::Area => {
@@ -713,16 +682,14 @@ mod tests {
             BorderMode::Reflect101,
             BorderMode::Wrap,
         ] {
-            for (interpolation, nearest) in [
-                (Interpolation::Nearest, NearestRule::HalfEven),
-                (Interpolation::Nearest, NearestRule::HalfUp),
-                (Interpolation::Linear, NearestRule::HalfEven),
-                (Interpolation::Cubic, NearestRule::HalfEven),
-                (Interpolation::Lanczos, NearestRule::HalfEven),
+            for interpolation in [
+                Interpolation::Nearest,
+                Interpolation::Linear,
+                Interpolation::Cubic,
+                Interpolation::Lanczos,
             ] {
                 let sampling = Sampling {
                     interpolation,
-                    nearest,
                     border,
                 };
                 let source = Source::<1, C>::new(&src, border);
