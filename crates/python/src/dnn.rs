@@ -104,9 +104,10 @@ impl PyDnnNet {
             .preprocess(&dyn_img, &self.runner)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
 
-        // Full DNN inference — release the GIL for the compute.
+        // Full DNN inference — release the GIL for the compute, and stay on the
+        // threads that the workload hint chose.
         let outputs = py
-            .detach(|| self.inner.forward(&input_tensor))
+            .detach(|| self.runner.run(|| self.inner.forward(&input_tensor)))
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
 
         let mut py_outputs = Vec::with_capacity(outputs.len());

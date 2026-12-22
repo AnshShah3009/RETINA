@@ -61,6 +61,23 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - `cv-sfm` and `cv-localization` work with SIFT; `View::from_descriptors`.
 - `cv-localization`: several retrieved views are solved together, and landmarks are
   matched again near their projection (`pooled_views`, `rematch_radius`).
+- `cv-slam`: `Slam` closes loops: it recognises a place by its bag of words, checks
+  it by PnP, corrects the poses (with scale, for a monocular map) and merges the
+  points. `process_stereo_images` tracks a rectified stereo pair.
+- `cv-optimize`: `BundleProblem`, a bundle adjustment on the reduced camera system
+  with robust losses and shared intrinsics; `SimilarityGraph`; `BlockCholesky`.
+- `cv-dnn`: `DnnNet::run` with any number of named inputs and outputs of seven
+  types; `blob_from_images`, bit-identical to OpenCV's `blobFromImage`; the optional
+  `ort` feature loads ONNX Runtime at run time for CPU, CUDA and AMD NPUs, and
+  `DnnNet::report` tells what a network runs on.
+- `cv-imgproc`: the conversions of `cv2.cvtColor` for u8 and f32 (HSV, HLS, Lab, Luv,
+  YCrCb, YUV, XYZ, 4:2:0 and 4:2:2 video formats, Bayer); `median_blur`;
+  `get_affine_transform`, `get_perspective_transform`, `perspective_transform`.
+- `cv-imgproc`: filters, morphology, warps and `remap` take RGB, RGBA and any other
+  u8 image.
+- `cv-video`: `Mog2` marks shadows and takes colour frames, with the masks of
+  OpenCV's MOG2.
+- `cv-hal`: `gaussian_blur_with_border` and `sobel_with_border` on every backend.
 
 ### Changed
 
@@ -122,6 +139,13 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   `max_homography_ratio`; `PairModelDiagnostic` gains `motion` and `rotation_inliers`.
 - `cv-sfm` verifies and seeds image pairs with the 5-point solver, in parallel.
 - `LocalizationResult::inliers` counts each query keypoint once.
+- **Breaking:** `ComputeContext` has two new required methods,
+  `gaussian_blur_with_border` and `sobel_with_border`.
+- **Breaking:** `stereo_match` returns `NotSupported` for semi-global matching, which
+  it had answered with block matching.
+- `Slam::new` turns loop closure on; map point indices change when a loop closes.
+- `Mog2` with `detect_shadows` uses OpenCV's algorithm, so its masks can differ from
+  before. One-channel networks get BT.601 luma from `DnnNet::preprocess`.
 
 ### Security
 
@@ -132,6 +156,12 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- `cv-dnn`: colour models got grey images from `DnnNet::preprocess`.
+- `cv-imgproc`: Gaussian blur, Sobel and morphology honour the border on a GPU; they
+  replicated the edge. `remap` handles infinite and NaN coordinates.
+- `cv-calib3d`: `SgmMatcher` gives semi-global results on machines with a GPU.
+- `cv-hal`: `compute_sift_descriptors` returns OpenCV's descriptors on CPU and GPU.
+- `cv-optimize`: `PoseGraph` reaches the minimum on loops that do not close.
 - `cv-calib3d`: `HandEyeMethod` and `RobotWorldHandEyeMethod` select the solver they
   name; every variant ran the same one. Motions about a single axis return `None`
   instead of an arbitrary transform.
@@ -347,6 +377,11 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Performance
 
+- GPU brute-force k-NN is 1.3 to 3.4 times faster up to k = 32, and 7 to 36 times at
+  k = 128 (RTX 5070 Ti).
+- `PoseGraph` is sparse: 400 nodes take 23 ms instead of 36 s.
+- `cv-dnn` runs networks on all threads; ResNet-18 is about 3.6 times faster.
+- Dilation and erosion with rectangles are 4 to 20 times faster.
 - `cv-features`: matching with a cross-check compares only the descriptors that a
   surviving match points at, and the L2 distance is vectorised.
 - `cv-hal`: GPU ICP normal equations of a million pairs take 3 ms instead of 7.5 s

@@ -5,6 +5,7 @@ struct Params {
     is_vertical: u32, // 0: Horizontal, 1: Vertical
     border_mode: u32, // 0: Constant, 1: Replicate, 2: Reflect, 3: Wrap, 4: Reflect101
     channels: u32, // number of interleaved planes; 1 for greyscale
+    border_value: f32, // sample outside the image, for a constant border
 }
 
 @group(0) @binding(0) var<storage, read> input_data: array<f32>;
@@ -28,7 +29,7 @@ fn get_input_index(x: i32, y: i32, ch: i32) -> i32 {
     var ix = x;
     var iy = y;
 
-    if (params.border_mode == 0u) { // Constant (black)
+    if (params.border_mode == 0u) { // Constant
         if (ix < 0 || ix >= w || iy < 0 || iy >= h) {
             return -1;
         }
@@ -102,7 +103,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
         
         let input_idx = get_input_index(ix, iy, ch);
-        var val = 0.0;
+        var val = params.border_value;
         if (input_idx >= 0) {
             val = input_data[input_idx];
         }
