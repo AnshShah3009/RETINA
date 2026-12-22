@@ -54,7 +54,7 @@ pub fn corner_subpix(
     )
 }
 
-/// OpenCV 4.13's `cornerSubPix(image, corners, win, zero_zone, criteria)`.
+/// OpenCV 5.1's `cornerSubPix(image, corners, win, zero_zone, criteria)`.
 ///
 /// `win` is the half-size `(width, height)` of the search window and
 /// `zero_zone` the half-size of a dead zone in its middle whose pixels get
@@ -197,25 +197,24 @@ fn get_rect_sub_pix_u8_f32(
     let ipy = cy.floor() as i64;
     let (sw, sh) = (src_w as i64, src_h as i64);
     let (ww, wh) = (win_w as i64, win_h as i64);
-    let px = |x: usize, y: usize| src[y * src_w + x] as f32;
 
     if 0 <= ipx && ipx + ww < sw && 0 <= ipy && ipy + wh < sh {
         let mut a = cx - ipx as f32;
         let b = cy - ipy as f32;
         a = a.max(0.0001);
+        // Four products summed left to right in `f32`, as OpenCV 5 does it.
+        // 4.x carried a scaled running sum along the row instead.
+        let a11 = (1.0 - a) * (1.0 - b);
         let a12 = a * (1.0 - b);
+        let a21 = (1.0 - a) * b;
         let a22 = a * b;
-        let b1 = 1.0 - b;
-        let b2 = b;
-        let s = (1.0 - a as f64) / a as f64;
         let (x0, y0) = (ipx as usize, ipy as usize);
-        for r in 0..win_h {
-            let y = y0 + r;
-            let mut prev = (1.0 - a) * (b1 * px(x0, y) + b2 * px(x0, y + 1));
-            for j in 0..win_w {
-                let t = a12 * px(x0 + j + 1, y) + a22 * px(x0 + j + 1, y + 1);
-                dst[r * win_w + j] = prev + t;
-                prev = (t as f64 * s) as f32;
+        for (r, out) in dst.chunks_exact_mut(win_w).take(win_h).enumerate() {
+            let start = (y0 + r) * src_w + x0;
+            let top = src[start..=start + win_w].windows(2);
+            let bottom = src[start + src_w..=start + src_w + win_w].windows(2);
+            for ((v, t), u) in out.iter_mut().zip(top).zip(bottom) {
+                *v = a11 * t[0] as f32 + a12 * t[1] as f32 + a21 * u[0] as f32 + a22 * u[1] as f32;
             }
         }
         return;
