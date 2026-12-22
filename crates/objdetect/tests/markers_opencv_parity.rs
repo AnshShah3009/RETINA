@@ -633,45 +633,8 @@ fn draws_opencv_markers() {
     assert_ne!(px[7 * 34 + 16], px[7 * 34 + 18]);
 }
 
-/// `markers` boards are boards of `charuco::CharucoBoard`: on the board
-/// drawn here (identical to OpenCV's), `charuco::CharucoDetector` finds every
-/// corner OpenCV's `CharucoDetector` finds, with the same ids, on the true
-/// corner positions.
-#[test]
-fn charuco_detector_reads_drawn_boards() {
-    let board = create_charuco_board(5, 7, 0.04, 0.03, ArucoDictionary::Dict4x4_50).unwrap();
-    let img = draw_charuco_board(&board, 40).unwrap();
-    let mut framed = GrayImage::from_pixel(240, 320, Luma([255]));
-    image::imageops::replace(&mut framed, &img, 20, 20);
-
-    // OpenCV's corners on the same image (`detectBoard`, default parameters).
-    let opencv: [(i32, (f32, f32)); 24] = [
-        (0, (60.0182, 60.0182)),
-        (1, (99.9994, 59.9994)),
-        (2, (140.0182, 60.0182)),
-        (3, (179.9994, 59.9994)),
-        (4, (59.9994, 99.9994)),
-        (5, (100.0182, 100.0182)),
-        (6, (139.9994, 99.9994)),
-        (7, (180.0182, 100.0182)),
-        (8, (60.0182, 140.0182)),
-        (9, (99.9994, 139.9994)),
-        (10, (140.0182, 140.0182)),
-        (11, (179.9994, 139.9994)),
-        (12, (59.9994, 179.9994)),
-        (13, (100.0182, 180.0182)),
-        (14, (139.9994, 179.9994)),
-        (15, (180.0182, 180.0182)),
-        (16, (60.0182, 220.0182)),
-        (17, (99.9994, 219.9994)),
-        (18, (140.0182, 220.0182)),
-        (19, (179.9994, 219.9994)),
-        (20, (59.9994, 259.9994)),
-        (21, (100.0182, 260.0182)),
-        (22, (139.9994, 259.9994)),
-        (23, (180.0182, 260.0182)),
-    ];
-
+/// Ids and corners of `charuco::CharucoDetector` with default parameters.
+fn charuco_corners(board: &CharucoBoard, img: &GrayImage) -> Vec<(i32, (f32, f32))> {
     let tensor_board = TensorBoard::new(
         board.squares_x as usize,
         board.squares_y as usize,
@@ -684,25 +647,80 @@ fn charuco_detector_reads_drawn_boards() {
         CharucoParameters::default(),
         ArucoDetector::new(board.dictionary),
     );
-    let pixels: Vec<f32> = framed.pixels().map(|p| f32::from(p[0]) / 255.0).collect();
-    let tensor = CpuTensor::from_vec(pixels, TensorShape::new(1, 320, 240)).unwrap();
+    let pixels: Vec<f32> = img.pixels().map(|p| f32::from(p[0]) / 255.0).collect();
+    let shape = TensorShape::new(1, img.height() as usize, img.width() as usize);
+    let tensor = CpuTensor::from_vec(pixels, shape).unwrap();
     let result = detector.detect(&tensor).unwrap();
-    assert_eq!(result.ids, (0..24).collect::<Vec<i32>>());
-    for ((id, c), (want_id, (wx, wy))) in result.ids.iter().zip(&result.corners).zip(opencv) {
-        assert_eq!(*id, want_id);
-        // Corner (gx, gy) is the boundary between pixels 20 + 40 g - 1 and
-        // 20 + 40 g, at 19.5 + 40 g in pixel-centre coordinates.
-        let (gx, gy) = ((id % 4 + 1) as f32, (id / 4 + 1) as f32);
-        let (tx, ty) = (19.5 + 40.0 * gx, 19.5 + 40.0 * gy);
+    let corners = result.corners.iter().map(|c| (c[0], c[1]));
+    result.ids.iter().copied().zip(corners).collect()
+}
+
+/// Panics unless both hold the same ids with corners less than `tolerance`
+/// apart in x and y.
+fn assert_same_corners(got: &[(i32, (f32, f32))], want: &[(i32, (f32, f32))], tolerance: f32) {
+    let ids = |c: &[(i32, (f32, f32))]| c.iter().map(|c| c.0).collect::<Vec<_>>();
+    assert_eq!(ids(got), ids(want));
+    for (&(id, (x, y)), &(_, (wx, wy))) in got.iter().zip(want) {
         assert!(
-            (c[0] - tx).abs() < 0.05 && (c[1] - ty).abs() < 0.05,
-            "corner {id}: {c:?} vs ({tx}, {ty})"
-        );
-        // OpenCV's `detectBoard` lands up to half a pixel further out (its
-        // `cv2.cornerSubPix` alone converges to the true corner here).
-        assert!(
-            (c[0] - wx).abs() < 0.55 && (c[1] - wy).abs() < 0.55,
-            "corner {id}: {c:?} vs OpenCV ({wx}, {wy})"
+            (x - wx).abs() < tolerance && (y - wy).abs() < tolerance,
+            "corner {id}: ({x}, {y}) vs OpenCV ({wx}, {wy})"
         );
     }
+}
+
+/// `markers` boards are boards of `charuco::CharucoBoard`: on the board
+/// drawn here (identical to OpenCV's), `charuco::CharucoDetector` finds the
+/// corners OpenCV 5.1's `detectBoard` finds, which are the true ones.
+///
+/// Up to 4.13 `detectBoard` reported them 0.5 px further out (60.018 for
+/// 59.5): it moved the points by half a pixel around `cornerSubPix`, which
+/// 4.14 and 5.1 no longer do (charuco_detector.cpp).
+#[test]
+fn charuco_detector_reads_drawn_boards() {
+    let board = create_charuco_board(5, 7, 0.04, 0.03, ArucoDictionary::Dict4x4_50).unwrap();
+    let img = draw_charuco_board(&board, 40).unwrap();
+    let mut framed = GrayImage::from_pixel(240, 320, Luma([255]));
+    image::imageops::replace(&mut framed, &img, 20, 20);
+
+    // Corner (gx, gy) is the boundary between pixels 20 + 40 g - 1 and
+    // 20 + 40 g, at 19.5 + 40 g in pixel-centre coordinates. OpenCV 5.1 gives
+    // exactly these values.
+    let opencv: Vec<(i32, (f32, f32))> = (0..24)
+        .map(|id| {
+            let (gx, gy) = ((id % 4 + 1) as f32, (id / 4 + 1) as f32);
+            (id, (19.5 + 40.0 * gx, 19.5 + 40.0 * gy))
+        })
+        .collect();
+    assert_same_corners(&charuco_corners(&board, &framed), &opencv, 1e-4);
+}
+
+/// A 7x5 board in perspective, blurred, one marker covered: the corners of
+/// OpenCV 5.1's `detectBoard`, without the four of the covered marker.
+#[test]
+fn charuco_corners_match_opencv_in_perspective() {
+    let opencv: [(i32, (f32, f32)); 20] = [
+        (0, (156.15677, 133.95084)),
+        (1, (227.35190, 139.34535)),
+        (2, (298.11740, 144.71080)),
+        (3, (368.37921, 150.03754)),
+        (4, (438.19757, 155.32755)),
+        (5, (507.62100, 160.57991)),
+        (6, (149.01875, 201.56686)),
+        (7, (220.43634, 206.75238)),
+        (10, (431.90973, 222.12091)),
+        (11, (501.46652, 227.18257)),
+        (12, (141.83052, 269.54620)),
+        (13, (213.45941, 274.53375)),
+        (16, (425.56729, 289.28262)),
+        (17, (495.30124, 294.13480)),
+        (18, (134.61165, 337.88364)),
+        (19, (206.44885, 342.64844)),
+        (20, (277.83661, 347.40378)),
+        (21, (348.75214, 352.10529)),
+        (22, (419.16998, 356.74469)),
+        (23, (489.13486, 361.42279)),
+    ];
+    let board = create_charuco_board(7, 5, 0.035, 0.021, ArucoDictionary::Dict6x6_250).unwrap();
+    let got = charuco_corners(&board, &fixture("charuco_view.png"));
+    assert_same_corners(&got, &opencv, 1e-4);
 }

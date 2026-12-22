@@ -1,7 +1,7 @@
 """Regenerate the OpenCV 5.1 reference fixtures of tests/markers_opencv_parity.rs.
 
 Run from this directory with OpenCV 5.1 (`python3 generate_5x.py`). Writes
-`damaged_scene.png` and `flipped_cells.txt`, and prints the dictionary table,
+`damaged_scene.png`, `charuco_view.png` and `flipped_cells.txt`, and prints the dictionary table,
 the detections in the PNG scenes and the ChArUco corners the test embeds.
 
 The scenes of `generate.py` are only read here: `warpPerspective` differs
@@ -136,6 +136,19 @@ def main():
     img = cv2.copyMakeBorder(b.generateImage((200, 280)), 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
     corners, ids, _, _ = A.CharucoDetector(b).detectBoard(img)
     print("// charuco corners, board in a 20 px frame")
+    for c, i in sorted(zip(corners.reshape(-1, 2).tolist(), ids.ravel().tolist()), key=lambda t: t[1]):
+        print(f"({i}, ({c[0]:.5f}, {c[1]:.5f})),")
+
+    # Another board seen in perspective, blurred, with a marker covered.
+    b = A.CharucoBoard((7, 5), 0.035, 0.021, A.getPredefinedDictionary(A.DICT_6X6_250))
+    img = cv2.copyMakeBorder(b.generateImage((560, 400)), 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255)
+    img[205:275, 285:355] = 128
+    src = np.float32([[0, 0], [639, 0], [639, 479], [0, 479]])
+    dst = src + np.float32([[60, 25], [-20, 70], [-55, -10], [15, -45]])
+    img = cv2.warpPerspective(img, cv2.getPerspectiveTransform(src, dst), (640, 480), borderValue=255)
+    cv2.imwrite("charuco_view.png", cv2.GaussianBlur(img, (0, 0), 1.1))
+    corners, ids, _, _ = A.CharucoDetector(b).detectBoard(cv2.imread("charuco_view.png", 0))
+    print("// charuco_view.png")
     for c, i in sorted(zip(corners.reshape(-1, 2).tolist(), ids.ravel().tolist()), key=lambda t: t[1]):
         print(f"({i}, ({c[0]:.5f}, {c[1]:.5f})),")
 
