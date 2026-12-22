@@ -5,6 +5,7 @@
 
 use crate::fft::{fft, ifft};
 use cv_math::special::bessel_i0;
+use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 use std::f64::consts::PI;
 
@@ -499,6 +500,10 @@ fn segment_spectra(
 ) -> Vec<Vec<Complex<f64>>> {
     let nperseg = window.len();
     let n_freqs = nperseg / 2 + 1;
+    // One plan and one scratch buffer for all segments: planning costs more
+    // than the transform of a short segment.
+    let plan = FftPlanner::<f64>::new().plan_fft_forward(nperseg);
+    let mut scratch = vec![Complex::new(0.0, 0.0); plan.get_inplace_scratch_len()];
     let mut out = Vec::new();
     let mut offset = 0;
     while offset + nperseg <= x.len() {
@@ -508,12 +513,12 @@ fn segment_spectra(
         } else {
             0.0
         };
-        let windowed: Vec<f64> = seg
+        let mut spectrum: Vec<Complex<f64>> = seg
             .iter()
             .zip(window)
-            .map(|(&xi, &wi)| (xi - m) * wi)
+            .map(|(&xi, &wi)| Complex::new((xi - m) * wi, 0.0))
             .collect();
-        let mut spectrum = fft(&windowed);
+        plan.process_with_scratch(&mut spectrum, &mut scratch);
         spectrum.truncate(n_freqs);
         out.push(spectrum);
         offset += step;
