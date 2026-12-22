@@ -24,6 +24,13 @@ fn u32_tensor(client: &Client, data: Vec<u32>, shape: Vec<usize>) -> TensorHandl
     TensorHandle::new_contiguous(shape, handle, u32_storage())
 }
 
+/// The bytes of a packed `u32` tensor, the lowest of a word first.
+fn read_bytes(client: &Client, tensor: &TensorHandle) -> crate::Result<Vec<u8>> {
+    let mut words = proto::tensor_to_slice_u32(client, tensor)?;
+    words.iter_mut().for_each(|w| *w = w.to_le());
+    Ok(bytemuck::cast_slice(&words).to_vec())
+}
+
 fn expect_elem(tensor: &TensorHandle, elem: ElemType, what: &str) -> crate::Result<()> {
     if tensor.dtype != elem {
         return Err(crate::Error::InvalidInput(format!(
@@ -1247,17 +1254,10 @@ pub fn orb_descriptors(
             )
         },
     );
-    let bits: Vec<u32> = proto::tensor_to_slice_u32(client, &output)?
-        .into_iter()
-        .map(u32::to_le)
-        .collect();
-    let descriptors = bits
-        .chunks_exact(words)
+    let descriptors = read_bytes(client, &output)?
+        .chunks_exact(4 * words)
         .zip(&kept)
-        .map(|(words, (kp, _))| {
-            let bytes: &[u8] = bytemuck::cast_slice(words);
-            Descriptor::new(bytes[..pattern.len().div_ceil(8)].to_vec(), *kp)
-        })
+        .map(|(bytes, (kp, _))| Descriptor::new(bytes[..pattern.len().div_ceil(8)].to_vec(), *kp))
         .collect();
     Ok(Descriptors { descriptors })
 }
@@ -1918,5 +1918,420 @@ pub fn canny(
             )
         },
     );
+    Ok(output)
+}
+
+// ============================================================================
+// SIFT
+// ============================================================================
+
+/// Values of a SIFT descriptor: 4x4 cells of 8 orientations.
+const SIFT_VALUES: usize = 128;
+
+/// Units per cube of [`sift::descriptor_kernel`], which works on one keypoint:
+/// [`SIFT_SHARE`] for each of the 16 cells.
+const SIFT_UNITS: usize = 64;
+const SIFT_SHARE: usize = SIFT_UNITS / 16;
+
+/// Most keypoints described in one launch. Their unfinished histograms take
+/// 2 KiB each if a patch is so large that it needs several.
+const SIFT_BATCH: usize = 1 << 14;
+
+mod sift {
+    use super::*;
+
+    /// One byte per pixel, 1 where `curr` has a strict extremum of its 3x3x3
+    /// neighbourhood that is above `threshold` in size and no edge: the squared
+    /// trace of the Hessian over its determinant is below `edge_limit`. A unit
+    /// writes a word of four pixels.
+    #[cube(launch_unchecked)]
+    pub fn extrema_kernel(
+        grid: Grid,
+        prev: &Tensor<f32>,
+        curr: &Tensor<f32>,
+        next: &Tensor<f32>,
+        output: &mut Tensor<u32>,
+        width: i32,
+        height: i32,
+        threshold: f32,
+        edge_limit: f32,
+    ) {
+        let word = grid.unit();
+        let num_pixels = (width * height) as usize;
+        if word * 4 >= num_pixels {
+            terminate!();
+        }
+        let mut bits = 0u32;
+        for k in 0..4usize {
+            let at = word * 4 + k;
+            if at < num_pixels {
+                let x = at as i32 % width;
+                let y = at as i32 / width;
+                let v = curr[at];
+                if x > 0 && x < width - 1 && y > 0 && y < height - 1 && !(v.abs() <= threshold) {
+                    let mut peak = true;
+                    let mut pit = true;
+                    let mut n = 0i32;
+                    while n < 9 && (peak || pit) {
+                        let other = (at as i32 + (n / 3 - 1) * width + n % 3 - 1) as usize;
+                        let (a, b, c) = (prev[other], curr[other], next[other]);
+                        peak = peak && !(a >= v || c >= v || (n != 4 && b >= v));
+                        pit = pit && !(a <= v || c <= v || (n != 4 && b <= v));
+                        n += 1;
+                    }
+                    if peak || pit {
+                        let stride = width as usize;
+                        let dxx = curr[at + 1] + curr[at - 1] - 2.0f32 * v;
+                        let dyy = curr[at + stride] + curr[at - stride] - 2.0f32 * v;
+                        let dxy =
+                            (curr[at + stride + 1] - curr[at + stride - 1] - curr[at - stride + 1]
+                                + curr[at - stride - 1])
+                                / 4.0f32;
+                        let trace = dxx + dyy;
+                        let det = dxx * dyy - dxy * dxy;
+                        if det > 0.0f32 && trace * trace / det < edge_limit {
+                            bits |= 1u32 << (k as u32 * 8);
+                        }
+                    }
+                }
+            }
+        }
+        output[word] = bits;
+    }
+
+    /// The descriptor of one keypoint per cube, as `calcSIFTDescriptor` of
+    /// OpenCV finds it.
+    ///
+    /// OpenCV hands each pixel out to the cells around it. Here every cell
+    /// collects from the pixels around it: a pixel is in reach of a cell if it
+    /// is less than a cell width away from its centre along both axes of the
+    /// keypoint. So units write to nothing they share, and each needs 8 bins
+    /// only. The four units of a cell take every fourth column.
+    ///
+    /// `places` holds the pixel of each keypoint, `frames` the cosine and sine
+    /// of its angle, the angle in bins and the width of a cell in pixels.
+    ///
+    /// One launch visits the rows `from..to` of what a cell reaches, so that no
+    /// cube runs for long on a large keypoint; `partial` carries the bins from
+    /// one to the next. `output` is written with `finish`: `[keypoints, 32]`,
+    /// four values to a word.
+    #[cube(launch_unchecked)]
+    pub fn descriptor_kernel(
+        grid: Grid,
+        image: &Tensor<f32>,
+        places: &Tensor<i32>,
+        frames: &Tensor<f32>,
+        partial: &mut Tensor<f32>,
+        output: &mut Tensor<u32>,
+        width: i32,
+        height: i32,
+        num_keypoints: usize,
+        from: i32,
+        to: i32,
+        #[comptime] resume: bool,
+        #[comptime] finish: bool,
+    ) {
+        let kp = grid.cube();
+        let live = kp < num_keypoints;
+        let unit = UNIT_POS as usize;
+        let slot = (kp * SIFT_UNITS + unit) * 8;
+
+        let mut bins = Array::<f32>::new(8usize);
+        #[unroll]
+        for o in 0..8usize {
+            bins[o] = 0.0f32;
+            if comptime!(resume) {
+                if live {
+                    bins[o] = partial[slot + o];
+                }
+            }
+        }
+
+        if live {
+            let cos = frames[kp * 4];
+            let sin = frames[kp * 4 + 1];
+            let turn = frames[kp * 4 + 2];
+            let cell = frames[kp * 4 + 3];
+            let col = places[kp * 2];
+            let row = places[kp * 2 + 1];
+            // Centre of the cell, in cells and in pixels from the keypoint.
+            let index = unit / SIFT_SHARE;
+            let u = (index % 4) as f32 - 1.5f32;
+            let v = (index / 4) as f32 - 1.5f32;
+            let cx = (u * cos - v * sin) * cell;
+            let cy = (u * sin + v * cos) * cell;
+            let reach = (cos.abs() + sin.abs()) * cell;
+            let first_x = max(col + (cx - reach).floor() as i32, 1);
+            let last_x = min(col + (cx + reach).ceil() as i32, width - 2);
+            let first_y = max(row + (cy - reach).floor() as i32, 1);
+            let last_y = min(row + (cy + reach).ceil() as i32, height - 2);
+
+            let mut y = first_y + from;
+            let end_y = min(last_y, first_y + to - 1);
+            while y <= end_y {
+                let i = (y - row) as f32;
+                let mut x = first_x + (unit % SIFT_SHARE) as i32;
+                while x <= last_x {
+                    let j = (x - col) as f32;
+                    let c = (j * cos + i * sin) / cell;
+                    let r = (i * cos - j * sin) / cell;
+                    let near = min(1.0f32 - (c - u).abs(), 1.0f32 - (r - v).abs());
+                    if near > 0.0f32 {
+                        let at = y * width + x;
+                        let gx = image[(at + 1) as usize] - image[(at - 1) as usize];
+                        // OpenCV's angles run the other way round, y up.
+                        let gy = image[(at - width) as usize] - image[(at + width) as usize];
+                        let square = gx * gx + gy * gy;
+                        // The arc tangent of 0/0 may be anything.
+                        if square > 0.0f32 {
+                            let share = square.sqrt()
+                                * ((c * c + r * r) * -0.125f32).exp()
+                                * (1.0f32 - (c - u).abs())
+                                * (1.0f32 - (r - v).abs());
+                            // From 4 to 20: a turn more than it is.
+                            let o =
+                                gy.atan2(gx) * std::f32::consts::FRAC_2_PI * 2.0f32 + turn + 8.0f32;
+                            let whole = o.floor();
+                            let low = whole as usize % 8;
+                            bins[low] += share * (1.0f32 - (o - whole));
+                            bins[(low + 1) % 8] += share * (o - whole);
+                        }
+                    }
+                    x += SIFT_SHARE as i32;
+                }
+                y += 1;
+            }
+        }
+
+        if comptime!(!finish) {
+            if live {
+                #[unroll]
+                for o in 0..8usize {
+                    partial[slot + o] = bins[o];
+                }
+            }
+        } else {
+            let mut shares = Shared::<[f32]>::new_slice(comptime!(SIFT_UNITS * 8));
+            #[unroll]
+            for o in 0..8usize {
+                shares[unit * 8 + o] = bins[o];
+            }
+            sync_cube();
+
+            let mut values = Shared::<[f32]>::new_slice(SIFT_VALUES);
+            #[unroll]
+            for k in 0..2usize {
+                let at = unit * 2 + k;
+                let mut sum = 0.0f32;
+                #[unroll]
+                for part in 0..SIFT_SHARE {
+                    sum += shares[(at / 8 * SIFT_SHARE + part) * 8 + at % 8];
+                }
+                values[at] = sum;
+            }
+            sync_cube();
+
+            // Cut off at 0.2 of the length, then scaled to a length of 512.
+            let mut square = 0.0f32;
+            for i in 0..SIFT_VALUES {
+                square += values[i] * values[i];
+            }
+            let limit = square.sqrt() * 0.2f32;
+            let mut square = 0.0f32;
+            for i in 0..SIFT_VALUES {
+                let v = min(values[i], limit);
+                square += v * v;
+            }
+            let scale = 512.0f32 / max(square.sqrt(), f32::EPSILON);
+            if live && unit < comptime!(SIFT_VALUES / 4) {
+                let mut packed = 0u32;
+                #[unroll]
+                for k in 0..4usize {
+                    let v = pixels::quantize_u8(min(values[unit * 4 + k], limit) * scale);
+                    packed |= (v as u32) << (k as u32 * 8);
+                }
+                output[kp * comptime!(SIFT_VALUES / 4) + unit] = packed;
+            }
+        }
+    }
+}
+
+/// Where a layer of a difference-of-Gaussians pyramid has a local extremum, as
+/// [`crate::context::ComputeContext::sift_extrema`] on the CPU backend.
+///
+/// * `prev`, `curr`, `next`: neighbouring layers, `[height, width]`
+/// * `threshold`: the value has to be further from 0 than this
+/// * `edge_threshold`: largest ratio of the two principal curvatures, 10 in
+///   SIFT
+///
+/// Returns a byte per pixel, 1 for an extremum. It has to be strict in the
+/// 3x3x3 neighbourhood; border pixels have none.
+pub fn sift_extrema(
+    ctx: &AdvancedContext,
+    prev: &TensorHandle,
+    curr: &TensorHandle,
+    next: &TensorHandle,
+    threshold: f32,
+    edge_threshold: f32,
+) -> crate::Result<Vec<u8>> {
+    let client = ctx.client();
+    let (h, w) = expect_gray(curr, "sift_extrema layer")?;
+    for other in [prev, next] {
+        if expect_gray(other, "sift_extrema layer")? != (h, w) {
+            return Err(crate::Error::InvalidInput(format!(
+                "sift_extrema: the layers {:?} / {:?} / {:?} differ in size",
+                prev.shape(),
+                curr.shape(),
+                next.shape()
+            )));
+        }
+    }
+    if h * w == 0 {
+        return Ok(Vec::new());
+    }
+    let words = (h * w).div_ceil(4);
+    let output = proto::empty(client, vec![words], u32_storage());
+    let [prev, curr, next] = [prev, curr, next].map(|layer| proto::packed(client, layer));
+    let r = edge_threshold;
+    launch::run(
+        client,
+        Kernel::new("sift::extrema_kernel"),
+        1,
+        cubes_for(words),
+        |cubes, grid| unsafe {
+            sift::extrema_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                prev.clone().into_arg(),
+                curr.clone().into_arg(),
+                next.clone().into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                threshold,
+                (r + 1.0) * (r + 1.0) / r,
+            )
+        },
+    );
+    let mut mask = read_bytes(client, &output)?;
+    mask.truncate(h * w);
+    Ok(mask)
+}
+
+/// The descriptors `cv::SIFT` gives keypoints of a layer of its scale space.
+///
+/// * `image`: `[height, width]`, the layer, blurred as the keypoints ask for
+/// * `keypoints` are in pixels of `image`; the size is the scale of the
+///   keypoint, half of the diameter OpenCV calls its size; the angle is in
+///   degrees
+///
+/// A descriptor has 128 bytes: 4x4 cells in row-major order with 8
+/// orientations each, in OpenCV's order. That is not the order of the WGSL
+/// kernel, whose orientations run the other way round and whose cells are half
+/// a cell off. A keypoint with nothing to measure, for lack of a gradient, a
+/// size or a finite place, gets zeros.
+///
+/// Each descriptor carries its keypoint, unchanged.
+pub fn sift_descriptors(
+    ctx: &AdvancedContext,
+    image: &TensorHandle,
+    keypoints: &[KeyPoint],
+) -> crate::Result<Descriptors> {
+    let client = ctx.client();
+    let (h, w) = expect_gray(image, "sift_descriptors image")?;
+    if keypoints.is_empty() {
+        return Ok(Descriptors::new());
+    }
+    if h * w == 0 {
+        return Err(crate::Error::InvalidInput(
+            "sift_descriptors: the image is empty".into(),
+        ));
+    }
+    let image = proto::packed(client, image);
+    let mut descriptors = Vec::with_capacity(keypoints.len());
+    for batch in keypoints.chunks(SIFT_BATCH) {
+        let output = launch_sift_descriptors(client, &image, (h, w), batch)?;
+        let bytes = read_bytes(client, &output)?;
+        descriptors.extend(
+            bytes
+                .chunks_exact(SIFT_VALUES)
+                .zip(batch)
+                .map(|(data, kp)| Descriptor::new(data.to_vec(), *kp)),
+        );
+    }
+    Ok(Descriptors { descriptors })
+}
+
+/// Launch [`sift::descriptor_kernel`] on a packed image that is not empty.
+fn launch_sift_descriptors(
+    client: &Client,
+    image: &TensorHandle,
+    (h, w): (usize, usize),
+    keypoints: &[KeyPoint],
+) -> crate::Result<TensorHandle> {
+    let mut places = Vec::with_capacity(keypoints.len());
+    let mut frames = Vec::with_capacity(keypoints.len());
+    // Most rows and columns a cell reaches.
+    let mut reach = 0.0f32;
+    for kp in keypoints {
+        let sound = kp.size > 0.0 && [kp.x, kp.y, kp.angle].iter().all(|v| v.is_finite());
+        if sound {
+            // Beyond any image a cell needs not grow, and stays in range.
+            let cell = (3.0 * kp.size).min(1e8) as f32;
+            let (sin, cos) = kp.angle.to_radians().sin_cos();
+            let turn = (kp.angle / 45.0).rem_euclid(8.0) as f32;
+            let place = [kp.x, kp.y].map(|c| c.round_ties_even() as i32);
+            places.push((place[0], place[1]));
+            frames.push([cos as f32, sin as f32, turn, cell]);
+            reach = reach.max((sin.abs() + cos.abs()) as f32 * cell);
+        } else {
+            // Too far away to reach a pixel.
+            places.push((i32::MAX, i32::MAX));
+            frames.push([1.0, 0.0, 0.0, 1.0]);
+        }
+    }
+    let n = keypoints.len();
+    let places = keypoint_centres(client, &places);
+    let frames = proto::tensor_from_slice(client, frames.as_flattened(), vec![n, 4])?;
+    let output = proto::empty(client, vec![n, SIFT_VALUES / 4], u32_storage());
+
+    let extent = 2 * reach.ceil() as usize + 3;
+    let (rows, columns) = (extent.min(h), extent.min(w));
+    let pass = (ITEMS_PER_PASS as usize / columns).max(1);
+    let kept = if rows > pass { n * SIFT_UNITS * 8 } else { 1 };
+    let partial = proto::empty(client, vec![kept], f32_storage());
+    for from in (0..rows).step_by(pass) {
+        let to = rows.min(from + pass);
+        let (resume, finish) = (from > 0, to == rows);
+        launch::run(
+            client,
+            Kernel::new("sift::descriptor_kernel")
+                .variant((u64::from(resume) << 1) | u64::from(finish)),
+            (to - from) * columns,
+            cube_per_item(n),
+            |cubes, grid| unsafe {
+                sift::descriptor_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(SIFT_UNITS as u32),
+                    grid,
+                    image.clone().into_arg(),
+                    places.clone().into_arg(),
+                    frames.clone().into_arg(),
+                    partial.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    n,
+                    from as i32,
+                    to as i32,
+                    resume,
+                    finish,
+                )
+            },
+        );
+    }
     Ok(output)
 }

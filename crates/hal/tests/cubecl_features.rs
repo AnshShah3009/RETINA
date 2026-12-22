@@ -1059,6 +1059,232 @@ fn canny_takes_empty_input_and_rejects_bad_input() {
     }
 }
 
+// ============================================================================
+// SIFT
+// ============================================================================
+
+include!("fixtures/cubecl_features/sift_cv2.rs");
+
+#[test]
+fn sift_extrema_are_the_strict_peaks_that_are_no_edge() {
+    let (h, w) = (12, 14);
+    let flat = vec![0.0f32; h * w];
+    let mut dog = flat.clone();
+    let mut above = flat.clone();
+    let mut put = |x: usize, y: usize, v: f32| dog[y * w + x] = v;
+    put(2, 2, 5.0); // a peak
+    put(6, 2, -5.0); // a pit
+    put(10, 2, 1.0); // not above the threshold
+    put(0, 6, 5.0); // on the border
+    put(2, 6, 5.0); // equal to its neighbour
+    put(3, 6, 5.0);
+    put(6, 6, 5.0); // beaten by the layer above
+    above[6 * w + 6] = 6.0;
+    // The top of a ridge: the principal curvatures are 10 and 0.02.
+    for y in 8..12 {
+        put(10, y, 4.99);
+    }
+    put(10, 9, 5.0);
+    for (rt, ctx) in runtimes() {
+        let layer = |data: &[f32]| image(&ctx, data, h, w);
+        let mask = feat::sift_extrema(&ctx, &layer(&flat), &layer(&dog), &layer(&above), 1.0, 10.0)
+            .unwrap();
+        let found: Vec<_> = (0..h * w)
+            .filter(|&i| mask[i] != 0)
+            .map(|i| (i % w, i / w, mask[i]))
+            .collect();
+        assert_eq!(found, [(2, 2, 1), (6, 2, 1)], "{rt}");
+        // Without the edge test the ridge counts too.
+        let mask = feat::sift_extrema(&ctx, &layer(&flat), &layer(&dog), &layer(&above), 1.0, 1e6)
+            .unwrap();
+        assert_eq!(mask[9 * w + 10], 1, "{rt}");
+    }
+}
+
+#[test]
+fn sift_extrema_agree_with_the_cpu() {
+    let cpu = CpuBackend::new().unwrap();
+    for (rt, ctx) in runtimes() {
+        let mut extrema = 0;
+        for (i, (h, w)) in SIZES.into_iter().enumerate() {
+            let layers = [80u32, 90, 100].map(|seed| {
+                let mut layer: Vec<f32> = noise(seed + i as u32, h * w)
+                    .iter()
+                    .map(|&v| v as f32 / 256.0 - 0.5)
+                    .collect();
+                if i % 2 == 1 {
+                    layer[h * w / 2] = f32::NAN;
+                    layer[h * w / 3] = f32::INFINITY;
+                }
+                layer
+            });
+            let on_cpu = layers.clone().map(|l| cpu_tensor(l, h, w));
+            let on_device = layers.map(|l| image(&ctx, &l, h, w));
+            for (threshold, edge) in [(0.0, 10.0), (0.3, 1.5), (f32::NAN, 10.0)] {
+                let want = cpu
+                    .sift_extrema(&on_cpu[0], &on_cpu[1], &on_cpu[2], threshold, edge)
+                    .unwrap();
+                let [a, b, c] = &on_device;
+                let got = feat::sift_extrema(&ctx, a, b, c, threshold, edge).unwrap();
+                assert_eq!(
+                    got,
+                    want.storage.as_slice().unwrap(),
+                    "{rt}: {h}x{w}, {threshold}, {edge}"
+                );
+                extrema += got.iter().filter(|&&v| v != 0).count();
+            }
+        }
+        assert!(extrema > 300, "{rt}: {extrema}");
+    }
+}
+
+fn sift_keypoint(x: f64, y: f64, size: f64, angle: f64) -> KeyPoint {
+    KeyPoint::new(x, y).with_size(size).with_angle(angle)
+}
+
+fn assert_close_descriptor(got: &[u8], want: &[u8], tolerance: u8, label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}");
+    let worst = got.iter().zip(want).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(worst <= Some(tolerance), "{label}: off by {worst:?}");
+}
+
+/// OpenCV approximates the arc tangent to about 0.01 degrees, which moves a
+/// value over the edge of a rounding step now and then.
+#[test]
+fn sift_descriptors_are_those_of_opencv() {
+    let (h, w) = (75, 90);
+    let img: Vec<f32> = blocks(17, h, w, 5)
+        .iter()
+        .zip(noise(3, h * w))
+        .map(|(&v, n)| (v / 2.0).floor() + (n / 4) as f32)
+        .collect();
+    let points: Vec<_> = SIFT_CV2
+        .iter()
+        .map(|&(x, y, size, angle, _)| sift_keypoint(x, y, size, angle))
+        .collect();
+    for (rt, ctx) in runtimes() {
+        let got = feat::sift_descriptors(&ctx, &image(&ctx, &img, h, w), &points).unwrap();
+        assert_eq!(got.descriptors.len(), points.len());
+        for ((got, kp), want) in got.descriptors.iter().zip(&points).zip(SIFT_CV2) {
+            assert_eq!(format!("{:?}", got.keypoint), format!("{kp:?}"));
+            assert_close_descriptor(&got.data, &want.4, 1, &format!("{rt}: {kp:?}"));
+        }
+    }
+}
+
+/// The descriptor of `cv::SIFT` in `f64`, with one large histogram and one
+/// loop over the pixels.
+fn reference_sift(img: &[f32], (h, w): (usize, usize), kp: &KeyPoint) -> Vec<u8> {
+    let cell = 3.0 * kp.size;
+    let (sin, cos) = kp.angle.to_radians().sin_cos();
+    let (col, row) = (kp.x.round_ties_even(), kp.y.round_ties_even());
+    let at = |x: f64, y: f64| f64::from(img[y as usize * w + x as usize]);
+    let mut hist = vec![[[0.0f64; 8]; 6]; 6];
+    for y in 1..h.max(2) - 1 {
+        for x in 1..w.max(2) - 1 {
+            let (x, y) = (x as f64, y as f64);
+            let (j, i) = (x - col, y - row);
+            let c = (j * cos + i * sin) / cell;
+            let r = (i * cos - j * sin) / cell;
+            if c.abs() >= 2.5 || r.abs() >= 2.5 {
+                continue;
+            }
+            let gx = at(x + 1.0, y) - at(x - 1.0, y);
+            let gy = at(x, y - 1.0) - at(x, y + 1.0);
+            let mag = gx.hypot(gy) * ((c * c + r * r) / -8.0).exp();
+            let o = ((gy.atan2(gx).to_degrees() + kp.angle) / 45.0).rem_euclid(8.0);
+            let (r, c) = (r + 2.5, c + 2.5);
+            for (dr, wr) in [(0, 1.0 - r.fract()), (1, r.fract())] {
+                for (dc, wc) in [(0, 1.0 - c.fract()), (1, c.fract())] {
+                    let bins = &mut hist[r as usize + dr][c as usize + dc];
+                    bins[o as usize % 8] += mag * wr * wc * (1.0 - o.fract());
+                    bins[(o as usize + 1) % 8] += mag * wr * wc * o.fract();
+                }
+            }
+        }
+    }
+    let mut values: Vec<f64> = hist[1..5]
+        .iter()
+        .flat_map(|row| row[1..5].as_flattened())
+        .copied()
+        .collect();
+    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let limit = 0.2 * norm(&values);
+    values.iter_mut().for_each(|v| *v = v.min(limit));
+    let scale = 512.0 / norm(&values).max(1e-7);
+    values
+        .iter()
+        .map(|v| (v * scale).round_ties_even().min(255.0) as u8)
+        .collect()
+}
+
+/// More keypoints than cubes in a slice, near and beyond the border, and so
+/// large that a cube visits its patch in several launches.
+#[test]
+fn sift_descriptors_agree_with_the_reference() {
+    for (rt, ctx) in runtimes() {
+        for (i, (h, w)) in [(1, 1), (2, 40), (3, 3), (31, 33), (220, 300)]
+            .into_iter()
+            .enumerate()
+        {
+            let img = blocks(20 + i as u32, h, w, 6);
+            let mut points: Vec<_> = scattered_keypoints(h, w, 60)
+                .into_iter()
+                .enumerate()
+                .map(|(k, kp)| {
+                    let size = 0.7 + k as f64 / 8.0;
+                    sift_keypoint(kp.x, kp.y, size, k as f64 * 23.7 - 400.0)
+                })
+                .collect();
+            for (size, angle) in [(40.0, 30.0), (95.0, 200.0), (4000.0, 45.0)] {
+                points.push(sift_keypoint(w as f64 / 2.0, h as f64 / 3.0, size, angle));
+            }
+            let got = feat::sift_descriptors(&ctx, &image(&ctx, &img, h, w), &points).unwrap();
+            for (got, kp) in got.descriptors.iter().zip(&points) {
+                let want = reference_sift(&img, (h, w), kp);
+                assert_close_descriptor(&got.data, &want, 1, &format!("{rt}: {h}x{w} {kp:?}"));
+            }
+        }
+        // Nothing to measure: no gradient, no size, no place.
+        let img = blocks(5, 40, 40, 3);
+        let nan = f64::NAN;
+        let points = [
+            sift_keypoint(20.0, 20.0, 0.0, 0.0),
+            sift_keypoint(20.0, 20.0, -2.0, 0.0),
+            sift_keypoint(20.0, 20.0, nan, 0.0),
+            sift_keypoint(20.0, 20.0, 2.0, nan),
+            sift_keypoint(nan, 20.0, 2.0, 0.0),
+            sift_keypoint(1e30, -f64::INFINITY, 2.0, 0.0),
+        ];
+        let got = feat::sift_descriptors(&ctx, &image(&ctx, &img, 40, 40), &points).unwrap();
+        for (got, kp) in got.descriptors.iter().zip(&points) {
+            assert_eq!(got.data, [0; 128], "{rt}: {kp:?}");
+        }
+    }
+}
+
+#[test]
+fn sift_takes_empty_input_and_rejects_bad_input() {
+    for (_, ctx) in runtimes() {
+        let tensor = |shape: Vec<usize>| {
+            let data = vec![0.0; shape.iter().product()];
+            proto::tensor_from_slice(ctx.client(), &data, shape).unwrap()
+        };
+        let (none, some, more) = (tensor(vec![0, 4]), tensor(vec![4, 4]), tensor(vec![4, 5]));
+        let extrema = |a, b, c| feat::sift_extrema(&ctx, a, b, c, 0.0, 10.0);
+        assert!(extrema(&none, &none, &none).unwrap().is_empty());
+        assert!(extrema(&some, &more, &more).is_err());
+        assert!(extrema(&more, &more, &some).is_err());
+        assert!(extrema(&some, &tensor(vec![2, 4, 4]), &some).is_err());
+
+        let kp = [sift_keypoint(1.0, 1.0, 2.0, 0.0)];
+        let none_found = feat::sift_descriptors(&ctx, &some, &[]).unwrap();
+        assert!(none_found.descriptors.is_empty());
+        assert!(feat::sift_descriptors(&ctx, &none, &kp).is_err());
+        assert!(feat::sift_descriptors(&ctx, &tensor(vec![2, 4, 4]), &kp).is_err());
+    }
+}
+
 /// A launch cut into short slices gives the results of a whole one.
 #[test]
 fn slices_change_nothing() {
@@ -1067,7 +1293,10 @@ fn slices_change_nothing() {
     let noisy: Vec<f32> = noise(6, h * w).iter().map(|&v| v as f32).collect();
     let (query, train) = descriptor_sets(32, 300, 2000);
     let boxes = coarse_boxes(8, 1000);
-    let points = scattered_keypoints(h, w, 300);
+    let points: Vec<_> = scattered_keypoints(h, w, 300)
+        .into_iter()
+        .map(|kp| kp.with_size(4.0))
+        .collect();
     for (rt, ctx) in runtimes() {
         let run = || {
             let img = image(&ctx, &img, h, w);
@@ -1087,12 +1316,19 @@ fn slices_change_nothing() {
                 .collect();
             (
                 hamming(&ctx, &query, &train, 32, 0.8),
+                feat::sift_extrema(&ctx, &scores, &noisy, &img, 5.0, 10.0).unwrap(),
                 read(scores),
                 read(feat::fast_detect(&ctx, &img, 20.0, false).unwrap()),
                 format!("{corners:?}"),
                 feat::orb_orientations(&ctx, &img, &points, 31).unwrap(),
                 words,
                 read(feat::canny(&ctx, &img, 50.0, 700.0, false).unwrap()),
+                feat::sift_descriptors(&ctx, &img, &points)
+                    .unwrap()
+                    .descriptors
+                    .into_iter()
+                    .map(|d| d.data)
+                    .collect::<Vec<_>>(),
                 read(feat::nms(&ctx, &noisy, 10.0, 5).unwrap()),
                 read(feat::nms(&ctx, &noisy, 10.0, 301).unwrap()),
                 feat::nms_boxes(&ctx, &box_set(&ctx, &boxes), 0.5).unwrap(),
@@ -1369,6 +1605,73 @@ fn timings_canny() {
             black_box(cpu.canny(on_cpu, low, high).unwrap());
         };
         contenders.push(("CPU".into(), Box::new(run)));
+        race(20, &mut contenders);
+    }
+}
+
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_sift() {
+    let wgsl = pollster::block_on(GpuContext::init_global()).unwrap();
+    println!("WGSL on {}", wgsl.device.adapter_info().name);
+    let runtimes = runtimes();
+    let layers = [3, 5, 16].map(|edge| {
+        let (data, h, w) = frame(edge);
+        let data: Vec<f32> = data.iter().map(|v| v / 256.0 - 0.5).collect();
+        (data, h, w)
+    });
+    let on_wgsl = [0, 1, 2].map(|i| {
+        cpu_tensor(layers[i].0.clone(), 1080, 1920)
+            .to_gpu_ctx(wgsl)
+            .unwrap()
+    });
+    let sets: Vec<_> = runtimes
+        .iter()
+        .map(|(_, ctx)| [0, 1, 2].map(|i| image(ctx, &layers[i].0, 1080, 1920)))
+        .collect();
+    // Few candidates, and half of the pixels.
+    for threshold in [0.45, 0.2] {
+        println!("1920x1080 sift_extrema with the mask on the host, threshold {threshold}");
+        let mut contenders: Vec<(String, Box<dyn FnMut() + '_>)> = Vec::new();
+        for ((rt, ctx), [a, b, c]) in runtimes.iter().zip(&sets) {
+            let run = move || {
+                black_box(feat::sift_extrema(ctx, a, b, c, threshold, 10.0).unwrap());
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        let [a, b, c] = &on_wgsl;
+        let run = || {
+            black_box(wgsl.sift_extrema(a, b, c, threshold, 10.0).unwrap());
+        };
+        contenders.push(("WGSL".into(), Box::new(run)));
+        race(20, &mut contenders);
+    }
+    for (count, size) in [(500, 2.0), (5000, 2.0), (5000, 4.0), (100, 40.0)] {
+        println!("{count} SIFT descriptors of scale {size}");
+        let points: Vec<_> = noise(9, 5 * count)
+            .chunks_exact(5)
+            .map(|r| {
+                let x = (f64::from(r[0]) * 256.0 + f64::from(r[1])) * 1919.0 / 65536.0;
+                let y = (f64::from(r[2]) * 256.0 + f64::from(r[3])) * 1079.0 / 65536.0;
+                sift_keypoint(x, y, size, f64::from(r[4]) * 1.4)
+            })
+            .collect();
+        let keypoints = cv_core::KeyPoints {
+            keypoints: points.clone(),
+        };
+        let mut contenders: Vec<(String, Box<dyn FnMut() + '_>)> = Vec::new();
+        for ((rt, ctx), [img, ..]) in runtimes.iter().zip(&sets) {
+            let points = &points;
+            let run = move || {
+                black_box(feat::sift_descriptors(ctx, img, points).unwrap());
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        let run = || {
+            let img = &on_wgsl[0];
+            black_box(wgsl.compute_sift_descriptors(img, &keypoints).unwrap());
+        };
+        contenders.push(("WGSL".into(), Box::new(run)));
         race(20, &mut contenders);
     }
 }
