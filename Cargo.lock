@@ -2171,6 +2171,7 @@ version = "0.2.0"
 dependencies = [
  "cv-core",
  "cv-hal",
+ "fearless_simd",
  "image",
  "nalgebra",
  "pollster",
