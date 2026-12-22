@@ -13,6 +13,12 @@ pub use distortion::{
     undistort_image, undistort_points,
 };
 
+/// Camera matrices for undistorted images.
+pub mod new_camera;
+pub use new_camera::{
+    default_new_camera_matrix, fisheye_new_camera_matrix, get_optimal_new_camera_matrix,
+};
+
 // The single normalised-DLT / Hartley-normalisation implementation, shared with
 // `cv-features`' RANSAC estimators.
 pub mod dlt;
