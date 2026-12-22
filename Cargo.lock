@@ -2171,6 +2171,8 @@ dependencies = [
  "cv-hal",
  "image",
  "nalgebra",
+ "pollster",
+ "rayon",
 ]
 
 [[package]]
