@@ -112,8 +112,7 @@ OPTIONS:
     --ba-iters <N>        local/global bundle-adjustment iterations per call
                                                                   [default: 10]
     --no-ba-final         skip the final bundle adjustment
-    --ba-dense            run bundle adjustment on the dense sequential path
-                          (robust kernel on, sparsity off)
+    --ba-robust           drop landmarks that do not fit in bundle adjustment
     --seed <S>            deterministic seed for the vocabulary  [default: 0]
     --fx --fy --cx --cy   camera intrinsics overrides
                           [default: TUM RGB-D 640x480: 517.3 516.5 318.6 255.3]
@@ -171,7 +170,7 @@ struct Args {
     local_ba_max_points: usize,
     ba_iters: usize,
     ba_final: bool,
-    ba_dense: bool,
+    ba_robust: bool,
     seed: u64,
     intrinsics: CameraIntrinsics,
     repeat_check: bool,
@@ -313,8 +312,7 @@ fn run(args: &mut Args) -> Result<(), String> {
         local_ba_max_points: args.local_ba_max_points,
         ba_final: args.ba_final,
         ba_max_iterations: args.ba_iters,
-        ba_use_sparsity: !args.ba_dense,
-        ba_robust_kernel: args.ba_dense,
+        ba_robust_kernel: args.ba_robust,
         ..MapperConfig::default()
     };
 
@@ -484,10 +482,10 @@ fn print_config(
         args.ba_every,
         if args.ba_final { " + final" } else { "" },
         args.ba_iters,
-        if args.ba_dense {
-            "dense sequential (robust kernel)"
+        if args.ba_robust {
+            "robust"
         } else {
-            "sparse/ctx path"
+            "least squares"
         }
     );
 
@@ -1402,7 +1400,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut local_ba_max_points = 800usize;
     let mut ba_iters = 10usize;
     let mut ba_final = true;
-    let mut ba_dense = false;
+    let mut ba_robust = false;
     let mut seed = 0u64;
     let mut fx = TUM_FX;
     let mut fy = TUM_FY;
@@ -1465,7 +1463,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             }
             "--ba-iters" => ba_iters = parse(&take(argv, &mut i, flag)?, flag)?,
             "--no-ba-final" => ba_final = false,
-            "--ba-dense" => ba_dense = true,
+            "--ba-robust" => ba_robust = true,
             "--seed" => seed = parse(&take(argv, &mut i, flag)?, flag)?,
             "--fx" => fx = parse(&take(argv, &mut i, flag)?, flag)?,
             "--fy" => fy = parse(&take(argv, &mut i, flag)?, flag)?,
@@ -1569,7 +1567,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         local_ba_max_points,
         ba_iters,
         ba_final,
-        ba_dense,
+        ba_robust,
         seed,
         intrinsics: CameraIntrinsics::new(fx, fy, cx, cy, 640, 480),
         repeat_check,

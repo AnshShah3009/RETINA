@@ -59,6 +59,8 @@ struct DepthRef {
     cam: usize,
     point: usize,
     z_meas: f64,
+    /// See [`crate::types::MapPoint::depth_weight`].
+    weight: f64,
 }
 
 fn skew(v: &Vector3<f64>) -> Matrix3<f64> {
@@ -113,7 +115,8 @@ fn scalar_robust(r: f64) -> f64 {
 /// Depth of `x` in `pose` (world -> camera), as a residual in pixels.
 ///
 /// `(z - z_meas) * fx / z_meas` is the pixel-sized form of a metre error, so
-/// it shares the reprojection Huber threshold. The gradients match the camera
+/// it shares the reprojection Huber threshold. `weight` multiplies it where the
+/// depth is known less well than that. The gradients match the camera
 /// update used for reprojection (`R <- exp(w) R`, `t <- t + v`):
 /// `dz/dw = (rx.y, -rx.x, 0)` and `dz/dv = (0, 0, 1)`, with `rx = R x`.
 /// Returns `(residual, d(residual)/d(point), d(residual)/d(camera))`.
@@ -122,6 +125,7 @@ fn depth_jac(
     pose: &Pose,
     x: &Vector3<f64>,
     z_meas: f64,
+    weight: f64,
 ) -> Option<(f64, Vector3<f64>, Vector6<f64>)> {
     if !(z_meas > 1e-6) {
         return None;
@@ -132,14 +136,14 @@ fn depth_jac(
     if z <= 1e-9 {
         return None;
     }
-    let scale = k.fx / z_meas;
+    let scale = weight * k.fx / z_meas;
     let g_point = scale * r_mat.row(2).transpose();
     let g_cam = scale * Vector6::new(rx.y, -rx.x, 0.0, 0.0, 0.0, 1.0);
     Some(((z - z_meas) * scale, g_point, g_cam))
 }
 
-fn depth_penalty(k: &CameraIntrinsics, pose: &Pose, x: &Vector3<f64>, z_meas: f64) -> f64 {
-    match depth_jac(k, pose, x, z_meas) {
+fn depth_penalty(k: &CameraIntrinsics, pose: &Pose, x: &Vector3<f64>, d: &DepthRef) -> f64 {
+    match depth_jac(k, pose, x, d.z_meas, d.weight) {
         Some((r, _, _)) => scalar_robust(r),
         None => 1e6,
     }
@@ -168,7 +172,7 @@ fn robust_cost(
         .sum();
     let depth: f64 = depths
         .iter()
-        .map(|d| depth_penalty(k, &poses[d.cam], &pts[d.point], d.z_meas))
+        .map(|d| depth_penalty(k, &poses[d.cam], &pts[d.point], d))
         .sum();
     reproj + depth
 }
@@ -333,6 +337,7 @@ pub fn local_bundle_adjust(
             cam,
             point: slot,
             z_meas: z,
+            weight: f64::from(p.depth_weight),
         });
     }
 
@@ -424,7 +429,8 @@ pub fn local_bundle_adjust(
             }
         }
         for (di, d) in depths.iter().enumerate() {
-            let Some((r, g_point, g_cam)) = depth_jac(k, &poses[d.cam], &pts[d.point], d.z_meas)
+            let Some((r, g_point, g_cam)) =
+                depth_jac(k, &poses[d.cam], &pts[d.point], d.z_meas, d.weight)
             else {
                 continue;
             };

@@ -15,11 +15,12 @@ struct StereoGpuParams {
     min_disparity: i32,
     num_disparities: u32,
     block_size: u32,
-    method: u32,
-    _pad0: u32,
-    _pad1: u32, // pad to 32 bytes for WGSL uniform alignment
+    _pad: [u32; 3], // pad to 32 bytes for WGSL uniform alignment
 }
 
+/// Block matching by the sum of absolute differences.
+/// `StereoMatchMethod::SemiGlobalMatching` is
+/// [`Error::NotSupported`](crate::Error::NotSupported).
 pub fn stereo_match<T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static>(
     ctx: &GpuContext,
     left: &crate::GpuTensor<T>,
@@ -32,6 +33,7 @@ pub fn stereo_match<T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static>(
             "Stereo Match GPU kernel only supports f32".into(),
         ));
     }
+    params.require_block_matching()?;
 
     // The CPU backend's validation, which this kernel lacked: the shader
     // reads one plane of each image at the left image's size.
@@ -60,14 +62,10 @@ pub fn stereo_match<T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static>(
         width: w as u32,
         height: h as u32,
         min_disparity: params.min_disparity,
-        num_disparities: params.num_disparities as u32,
+        // None below one, as on the CPU.
+        num_disparities: params.num_disparities.max(0) as u32,
         block_size: params.block_size as u32,
-        method: match params.method {
-            crate::context::StereoMatchMethod::BlockMatching => 0,
-            crate::context::StereoMatchMethod::SemiGlobalMatching => 1,
-        },
-        _pad0: 0,
-        _pad1: 0,
+        _pad: [0; 3],
     };
 
     let params_buffer = ctx
@@ -106,7 +104,7 @@ pub fn stereo_match<T: Float + bytemuck::Pod + bytemuck::Zeroable + 'static>(
 
     let x = (w as u32).div_ceil(16);
     let y = (h as u32).div_ceil(16);
-    let work = u64::from(params.num_disparities.unsigned_abs()) * (params.block_size as u64).pow(2);
+    let work = u64::from(gpu_params.num_disparities) * (params.block_size as u64).pow(2);
     ctx.run_kernel(&pipeline, &[&bind_group], (x, y, 1), work);
 
     Ok(cv_core::Tensor {

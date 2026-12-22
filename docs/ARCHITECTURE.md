@@ -159,6 +159,10 @@ that shares its memory with the CPU, 10 ms on others.
 `CV_GPU_SLICE_MS` sets the budget in milliseconds and `0` turns the splitting
 off, which is only sensible on a GPU that nothing else uses.
 `GpuContext::set_slice_budget` does the same per device.
+
+Networks that `cv-dnn` runs on CUDA go through ONNX Runtime, which RETINA cannot
+split. A slow network holds up a desktop that the same GPU draws.
+
 The splitting has a cost. On an RTX 5070 Ti with the 10 ms budget, kernels took
 0 to 16 % longer, except where the measurements were too noisy to tell. At 4 ms
 the brute-force searches with slow workgroups suffer: k-NN of 100,000 points
