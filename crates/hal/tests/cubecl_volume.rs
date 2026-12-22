@@ -30,6 +30,7 @@ use cv_hal::gpu_kernels::cubecl_proto as proto;
 use cv_hal::gpu_kernels::cubecl_volume as vol;
 use cv_hal::gpu_kernels::marching_cubes::{Vertex, extract_mesh_v2};
 use cv_hal::gpu_kernels::radix_sort::radix_sort_key_value_u32;
+use cv_hal::gpu_kernels::spatial::voxel_downsample;
 use cv_hal::tensor_ext::TensorToGpu;
 
 /// Every runtime this build and machine offer: wgpu always, a missing wgpu
@@ -888,6 +889,125 @@ fn pointcloud_arguments_are_checked() {
     assert!(vol::pointcloud_normals(&ctx, &many, 65).is_err());
 }
 
+// ============================================================================
+// Voxel-grid downsampling
+// ============================================================================
+
+/// `cv_pointcloud::filters::voxel_downsample`, which cv-hal cannot depend on:
+/// the voxel is `floor(p * (1 / size))` in `f64`.
+fn cpu_voxel_downsample(points: &[f32], size: f32) -> Vec<f32> {
+    let inverse = 1.0 / size as f64;
+    let mut voxels = std::collections::BTreeMap::<[i64; 3], (usize, [f64; 3])>::new();
+    for p in points.chunks(3).filter(|p| p.iter().all(|v| v.is_finite())) {
+        let key = std::array::from_fn(|a| (p[a] as f64 * inverse).floor() as i64);
+        let (count, sum) = voxels.entry(key).or_default();
+        *count += 1;
+        (0..3).for_each(|a| sum[a] += p[a] as f64);
+    }
+    let mean = |(n, sum): &(usize, [f64; 3])| sum.map(|s| (s / *n as f64) as f32);
+    voxels.values().flat_map(mean).collect()
+}
+
+fn triples(homogeneous: &[f32]) -> Vec<f32> {
+    let xyz = |p: &[f32]| [p[0], p[1], p[2]];
+    homogeneous.chunks(4).flat_map(xyz).collect()
+}
+
+/// Every third voxel of `t.geometry.PointCloud.voxel_down_sample(0.7)` of
+/// Open3D 0.20, sorted by voxel. The tensor version has its grid at the origin.
+#[test]
+fn voxel_downsample_matches_open3d() {
+    let want = [
+        [-0.885589, -0.846818, 3.127137],
+        [-0.815181, 0.838188, 3.371093],
+        [-0.334349, -0.328355, 3.064850],
+        [0.366337, -0.877784, 3.159947],
+        [0.322163, 0.886482, 3.029433],
+        [0.858746, 0.311327, 3.202641],
+    ];
+    for (rt, ctx) in runtimes() {
+        let points = upload(&ctx, &triples(&saddle_cloud(300)), &[300, 3]);
+        let got = vol::voxel_downsample(&ctx, &points, 0.7).unwrap();
+        assert_eq!(got.shape()[..], [17, 3], "{rt}");
+        let got = download(&ctx, &got);
+        for (got, want) in got.chunks(9).zip(&want) {
+            assert_close(rt, &got[..3], want, 1.5e-6);
+        }
+    }
+}
+
+#[test]
+fn voxel_downsample_matches_the_f64_reference() {
+    for (rt, ctx) in runtimes() {
+        let check = |label: &str, data: &[f32], size: f32, tol: f32| {
+            let points = upload_padded(&ctx, data, &[data.len() / 3, 3]);
+            let got = vol::voxel_downsample(&ctx, &points, size).unwrap();
+            let want = cpu_voxel_downsample(data, size);
+            assert_eq!(got.shape()[..], [want.len() / 3, 3], "{rt} {label}");
+            let label = format!("{rt} {label}");
+            assert_close(&label, &download(&ctx, &got), &want, tol);
+        };
+        for n in [1, 2, 64, 1023, 1025, 20_000] {
+            let data = triples(&random_cloud(n));
+            check(&format!("{n} points"), &data, 0.05, 1e-6);
+        }
+        // On the sides of the voxels and the next f32 below and above, on each
+        // axis, where an f32 quotient picks the wrong voxel for many. The next
+        // axis differs within its voxel, so that a stray point moves the mean.
+        for size in [0.1f32, 0.3, 0.7, 1.0 / 3.0, 0.0123] {
+            for axis in 0..3 {
+                let mut data = vec![0.0; 3 * 1800];
+                for (i, p) in data.chunks_mut(3).enumerate() {
+                    let side = (i as i32 / 3 - 300) as f32 * size;
+                    p[axis] = [side.next_down(), side, side.next_up()][i % 3];
+                    p[(axis + 1) % 3] = size * [0.1, 0.4, 0.9][i % 3];
+                }
+                check(&format!("sides of {size}"), &data, size, 1e-5);
+            }
+        }
+        // An extent whose three cells need more than 32 bits, points in no
+        // voxel, subnormals and zeros of both signs.
+        let mut data = triples(&random_cloud(3000));
+        data.extend([
+            1.0e6,
+            -1.0e6,
+            3.0,
+            f32::NAN,
+            0.0,
+            0.0,
+            1.0,
+            f32::INFINITY,
+            0.0,
+        ]);
+        data.extend([1.0e-40, -1.0e-40, 0.0, -0.0, 1.0e-45, -1.0e-45]);
+        check("wide", &data, 0.01, 1e-6);
+        // One voxel with more points than a launch sums, and a lone one.
+        let mut data: Vec<f32> = triples(&random_cloud(5000));
+        data.iter_mut().for_each(|v| *v = *v * 0.1 + 1.0);
+        data.extend([-3.0; 3]);
+        check("dense", &data, 2.0, 1e-6);
+        assert_eq!(cpu_voxel_downsample(&data, 2.0).len(), 6);
+    }
+}
+
+#[test]
+fn voxel_downsample_checks_its_arguments() {
+    let (_, ctx) = runtimes().remove(0);
+    let run = |data: &[f32], size: f32| {
+        let points = upload(&ctx, data, &[data.len() / 3, 3]);
+        vol::voxel_downsample(&ctx, &points, size).map(|t| t.shape().to_vec())
+    };
+    for size in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(run(&[1.0; 6], size).unwrap(), [0, 3], "{size}");
+    }
+    assert_eq!(run(&[f32::NAN; 6], 1.0).unwrap(), [0, 3]);
+    assert!(run(&[1.0e10, 0.0, 0.0], 1.0).is_err());
+    let empty = proto::empty(ctx.client(), vec![0, 3], proto::f32_storage());
+    let got = vol::voxel_downsample(&ctx, &empty, 1.0).unwrap();
+    assert_eq!(got.shape()[..], [0, 3]);
+    assert!(vol::voxel_downsample(&ctx, &upload(&ctx, &[0.0; 8], &[2, 4]), 1.0).is_err());
+}
+
 /// A 256^3 volume and a VGA camera, the setting of KinectFusion.
 #[test]
 #[ignore = "prints timings, asserts nothing"]
@@ -1118,4 +1238,45 @@ fn timings_pointcloud() {
             &mut contenders,
         );
     }
+}
+
+/// The WGSL kernel keeps one arbitrary point per voxel, in no order; it does
+/// not average.
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_voxel_downsample() {
+    let wgsl = wgsl_context();
+    let runtimes = runtimes();
+    let n = 100_000;
+    let data = triples(&random_cloud(n));
+    let wgsl_points = cpu_tensor(&data, 1, n, 3).to_gpu_ctx(wgsl).unwrap();
+    let mut contenders: Vec<Contender> = Vec::new();
+    for (rt, ctx) in &runtimes {
+        let points = upload(ctx, &data, &[n, 3]);
+        let run = move |calls| {
+            for _ in 0..calls {
+                black_box(vol::voxel_downsample(ctx, &points, 0.05).unwrap());
+            }
+            wait(ctx);
+        };
+        contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+    }
+    contenders.push((
+        "WGSL".into(),
+        Box::new(|calls| {
+            for _ in 0..calls {
+                black_box(voxel_downsample(wgsl, &wgsl_points, 0.05).unwrap());
+            }
+            wait_wgsl(wgsl);
+        }),
+    ));
+    contenders.push((
+        "CPU, 1 thread".into(),
+        Box::new(|calls| {
+            for _ in 0..calls {
+                black_box(cpu_voxel_downsample(&data, 0.05));
+            }
+        }),
+    ));
+    race("voxel_downsample of 100000", 20, &mut contenders);
 }

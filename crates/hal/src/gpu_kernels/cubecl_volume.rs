@@ -2086,3 +2086,574 @@ pub fn pointcloud_normals(
     );
     Ok(normals)
 }
+
+// ============================================================================
+// Voxel-grid downsampling
+// ============================================================================
+
+/// Points of a voxel that one launch sums.
+const VOXEL_PASS: usize = 1024;
+
+/// `1 / voxel_size` as an `f64`: `mantissa / 2^64 * 2^exponent`, with the top
+/// bit of the mantissa set.
+#[derive(CubeType, CubeLaunch, Clone, Copy)]
+struct Inverse {
+    high: u32,
+    low: u32,
+    exponent: i32,
+}
+
+/// `value` is positive and finite.
+fn inverse_arg(value: f64) -> InverseLaunch {
+    let bits = value.to_bits();
+    let (field, fraction) = ((bits >> 52) as i32, bits & ((1 << 52) - 1));
+    // The inverse of an `f32` is never a subnormal `f64`.
+    let mantissa = (fraction | 1 << 52) << 11;
+    InverseLaunch::new((mantissa >> 32) as u32, mantissa as u32, field - 1022)
+}
+
+/// How the cells of one axis go into a sort key.
+#[derive(CubeType, CubeLaunch, Clone, Copy)]
+struct Axis {
+    lowest: u32,
+    /// One more than the largest cell of a point in a voxel.
+    highest: u32,
+    shift: u32,
+    /// 1, or 0 to leave the axis out.
+    used: u32,
+}
+
+mod voxels {
+    use super::*;
+
+    /// Cell 0 of an axis in [`cells_kernel`]'s output.
+    const ZERO: u32 = 0x8000_0000;
+
+    /// `floor(x * inverse)` plus [`ZERO`], as an `f64` product gives it, for a
+    /// finite `x`. A cell that does not fit into 32 bits becomes `u32::MAX`.
+    ///
+    /// The same product in `f32` puts a point near a side of its voxel into the
+    /// neighbouring one, and WebGPU has no `f64`: hence integers.
+    #[cube]
+    fn cell_of(x: f32, inverse: &Inverse) -> u32 {
+        let bits = u32::reinterpret(x);
+        let fraction = bits & 0x007f_ffffu32;
+        let field = (bits >> 23u32) & 255u32;
+        let mut cell = ZERO.runtime();
+        if field != 0u32 || fraction != 0u32 {
+            // |x| = mantissa / 2^32 * 2^exponent, with the top bit set.
+            let mut mantissa = (fraction | 0x0080_0000u32) << 8u32;
+            let mut exponent = field as i32 - 126i32;
+            if field == 0u32 {
+                let zeros = fraction.leading_zeros();
+                mantissa = fraction << zeros;
+                exponent = -117i32 - zeros as i32;
+            }
+            exponent += inverse.exponent;
+
+            // The 96 bits of the product.
+            let mut p0 = mantissa * inverse.low;
+            let carried = mantissa.mul_hi(inverse.low);
+            let mut p1 = carried + mantissa * inverse.high;
+            let mut p2 = mantissa.mul_hi(inverse.high) + select(p1 < carried, 1u32, 0u32);
+            if p2 >> 31u32 == 0u32 {
+                p2 = (p2 << 1u32) | (p1 >> 31u32);
+                p1 = (p1 << 1u32) | (p0 >> 31u32);
+                p0 = p0 << 1u32;
+                exponent -= 1i32;
+            }
+            // Round to the 53 bits of an `f64`, half to even: that can lift
+            // the product onto the next side.
+            let rest = p1 & 0x7ffu32;
+            let up = rest > 0x400u32
+                || (rest == 0x400u32 && (p0 != 0u32 || (p1 >> 11u32) & 1u32 == 1u32));
+            p1 = p1 - rest;
+            if up {
+                p1 += 0x800u32;
+                if p1 == 0u32 {
+                    p2 += 1u32;
+                    if p2 == 0u32 {
+                        p2 = 0x8000_0000u32;
+                        exponent += 1i32;
+                    }
+                }
+            }
+
+            if exponent > 31i32 {
+                cell = u32::MAX;
+            } else {
+                let mut whole = 0u32;
+                let mut beyond = 1u32;
+                if exponent > 0i32 {
+                    let e = exponent as u32;
+                    whole = p2 >> (32u32 - e);
+                    beyond = select((p2 << e) | p1 == 0u32, 0u32, 1u32);
+                }
+                if bits >> 31u32 == 0u32 {
+                    cell = ZERO + whole;
+                } else {
+                    cell = ZERO - whole - beyond;
+                }
+            }
+        }
+        cell
+    }
+
+    /// Cells of every point, and in `stats` the smallest and the largest of
+    /// each axis, then whether one did not fit. A point that is not finite is
+    /// in no voxel; its cells are `u32::MAX`.
+    #[cube(launch_unchecked)]
+    pub fn cells_kernel(
+        grid: Grid,
+        points: &Tensor<f32>,
+        cells: &mut Tensor<u32>,
+        stats: &Tensor<Atomic<u32>>,
+        num_points: usize,
+        num_cubes: usize,
+        inverse: Inverse,
+    ) {
+        let cube = grid.cube();
+        if cube >= num_cubes {
+            terminate!();
+        }
+        let own = Shared::<[Atomic<u32>]>::new_slice(7usize);
+        if UNIT_POS == 0u32 {
+            #[unroll]
+            for a in 0usize..3 {
+                own[a].store(u32::MAX);
+                own[a + 3].store(0u32);
+            }
+            own[6].store(0u32);
+        }
+        sync_cube();
+        for j in 0usize..SORT_PER_UNIT {
+            let i = cube * SORT_BLOCK + UNIT_POS as usize * SORT_PER_UNIT + j;
+            if i < num_points {
+                let mut finite = true;
+                #[unroll]
+                for a in 0usize..3 {
+                    let field = u32::reinterpret(points[i * 3 + a]) & 0x7f80_0000u32;
+                    finite = finite && field != 0x7f80_0000u32;
+                }
+                #[unroll]
+                for a in 0usize..3 {
+                    let mut cell = u32::MAX.runtime();
+                    if finite {
+                        cell = cell_of(points[i * 3 + a], &inverse);
+                        if cell == u32::MAX {
+                            own[6].store(1u32);
+                        }
+                        own[a].fetch_min(cell);
+                        own[a + 3].fetch_max(cell);
+                    }
+                    cells[i * 3 + a] = cell;
+                }
+            }
+        }
+        sync_cube();
+        if UNIT_POS == 0u32 {
+            #[unroll]
+            for a in 0usize..3 {
+                stats[a].fetch_min(own[a].load());
+                stats[a + 3].fetch_max(own[a + 3].load());
+            }
+            stats[6].fetch_max(own[6].load());
+        }
+    }
+
+    /// Sort keys: the cells of the axes from `last` down to `first` in `bits`
+    /// bits each, x highest. `order[i]` is the point that key `i` belongs to,
+    /// or `i` itself if `start`, which also writes the order.
+    #[cube(launch_unchecked)]
+    pub fn keys_kernel(
+        grid: Grid,
+        cells: &Tensor<u32>,
+        order: &mut Tensor<u32>,
+        keys: &mut Tensor<u32>,
+        num_points: usize,
+        x: Axis,
+        y: Axis,
+        z: Axis,
+        #[comptime] start: bool,
+    ) {
+        let i = grid.unit();
+        if i >= num_points {
+            terminate!();
+        }
+        let mut point = i;
+        if comptime!(start) {
+            order[i] = i as u32;
+        } else {
+            point = order[i] as usize;
+        }
+        keys[i] = place(cells[point * 3], x)
+            | place(cells[point * 3 + 1], y)
+            | place(cells[point * 3 + 2], z);
+    }
+
+    #[cube]
+    fn place(cell: u32, axis: Axis) -> u32 {
+        // Points in no voxel are beyond the largest cell.
+        (min(cell, axis.highest) - axis.lowest) * axis.used << axis.shift
+    }
+
+    /// 1 for every point of the order that begins a voxel.
+    #[cube(launch_unchecked)]
+    pub fn heads_kernel(
+        grid: Grid,
+        cells: &Tensor<u32>,
+        order: &Tensor<u32>,
+        heads: &mut Tensor<u32>,
+        num_points: usize,
+    ) {
+        let i = grid.unit();
+        if i > num_points {
+            terminate!();
+        }
+        let mut head = 0u32;
+        if i < num_points {
+            let own = order[i] as usize * 3;
+            let mut differs = i == 0;
+            if i > 0 {
+                let before = order[i - 1] as usize * 3;
+                #[unroll]
+                for a in 0usize..3 {
+                    differs = differs || cells[own + a] != cells[before + a];
+                }
+            }
+            // Only points in no voxel have this cell.
+            if differs && cells[own] != u32::MAX {
+                head = 1u32;
+            }
+        }
+        heads[i] = head;
+    }
+
+    /// Where each voxel starts in the order, from the exclusive sum of
+    /// [`heads_kernel`]'s output. The entry after the last voxel is where the
+    /// points in no voxel start.
+    #[cube(launch_unchecked)]
+    pub fn starts_kernel(
+        grid: Grid,
+        cells: &Tensor<u32>,
+        order: &Tensor<u32>,
+        voxels: &Tensor<u32>,
+        starts: &mut Tensor<u32>,
+        num_points: usize,
+    ) {
+        let i = grid.unit();
+        if i >= num_points {
+            terminate!();
+        }
+        let voxel = voxels[i];
+        if voxels[i + 1] != voxel {
+            starts[voxel as usize] = i as u32;
+        }
+        let last = i + 1 == num_points;
+        if cells[order[i] as usize * 3] != u32::MAX {
+            let mut end = last;
+            if !last {
+                end = cells[order[i + 1] as usize * 3] == u32::MAX;
+            }
+            if end {
+                starts[voxels[num_points] as usize] = i as u32 + 1u32;
+            }
+        }
+    }
+
+    /// The number of voxels in `result[0]`, the most points of one in
+    /// `result[1]`.
+    #[cube(launch_unchecked)]
+    pub fn longest_kernel(
+        grid: Grid,
+        voxels: &Tensor<u32>,
+        starts: &Tensor<u32>,
+        result: &Tensor<Atomic<u32>>,
+        num_points: usize,
+    ) {
+        let i = grid.unit();
+        let count = voxels[num_points];
+        if i == 0 {
+            result[0].store(count);
+        }
+        if i < count as usize {
+            let points = starts[i + 1] - starts[i];
+            // Few launches reach the atomic once a long voxel was seen.
+            if points > result[1].load() {
+                result[1].fetch_max(points);
+            }
+        }
+    }
+
+    /// Add up to [`VOXEL_PASS`] points of each voxel from the `from`th on, and
+    /// divide by their number in the `last` launch.
+    ///
+    /// The sum is that of the offsets from the voxel's first point, which are
+    /// small and lose few digits.
+    #[cube(launch_unchecked)]
+    pub fn mean_kernel(
+        grid: Grid,
+        points: &Tensor<f32>,
+        order: &Tensor<u32>,
+        starts: &Tensor<u32>,
+        output: &mut Tensor<f32>,
+        num_voxels: usize,
+        from: u32,
+        last: u32,
+    ) {
+        let voxel = grid.unit();
+        if voxel >= num_voxels {
+            terminate!();
+        }
+        let start = starts[voxel];
+        let end = starts[voxel + 1];
+        let first = order[start as usize] as usize * 3;
+        let x0 = points[first];
+        let y0 = points[first + 1];
+        let z0 = points[first + 2];
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        let mut z = 0.0f32;
+        for i in min(start + from, end)..min(start + from + VOXEL_PASS as u32, end) {
+            let at = order[i as usize] as usize * 3;
+            x += points[at] - x0;
+            y += points[at + 1] - y0;
+            z += points[at + 2] - z0;
+        }
+        if from > 0u32 {
+            x += output[voxel * 3];
+            y += output[voxel * 3 + 1];
+            z += output[voxel * 3 + 2];
+        }
+        if last == 1u32 {
+            let count = (end - start) as f32;
+            x = x0 + x / count;
+            y = y0 + y / count;
+            z = z0 + z / count;
+        }
+        output[voxel * 3] = x;
+        output[voxel * 3 + 1] = y;
+        output[voxel * 3 + 2] = z;
+    }
+}
+
+/// Order of the points by voxel, x first, then y, then z. Points of a voxel keep
+/// their order, and those in no voxel come last. `lowest` and `largest` bound
+/// the cells of the others.
+fn order_by_voxel(
+    client: &Client,
+    cells: &TensorHandle,
+    lowest: [u32; 3],
+    largest: [u32; 3],
+    n: usize,
+) -> TensorHandle {
+    let bits: [u32; 3] = std::array::from_fn(|a| 32 - (largest[a] - lowest[a] + 1).leading_zeros());
+    // One sort if a key holds all three cells, else one per axis.
+    let sorts: &[&[usize]] = if bits.iter().sum::<u32>() <= 32 {
+        &[&[0, 1, 2]]
+    } else {
+        &[&[2], &[1], &[0]]
+    };
+    let mut order = proto::empty(client, vec![n], u32_storage());
+    for (i, axes) in sorts.iter().enumerate() {
+        let start = i == 0;
+        let keys = proto::empty(client, vec![n], u32_storage());
+        let axis = |a: usize| {
+            let used = axes.contains(&a);
+            let shift = if used {
+                axes.iter().filter(|&&b| b > a).map(|&b| bits[b]).sum()
+            } else {
+                0
+            };
+            AxisLaunch::new(lowest[a], largest[a] + 1, shift, used as u32)
+        };
+        launch::run(
+            client,
+            Kernel::new("voxels::keys_kernel").variant(start as u64),
+            1,
+            proto::cubes_for(n),
+            |cubes, grid| unsafe {
+                voxels::keys_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(proto::CUBE_DIM),
+                    grid,
+                    cells.clone().into_arg(),
+                    order.clone().into_arg(),
+                    keys.clone().into_arg(),
+                    n,
+                    axis(0),
+                    axis(1),
+                    axis(2),
+                    start,
+                )
+            },
+        );
+        let width = axes.iter().map(|&a| bits[a]).sum();
+        let sorted = sort_by_low_bits(client, &keys, Some(&order), width);
+        order = sorted.1.expect("values went in");
+    }
+    order
+}
+
+/// Replace the points of each voxel by their centroid, as
+/// `cv_pointcloud::filters::voxel_downsample`.
+///
+/// * `points`: `[num_points, 3]`
+///
+/// Returns `[num_voxels, 3]`, ordered by the voxel's x, then y, then z. A point
+/// is in voxel `floor(p * (1 / voxel_size))`, the product rounded to `f64` as
+/// there, so that the voxels are the same ones. A point with a NaN or infinite
+/// coordinate is in none. A `voxel_size` that is not positive and finite gives
+/// an empty cloud, and one so small that a voxel's number needs more than 32
+/// bits an error.
+///
+/// Waits for the device twice, for the extent of the cloud and the number of
+/// voxels.
+pub fn voxel_downsample(
+    ctx: &AdvancedContext,
+    points: &TensorHandle,
+    voxel_size: f32,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let [n, 3] = points.shape()[..] else {
+        return invalid(format!(
+            "voxel_downsample points must be [num_points, 3], got {:?}",
+            points.shape()
+        ));
+    };
+    if n >= i32::MAX as usize / 3 {
+        return invalid(format!("voxel_downsample got too many points: {n}"));
+    }
+    let nothing = || Ok(proto::empty(client, vec![0, 3], f32_storage()));
+    if n == 0 || !voxel_size.is_finite() || voxel_size <= 0.0 {
+        return nothing();
+    }
+    let points = proto::packed(client, points);
+    let units = CubeDim::new_1d(proto::CUBE_DIM);
+
+    let cells = proto::empty(client, vec![n, 3], u32_storage());
+    let none = u32::MAX;
+    let stats = tensor_u32(client, &[none, none, none, 0, 0, 0, 0]);
+    let num_cubes = n.div_ceil(SORT_BLOCK);
+    launch::run(
+        client,
+        Kernel::new("voxels::cells_kernel"),
+        1,
+        cube_grid(num_cubes),
+        |cubes, grid| unsafe {
+            voxels::cells_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(SORT_CUBE as u32),
+                grid,
+                points.clone().into_arg(),
+                cells.clone().into_arg(),
+                stats.clone().into_arg(),
+                n,
+                num_cubes,
+                inverse_arg(1.0 / f64::from(voxel_size)),
+            )
+        },
+    );
+    let stats = proto::tensor_to_slice_u32(client, &stats)?;
+    if stats[6] != 0 {
+        return invalid(format!(
+            "voxel_downsample: a voxel of {voxel_size} is too small for the extent of the cloud"
+        ));
+    }
+    let lowest = [stats[0], stats[1], stats[2]];
+    if lowest[0] == none {
+        return nothing();
+    }
+    let order = order_by_voxel(client, &cells, lowest, [stats[3], stats[4], stats[5]], n);
+
+    let voxels = proto::empty(client, vec![n + 1], u32_storage());
+    launch::run(
+        client,
+        Kernel::new("voxels::heads_kernel"),
+        1,
+        proto::cubes_for(n + 1),
+        |cubes, grid| unsafe {
+            voxels::heads_kernel::launch_unchecked(
+                client,
+                cubes,
+                units.clone(),
+                grid,
+                cells.clone().into_arg(),
+                order.clone().into_arg(),
+                voxels.clone().into_arg(),
+                n,
+            )
+        },
+    );
+    exclusive_scan(client, &voxels, n + 1);
+    let starts = proto::empty(client, vec![n + 1], u32_storage());
+    launch::run(
+        client,
+        Kernel::new("voxels::starts_kernel"),
+        1,
+        proto::cubes_for(n),
+        |cubes, grid| unsafe {
+            voxels::starts_kernel::launch_unchecked(
+                client,
+                cubes,
+                units.clone(),
+                grid,
+                cells.clone().into_arg(),
+                order.clone().into_arg(),
+                voxels.clone().into_arg(),
+                starts.clone().into_arg(),
+                n,
+            )
+        },
+    );
+    let result = tensor_u32(client, &[0, 0]);
+    launch::run(
+        client,
+        Kernel::new("voxels::longest_kernel"),
+        1,
+        proto::cubes_for(n),
+        |cubes, grid| unsafe {
+            voxels::longest_kernel::launch_unchecked(
+                client,
+                cubes,
+                units.clone(),
+                grid,
+                voxels.clone().into_arg(),
+                starts.clone().into_arg(),
+                result.clone().into_arg(),
+                n,
+            )
+        },
+    );
+    let result = proto::tensor_to_slice_u32(client, &result)?;
+    let (num_voxels, longest) = (result[0] as usize, result[1] as usize);
+
+    let output = proto::empty(client, vec![num_voxels, 3], f32_storage());
+    let passes = longest.div_ceil(VOXEL_PASS);
+    for pass in 0..passes {
+        launch::run(
+            client,
+            Kernel::new("voxels::mean_kernel"),
+            longest.min(VOXEL_PASS),
+            proto::cubes_for(num_voxels),
+            |cubes, grid| unsafe {
+                voxels::mean_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    units.clone(),
+                    grid,
+                    points.clone().into_arg(),
+                    order.clone().into_arg(),
+                    starts.clone().into_arg(),
+                    output.clone().into_arg(),
+                    num_voxels,
+                    (pass * VOXEL_PASS) as u32,
+                    (pass + 1 == passes) as u32,
+                )
+            },
+        );
+    }
+    Ok(output)
+}
