@@ -1927,14 +1927,8 @@ impl ComputeContext for CpuBackend {
             return Ok(Vec::new());
         }
 
-        let mut boxes: Vec<(usize, f32)> = (0..rows)
-            .map(|i| {
-                (i, data[i * 5 + 4].to_f32()) // (index, score)
-            })
-            .collect();
-
-        // Sort by score descending
-        boxes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // (index, score), by score descending
+        let boxes = utils::nms_order((0..rows).map(|i| data[i * 5 + 4].to_f32()));
 
         let mut kept = Vec::new();
         let mut suppressed = vec![false; rows];
@@ -1999,13 +1993,8 @@ impl ComputeContext for CpuBackend {
             return Ok(Vec::new());
         }
 
-        let mut boxes: Vec<(usize, T)> = (0..rows)
-            .map(|i| {
-                (i, data[i * 6 + 5]) // (index, score)
-            })
-            .collect();
-
-        boxes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // (index, score), by score descending
+        let boxes = utils::nms_order((0..rows).map(|i| data[i * 6 + 5]));
 
         let mut kept = Vec::new();
         let mut suppressed = vec![false; rows];
@@ -2065,13 +2054,12 @@ impl ComputeContext for CpuBackend {
             ));
         }
 
-        let mut items: Vec<(usize, T)> = (0..n).map(|i| (i, scores[i])).collect();
-        items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let items = utils::nms_order(scores.iter().copied());
 
         let mut kept = Vec::new();
         let mut suppressed = vec![false; n];
 
-        for i in 0..n {
+        for i in 0..items.len() {
             let (idx1, _) = items[i];
             if suppressed[idx1] {
                 continue;
@@ -2080,7 +2068,7 @@ impl ComputeContext for CpuBackend {
             kept.push(idx1);
             let p1 = &polygons[idx1];
 
-            for j in (i + 1)..n {
+            for j in (i + 1)..items.len() {
                 let (idx2, _) = items[j];
                 if suppressed[idx2] {
                     continue;
