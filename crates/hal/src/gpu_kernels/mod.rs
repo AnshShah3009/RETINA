@@ -1438,8 +1438,8 @@ pub mod spatial_gpu {
     /// Batch nearest neighbor search, brute force **on the GPU**.
     ///
     /// One invocation per query point scans the cloud and keeps a sorted top-k
-    /// (`knn_bruteforce.wgsl`). `k` is capped at 128 - the kernel's private
-    /// list size - and larger `k` is refused with a pointer to
+    /// (`knn_bruteforce.wgsl`). A `k` above 32 takes one scan per 32
+    /// neighbours. `k` is capped at 128 and larger `k` is refused with a pointer to
     /// [`batch_nearest_neighbors_cpu`] rather than silently computed
     /// elsewhere. This function used to read the whole cloud back to the host
     /// and loop there while the docs said GPU; that loop is now
@@ -1451,6 +1451,8 @@ pub mod spatial_gpu {
         k: u32,
     ) -> crate::Result<Vec<Vec<(u32, f32)>>> {
         const K_MAX: u32 = 128;
+        // Longest list `knn_bruteforce.wgsl` keeps in registers.
+        const LIST_MAX: u32 = 32;
         if queries.is_empty() {
             return Ok(Vec::new());
         }
@@ -1470,6 +1472,8 @@ pub mod spatial_gpu {
             end: u32,
             k: u32,
             num_queries: u32,
+            written: u32,
+            _pad: [u32; 3],
         }
 
         let q_data: Vec<[f32; 4]> = queries.iter().map(|q| [q.x, q.y, q.z, 0.0]).collect();
@@ -1480,29 +1484,40 @@ pub mod spatial_gpu {
             out_len * std::mem::size_of::<f32>(),
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
-        let pipeline = gpu.create_compute_pipeline(include_str!("knn_bruteforce.wgsl"), "main");
-        let num_queries = queries.len() as u32;
-        crate::gpu_kernels::run_in_passes(
-            gpu,
-            &pipeline,
-            crate::gpu_kernels::dispatch_1d(num_queries, 64),
-            kdtree.num_points,
-            |points| {
-                let params = KnnParams {
-                    first: points.start,
-                    end: points.end,
-                    k,
-                    num_queries,
-                };
-                let params = create_buffer(&gpu.device, &[params], BufferUsages::UNIFORM);
-                let buffers = [&kdtree.points_buffer, &q_buf, &out_buf, &params];
-                vec![crate::gpu_kernels::bind_buffers(
-                    gpu, &pipeline, 0, &buffers,
-                )]
-            },
+        // The list is as long as `k`, or an equal part of it when that is more
+        // than fits in registers. One pipeline per length, cached.
+        let list = k.div_ceil(k.div_ceil(LIST_MAX));
+        let shader = include_str!("knn_bruteforce.wgsl").replace(
+            "const LIST: u32 = 32u;",
+            &format!("const LIST: u32 = {list}u;"),
         );
+        let pipeline = gpu.create_compute_pipeline(&shader, "main");
+        let num_queries = queries.len() as u32;
+        for written in (0..k).step_by(list as usize) {
+            crate::gpu_kernels::run_in_passes(
+                gpu,
+                &pipeline,
+                crate::gpu_kernels::dispatch_1d(num_queries, 64),
+                kdtree.num_points,
+                |points| {
+                    let params = KnnParams {
+                        first: points.start,
+                        end: points.end,
+                        k,
+                        num_queries,
+                        written,
+                        _pad: [0; 3],
+                    };
+                    let params = create_buffer(&gpu.device, &[params], BufferUsages::UNIFORM);
+                    let buffers = [&kdtree.points_buffer, &q_buf, &out_buf, &params];
+                    vec![crate::gpu_kernels::bind_buffers(
+                        gpu, &pipeline, 0, &buffers,
+                    )]
+                },
+            );
+        }
 
-        let out: Vec<f32> = pollster::block_on(read_buffer(
+        let out: Vec<u32> = pollster::block_on(read_buffer(
             kdtree.device.clone(),
             &gpu.queue,
             &out_buf,
@@ -1511,14 +1526,31 @@ pub mod spatial_gpu {
         ))?;
 
         let per_query = k.min(kdtree.num_points) as usize;
-        Ok((0..queries.len())
-            .map(|qi| {
-                let base = qi * k as usize * 2;
-                (0..per_query)
-                    .map(|i| (out[base + 2 * i + 1] as u32, out[base + 2 * i]))
+        let mut neighbours: Vec<Vec<(u32, f32)>> = out
+            .chunks_exact(k as usize * 2)
+            .map(|slots| {
+                let slots = &slots.as_chunks::<2>().0[..per_query];
+                slots
+                    .iter()
+                    .filter(|&&[_, index]| index != u32::MAX)
+                    .map(|&[dist, index]| (index, f32::from_bits(dist)))
                     .collect()
             })
-            .collect())
+            .collect();
+
+        // The kernel finds only finite distances. A query that is NaN, or so far
+        // away that its square overflows, gets the CPU's answer.
+        let open: Vec<usize> = (0..queries.len())
+            .filter(|&q| neighbours[q].len() < per_query)
+            .collect();
+        if !open.is_empty() {
+            let queries: Vec<Vector3<f32>> = open.iter().map(|&q| queries[q]).collect();
+            let found = batch_nearest_neighbors_cpu(gpu, kdtree, &queries, k)?;
+            for (q, found) in open.into_iter().zip(found) {
+                neighbours[q] = found;
+            }
+        }
+        Ok(neighbours)
     }
 
     /// Batch nearest neighbors on the **CPU**: reads the cloud back from the
