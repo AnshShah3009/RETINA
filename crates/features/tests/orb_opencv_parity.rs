@@ -16,7 +16,7 @@
 
 #![forbid(unsafe_code)]
 
-use cv_features::{KeyPoint, Orb};
+use cv_features::{DescriptorExtractor, KeyPoint, KeyPoints, Orb};
 use image::{GrayImage, Luma};
 
 const W: u32 = 160;
@@ -185,5 +185,50 @@ fn harris_responses_are_opencvs() {
             k.response,
             r.2
         );
+    }
+}
+
+/// The intensity centroid is taken over OpenCV's circular patch. OpenCV's
+/// `fastAtan2` is accurate to about 0.01 degrees.
+#[test]
+fn orientations_are_opencvs() {
+    let mut kps = KeyPoints {
+        keypoints: OPENCV
+            .iter()
+            .map(|r| KeyPoint::new(r.0 as f64, r.1 as f64))
+            .collect(),
+    };
+    orb().compute_orientations(&scene(), &mut kps);
+    for (k, r) in kps.iter().zip(OPENCV) {
+        let diff = (k.angle - r.3 + 180.0).rem_euclid(360.0) - 180.0;
+        assert!(
+            diff.abs() < 0.02,
+            "angle at ({}, {}): {} against {}",
+            r.0,
+            r.1,
+            k.angle.rem_euclid(360.0),
+            r.3
+        );
+    }
+}
+
+/// Given OpenCV's keypoints and angles, all 256 bits of every descriptor match.
+#[test]
+fn descriptors_are_opencvs_bit_for_bit() {
+    let kps = KeyPoints {
+        keypoints: OPENCV
+            .iter()
+            .map(|r| {
+                KeyPoint::new(r.0 as f64, r.1 as f64)
+                    .with_size(31.0)
+                    .with_angle(r.3)
+            })
+            .collect(),
+    };
+    let descriptors = orb().extract(&scene(), &kps);
+    assert_eq!(descriptors.len(), OPENCV.len());
+    for (d, r) in descriptors.iter().zip(OPENCV) {
+        let hex: String = d.data.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, r.4, "descriptor at ({}, {})", r.0, r.1);
     }
 }

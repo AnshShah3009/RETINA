@@ -10,9 +10,10 @@ use crate::fast;
 use cv_core::{KeyPoint, KeyPoints, Tensor, storage::Storage};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::tensor_ext::TensorCast;
-use cv_imgproc::convolve::gaussian_blur;
+use cv_imgproc::convolve::{gaussian_kernel_1d, separable_convolve};
 use image::GrayImage;
 use rayon::prelude::*;
+use std::borrow::Cow;
 
 // Three parameters of a spec-compliant ORB are not implemented and are not
 // carried here: `first_level` (the pyramid's base octave), `edge_threshold`, and
@@ -109,7 +110,14 @@ pub struct Orb {
     scale_factor: f32,
     n_levels: usize,
     score_type: ScoreType,
-    /// Measure the BRIEF pattern at each keypoint's own pyramid scale.
+    /// Describe on the base image with the BRIEF pattern enlarged to each
+    /// keypoint's pyramid scale, instead of on the keypoint's pyramid level.
+    ///
+    /// By default a keypoint is oriented and described on the level it was found
+    /// on, as OpenCV does, so both modes measure at the keypoint's own scale.
+    /// This one samples the full-resolution image, whose blur does not grow with
+    /// the pattern. The figures below compared it with the default of the time,
+    /// a fixed 31-pixel patch on the base image.
     ///
     /// Measured, and not simply better: it helps the low-texture sequences
     /// (TUM fr1_desk 23 -> 24 of 40, ETH3D electro 3/5 -> 4/5 and 3/12 -> 4/12,
@@ -152,7 +160,8 @@ impl Orb {
         Self::default()
     }
 
-    /// Measure the BRIEF pattern at each keypoint's own pyramid scale.
+    /// Enlarge the BRIEF pattern on the base image instead of describing on the
+    /// keypoint's pyramid level.
     ///
     /// See [`Orb::scale_aware_descriptor`] for the measurement behind this.
     pub fn with_scale_aware_descriptor(mut self, scale_aware: bool) -> Self {
@@ -251,25 +260,41 @@ impl Orb {
 
     /// Detect keypoints using FAST at multiple scales
     pub fn detect(&self, image: &GrayImage) -> KeyPoints {
-        // Every level is resized from the base image, never from the level
-        // above it, so the levels are independent and run in parallel. The
-        // scales are still accumulated serially (`scale *= scale_factor`) so
-        // each level sees exactly the f32 scale the serial loop computed, and
-        // the per-level lists are concatenated in level order, so the list
-        // handed to the response sort below is the one the serial loop built.
-        let scales: Vec<f32> = std::iter::successors(Some(1.0f32), |s| Some(s * self.scale_factor))
-            .take(self.n_levels)
-            .collect();
-        let levels: Vec<Vec<KeyPoint>> = scales
+        self.detect_on(&self.pyramid(image, self.n_levels))
+    }
+
+    /// Detect, orient and describe on one pyramid. The returned keypoints are
+    /// the descriptors' own, so the two lists are index-parallel.
+    fn detect_and_describe(&self, image: &GrayImage) -> (KeyPoints, Descriptors) {
+        let levels = self.pyramid(image, self.n_levels);
+        let mut keypoints = self.detect_on(&levels);
+        let described_on = if self.scale_aware_descriptor {
+            &levels[..levels.len().min(1)]
+        } else {
+            &levels[..]
+        };
+        self.compute_orientations_on(described_on, &mut keypoints);
+        let descriptors = self.extract_on(described_on, &keypoints);
+        // `extract` skips keypoints whose patch reaches outside the frame, so the
+        // descriptor list can be shorter than the detection list. Return the
+        // descriptors' own keypoints, which are the ones the two indices refer to.
+        let keypoints = KeyPoints {
+            keypoints: descriptors.descriptors.iter().map(|d| d.keypoint).collect(),
+        };
+        (keypoints, descriptors)
+    }
+
+    /// [`Orb::detect`] on an already built pyramid.
+    fn detect_on(&self, pyramid: &[Level]) -> KeyPoints {
+        // The levels are independent and run in parallel. The per-level lists
+        // are concatenated in level order, so the list handed to the response
+        // sort below is the one a serial loop would build.
+        let levels: Vec<Vec<KeyPoint>> = pyramid
             .par_iter()
             .enumerate()
-            .map(|(level, &scale)| {
-                let level_image = if level == 0 {
-                    std::borrow::Cow::Borrowed(image)
-                } else {
-                    std::borrow::Cow::Owned(scale_image(image, scale))
-                };
-                let scaled: &GrayImage = &level_image;
+            .map(|(level, pyramid_level)| {
+                let scale = pyramid_level.scale;
+                let scaled: &GrayImage = &pyramid_level.image;
                 // Do not truncate in raster order before non-max suppression and
                 // response ranking: on busy images that kept only the top-row
                 // candidates. Collect every candidate and let the final
@@ -333,51 +358,37 @@ impl Orb {
         ctx: &ComputeDevice,
         image: &Tensor<u8, S>,
     ) -> KeyPoints {
-        let cpu = convert_to_cpu_image(ctx, image);
-        let (h, w) = cpu.shape.hw();
-        let bytes = cpu
-            .storage
-            .as_slice()
-            .map(|s| s.to_vec())
-            .unwrap_or_default();
-        if w == 0 || h == 0 || bytes.len() != w * h {
-            return KeyPoints {
-                keypoints: Vec::new(),
-            };
+        match tensor_to_gray(ctx, image) {
+            Some(gray) => self.detect(&gray),
+            None => KeyPoints::new(),
         }
-        let gray = image::GrayImage::from_raw(w as u32, h as u32, bytes)
-            .unwrap_or_else(|| image::GrayImage::new(w as u32, h as u32));
-        self.detect(&gray)
     }
 
     /// Compute orientations for keypoints using intensity centroid (Parallelized)
     ///
-    /// Uses a circular mask (`dx*dx + dy*dy <= r*r`) to match the GPU shader.
+    /// The patch is OpenCV's circular one (see [`circular_patch_half_widths`]).
+    /// The GPU orientation shader masks with `dx*dx + dy*dy <= r*r`, which is
+    /// up to one pixel narrower per row.
     pub fn compute_orientations(&self, image: &GrayImage, keypoints: &mut KeyPoints) {
+        let levels = self.levels_for(image, keypoints);
+        self.compute_orientations_on(&levels, keypoints);
+    }
+
+    /// [`Orb::compute_orientations`] on an already built pyramid.
+    fn compute_orientations_on(&self, levels: &[Level], keypoints: &mut KeyPoints) {
         let half_patch = self.patch_size / 2;
-        let r_sq = (half_patch as i64) * (half_patch as i64);
 
-        // Half-width of the circular mask on each patch row: the largest `dx`
-        // with `dx*dx + dy*dy <= r*r`, or -1 when the row is empty. Each row
-        // of the mask is the contiguous run `-u..=u`, so a keypoint's moments
-        // are sums over row slices instead of a bounds-checked pixel lookup
-        // per tap of the full square.
-        let half_widths: Vec<i64> = (-half_patch..=half_patch)
-            .map(|dy| {
-                let dy = dy as i64;
-                (0..=half_patch as i64)
-                    .rev()
-                    .find(|&dx| dx * dx + dy * dy <= r_sq)
-                    .unwrap_or(-1)
-            })
-            .collect();
-
-        let (width, height) = (image.width() as i64, image.height() as i64);
-        let raw = image.as_raw();
+        // Each row of the mask is the contiguous run `-u..=u`, so a keypoint's
+        // moments are sums over row slices instead of a bounds-checked pixel
+        // lookup per tap of the full square.
+        let half_widths = circular_patch_half_widths(half_patch);
 
         keypoints.keypoints.par_iter_mut().for_each(|kp| {
-            let x = kp.x as i32 as i64;
-            let y = kp.y as i32 as i64;
+            let level = level_of(levels, kp);
+            let (width, height) = (level.image.width() as i64, level.image.height() as i64);
+            let raw = level.image.as_raw();
+            let (x, y) = level.centre(kp);
+            let (x, y) = (x as i64, y as i64);
 
             // The moments are integer sums. The f64 accumulation this
             // replaces added integer-valued products whose partial sums stay
@@ -387,9 +398,10 @@ impl Orb {
             let mut m01 = 0i64;
             let mut m10 = 0i64;
 
-            for (dy, &u) in (-half_patch as i64..=half_patch as i64).zip(&half_widths) {
+            for dy in -half_patch as i64..=half_patch as i64 {
+                let u = half_widths[dy.unsigned_abs() as usize];
                 let py = y + dy;
-                if u < 0 || py < 0 || py >= height {
+                if py < 0 || py >= height {
                     continue;
                 }
                 // Intersect the mask row `x - u ..= x + u` with the image.
@@ -425,6 +437,35 @@ impl Orb {
     }
 }
 
+/// Half-width of the intensity-centroid patch on rows `0..=half_patch` away from
+/// the keypoint: OpenCV's `umax` table.
+///
+/// The rows up to 45 degrees are `round(sqrt(r^2 - dy^2))` and the rest are their
+/// mirror image about the diagonal, so the patch is symmetric in `x` and `y`.
+/// Testing `dx^2 + dy^2 <= r^2` instead truncates the square root: for `r = 15`
+/// it loses a column on 8 of the 16 rows, which turned the angle of weakly
+/// oriented corners by up to 19 degrees.
+fn circular_patch_half_widths(half_patch: i32) -> Vec<i64> {
+    let r = half_patch.max(0) as usize;
+    let diagonal = r as f64 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut widths = vec![0i64; r + 1];
+    for (dy, width) in widths.iter_mut().enumerate() {
+        if dy as f64 <= diagonal + 1.0 {
+            let squared = (r * r - dy * dy) as f64;
+            *width = squared.sqrt().round_ties_even() as i64;
+        }
+    }
+    let mut mirrored = 0;
+    for dy in (diagonal.ceil() as usize..=r).rev() {
+        while mirrored < r && widths[mirrored] == widths[mirrored + 1] {
+            mirrored += 1;
+        }
+        widths[dy] = mirrored as i64;
+        mirrored += 1;
+    }
+    widths
+}
+
 /// Detect ORB keypoints and compute descriptors on the CPU, returning them
 /// **index-parallel**.
 ///
@@ -442,25 +483,24 @@ fn detect_and_compute_cpu<S: Storage<u8> + cv_core::StorageFactory<u8> + 'static
     ctx: &cv_hal::compute::ComputeDevice,
     image: &Tensor<u8, S>,
 ) -> (KeyPoints, Descriptors) {
-    let mut keypoints = orb.detect_ctx(ctx, image);
-    let cpu_img_tensor = convert_to_cpu_image(ctx, image);
-    let (h, w) = cpu_img_tensor.shape.hw();
-    let gray = image::GrayImage::from_raw(
-        w as u32,
-        h as u32,
-        cpu_img_tensor.storage.as_slice().unwrap_or(&[]).to_vec(),
-    )
-    .unwrap_or_else(|| image::GrayImage::new(w as u32, h as u32));
+    match tensor_to_gray(ctx, image) {
+        Some(gray) => orb.detect_and_describe(&gray),
+        None => (KeyPoints::new(), Descriptors::new()),
+    }
+}
 
-    orb.compute_orientations(&gray, &mut keypoints);
-    let descriptors = orb.extract(&gray, &keypoints);
-    // Keep one keypoint per descriptor, in descriptor order: the caller pairs
-    // the two arrays by index, and `extract` drops the border keypoints that
-    // could not be described.
-    let keypoints = KeyPoints {
-        keypoints: descriptors.descriptors.iter().map(|d| d.keypoint).collect(),
-    };
-    (keypoints, descriptors)
+/// The tensor's pixels as a host image, or `None` if it is empty or unreadable.
+fn tensor_to_gray<S: Storage<u8> + cv_core::StorageFactory<u8> + 'static>(
+    ctx: &ComputeDevice,
+    image: &Tensor<u8, S>,
+) -> Option<GrayImage> {
+    let cpu = convert_to_cpu_image(ctx, image);
+    let (h, w) = cpu.shape.hw();
+    let bytes = cpu.storage.as_slice()?;
+    if w == 0 || h == 0 || bytes.len() != w * h {
+        return None;
+    }
+    GrayImage::from_raw(w as u32, h as u32, bytes.to_vec())
 }
 
 /// Detect ORB keypoints and compute descriptors using an optional GPU compute context.
@@ -704,11 +744,31 @@ fn convert_to_cpu_image<S: Storage<u8> + cv_core::StorageFactory<u8> + 'static>(
 
 impl DescriptorExtractor for Orb {
     fn extract(&self, image: &GrayImage, keypoints: &KeyPoints) -> Descriptors {
-        // Apply Gaussian blur (7x7, sigma=2) before computing BRIEF descriptors,
-        // matching OpenCV's GaussianBlur pre-processing step for ORB.
-        let smoothed = gaussian_blur(image, 2.0);
+        self.extract_on(&self.levels_for(image, keypoints), keypoints)
+    }
+}
 
-        let descriptors = Descriptors::with_capacity(keypoints.keypoints.len());
+impl Orb {
+    /// [`DescriptorExtractor::extract`] on an already built pyramid.
+    fn extract_on(&self, levels: &[Level], keypoints: &KeyPoints) -> Descriptors {
+        // Apply Gaussian blur (7x7, sigma=2) before computing BRIEF descriptors,
+        // matching OpenCV's GaussianBlur pre-processing step for ORB. The kernel
+        // size is given explicitly: `gaussian_blur(image, 2.0)` derives 13 taps
+        // from the sigma, and the descriptors then differ from OpenCV's in
+        // about 19 of 256 bits.
+        let kernel = gaussian_kernel_1d(2.0, 7);
+        let smoothed: Vec<Level> = levels
+            .iter()
+            .map(|level| Level {
+                image: Cow::Owned(separable_convolve(
+                    &level.image,
+                    &kernel,
+                    cv_imgproc::BorderMode::Reflect101,
+                )),
+                scale: level.scale,
+            })
+            .collect();
+
         let pattern = generate_steered_brief_pattern(self.patch_size);
 
         // Each keypoint's rBRIEF descriptor is independent of the others, so the
@@ -716,12 +776,12 @@ impl DescriptorExtractor for Orb {
         // this stage was 45.9 ms/frame single-threaded — the single largest cost
         // in the whole localization pipeline. `filter_map` keeps the ordering,
         // so the descriptor order still matches the keypoint order exactly.
-        let kp_list = &keypoints.keypoints;
-        let computed: Vec<_> = kp_list
+        let descriptors = keypoints
+            .keypoints
             .par_iter()
             .filter_map(|kp| {
                 compute_orb_descriptor(
-                    &smoothed,
+                    level_of(&smoothed, kp),
                     kp,
                     &pattern,
                     self.patch_size,
@@ -729,13 +789,74 @@ impl DescriptorExtractor for Orb {
                 )
             })
             .collect();
-        let mut descriptors = descriptors;
-        for d in computed {
-            descriptors.push(d);
-        }
-
-        descriptors
+        Descriptors { descriptors }
     }
+
+    /// The pyramid levels `keypoints` were found on, up to the highest one used.
+    ///
+    /// Only the base image when [`Orb::scale_aware_descriptor`] is set: that mode
+    /// scales the pattern instead of the image.
+    fn levels_for<'a>(&self, image: &'a GrayImage, keypoints: &KeyPoints) -> Vec<Level<'a>> {
+        let top = if self.scale_aware_descriptor {
+            0
+        } else {
+            keypoints
+                .iter()
+                .map(|kp| kp.octave)
+                .filter(|&o| o >= 0 && (o as usize) < self.n_levels)
+                .max()
+                .unwrap_or(0) as usize
+        };
+        self.pyramid(image, top + 1)
+    }
+
+    /// The first `n` levels of the pyramid. Level 0 is `image` itself; every
+    /// other level is resized from it, never from the level above.
+    fn pyramid<'a>(&self, image: &'a GrayImage, n: usize) -> Vec<Level<'a>> {
+        // The scales are accumulated serially (`scale *= scale_factor`) so that
+        // detection and description agree on each level's exact f32 scale.
+        let scales: Vec<f32> = std::iter::successors(Some(1.0f32), |s| Some(s * self.scale_factor))
+            .take(n)
+            .collect();
+        scales
+            .par_iter()
+            .enumerate()
+            .map(|(level, &scale)| Level {
+                image: if level == 0 {
+                    Cow::Borrowed(image)
+                } else {
+                    Cow::Owned(scale_image(image, scale))
+                },
+                scale,
+            })
+            .collect()
+    }
+}
+
+/// One pyramid level: the image shrunk by `scale`.
+struct Level<'a> {
+    image: Cow<'a, GrayImage>,
+    scale: f32,
+}
+
+impl Level<'_> {
+    /// The pixel of this level a keypoint (in base-image coordinates) sits on.
+    fn centre(&self, kp: &KeyPoint) -> (i32, i32) {
+        if self.scale == 1.0 {
+            return (kp.x as i32, kp.y as i32);
+        }
+        let scale = self.scale as f64;
+        ((kp.x / scale).round() as i32, (kp.y / scale).round() as i32)
+    }
+}
+
+/// The level a keypoint was found on. A keypoint of another detector, whose
+/// octave is not one of these levels, is described on the base image.
+fn level_of<'a, 'i>(levels: &'a [Level<'i>], kp: &KeyPoint) -> &'a Level<'i> {
+    usize::try_from(kp.octave)
+        .ok()
+        .and_then(|octave| levels.get(octave))
+        .unwrap_or(&levels[0])
 }
 
 /// Return the learned rBRIEF sampling pattern (256 test pairs).
@@ -759,18 +880,20 @@ fn generate_steered_brief_pattern(patch_size: i32) -> Vec<(f32, f32, f32, f32)> 
 
 /// Compute ORB descriptor with rotation
 fn compute_orb_descriptor(
-    image: &GrayImage,
+    level: &Level,
     kp: &KeyPoint,
     pattern: &[(f32, f32, f32, f32)],
     patch_size: i32,
     scale_aware: bool,
 ) -> Option<Descriptor> {
+    let image: &GrayImage = &level.image;
     let width = image.width() as i32;
     let height = image.height() as i32;
-    let cx = kp.x as i32;
-    let cy = kp.y as i32;
+    let (cx, cy) = level.centre(kp);
 
-    // Scale the sampling to the keypoint's own detection scale.
+    // Scale the sampling to the keypoint's own detection scale. Only the
+    // `scale_aware` mode needs this: by default `level` is the pyramid level the
+    // keypoint was found on, which is already at that scale.
     //
     // The pyramid stores each keypoint's level scale in `kp.size` (patch_size
     // times the level's scale factor), and that value was being computed and
@@ -935,13 +1058,7 @@ pub fn orb_detect_and_compute_scale_aware(
     let orb = Orb::new()
         .with_n_features(n_features)
         .with_scale_aware_descriptor(true);
-    let mut keypoints = orb.detect(image);
-    orb.compute_orientations(image, &mut keypoints);
-    let descriptors = orb.extract(image, &keypoints);
-    let keypoints = KeyPoints {
-        keypoints: descriptors.descriptors.iter().map(|d| d.keypoint).collect(),
-    };
-    (keypoints, descriptors)
+    orb.detect_and_describe(image)
 }
 
 /// Detect up to `n_features` ORB keypoints and describe them (CPU).
@@ -951,16 +1068,7 @@ pub fn orb_detect_and_compute_scale_aware(
 /// dropped from both.
 pub fn orb_detect_and_compute(image: &GrayImage, n_features: usize) -> (KeyPoints, Descriptors) {
     let orb = Orb::new().with_n_features(n_features);
-    let mut keypoints = orb.detect(image);
-    orb.compute_orientations(image, &mut keypoints);
-    let descriptors = orb.extract(image, &keypoints);
-    // `extract` skips keypoints whose patch reaches outside the frame, so the
-    // descriptor list can be shorter than the detection list. Return the
-    // descriptors' own keypoints, which are the ones the two indices refer to.
-    let keypoints = KeyPoints {
-        keypoints: descriptors.descriptors.iter().map(|d| d.keypoint).collect(),
-    };
-    (keypoints, descriptors)
+    orb.detect_and_describe(image)
 }
 
 #[cfg(test)]
@@ -1013,6 +1121,47 @@ mod tests {
             scale_aware_descriptor: false,
             patch_size: 31,
             fast_threshold: 20,
+        }
+    }
+
+    fn base_level(image: &GrayImage) -> Level<'_> {
+        Level {
+            image: Cow::Borrowed(image),
+            scale: 1.0,
+        }
+    }
+
+    /// A keypoint is oriented and described on the level it was found on, as
+    /// OpenCV and the GPU path do: the result is that of the same pixel on the
+    /// level image itself. Before, every level was described on the base image.
+    #[test]
+    fn keypoints_are_described_on_their_own_level() {
+        let img = shapes_scene(320, 240, 0x51ab);
+        let orb = Orb::new().with_n_features(2000);
+        let (kps, descriptors) = orb.detect_and_describe(&img);
+        let levels = orb.pyramid(&img, orb.n_levels);
+        let mut checked = [0; 8];
+        for (kp, d) in kps.iter().zip(descriptors.iter()) {
+            let level = &levels[kp.octave as usize];
+            let (x, y) = level.centre(kp);
+            let mut on_level = KeyPoints {
+                keypoints: vec![KeyPoint::new(x as f64, y as f64).with_size(31.0)],
+            };
+            orb.compute_orientations(&level.image, &mut on_level);
+            assert_eq!(kp.angle, on_level.keypoints[0].angle);
+            let expect = orb.extract(&level.image, &on_level);
+            assert_eq!(d.data, expect.descriptors[0].data, "octave {}", kp.octave);
+            checked[kp.octave as usize] += 1;
+        }
+        assert!(checked.iter().all(|&n| n > 0), "per level: {checked:?}");
+
+        // The separate calls agree with the combined one.
+        let mut separate = orb.detect(&img);
+        orb.compute_orientations(&img, &mut separate);
+        let separate = orb.extract(&img, &separate);
+        assert_eq!(separate.len(), descriptors.len());
+        for (a, b) in separate.iter().zip(descriptors.iter()) {
+            assert_eq!(a.data, b.data);
         }
     }
 
@@ -1450,12 +1599,9 @@ mod tests {
     /// discarded: every keypoint was described with the same fixed-size pattern,
     /// so a corner found at level 0 and the same corner found at level 5
     /// produced bit-identical descriptions and the pyramid bought nothing. This
-    /// pins that the flag is wired to the behaviour rather than merely stored.
-    ///
-    /// The descriptor *count* is expected to fall, because a coarse level needs
-    /// a proportionally larger patch and keypoints without one fully inside the
-    /// frame are dropped. That is inherent to describing at the keypoint's own
-    /// scale rather than a defect in the wiring.
+    /// pins that the flag is wired to the behaviour rather than merely stored:
+    /// the default describes on the keypoint's pyramid level, the flag on the
+    /// base image with an enlarged pattern.
     #[test]
     fn scale_aware_descriptor_changes_the_result() {
         let (w, h) = (200u32, 160u32);
@@ -1478,18 +1624,20 @@ mod tests {
         let scaled_desc = scaled.extract(&img, &scaled_kps);
         // Detection is unaffected - only the description changes.
         assert_eq!(fixed_kps.keypoints.len(), scaled_kps.keypoints.len());
-        // The flag legitimately changes which keypoints get a descriptor: a
-        // coarser level needs a proportionally larger patch, so keypoints near
-        // the frame edge no longer have one fully inside the image and are
-        // dropped. It must not change *which keypoints are detected*, though.
+        // It must not change *which keypoints are detected*, though.
         assert_eq!(
             fixed_kps.keypoints.len(),
             scaled_kps.keypoints.len(),
             "the flag must not change detection"
         );
+        // Both modes need the same patch in base-image pixels: 15 pixels of the
+        // level are `15 * scale` of the image. Only the rounding of that border
+        // differs, so nearly the same keypoints are described.
         assert!(
-            scaled_desc.descriptors.len() <= fixed_desc.descriptors.len(),
-            "a larger patch can only drop keypoints, never add them"
+            scaled_desc.len().abs_diff(fixed_desc.len()) * 20 <= fixed_desc.len(),
+            "{} keypoints described on the base image, {} on their levels",
+            scaled_desc.len(),
+            fixed_desc.len()
         );
         let differing = fixed_desc
             .descriptors
@@ -1756,11 +1904,22 @@ mod tests {
         let pattern = generate_steered_brief_pattern(31);
         for theta in [30.0, 47.0, 113.0] {
             let kp = KeyPoint::new(c as f64, c as f64).with_size(31.0);
-            let d0 =
-                compute_orb_descriptor(&base, &kp.with_angle(theta), &pattern, 31, false).unwrap();
-            let d1 =
-                compute_orb_descriptor(&turned, &kp.with_angle(theta + 180.0), &pattern, 31, false)
-                    .unwrap();
+            let d0 = compute_orb_descriptor(
+                &base_level(&base),
+                &kp.with_angle(theta),
+                &pattern,
+                31,
+                false,
+            )
+            .unwrap();
+            let d1 = compute_orb_descriptor(
+                &base_level(&turned),
+                &kp.with_angle(theta + 180.0),
+                &pattern,
+                31,
+                false,
+            )
+            .unwrap();
             assert_eq!(d0.data, d1.data, "theta = {theta}");
         }
     }
@@ -1885,18 +2044,28 @@ mod tests {
         }
     }
 
-    /// `compute_orientations` as it was: a bounds-checked `get_pixel` per tap
-    /// of the square patch, the circular mask tested per tap, moments in f64.
+    /// `umax` as OpenCV 4.13 computes it for its 31-pixel patch.
+    #[test]
+    fn centroid_patch_is_opencvs() {
+        assert_eq!(
+            circular_patch_half_widths(15),
+            [15, 15, 15, 15, 14, 14, 14, 13, 13, 12, 11, 10, 9, 8, 6, 3]
+        );
+        assert_eq!(circular_patch_half_widths(0), [0]);
+    }
+
+    /// `compute_orientations` written plainly: a bounds-checked `get_pixel` per
+    /// tap of the square patch, the circular mask tested per tap, moments in f64.
     fn reference_orientation(image: &GrayImage, kp: &KeyPoint, patch_size: i32) -> f64 {
         let half_patch = patch_size / 2;
-        let r_sq = (half_patch * half_patch) as i64;
+        let half_widths = circular_patch_half_widths(half_patch);
         let x = kp.x as i32;
         let y = kp.y as i32;
         let mut m01 = 0.0f64;
         let mut m10 = 0.0f64;
         for dy in -half_patch..=half_patch {
             for dx in -half_patch..=half_patch {
-                if (dx as i64 * dx as i64 + dy as i64 * dy as i64) > r_sq {
+                if dx.abs() as i64 > half_widths[dy.unsigned_abs() as usize] {
                     continue;
                 }
                 let px = x + dx;
