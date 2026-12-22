@@ -1,5 +1,4 @@
-from types import TracebackType
-from typing import Any, Literal, final
+from typing import Any, Literal, TypeAlias, final
 
 __all__ = [
     "Device",
@@ -26,8 +25,8 @@ __all__ = [
     "wait_for_gpu",
 ]
 
-_DeviceName = Literal["auto", "cpu", "gpu"]
-_ExecutionMode = Literal["strict", "normal", "adaptive_basic", "adaptive_aggressive"]
+_DeviceName: TypeAlias = Literal["auto", "cpu", "gpu"]
+_ExecutionMode: TypeAlias = Literal["strict", "normal", "adaptive_basic", "adaptive_aggressive"]
 
 @final
 class use_device:
@@ -35,7 +34,7 @@ class use_device:
     def __enter__(self) -> None: ...
     def __exit__(
         self,
-        *exc_info: type[BaseException] | BaseException | TracebackType | None,
+        *exc_info: object,
     ) -> None: ...
 
 @final

@@ -70,7 +70,6 @@ def test_point_cloud_holds_arrays():
 
 CUBE = np.stack(np.meshgrid([0, 1], [0, 1], [0, 1], indexing="ij"), -1).reshape(-1, 3)
 CUBE_FACES = np.array(
-    # fmt: off
     [
         [0, 1, 3],
         [0, 3, 2],
@@ -85,7 +84,6 @@ CUBE_FACES = np.array(
         [1, 5, 7],
         [1, 7, 3],
     ]
-    # fmt: on
 )
 
 
