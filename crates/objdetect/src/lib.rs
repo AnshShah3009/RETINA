@@ -7,6 +7,7 @@
 //!   pipeline), drawing and pose estimation
 //! - **ChArUco** boards: interpolated chessboard corners and board pose
 //! - **AprilTag** and image-based board helpers (`markers`)
+//! - **QR codes** (`qr`)
 //! - **HOG** descriptors and **Haar cascades** (Viola-Jones)
 //!
 //! These lived in `cv-features` before; they moved here because marker pose
@@ -24,6 +25,8 @@ pub mod haar_cascade;
 pub mod hog;
 /// Marker detection and tracking
 pub mod markers;
+/// QR codes (ISO/IEC 18004)
+pub mod qr;
 
 pub use charuco::*;
 pub use haar_cascade::*;
