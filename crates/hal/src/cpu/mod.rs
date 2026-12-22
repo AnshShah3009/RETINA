@@ -78,16 +78,43 @@ fn zeros_tensor<T: Float + 'static, S: cv_core::StorageFactory<T>>(
     })
 }
 
+/// OpenCV's `getGaussianKernel` tables for `sigma <= 0`. Every tap is a
+/// multiple of 1/256, so all the float types hold them exactly.
+fn opencv_small_gaussian(size: usize) -> Option<&'static [f32]> {
+    match size {
+        1 => Some(&[1.0]),
+        3 => Some(&[0.25, 0.5, 0.25]),
+        5 => Some(&[0.0625, 0.25, 0.375, 0.25, 0.0625]),
+        7 => Some(&[
+            0.03125, 0.109375, 0.21875, 0.28125, 0.21875, 0.109375, 0.03125,
+        ]),
+        9 => Some(&[
+            0.015625, 0.05078125, 0.1171875, 0.19921875, 0.234375, 0.19921875, 0.1171875,
+            0.05078125, 0.015625,
+        ]),
+        _ => None,
+    }
+}
+
+/// 1-D Gaussian kernel of `size` taps, normalised to sum to 1.
+///
+/// A `sigma` that is not positive (zero, negative or NaN) is taken from `size`
+/// as `cv::getGaussianKernel` does: OpenCV's fixed tables for sizes 1, 3, 5, 7
+/// and 9, otherwise `sigma = 0.3 * ((size - 1) * 0.5 - 1) + 0.8`.
 #[allow(clippy::needless_range_loop)]
 pub fn gaussian_kernel_1d<T: Float>(sigma: T, size: usize) -> Vec<T> {
     let mut kernel = vec![T::ZERO; size];
     let radius = size / 2;
     let mut sum = T::ZERO;
     let two = T::from_f32(2.0);
-    // Guard degenerate sigma: sigma == 0 would produce 0/0 = NaN at the
-    // center tap and an all-NaN kernel (OpenCV derives sigma from ksize
-    // when sigma <= 0; a unit impulse is the equivalent here).
-    let sigma_eff = if sigma > T::ZERO { sigma } else { T::ONE };
+    let sigma_eff = if sigma > T::ZERO {
+        sigma
+    } else if let Some(table) = opencv_small_gaussian(size) {
+        return table.iter().map(|&v| T::from_f32(v)).collect();
+    } else {
+        // Dividing by sigma == 0 would make every tap NaN.
+        T::from_f64(0.3 * ((size as f64 - 1.0) * 0.5 - 1.0) + 0.8)
+    };
     for i in 0..size {
         let x = T::from_f32(i as f32 - radius as f32);
         kernel[i] = (-(x * x) / (two * sigma_eff * sigma_eff)).exp();
