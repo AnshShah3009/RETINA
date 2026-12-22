@@ -844,3 +844,248 @@ fn undistort_samples_as_remap_does() {
     }
     check(failures);
 }
+
+// ---------------------------------------------------------------- morphology
+
+/// A structuring element: `(mask, (height, width))`.
+type Element = (Vec<u8>, (usize, usize));
+
+fn rect(h: usize, w: usize) -> Element {
+    (vec![1; h * w], (h, w))
+}
+
+/// `cv2.getStructuringElement(MORPH_ELLIPSE, (n, n))` for odd `n`.
+fn ellipse(n: usize) -> Element {
+    let r = (n / 2) as i32;
+    let mut mask = Vec::new();
+    for y in -r..=r {
+        let half = f64::from(r * r - y * y).sqrt().round_ties_even() as i32;
+        mask.extend((-r..=r).map(|x| u8::from(x.abs() <= half)));
+    }
+    (mask, (n, n))
+}
+
+fn cross(n: usize) -> Element {
+    let on = |i: usize| u8::from(i % n == n / 2 || i / n == n / 2);
+    ((0..n * n).map(on).collect(), (n, n))
+}
+
+/// Five rows of four, no symmetry; any mask byte but 0 is a tap.
+#[rustfmt::skip]
+fn asym() -> Element {
+    (vec![
+        1, 0, 0, 255,
+        0, 0, 3, 0,
+        0, 1, 0, 0,
+        1, 0, 0, 0,
+        0, 0, 0, 1,
+    ], (5, 4))
+}
+
+/// Only the left neighbour.
+fn side() -> Element {
+    (vec![1, 0, 0], (1, 3))
+}
+
+/// `(element, operation, iterations, cv2.morphologyEx of the texture with
+/// BORDER_REPLICATE at AT)`.
+type MorphCase = (Element, MorphologyType, u32, [f32; AT.len()]);
+
+#[rustfmt::skip]
+fn morph_cases() -> Vec<MorphCase> {
+    vec![
+    (rect(3, 3), Erode, 1, [61.0, 21.0, 92.0, 29.0, 53.0, 44.0, 25.0, 3.0, 0.0, 44.0, 6.0, 32.0]),
+    (rect(3, 3), Erode, 3, [14.0, 19.0, 4.0, 29.0, 1.0, 44.0, 7.0, 0.0, 0.0, 7.0, 0.0, 3.0]),
+    (rect(3, 3), Dilate, 1, [237.0, 245.0, 237.0, 166.0, 237.0, 218.0, 216.0, 243.0, 243.0, 249.0, 183.0, 218.0]),
+    (rect(3, 3), Dilate, 3, [237.0, 245.0, 240.0, 251.0, 253.0, 251.0, 243.0, 254.0, 248.0, 251.0, 250.0, 253.0]),
+    (rect(3, 3), Open, 1, [61.0, 21.0, 92.0, 29.0, 68.0, 107.0, 25.0, 29.0, 12.0, 45.0, 51.0, 86.0]),
+    (rect(3, 3), Open, 3, [14.0, 19.0, 4.0, 29.0, 14.0, 44.0, 7.0, 9.0, 3.0, 30.0, 6.0, 4.0]),
+    (rect(3, 3), Close, 1, [237.0, 245.0, 237.0, 166.0, 226.0, 218.0, 186.0, 243.0, 146.0, 225.0, 110.0, 178.0]),
+    (rect(3, 3), Close, 3, [237.0, 245.0, 240.0, 251.0, 235.0, 236.0, 243.0, 243.0, 237.0, 249.0, 239.0, 223.0]),
+    (rect(4, 6), Erode, 1, [61.0, 21.0, 14.0, 29.0, 14.0, 44.0, 11.0, 0.0, 0.0, 7.0, 6.0, 3.0]),
+    (rect(4, 6), Dilate, 1, [237.0, 245.0, 237.0, 251.0, 237.0, 235.0, 216.0, 248.0, 243.0, 249.0, 249.0, 240.0]),
+    (rect(4, 6), Open, 1, [61.0, 21.0, 14.0, 30.0, 61.0, 45.0, 23.0, 11.0, 0.0, 30.0, 6.0, 22.0]),
+    (rect(4, 6), Close, 1, [237.0, 212.0, 237.0, 251.0, 237.0, 218.0, 216.0, 230.0, 217.0, 249.0, 239.0, 218.0]),
+    (rect(1, 9), Erode, 1, [12.0, 21.0, 14.0, 29.0, 53.0, 23.0, 25.0, 3.0, 2.0, 26.0, 10.0, 4.0]),
+    (rect(1, 9), Dilate, 1, [237.0, 197.0, 237.0, 210.0, 243.0, 218.0, 211.0, 248.0, 228.0, 249.0, 242.0, 216.0]),
+    (rect(1, 9), Open, 1, [12.0, 21.0, 14.0, 29.0, 53.0, 107.0, 25.0, 26.0, 11.0, 78.0, 10.0, 22.0]),
+    (rect(1, 9), Close, 1, [237.0, 197.0, 237.0, 210.0, 243.0, 218.0, 211.0, 243.0, 223.0, 220.0, 242.0, 159.0]),
+    (rect(21, 3), Erode, 1, [14.0, 15.0, 2.0, 12.0, 14.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0, 3.0]),
+    (rect(21, 3), Dilate, 1, [237.0, 245.0, 242.0, 246.0, 254.0, 251.0, 254.0, 247.0, 249.0, 251.0, 250.0, 253.0]),
+    (rect(21, 3), Open, 1, [14.0, 15.0, 2.0, 12.0, 14.0, 29.0, 14.0, 6.0, 12.0, 12.0, 3.0, 4.0]),
+    (rect(21, 3), Close, 1, [237.0, 245.0, 242.0, 246.0, 237.0, 250.0, 242.0, 243.0, 244.0, 249.0, 238.0, 253.0]),
+    (ellipse(7), Erode, 1, [53.0, 19.0, 4.0, 29.0, 14.0, 44.0, 7.0, 0.0, 0.0, 7.0, 6.0, 3.0]),
+    (ellipse(7), Erode, 3, [1.0, 2.0, 2.0, 7.0, 1.0, 0.0, 1.0, 0.0, 0.0, 2.0, 0.0, 3.0]),
+    (ellipse(7), Dilate, 1, [237.0, 245.0, 237.0, 251.0, 243.0, 235.0, 243.0, 248.0, 248.0, 251.0, 250.0, 253.0]),
+    (ellipse(7), Dilate, 3, [254.0, 254.0, 253.0, 251.0, 254.0, 255.0, 255.0, 255.0, 255.0, 255.0, 253.0, 253.0]),
+    (ellipse(7), Open, 1, [53.0, 19.0, 10.0, 29.0, 53.0, 45.0, 23.0, 11.0, 3.0, 30.0, 6.0, 22.0]),
+    (ellipse(7), Open, 3, [1.0, 2.0, 3.0, 7.0, 1.0, 1.0, 7.0, 0.0, 2.0, 7.0, 2.0, 3.0]),
+    (ellipse(7), Close, 1, [237.0, 245.0, 237.0, 251.0, 237.0, 218.0, 216.0, 243.0, 235.0, 247.0, 229.0, 218.0]),
+    (ellipse(7), Close, 3, [254.0, 254.0, 253.0, 251.0, 254.0, 251.0, 254.0, 253.0, 251.0, 251.0, 251.0, 249.0]),
+    (asym(), Erode, 1, [61.0, 21.0, 80.0, 29.0, 61.0, 52.0, 25.0, 38.0, 7.0, 7.0, 14.0, 3.0]),
+    (asym(), Erode, 3, [14.0, 7.0, 10.0, 7.0, 1.0, 44.0, 11.0, 0.0, 0.0, 11.0, 3.0, 4.0]),
+    (asym(), Dilate, 1, [237.0, 197.0, 237.0, 220.0, 210.0, 235.0, 191.0, 228.0, 228.0, 249.0, 221.0, 240.0]),
+    (asym(), Dilate, 3, [237.0, 245.0, 253.0, 251.0, 243.0, 255.0, 254.0, 248.0, 248.0, 239.0, 251.0, 253.0]),
+    (asym(), Open, 1, [61.0, 21.0, 80.0, 45.0, 68.0, 92.0, 46.0, 9.0, 30.0, 62.0, 122.0, 47.0]),
+    (asym(), Open, 3, [14.0, 27.0, 10.0, 19.0, 14.0, 44.0, 24.0, 28.0, 24.0, 18.0, 12.0, 42.0]),
+    (asym(), Close, 1, [210.0, 197.0, 147.0, 147.0, 232.0, 199.0, 191.0, 155.0, 155.0, 163.0, 123.0, 175.0]),
+    (asym(), Close, 3, [237.0, 220.0, 237.0, 239.0, 237.0, 236.0, 236.0, 218.0, 218.0, 239.0, 236.0, 237.0]),
+    (side(), Erode, 1, [61.0, 21.0, 237.0, 45.0, 83.0, 107.0, 25.0, 97.0, 228.0, 45.0, 66.0, 86.0]),
+    (side(), Dilate, 1, [61.0, 21.0, 237.0, 45.0, 83.0, 107.0, 25.0, 97.0, 228.0, 45.0, 66.0, 86.0]),
+    (side(), Open, 1, [61.0, 197.0, 237.0, 160.0, 83.0, 199.0, 25.0, 123.0, 36.0, 171.0, 242.0, 4.0]),
+    (side(), Close, 1, [61.0, 197.0, 237.0, 160.0, 83.0, 199.0, 25.0, 123.0, 36.0, 171.0, 242.0, 4.0]),
+    (cross(5), Erode, 1, [61.0, 21.0, 14.0, 29.0, 14.0, 92.0, 25.0, 0.0, 3.0, 18.0, 10.0, 4.0]),
+    (cross(5), Dilate, 1, [237.0, 245.0, 237.0, 220.0, 233.0, 222.0, 186.0, 243.0, 228.0, 249.0, 242.0, 184.0]),
+    (cross(5), Open, 1, [61.0, 104.0, 14.0, 29.0, 68.0, 92.0, 25.0, 65.0, 33.0, 62.0, 51.0, 47.0]),
+    (cross(5), Close, 1, [237.0, 197.0, 237.0, 184.0, 226.0, 218.0, 186.0, 243.0, 130.0, 210.0, 189.0, 184.0]),
+    ]
+}
+
+fn morph(
+    ctx: &AdvancedContext,
+    img: &TensorHandle,
+    typ: MorphologyType,
+    (mask, shape): &Element,
+    iterations: u32,
+) -> TensorHandle {
+    geo::morphology(ctx, img, typ, mask, *shape, iterations).unwrap()
+}
+
+#[test]
+fn morphology_matches_opencv() {
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        let img = upload(&ctx, &texture(H * W), &[H, W]);
+        for (element, typ, iterations, want) in &morph_cases() {
+            let out = morph(&ctx, &img, *typ, element, *iterations);
+            let got = sampled(&download(&ctx, &out), W, &AT);
+            let label = format!("{rt} {typ:?} {element:?} x{iterations}");
+            compare(&mut failures, label, &got, want, 0.0);
+        }
+    }
+    check(failures);
+}
+
+#[test]
+fn morphology_matches_the_cpu_backend_at_every_pixel() {
+    let cpu = CpuBackend::new().unwrap();
+    let mut failures = Vec::new();
+    let mut elements = vec![
+        rect(1, 1),
+        rect(3, 3),
+        rect(2, 2),
+        rect(4, 6),
+        rect(1, 18),
+        rect(17, 17),
+        rect(33, 70),
+        rect(150, 3),
+        ellipse(7),
+        ellipse(33),
+        ellipse(61),
+        asym(),
+        side(),
+        cross(5),
+        // No taps: the operation's identity for 8 bits.
+        (vec![0; 9], (3, 3)),
+        // OpenCV's default, a 3x3 square.
+        (vec![], (0, 0)),
+    ];
+    // A rectangle of taps within a wider mask, and one clear of the anchor.
+    let mut inner = rect(5, 5);
+    for i in [0, 1, 2, 3, 4, 9, 14, 19, 24] {
+        inner.0[i] = 0;
+    }
+    elements.push(inner);
+    elements.push((vec![0, 0, 0, 0, 1, 1], (1, 6)));
+    for (rt, ctx) in runtimes() {
+        for (h, w) in SIZES {
+            let data = texture(2 * h * w);
+            let img = upload(&ctx, &data, &[2, h, w]);
+            let bytes: Vec<u8> = data.iter().map(|&v| v as u8).collect();
+            let shape = TensorShape::new(2, h, w);
+            let cpu_img: CpuTensor<u8> = Tensor::from_vec(bytes, shape).unwrap();
+            for (mask, (kh, kw)) in &elements {
+                let shape = TensorShape::new(1, *kh, *kw);
+                let kernel = Tensor::from_vec(mask.clone(), shape).unwrap();
+                for typ in [Erode, Dilate, Open, Close] {
+                    for iterations in [0, 1, 2] {
+                        if iterations == 2 && kh * kw > 200 {
+                            continue;
+                        }
+                        let out =
+                            geo::morphology(&ctx, &img, typ, mask, (*kh, *kw), iterations).unwrap();
+                        assert_eq!(out.shape()[..], [2, h, w]);
+                        let want = cpu.morphology(&cpu_img, typ, &kernel, iterations).unwrap();
+                        let want: Vec<f32> = want
+                            .as_slice()
+                            .unwrap()
+                            .iter()
+                            .map(|&v| f32::from(v))
+                            .collect();
+                        let label = format!("{rt} {h}x{w} {typ:?} {kh}x{kw} x{iterations}");
+                        compare(&mut failures, label, &download(&ctx, &out), &want, 0.0);
+                    }
+                }
+            }
+        }
+    }
+    check(failures);
+}
+
+/// What 8-bit images cannot hold: the order is that of the numbers, negative
+/// ones and subnormals included, and a NaN is ignored unless there is
+/// nothing else.
+#[test]
+fn morphology_of_any_float() {
+    let mut failures = Vec::new();
+    let (h, w) = (20usize, 33usize);
+    let mut data = specials();
+    data.extend(vec![f32::NAN; 5 * w]);
+    data.extend(any_bits(h * w - data.len()));
+    let fold = |typ, offsets: &[(isize, isize)]| -> Vec<f32> {
+        let at = |x: isize, y: isize| {
+            let x = x.clamp(0, w as isize - 1) as usize;
+            data[y.clamp(0, h as isize - 1) as usize * w + x]
+        };
+        (0..h * w)
+            .map(|i| {
+                offsets
+                    .iter()
+                    .map(|&(dx, dy)| at((i % w) as isize + dx, (i / w) as isize + dy))
+                    .filter(|v| !v.is_nan())
+                    .reduce(|a, b| {
+                        // `total_cmp` orders -0 below 0, as the kernels do.
+                        let keep = a.total_cmp(&b).is_lt() == (typ == Erode);
+                        if keep { a } else { b }
+                    })
+                    .unwrap_or(f32::NAN)
+            })
+            .collect()
+    };
+    for (rt, ctx) in runtimes() {
+        let img = upload(&ctx, &data, &[h, w]);
+        for element in [
+            rect(3, 3),
+            rect(1, 45),
+            rect(1, 2),
+            cross(5),
+            asym(),
+            ellipse(61),
+        ] {
+            let (kh, kw) = element.1;
+            let offsets: Vec<_> = (0..kh * kw)
+                .filter(|&i| element.0[i] != 0)
+                .map(|i| {
+                    let (x, y) = ((i % kw) as isize, (i / kw) as isize);
+                    (x - (kw / 2) as isize, y - (kh / 2) as isize)
+                })
+                .collect();
+            for typ in [Erode, Dilate] {
+                let got = download(&ctx, &morph(&ctx, &img, typ, &element, 1));
+                let label = format!("{rt} {typ:?} {kh}x{kw}");
+                compare_bits(&mut failures, label, &got, &fold(typ, &offsets), true);
+            }
+        }
+    }
+    check(failures);
+}
