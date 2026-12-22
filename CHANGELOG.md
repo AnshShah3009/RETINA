@@ -47,6 +47,17 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   `warp`, `warp_with`, `remap`, `undistort`, `morphology`, `pyramid_down` and
   `convolve_2d`, with every filter, border and structuring element, matching
   OpenCV 5.1.
+- `cubecl_features`, CubeCL `canny` with its hysteresis on the GPU, `hough_lines`,
+  `hough_circles`, `match_template`, `fast_detect`, `extract_keypoints`,
+  `orb_orientations`, `orb_descriptors`, `nms`, `nms_boxes` for any number of
+  boxes, `match_descriptors`, `match_descriptors_l2`, `sift_extrema`,
+  `sift_descriptors` and `stereo_match` (block matching), checked against OpenCV
+  5.1 and the CPU backend.
+- `cubecl_volume`, CubeCL TSDF integration, raycasting and mesh extraction,
+  `radix_sort_u32`, `radix_sort_key_value_u32`, `pointcloud_transform`,
+  `pointcloud_normals`, `voxel_downsample` with the mean of each voxel, `spmv`,
+  `triangulate_points`, `mog2_update`, pyramidal `optical_flow_lk`, `farneback`
+  and `tvl1_optical_flow`, checked against Open3D, OpenCV 5.1 and the CPU backend.
 - CI runs on `research/cubecl`, tests CubeCL and f16/bf16 kernels on the macOS
   Metal runner, triggers on shader and fixture changes, and fails on any warning.
 
