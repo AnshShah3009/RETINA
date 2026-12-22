@@ -2,6 +2,72 @@ use crate::descriptor::Descriptors;
 use cv_core::{FeatureMatch, Matches};
 use rayon::prelude::*;
 
+/// How the bytes of a descriptor are to be compared.
+///
+/// Every descriptor in the workspace is a byte vector, but the bytes mean two
+/// different things: 256 yes/no tests for ORB, BRIEF and AKAZE, or 128 histogram
+/// bins for SIFT. Comparing one kind with the other's distance gives a number
+/// that is close to noise, so a pipeline that accepts both has to know which one
+/// it holds.
+///
+/// # Example
+///
+/// ```
+/// use cv_core::{Descriptor, KeyPoint};
+/// use cv_features::descriptor::Descriptors;
+/// use cv_features::matcher::{DescriptorKind, Matcher};
+///
+/// let mut sift = Descriptors::new();
+/// sift.push(Descriptor::new(vec![7; 128], KeyPoint::new(1.0, 2.0)));
+/// let kind = DescriptorKind::of(&sift);
+/// assert_eq!(kind, DescriptorKind::Float);
+///
+/// // Matches with L2 here and with Hamming for a 32-byte ORB descriptor.
+/// let matches = Matcher::new(kind.match_type()).match_descriptors(&sift, &sift);
+/// assert_eq!(matches.matches.len(), 1);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DescriptorKind {
+    /// Independent bits, compared by Hamming distance (ORB, BRIEF, AKAZE).
+    Binary,
+    /// A real-valued vector quantised to unsigned bytes, compared by Euclidean
+    /// distance (SIFT).
+    Float,
+}
+
+impl DescriptorKind {
+    /// Length in bytes of the one float descriptor the workspace produces:
+    /// SIFT's 4x4 spatial cells of 8 orientation bins.
+    const SIFT_BYTES: usize = 128;
+
+    /// The kind of a descriptor `len` bytes long.
+    ///
+    /// 128 bytes is SIFT; every other length is binary (ORB and BRIEF 16 to 64
+    /// bytes, AKAZE 61). A 1024-bit binary descriptor would be taken for SIFT;
+    /// match one with an explicit [`MatchType::BruteForceHamming`].
+    pub fn from_len(len: usize) -> Self {
+        if len == Self::SIFT_BYTES {
+            Self::Float
+        } else {
+            Self::Binary
+        }
+    }
+
+    /// The kind of a set, read from its first descriptor. An empty set is
+    /// [`DescriptorKind::Binary`]: nothing will be compared either way.
+    pub fn of(descriptors: &Descriptors) -> Self {
+        Self::from_len(descriptors.descriptors.first().map_or(0, |d| d.data.len()))
+    }
+
+    /// The [`Matcher`] strategy that compares descriptors of this kind.
+    pub fn match_type(self) -> MatchType {
+        match self {
+            Self::Binary => MatchType::BruteForceHamming,
+            Self::Float => MatchType::BruteForceL2,
+        }
+    }
+}
+
 /// Matching strategy used by [`Matcher`].
 pub enum MatchType {
     /// Brute-force Hamming distance matching (binary descriptors). Alias of
@@ -105,16 +171,7 @@ impl Matcher {
     where
         D: Fn(usize, usize) -> f32 + Sync,
     {
-        // One reverse pass: the winning query index for each training
-        // descriptor. Ties keep the lower index (replace only when the new
-        // distance is strictly smaller).
-        let reverse_best = if self.cross_check {
-            best_query_per_train(n_query, n_train, &distance)
-        } else {
-            Vec::new()
-        };
-
-        let matches: Vec<FeatureMatch> = (0..n_query)
+        let mut matches: Vec<FeatureMatch> = (0..n_query)
             .into_par_iter()
             .filter_map(|query_idx| {
                 let mut best_match: Option<(usize, f32)> = None;
@@ -165,12 +222,6 @@ impl Matcher {
                         }
                     }
 
-                    if self.cross_check
-                        && reverse_best.get(train_idx).copied().flatten() != Some(query_idx)
-                    {
-                        keep_match = false;
-                    }
-
                     if keep_match {
                         return Some(FeatureMatch::new(
                             query_idx as i32,
@@ -183,6 +234,24 @@ impl Matcher {
             })
             .collect();
 
+        if self.cross_check {
+            // One reverse pass: the winning query index for each training
+            // descriptor that a surviving match points at. Ties keep the lower
+            // index (replace only when the new distance is strictly smaller).
+            // The ratio test usually leaves a small part of the training set,
+            // so asking for the winner of every descriptor did the whole
+            // distance table a second time for nothing.
+            let mut wanted: Vec<usize> = matches.iter().map(|m| m.train_idx as usize).collect();
+            wanted.sort_unstable();
+            wanted.dedup();
+            let winners = best_query_per_train(n_query, &wanted, &distance);
+            matches.retain(|m| {
+                wanted
+                    .binary_search(&(m.train_idx as usize))
+                    .is_ok_and(|at| winners[at] == Some(m.query_idx as usize))
+            });
+        }
+
         Matches {
             matches,
             mask: None,
@@ -190,17 +259,17 @@ impl Matcher {
     }
 }
 
-/// Winning query index for every training descriptor.
+/// Winning query index for each of the training descriptors in `train`.
 ///
 /// An empty query set leaves each entry `None`. Equal distances keep the
 /// lower query index.
-fn best_query_per_train<D>(n_query: usize, n_train: usize, distance: &D) -> Vec<Option<usize>>
+fn best_query_per_train<D>(n_query: usize, train: &[usize], distance: &D) -> Vec<Option<usize>>
 where
     D: Fn(usize, usize) -> f32 + Sync,
 {
-    (0..n_train)
-        .into_par_iter()
-        .map(|train_idx| {
+    train
+        .par_iter()
+        .map(|&train_idx| {
             let mut best: Option<(usize, f32)> = None;
             for query_idx in 0..n_query {
                 let distance = distance(query_idx, train_idx);
@@ -329,14 +398,15 @@ impl PackedL2 {
     fn distance(&self, query_idx: usize, train_idx: usize) -> f32 {
         let q = &self.query[query_idx * self.len..(query_idx + 1) * self.len];
         let t = &self.train[train_idx * self.len..(train_idx + 1) * self.len];
-        let sum: u32 = q
-            .iter()
-            .zip(t)
-            .map(|(&x, &y)| {
-                let d = x.abs_diff(y) as u32;
-                d * d
-            })
-            .sum();
+        // Differences in `i16` and products in `i32` are what the baseline
+        // x86-64 and NEON multiply-add instructions take, so this loop
+        // vectorises on every target. The sum is below 2^24 (see
+        // `MAX_EXACT_LEN`), so the wrapping operations never wrap; they keep
+        // overflow checks from forcing scalar code in dev builds.
+        let sum = q.iter().zip(t).fold(0i32, |sum, (&x, &y)| {
+            let d = i32::from((x as i16).wrapping_sub(y as i16));
+            sum.wrapping_add(d.wrapping_mul(d))
+        });
         (sum as f32).sqrt()
     }
 }

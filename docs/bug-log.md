@@ -1387,6 +1387,7 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | Haar feature sums at larger scales were compared with unscaled thresholds, and scale_factor <= 1 looped for ever | enlarged-image and flat-image tests | each rectangle sum is brought back to its trained area; scale_factor must exceed 1 |
 | The range of a float image was guessed per pixel, so value 1 in a 0-to-255 image became white | comparing detect with detect_u8 on the same image | one decision per image from its brightest pixel |
 | FLANN's ratio test kept 0/0 matches, and LineMatcher compared only the shared prefix of unequal descriptors | reading the code beside the already fixed brute-force matcher | reject when the second distance is 0; unequal lengths never match |
+| SIFT returned 3 of the 109 keypoints cv2.SIFT finds on a textured crop: whole contrast threshold for candidates, no doubled octave, one orientation, descriptor read from the wrong layer without weighting or interpolation | comparison with cv2.SIFT 4.13 | OpenCV's steps throughout; `tests/sift_opencv_parity.rs` |
 
 ### cv-calib3d, cv-sfm
 
@@ -1399,6 +1400,10 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | `stereo_rectify_matrices` returned Ok with NaN matrices for 103/500 parallel rigs; `Rotation3::scaled_axis()` is NaN when the trace rounds above 3 | searching for the pattern already fixed in solve_pnp_refine, then cv2.stereoRectify | read the axis-angle through a unit quaternion; `tests/stereo_rectify_near_identity.rs` |
 | SfM bundle adjustment read camera axis-angles through a rotation matrix: NaN near the identity (21/100 scenes not improved), axis lost at a half turn (0.088 rad error) | searching for the same `scaled_axis` pattern | read the pose's own unit quaternion; `tests/ba_near_identity_rotation.rs` |
 | SGM gave out-of-image disparities zero cost, so columns within `max_disparity` of the left border held invented matches (1798 on a 160x60 pair) | random-texture pair compared with cv2.StereoSGBM 4.13 | columns that cannot test the whole range are NaN and paths start inside them; `tests/sgm_disparity_beyond_border.rs` |
+| Every hand-eye and robot-world method ran one solver, whatever the selector said | comparison with each method of cv2.calibrateHandEye on noisy views | one solver per method; `tests/hand_eye_methods.rs` |
+| Hand-eye motions about a single axis returned an arbitrary transform | exact views with parallel rotation axes | refuse motions with fewer than two axes; `tests/hand_eye_methods.rs` |
+| SfM and localization compared SIFT descriptors with the Hamming distance: 0/8 views of a rendered orbit registered | rendered scene with known cameras | the distance follows `DescriptorKind`; `cv-sfm` `tests/rendered_scene.rs` |
+| Maps of a wall had relative rotations wrong by up to 40 degrees: the 8-point solver has no unique answer on a plane, and the planar test could not fire | rendered wall with known cameras | `estimate_two_view_geometry`; `cv-sfm` `tests/rendered_scene.rs` |
 
 ### 3D: cv-3d, cv-pointcloud, cv-registration, cv-rendering
 

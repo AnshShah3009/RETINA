@@ -10,7 +10,8 @@
 //!   the images are indexed in a [`cv_features::retrieval::BowDatabase`];
 //!   otherwise candidate images are ranked by raw descriptor-match counts.
 //! * **Matching + PnP** ([`Localizer`]) retrieves the top candidates, matches
-//!   the query descriptors to the best candidate with a ratio test, lifts the
+//!   the query descriptors to the best candidate with a ratio test and a mutual
+//!   check (Hamming distance for binary descriptors, L2 for SIFT), lifts the
 //!   surviving matches to 2D–3D correspondences through the candidate's
 //!   landmark indices, and runs a PnP + RANSAC solver
 //!   ([`cv_calib3d::pnp::solve_pnp_ransac`]) followed by a refinement pass.

@@ -504,3 +504,168 @@ fn scaled_tiny_scene(scale: f64, n: usize) -> (Database, Vec<KeyPoint>, Descript
     db.build();
     (db, keypoints, descriptors)
 }
+
+/// `tiny_scene(n)` with its observations dealt out over several images, so that
+/// image `i` holds keypoints `i, i + images, i + 2 * images, ...` only.
+fn split_scene(n: usize, images: usize) -> (Database, Vec<KeyPoint>, Descriptors) {
+    let (whole, keypoints, descriptors) = tiny_scene(n);
+    let mut db = Database::new(None);
+    for landmark in whole.landmarks() {
+        db.add_landmark(landmark.clone());
+    }
+    for id in 0..images {
+        let mine = || (id..n).step_by(images);
+        let mut own = Descriptors::new();
+        mine().for_each(|i| own.push(descriptors.descriptors[i].clone()));
+        db.add_image(DatabaseImage {
+            id,
+            pose: Some(Pose::identity()),
+            keypoints: mine().map(|i| keypoints[i]).collect(),
+            descriptors: own,
+            landmarks: mine().map(Some).collect(),
+        });
+    }
+    db.build();
+    (db, keypoints, descriptors)
+}
+
+/// No image shares the 12 required landmarks with the query, but three of them
+/// together do.
+#[test]
+fn views_that_are_too_poor_alone_are_solved_together() {
+    let (db, keypoints, descriptors) = split_scene(24, 3);
+    let run = |pooled_views| {
+        let config = LocalizerConfig {
+            pooled_views,
+            ..LocalizerConfig::default()
+        };
+        Localizer::new(&db, config).localize(&keypoints, &descriptors, &intrinsics())
+    };
+    for alone in [0, 1] {
+        assert!(run(alone).is_none(), "8 matches are not enough");
+    }
+    let result = run(3).expect("24 matches are");
+    assert_eq!((result.inliers, result.matches), (24, 24));
+    assert!(rotation_error_degrees(&result.pose, &Pose::identity()) < 1e-3);
+    assert!(translation_error(&result.pose, &Pose::identity()) < 1e-4);
+}
+
+/// Images that see the same landmarks add nothing: one keypoint is one inlier,
+/// or the support would grow with the number of near-identical images.
+#[test]
+fn a_keypoint_seen_in_several_images_counts_once() {
+    let (single, keypoints, descriptors) = tiny_scene(10);
+    let mut db = Database::new(None);
+    // Landmarks 0..10, and the same places again as 10..20.
+    for _ in 0..2 {
+        for landmark in single.landmarks() {
+            db.add_landmark(landmark.clone());
+        }
+    }
+    for id in 0..4 {
+        db.add_image(DatabaseImage {
+            id,
+            pose: Some(Pose::identity()),
+            keypoints: keypoints.clone(),
+            descriptors: descriptors.clone(),
+            landmarks: (0..10).map(|i| Some(i + 10 * (id % 2))).collect(),
+        });
+    }
+    db.build();
+    let run = |min_matches| {
+        let config = LocalizerConfig {
+            min_matches,
+            ..LocalizerConfig::default()
+        };
+        Localizer::new(&db, config).localize(&keypoints, &descriptors, &intrinsics())
+    };
+    assert_eq!(run(10).expect("10 distinct keypoints").inliers, 10);
+    assert!(run(11).is_none(), "20 correspondences, 10 keypoints");
+}
+
+/// Two landmarks with one descriptor fail the ratio test in the whole image. The
+/// first pose tells them apart by their place.
+#[test]
+fn repeated_texture_is_matched_with_the_first_pose() {
+    let camera = intrinsics();
+    let (plain, mut keypoints, mut descriptors) = tiny_scene(20);
+    let mut db = Database::new(None);
+    for landmark in plain.landmarks() {
+        db.add_landmark(landmark.clone());
+    }
+    // Six twins, far apart in the image.
+    for i in 0..6 {
+        let position = Point3::new(
+            -0.9 + 0.35 * f64::from(i),
+            1.1,
+            3.5 + 0.1 * f64::from(i % 3),
+        );
+        db.add_landmark(Landmark {
+            position,
+            descriptors: vec![],
+        });
+        let place = camera.project(&position);
+        let keypoint = KeyPoint::new(place.x, place.y);
+        keypoints.push(keypoint);
+        descriptors.push(Descriptor::new(vec![0xaa; 32], keypoint));
+    }
+    db.add_image(DatabaseImage {
+        id: 0,
+        pose: Some(Pose::identity()),
+        keypoints: keypoints.clone(),
+        descriptors: descriptors.clone(),
+        landmarks: (0..26).map(Some).collect(),
+    });
+    db.build();
+    let run = |rematch_radius| {
+        let config = LocalizerConfig {
+            rematch_radius,
+            ..LocalizerConfig::default()
+        };
+        Localizer::new(&db, config)
+            .localize(&keypoints, &descriptors, &camera)
+            .expect("the 20 plain landmarks suffice")
+    };
+    let first = run(0.0);
+    assert_eq!(run(f64::NAN).inliers, first.inliers, "NaN skips the step");
+    let second = run(12.0);
+    assert_eq!(second.inliers, first.inliers + 6);
+    assert!(
+        second.reprojection_rmse < 0.01,
+        "each twin at its own place"
+    );
+}
+
+/// Radii and places at the ends of the number range neither panic nor hang.
+#[test]
+fn extreme_rematch_radii_and_places_are_harmless() {
+    let (plain, keypoints, descriptors) = tiny_scene(20);
+    let mut db = Database::new(None);
+    for landmark in plain.landmarks() {
+        db.add_landmark(landmark.clone());
+    }
+    db.add_landmark(Landmark {
+        position: Point3::new(1e200, -1e200, 1.0),
+        descriptors: vec![],
+    });
+    let mut landmarks: Vec<_> = (0..20).map(Some).collect();
+    landmarks[19] = Some(20);
+    db.add_image(DatabaseImage {
+        id: 0,
+        pose: Some(Pose::identity()),
+        keypoints: keypoints.clone(),
+        descriptors: descriptors.clone(),
+        landmarks,
+    });
+    db.build();
+    for rematch_radius in [-1.0, f64::MIN_POSITIVE, 1e-3, 1e300, f64::INFINITY] {
+        let config = LocalizerConfig {
+            rematch_radius,
+            ..LocalizerConfig::default()
+        };
+        let result = Localizer::new(&db, config)
+            .localize(&keypoints, &descriptors, &intrinsics())
+            .expect("19 good landmarks");
+        assert_eq!(result.inliers, 19, "radius {rematch_radius}");
+    }
+}
