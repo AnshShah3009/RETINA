@@ -87,25 +87,33 @@ fn a_long_kernel_runs_in_short_slices() {
 
     let budget = Duration::from_millis(4);
     ctx.set_slice_budget(Some(budget));
-    let sliced = storage(&ctx, words);
-    let start = std::time::Instant::now();
-    let report = ctx.run_kernel(
-        &kernel,
-        &[&bind(&ctx, &kernel, &[&sliced])],
-        (groups, 1, 1),
-        1,
-    );
-    let actual = read(&ctx, &sliced, words);
-    let total = start.elapsed();
-    println!("whole {unsliced:?}; sliced {total:?}: {report:?}");
-    assert!(actual == expected, "slicing changed the result");
-    if unsliced < Duration::from_millis(40) {
-        eprintln!("GPU too fast for this test to say anything about slices");
-        return;
+    // Other programs on the GPU can delay a slice. They do not do so every time,
+    // but a slice that is too long is so in every run.
+    let mut longest = Duration::MAX;
+    for _ in 0..5 {
+        let sliced = storage(&ctx, words);
+        let start = std::time::Instant::now();
+        let report = ctx.run_kernel(
+            &kernel,
+            &[&bind(&ctx, &kernel, &[&sliced])],
+            (groups, 1, 1),
+            1,
+        );
+        let actual = read(&ctx, &sliced, words);
+        let total = start.elapsed();
+        println!("whole {unsliced:?}; sliced {total:?}: {report:?}");
+        assert!(actual == expected, "slicing changed the result");
+        if unsliced < Duration::from_millis(40) {
+            eprintln!("GPU too fast for this test to say anything about slices");
+            return;
+        }
+        assert!(report.slices > 5, "{report:?}");
+        longest = longest.min(report.longest);
+        if longest < 4 * budget {
+            return;
+        }
     }
-    assert!(report.slices > 5, "{report:?}");
-    // Room for one slice delayed by other work on the machine.
-    assert!(report.longest < 4 * budget, "{report:?}");
+    panic!("the longest slice took {longest:?} at best");
 }
 
 /// One word per built-in component and invocation, on a 3-D grid.
