@@ -2,16 +2,22 @@
 
 use crate::database::{Database, DatabaseImage};
 use cv_calib3d::pnp::{solve_pnp_ransac, solve_pnp_refine};
-use cv_core::{CameraIntrinsics, Descriptors, KeyPoint, Matches, Pose};
-use cv_features::matcher::match_descriptors;
+use cv_core::{CameraIntrinsics, Descriptor, Descriptors, KeyPoint, Matches, Pose};
+use cv_features::matcher::{DescriptorKind, Matcher};
 use cv_features::retrieval::{BowVector, descriptors_to_bytes};
 use nalgebra::{Point2, Point3};
+use std::collections::HashMap;
 
 /// Tunable knobs for the localization pipeline.
 #[derive(Debug, Clone, Copy)]
 pub struct LocalizerConfig {
     /// Number of database images to consider, best retrieval score first.
     pub candidates: usize,
+    /// How many of the best candidates are solved together. Their matches go
+    /// into one PnP problem, so a query that shares a few landmarks with each of
+    /// several images can still be localized. If the pool gives no pose, every
+    /// candidate is tried alone. `1` skips the pool.
+    pub pooled_views: usize,
     /// Lowe ratio-test threshold applied to descriptor matches.
     pub ratio: f32,
     /// Minimum number of 2D–3D correspondences (and RANSAC inliers) required
@@ -21,16 +27,23 @@ pub struct LocalizerConfig {
     pub ransac_iterations: usize,
     /// RANSAC inlier reprojection threshold in pixels.
     pub reprojection_threshold: f64,
+    /// Search radius, in pixels, for matching again with the first pose: the
+    /// landmarks of the pooled candidates are projected, and each looks for its
+    /// keypoint near that place only. This finds the landmarks whose descriptor
+    /// is ambiguous within the whole image. `0` skips the step.
+    pub rematch_radius: f64,
 }
 
 impl Default for LocalizerConfig {
     fn default() -> Self {
         Self {
             candidates: 10,
+            pooled_views: 10,
             ratio: 0.75,
             min_matches: 12,
             ransac_iterations: 1000,
             reprojection_threshold: 4.0,
+            rematch_radius: 12.0,
         }
     }
 }
@@ -40,9 +53,11 @@ impl Default for LocalizerConfig {
 pub struct LocalizationResult {
     /// Recovered world-to-camera pose (`x_cam = R * X_world + t`).
     pub pose: Pose,
-    /// Number of RANSAC inliers supporting the pose.
+    /// Number of query keypoints whose landmark reprojects within the RANSAC
+    /// threshold. A keypoint counts once, however many images it matched.
     pub inliers: usize,
-    /// Number of 2D–3D correspondences that were fed to the solver.
+    /// Number of 2D–3D correspondences behind the pose, from pooling and
+    /// matching again.
     pub matches: usize,
     /// Candidate image ids considered, best retrieval score first.
     pub candidates: Vec<usize>,
@@ -79,15 +94,24 @@ impl<'a> Localizer<'a> {
 
     /// Localize a query image and return its camera pose.
     ///
-    /// The pipeline is: retrieve candidate database images → ratio-test match
-    /// the query descriptors to the best candidate → lift matches to 2D–3D
-    /// correspondences via the candidate's landmark indices → PnP + RANSAC →
-    /// refine on the inliers.
+    /// The pipeline is:
+    ///
+    /// 1. retrieve candidate database images;
+    /// 2. match the query descriptors to each candidate (ratio test and mutual
+    ///    check; Hamming distance for binary descriptors, L2 for 128-byte SIFT)
+    ///    and lift the matches to 2D–3D correspondences via the candidate's
+    ///    landmark indices;
+    /// 3. PnP + RANSAC on the correspondences of the best
+    ///    [`pooled_views`](LocalizerConfig::pooled_views) candidates together,
+    ///    or failing that on one candidate after the other;
+    /// 4. project the landmarks of those candidates with that pose, match each
+    ///    again [nearby](LocalizerConfig::rematch_radius), and refine the pose on
+    ///    all inliers.
     ///
     /// Returns `None` (never panics) when the query or database is empty, the
-    /// intrinsics are not finite, no candidate yields enough correspondences
-    /// (`< max(config.min_matches, 6)`), or the solver fails / produces too few
-    /// inliers.
+    /// intrinsics are not finite, the candidates yield too few correspondences
+    /// (`< max(config.min_matches, 6)`) both together and alone, or the solver
+    /// fails / produces too few inliers.
     pub fn localize(
         &self,
         query_keypoints: &[KeyPoint],
@@ -121,75 +145,246 @@ impl<'a> Localizer<'a> {
             return None;
         }
 
-        let min_correspondences = self.config.min_matches.max(6);
+        // Hamming for binary descriptors, L2 for SIFT. A match has to be the best
+        // one in both directions: without that, several query keypoints may claim
+        // the same landmark.
+        let matcher = Matcher::new(DescriptorKind::of(query_descriptors).match_type())
+            .with_ratio_test(self.config.ratio)
+            .with_cross_check();
+        let match_view = |&image_id: &usize| -> Vec<Correspondence> {
+            match self.database.image(image_id) {
+                Some(image) if !image.descriptors.is_empty() => {
+                    let matches = matcher.match_descriptors(query_descriptors, &image.descriptors);
+                    self.correspondences(&matches, image, query_keypoints)
+                }
+                _ => Vec::new(),
+            }
+        };
+        let query = Query {
+            keypoints: query_keypoints,
+            descriptors: query_descriptors,
+            intrinsics,
+        };
 
-        for &image_id in &candidates {
-            let Some(image) = self.database.image(image_id) else {
-                continue;
+        let pool_size = self.config.pooled_views.clamp(1, candidates.len());
+        let matched: Vec<Vec<Correspondence>> =
+            candidates[..pool_size].iter().map(match_view).collect();
+        if pool_size > 1 {
+            // Images that share a landmark give the same correspondence.
+            let mut pool = matched.concat();
+            pool.sort_unstable();
+            pool.dedup();
+            if let Some(result) = self.solve(pool, &candidates[..pool_size], &candidates, &query) {
+                return Some(result);
+            }
+        }
+        for (i, image_id) in candidates.iter().enumerate() {
+            let correspondences = match matched.get(i) {
+                Some(known) => known.clone(),
+                None => match_view(image_id),
             };
-            if image.descriptors.is_empty() {
-                continue;
+            let views = std::slice::from_ref(image_id);
+            if let Some(result) = self.solve(correspondences, views, &candidates, &query) {
+                return Some(result);
             }
+        }
+        None
+    }
 
-            let matches = match_descriptors(
-                query_descriptors,
-                &image.descriptors,
-                Some(self.config.ratio),
-            );
-            let (object_points, image_points) =
-                self.correspondences(&matches, image, query_keypoints);
-            if object_points.len() < min_correspondences {
-                continue;
-            }
-
-            let Ok((pose, inlier_mask)) = solve_pnp_ransac(
-                &object_points,
-                &image_points,
-                intrinsics,
-                None,
-                self.config.reprojection_threshold,
-                self.config.ransac_iterations,
-            ) else {
-                continue;
-            };
-            let inliers = inlier_mask.iter().filter(|&&inlier| inlier).count();
-            if inliers < self.config.min_matches {
-                continue;
-            }
-
-            let pose = refine_pose(
-                pose,
-                &object_points,
-                &image_points,
-                &inlier_mask,
-                intrinsics,
-            );
-            // The refinement is guarded, but the *solver's* own pose is caller
-            // data too, and a non-finite one must never be returned as a
-            // successful localization. Reaching this means the solve produced
-            // something that is not a pose; the contract is a failure, not a
-            // confident-looking `Some` whose rotation is all NaN.
-            if !pose_is_finite(&pose) {
-                continue;
-            }
-            let reprojection_rmse = reprojection_rmse(
-                &pose,
-                &object_points,
-                &image_points,
-                &inlier_mask,
-                intrinsics,
-            );
-
-            return Some(LocalizationResult {
-                pose,
-                inliers,
-                matches: object_points.len(),
-                candidates: candidates.clone(),
-                reprojection_rmse,
-            });
+    /// Pose from the correspondences of `views`, or `None` without enough
+    /// support.
+    fn solve(
+        &self,
+        mut correspondences: Vec<Correspondence>,
+        views: &[usize],
+        candidates: &[usize],
+        query: &Query<'_>,
+    ) -> Option<LocalizationResult> {
+        if correspondences.len() < self.config.min_matches.max(6) {
+            return None;
+        }
+        let (object_points, image_points) = self.points(&correspondences, query);
+        let (pose, inlier_mask) = solve_pnp_ransac(
+            &object_points,
+            &image_points,
+            query.intrinsics,
+            None,
+            self.config.reprojection_threshold,
+            self.config.ransac_iterations,
+        )
+        .ok()?;
+        let mut pose = refine_pose(
+            pose,
+            &object_points,
+            &image_points,
+            &inlier_mask,
+            query.intrinsics,
+        );
+        // The refinement is guarded, but the *solver's* own pose is caller
+        // data too, and a non-finite one must never be returned as a
+        // successful localization. Reaching this means the solve produced
+        // something that is not a pose; the contract is a failure, not a
+        // confident-looking `Some` whose rotation is all NaN.
+        if !pose_is_finite(&pose) {
+            return None;
+        }
+        let mut support = self.support(&pose, &correspondences, query);
+        if support.inliers < self.config.min_matches {
+            return None;
         }
 
-        None
+        if self.config.rematch_radius > 0.0 {
+            let mut more = self.rematch(&pose, views, query);
+            more.extend_from_slice(&correspondences);
+            more.sort_unstable();
+            more.dedup();
+            let (object_points, image_points) = self.points(&more, query);
+            // The set of inliers depends on the pose: settle both.
+            let mut refined = pose;
+            for _ in 0..2 {
+                let mask = self.support(&refined, &more, query).mask;
+                refined = refine_pose(
+                    refined,
+                    &object_points,
+                    &image_points,
+                    &mask,
+                    query.intrinsics,
+                );
+            }
+            let refined_support = self.support(&refined, &more, query);
+            if refined_support.inliers >= support.inliers {
+                pose = refined;
+                support = refined_support;
+                correspondences = more;
+            }
+        }
+
+        Some(LocalizationResult {
+            pose,
+            inliers: support.inliers,
+            matches: correspondences.len(),
+            candidates: candidates.to_vec(),
+            reprojection_rmse: support.rmse,
+        })
+    }
+
+    /// Which correspondences agree with `pose`. A keypoint keeps only the
+    /// landmark that fits it best.
+    fn support(&self, pose: &Pose, all: &[Correspondence], query: &Query<'_>) -> Support {
+        let mut best: Vec<Option<(f64, usize)>> = vec![None; query.keypoints.len()];
+        let (object_points, image_points) = self.points(all, query);
+        for (i, (object, image)) in object_points.iter().zip(&image_points).enumerate() {
+            let Some(projected) = project(pose, object, query.intrinsics) else {
+                continue;
+            };
+            let squared = (projected - image).norm_squared();
+            let slot = &mut best[all[i].keypoint];
+            if squared <= self.config.reprojection_threshold.powi(2)
+                && slot.is_none_or(|(other, _)| squared < other)
+            {
+                *slot = Some((squared, i));
+            }
+        }
+        let mut mask = vec![false; all.len()];
+        let (mut inliers, mut sum) = (0usize, 0.0);
+        for (squared, i) in best.into_iter().flatten() {
+            mask[i] = true;
+            inliers += 1;
+            sum += squared;
+        }
+        Support {
+            mask,
+            inliers,
+            rmse: if inliers == 0 {
+                f64::INFINITY
+            } else {
+                (sum / inliers as f64).sqrt()
+            },
+        }
+    }
+
+    /// Match the landmarks of `views` again, each only against the query
+    /// keypoints near its projection.
+    ///
+    /// The place replaces most of what the ratio test has to rule out over the
+    /// whole image, so a looser ratio and a bound on the distance suffice.
+    fn rematch(&self, pose: &Pose, views: &[usize], query: &Query<'_>) -> Vec<Correspondence> {
+        const RATIO: f32 = 0.9;
+        let radius = self.config.rematch_radius;
+        let kind = DescriptorKind::of(query.descriptors);
+        let largest = largest_distance(kind, query.descriptors);
+
+        // Every observation of a landmark in the views, grouped by landmark.
+        let mut observations: Vec<(usize, &Descriptor)> = views
+            .iter()
+            .filter_map(|&id| self.database.image(id))
+            .flat_map(|image| {
+                let landmarks = image.landmarks.iter().zip(image.descriptors.iter());
+                landmarks.filter_map(|(landmark, descriptor)| Some(((*landmark)?, descriptor)))
+            })
+            .collect();
+        observations.sort_by_key(|&(landmark, _)| landmark);
+
+        // Keypoints by square cell of one radius. Only looked up, never iterated.
+        // The clamp leaves room for the neighbours of a cell.
+        let cell = |v: f64| (v / radius).floor().clamp(-1e15, 1e15) as i64;
+        let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        let count = query.keypoints.len().min(query.descriptors.len());
+        for (i, keypoint) in query.keypoints[..count].iter().enumerate() {
+            if keypoint.x.is_finite() && keypoint.y.is_finite() {
+                let key = (cell(keypoint.x), cell(keypoint.y));
+                grid.entry(key).or_default().push(i);
+            }
+        }
+
+        // Per keypoint the landmark with the closest descriptor.
+        let mut claims: Vec<Option<(f32, usize)>> = vec![None; count];
+        for group in observations.chunk_by(|a, b| a.0 == b.0) {
+            let landmark = group[0].0;
+            let Some(place) = self
+                .database
+                .landmark(landmark)
+                .and_then(|l| project(pose, &l.position, query.intrinsics))
+            else {
+                continue;
+            };
+            let (mut best, mut second) = ((f32::INFINITY, 0), f32::INFINITY);
+            let (column, row) = (cell(place.x), cell(place.y));
+            for key in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (column + dx, row + dy))) {
+                for &i in grid.get(&key).map_or(&[][..], Vec::as_slice) {
+                    if (query.keypoints[i].pt() - place).norm_squared() > radius * radius {
+                        continue;
+                    }
+                    let descriptor = &query.descriptors.descriptors[i];
+                    let distance = group
+                        .iter()
+                        .map(|(_, observed)| descriptor_distance(kind, descriptor, observed))
+                        .fold(f32::INFINITY, f32::min);
+                    if distance < best.0 {
+                        second = best.0;
+                        best = (distance, i);
+                    } else {
+                        second = second.min(distance);
+                    }
+                }
+            }
+            let (distance, keypoint) = best;
+            // Strict, so that two equal descriptors are ambiguous even at distance 0.
+            if distance <= largest
+                && distance < RATIO * second
+                && claims[keypoint].is_none_or(|(other, _)| distance < other)
+            {
+                claims[keypoint] = Some((distance, landmark));
+            }
+        }
+        claims
+            .into_iter()
+            .enumerate()
+            .filter_map(|(keypoint, claim)| {
+                let (_, landmark) = claim?;
+                Some(Correspondence { keypoint, landmark })
+            })
+            .collect()
     }
 
     /// Retrieve up to `k` candidate image ids, best first.
@@ -212,38 +407,104 @@ impl<'a> Localizer<'a> {
         self.database.rank_by_descriptor_matches(query, k)
     }
 
-    /// Lift descriptor matches to (object point, image point) correspondences.
+    /// Lift descriptor matches to (keypoint, landmark) correspondences.
     fn correspondences(
         &self,
         matches: &Matches,
         image: &DatabaseImage,
         query_keypoints: &[KeyPoint],
+    ) -> Vec<Correspondence> {
+        matches
+            .matches
+            .iter()
+            .filter_map(|m| {
+                let keypoint = usize::try_from(m.query_idx).ok()?;
+                let train = usize::try_from(m.train_idx).ok()?;
+                let landmark = (*image.landmarks.get(train)?)?;
+                query_keypoints.get(keypoint)?;
+                self.database.landmark(landmark)?;
+                Some(Correspondence { keypoint, landmark })
+            })
+            .collect()
+    }
+
+    /// The 3D and 2D points of correspondences.
+    fn points(
+        &self,
+        correspondences: &[Correspondence],
+        query: &Query<'_>,
     ) -> (Vec<Point3<f64>>, Vec<Point2<f64>>) {
-        let mut object_points = Vec::with_capacity(matches.matches.len());
-        let mut image_points = Vec::with_capacity(matches.matches.len());
+        let landmarks = self.database.landmarks();
+        correspondences
+            .iter()
+            .map(|c| {
+                (
+                    landmarks[c.landmark].position,
+                    query.keypoints[c.keypoint].pt(),
+                )
+            })
+            .unzip()
+    }
+}
 
-        for m in &matches.matches {
-            let Some(query_idx) = usize::try_from(m.query_idx).ok() else {
-                continue;
-            };
-            let Some(train_idx) = usize::try_from(m.train_idx).ok() else {
-                continue;
-            };
-            let Some(query_kp) = query_keypoints.get(query_idx) else {
-                continue;
-            };
-            let Some(Some(landmark_idx)) = image.landmarks.get(train_idx) else {
-                continue;
-            };
-            let Some(landmark) = self.database.landmark(*landmark_idx) else {
-                continue;
-            };
+/// What a caller of [`Localizer::localize`] passed in.
+struct Query<'q> {
+    keypoints: &'q [KeyPoint],
+    descriptors: &'q Descriptors,
+    intrinsics: &'q CameraIntrinsics,
+}
 
-            object_points.push(landmark.position);
-            image_points.push(query_kp.pt());
+/// A query keypoint and the landmark it is taken to show. Both indices are valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Correspondence {
+    keypoint: usize,
+    landmark: usize,
+}
+
+/// The correspondences that agree with a pose.
+struct Support {
+    mask: Vec<bool>,
+    inliers: usize,
+    /// RMS reprojection error of the inliers, in pixels.
+    rmse: f64,
+}
+
+/// Where a world point appears, or `None` behind the camera or off a finite
+/// place.
+fn project(pose: &Pose, point: &Point3<f64>, intrinsics: &CameraIntrinsics) -> Option<Point2<f64>> {
+    let camera_point = pose.rotation * point.coords + pose.translation;
+    if camera_point[2] <= 1e-6 {
+        return None;
+    }
+    let projected = intrinsics.project(&Point3::from(camera_point));
+    (projected.x.is_finite() && projected.y.is_finite()).then_some(projected)
+}
+
+/// Hamming distance, or L2 distance for float descriptors.
+fn descriptor_distance(kind: DescriptorKind, a: &Descriptor, b: &Descriptor) -> f32 {
+    if a.data.len() != b.data.len() {
+        return f32::INFINITY;
+    }
+    match kind {
+        DescriptorKind::Binary => a.hamming_distance(b) as f32,
+        DescriptorKind::Float => {
+            let square = |(&x, &y): (&u8, &u8)| (i32::from(x) - i32::from(y)).pow(2);
+            (a.data.iter().zip(&b.data).map(square).sum::<i32>() as f32).sqrt()
         }
+    }
+}
 
-        (object_points, image_points)
+/// The largest distance at which two descriptors near the same place may still
+/// show the same point: a quarter of the bits, as in
+/// [`Database::rank_by_descriptor_matches`], or 300 for SIFT, whose descriptors
+/// have length 512.
+fn largest_distance(kind: DescriptorKind, query: &Descriptors) -> f32 {
+    match kind {
+        DescriptorKind::Binary => {
+            let bytes = query.descriptors.first().map_or(0, |d| d.data.len());
+            (bytes * 2) as f32
+        }
+        DescriptorKind::Float => 300.0,
     }
 }
 
@@ -298,37 +559,5 @@ fn refine_pose(
     match solve_pnp_refine(&pose, &inlier_obj, &inlier_img, intrinsics, None, 25) {
         Ok(refined) if pose_is_finite(&refined) => refined,
         _ => pose,
-    }
-}
-
-/// RMS reprojection error (pixels) of the inlier correspondences under `pose`.
-fn reprojection_rmse(
-    pose: &Pose,
-    object_points: &[Point3<f64>],
-    image_points: &[Point2<f64>],
-    inlier_mask: &[bool],
-    intrinsics: &CameraIntrinsics,
-) -> f64 {
-    let mut sum_sq = 0.0;
-    let mut count = 0usize;
-
-    for i in 0..object_points.len() {
-        if !inlier_mask.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        let camera_point = pose.rotation * object_points[i].coords + pose.translation;
-        if camera_point[2] <= 1e-6 {
-            continue;
-        }
-        let projected = intrinsics.project(&Point3::from(camera_point));
-        sum_sq +=
-            (projected.x - image_points[i].x).powi(2) + (projected.y - image_points[i].y).powi(2);
-        count += 1;
-    }
-
-    if count == 0 {
-        f64::INFINITY
-    } else {
-        (sum_sq / count as f64).sqrt()
     }
 }

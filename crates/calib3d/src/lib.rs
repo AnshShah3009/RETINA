@@ -48,6 +48,13 @@ pub use essential_fundamental::{
     find_fundamental_mat_ransac, fundamental_from_essential,
 };
 
+/// Which motion model explains a calibrated image pair, and its relative pose.
+pub mod two_view;
+pub use two_view::{
+    HomographyMotion, TwoViewConfig, TwoViewGeometry, TwoViewModel, decompose_homography,
+    estimate_two_view_geometry,
+};
+
 pub mod triangulation;
 pub use triangulation::{recover_pose_from_essential, triangulate_points};
 
