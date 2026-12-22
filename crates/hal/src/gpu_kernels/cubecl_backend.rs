@@ -319,7 +319,7 @@ pub fn conv2d(
     let height_out = h_num as usize / stride + 1;
     let width_out = w_num as usize / stride + 1;
 
-    let output = TensorHandle::empty(
+    let output = proto::empty(
         client,
         vec![batch, channels_out, height_out, width_out],
         f32_storage(),
@@ -350,8 +350,8 @@ pub(crate) fn launch_conv2d_into(
             client,
             cubes_for(total),
             CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
-            weights.clone().into_arg(),
+            proto::packed(client, input).into_arg(),
+            proto::packed(client, weights).into_arg(),
             output.clone().into_arg(),
             k as u32,
             stride as u32,

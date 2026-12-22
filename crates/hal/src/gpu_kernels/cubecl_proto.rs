@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use cubecl::RuntimeId;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
+use cubecl::zspace::Shape;
 
 /// Storage type for `f32` tensors.
 #[inline]
@@ -44,6 +45,37 @@ pub fn cubes_for(n: usize) -> CubeCount {
     } else {
         CubeCount::new_2d(MAX_CUBES_PER_DIM, cubes.div_ceil(MAX_CUBES_PER_DIM))
     }
+}
+
+/// Allocate an uninitialised, densely packed tensor.
+///
+/// Use this and not `TensorHandle::empty` for a kernel output. Every kernel
+/// here indexes flat and row-major, and `TensorHandle::empty` lets the runtime
+/// choose the strides: the CUDA one pads the rows of rank-2 and higher tensors
+/// (a 5x7 `f32` gets 8 elements per row), so the kernel writes one layout and
+/// the read-back takes another. wgpu never pads, which hides the mistake there.
+pub fn empty(client: &Client, shape: impl Into<Shape>, elem: ElemType) -> TensorHandle {
+    let shape: Shape = shape.into();
+    let bytes = shape.iter().product::<usize>() * elem.size();
+    TensorHandle::new_contiguous(shape, client.empty(bytes), elem)
+}
+
+/// `tensor` itself when its elements are densely packed in row-major order,
+/// otherwise a packed copy, which is what a kernel that indexes flat can read.
+pub fn packed(client: &Client, tensor: &TensorHandle) -> TensorHandle {
+    let mut dense = 1;
+    for (&len, &stride) in tensor.shape().iter().zip(tensor.strides().iter()).rev() {
+        // The stride of a one-element axis is never used.
+        if len != 1 && stride != dense {
+            return cubecl::std::tensor::into_contiguous(
+                client,
+                tensor.clone().binding(),
+                tensor.dtype,
+            );
+        }
+        dense *= len;
+    }
+    tensor.clone()
 }
 
 // ============================================================================
@@ -127,7 +159,7 @@ pub fn tensor_from_slice(
 /// returns it. This read is that call, so it is where launch failures surface.
 fn read_bytes(client: &Client, tensor: &TensorHandle) -> crate::Result<Vec<u8>> {
     let mut bytes = client
-        .read_tensor(vec![tensor.clone().into_copy_descriptor()])
+        .read_tensor(vec![packed(client, tensor).into_copy_descriptor()])
         .map_err(|e| crate::Error::RuntimeError(format!("cubecl readback failed: {e:?}")))?;
     Ok(bytes.remove(0).to_vec())
 }
@@ -221,7 +253,7 @@ pub fn binary_elemwise(
         )));
     }
     let n: usize = lhs.shape().iter().product();
-    let output = TensorHandle::empty(client, lhs.shape().clone(), f32_storage());
+    let output = empty(client, lhs.shape().clone(), f32_storage());
 
     let op_code = match op {
         BinOp::Add => 0u32,
@@ -234,8 +266,8 @@ pub fn binary_elemwise(
             client,
             cubes_for(n),
             CubeDim::new_1d(CUBE_DIM),
-            lhs.clone().into_arg(),
-            rhs.clone().into_arg(),
+            packed(client, lhs).into_arg(),
+            packed(client, rhs).into_arg(),
             output.clone().into_arg(),
             n,
             op_code,
@@ -252,7 +284,7 @@ pub fn unary_elemwise(
     op: UnOp,
 ) -> crate::Result<TensorHandle> {
     let n: usize = input.shape().iter().product();
-    let output = TensorHandle::empty(client, input.shape().clone(), f32_storage());
+    let output = empty(client, input.shape().clone(), f32_storage());
 
     let op_code = match op {
         UnOp::Relu => 0u32,
@@ -265,7 +297,7 @@ pub fn unary_elemwise(
             client,
             cubes_for(n),
             CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
+            packed(client, input).into_arg(),
             output.clone().into_arg(),
             n,
             op_code,
@@ -322,15 +354,15 @@ pub fn launch_matmul(
         )));
     }
 
-    let c = TensorHandle::empty(client, vec![m, n], f32_storage());
+    let c = empty(client, vec![m, n], f32_storage());
 
     unsafe {
         matmul_kernel::launch_unchecked(
             client,
             cubes_for(m * n),
             CubeDim::new_1d(CUBE_DIM),
-            a.clone().into_arg(),
-            b.clone().into_arg(),
+            packed(client, a).into_arg(),
+            packed(client, b).into_arg(),
             c.clone().into_arg(),
             m as u32,
             n as u32,
