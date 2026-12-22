@@ -9,7 +9,7 @@ use cv_hal::compute::ComputeDevice;
 use cv_hal::cpu::CpuBackend;
 use cv_runtime::orchestrator::ResourceGroup;
 use nalgebra::{Matrix3x4, Point2, Point3, Vector3};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 pub struct TrackingFrame<S: Storage<u8> + 'static> {
     pub image: Tensor<u8, S>,
@@ -104,6 +104,18 @@ pub struct Tracker {
     /// scale: reprojection alone moved keyframes 0.4–0.6 m off their depth
     /// points on the 20-frame sweep.
     pub local_ba_window: usize,
+    /// Match each frame only against the part of the map around the camera:
+    /// the points seen by the keyframes that see what the last frame tracked.
+    /// Off by default, so that the whole map is searched.
+    ///
+    /// Loop closure needs it. A camera that returns to where it
+    /// started otherwise picks up the old points as soon as their projection,
+    /// off by the drift, lands near enough. The pose jumps back, and nothing
+    /// is left to tell that the keyframes in between are wrong. After tracking
+    /// is lost the whole map is searched either way.
+    pub track_local_map: bool,
+    /// The map points of the last tracked frame.
+    tracked_points: Vec<Arc<RwLock<MapPoint>>>,
 }
 
 /// Result of matching a frame against the map.
@@ -128,6 +140,8 @@ impl Tracker {
             init_reference: None,
             velocity: None,
             local_ba_window: LOCAL_BA_WINDOW,
+            track_local_map: false,
+            tracked_points: Vec::new(),
         }
     }
 
@@ -257,12 +271,24 @@ impl Tracker {
             // Compaction renumbers every point, so the inlier list (indices
             // into the map as it was) is translated by birth id.
             let births = birth_ids(map, &tracked.map_indices);
-            maintain_map(&self.intrinsics, map, depth.is_none());
+            if depth.is_none() {
+                let nearby = self.track_local_map.then(|| {
+                    let seen: Vec<_> = tracked
+                        .map_indices
+                        .iter()
+                        .map(|&i| Arc::clone(&map.points[i]))
+                        .collect();
+                    local_map::local_points(map, &seen)
+                });
+                maintain_map(&self.intrinsics, map, nearby.as_deref());
+            }
             let result = (frame.pose, live_indices(map, &births));
+            self.remember_points(map, &result.1);
             self.push_frame(frame);
             return Ok(result);
         }
 
+        self.remember_points(map, &tracked.map_indices);
         let result = (frame.pose, tracked.map_indices);
         self.push_frame(frame);
         Ok(result)
@@ -278,6 +304,20 @@ impl Tracker {
             Some(v) => v.compose(&last),
             None => last,
         })
+    }
+
+    /// The points to match a frame against, or `None` for the whole map.
+    fn local_points(&self, map: &WorldMap) -> Option<Vec<usize>> {
+        (self.track_local_map && self.state == TrackingState::Tracking)
+            .then(|| local_map::local_points(map, &self.tracked_points))
+            .filter(|ids| !ids.is_empty())
+    }
+
+    /// Remember which points the frame that was just tracked sees.
+    fn remember_points(&mut self, map: &WorldMap, indices: &[usize]) {
+        self.tracked_points.clear();
+        self.tracked_points
+            .extend(indices.iter().filter_map(|&i| map.points.get(i).cloned()));
     }
 
     fn push_frame(&mut self, frame: TrackingFrame<CpuStorage<u8>>) {
@@ -309,18 +349,24 @@ impl Tracker {
             return Err("no features detected in the frame".to_string());
         }
         let k = &self.intrinsics;
+        let mut local = self.local_points(map);
         let coarse = match self
             .predicted_pose()
-            .and_then(|p| self.coarse_by_projection(frame, map, &p))
+            .and_then(|p| self.coarse_by_projection(frame, map, local.as_deref(), &p))
         {
             Some(pose) => pose,
-            None => self.coarse_by_descriptors(device, frame, map)?,
+            None => {
+                // This pose can be anywhere in the map.
+                local = None;
+                self.coarse_by_descriptors(device, frame, map)?
+            }
         };
 
         let pairs = local_map::match_by_projection(
             k,
             &frame.descriptors,
             map,
+            local.as_deref(),
             &coarse,
             REFINE_SEARCH_RADIUS,
         );
@@ -357,12 +403,14 @@ impl Tracker {
         &self,
         frame: &TrackingFrame<CpuStorage<u8>>,
         map: &WorldMap,
+        local: Option<&[usize]>,
         predicted: &Pose,
     ) -> Option<Pose> {
         let pairs = local_map::match_by_projection(
             &self.intrinsics,
             &frame.descriptors,
             map,
+            local,
             predicted,
             PREDICTED_SEARCH_RADIUS,
         );
@@ -473,6 +521,7 @@ impl Tracker {
         self.state = TrackingState::Tracking;
         self.init_reference = None;
         let pose = frame.pose;
+        self.remember_points(map, &created);
         self.push_frame(frame);
         Ok((pose, created))
     }
@@ -511,7 +560,7 @@ impl Tracker {
                 // Two keyframes is not old enough to cull a point for lack of
                 // reobservation; this removes points fusion emptied.
                 let births = birth_ids(map, &created);
-                maintain_map(&self.intrinsics, map, true);
+                maintain_map(&self.intrinsics, map, None);
                 created = live_indices(map, &births);
                 self.state = TrackingState::Tracking;
                 let pose = frame.pose;
@@ -519,6 +568,7 @@ impl Tracker {
                 // the pose itself.
                 self.velocity = Some(pose);
                 self.current_frame = Some(reference);
+                self.remember_points(map, &created);
                 self.push_frame(frame);
                 Ok((pose, created))
             }
@@ -772,12 +822,14 @@ fn live_indices(map: &WorldMap, births: &[u64]) -> Vec<usize> {
 /// neither. A depth point is already metric, and on the 20-frame sweep
 /// merging neighbours moved the camera from 2.9 cm / 0.39° to 4.8 cm / 0.65°.
 /// See [`local_map::fuse_keyframe`] and [`local_map::cull_under_observed`].
-fn maintain_map(k: &CameraIntrinsics, map: &mut WorldMap, monocular: bool) {
-    if !monocular {
-        return;
-    }
+///
+/// `nearby` limits fusion to those map indices; `None` is the whole map.
+fn maintain_map(k: &CameraIntrinsics, map: &mut WorldMap, nearby: Option<&[usize]>) {
     if let Some(idx) = map.keyframes.len().checked_sub(1) {
-        local_map::fuse_keyframe(k, map, idx);
+        match nearby {
+            Some(points) => local_map::fuse_points(k, map, idx, points),
+            None => local_map::fuse_keyframe(k, map, idx),
+        };
     }
     local_map::cull_under_observed(map, 3);
 }
@@ -924,7 +976,7 @@ fn add_keyframe(
         kf.map_points[qi] = Some(idx as u64);
         created.push(idx);
     }
-    map.keyframes.push(Arc::new(std::sync::RwLock::new(kf)));
+    map.keyframes.push(Arc::new(RwLock::new(kf)));
     created
 }
 
