@@ -4,6 +4,7 @@ pub(crate) mod local_map;
 pub mod loop_closure;
 pub mod mapping;
 pub mod pose_graph;
+pub(crate) mod stereo;
 pub mod tracking;
 pub mod types;
 
@@ -12,6 +13,7 @@ pub use cv_video::kalman::{
     DynamicKalmanFilter, ExtendedKalmanFilter, KalmanFilter, KalmanFilterState,
 };
 pub use loop_closure::{LoopCloser, LoopClosure};
+pub use stereo::StereoRig;
 pub use types::{KeyFrame, MapPoint, WorldMap};
 
 use crate::tracking::Tracker;
@@ -127,6 +129,28 @@ impl Slam {
         let res = self
             .tracker
             .process_frame_with_depth(&tensor, &depth, &mut self.map);
+        let res = res.map(|tracked| self.close_loop(tracked));
+        cv_hal::buffer_utils::global_pool().clear();
+        res
+    }
+
+    /// Track one rectified stereo pair. The first one bootstraps a metric map.
+    /// See [`Tracker::process_stereo_frame`].
+    pub fn process_stereo_images(
+        &mut self,
+        left: &image::GrayImage,
+        right: &image::GrayImage,
+        rig: &StereoRig,
+    ) -> Result<(Pose, Vec<usize>), String> {
+        let tensor = |image: &image::GrayImage| -> Result<Tensor<u8, CpuStorage<u8>>, String> {
+            let (h, w) = (image.height() as usize, image.width() as usize);
+            Tensor::from_vec(image.to_vec(), cv_core::TensorShape::new(1, h, w))
+                .map_err(|e| e.to_string())
+        };
+        let (left, right) = (tensor(left)?, tensor(right)?);
+        let res = self
+            .tracker
+            .process_stereo_frame(&left, &right, rig, &mut self.map);
         let res = res.map(|tracked| self.close_loop(tracked));
         cv_hal::buffer_utils::global_pool().clear();
         res

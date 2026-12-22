@@ -1,5 +1,6 @@
 use crate::loop_closure::LoopClosure;
 use crate::mapping::MapExt;
+use crate::stereo::{self, StereoRig};
 use crate::types::{KeyFrame, MapPoint, WorldMap};
 use crate::{local_ba, local_map};
 use cv_calib3d::{recover_pose_from_essential, solve_pnp_ransac, triangulate_points};
@@ -178,7 +179,7 @@ impl Tracker {
     fn track<S: Storage<u8> + cv_core::StorageFactory<u8> + 'static>(
         &mut self,
         image: &Tensor<u8, S>,
-        depth: Option<&Tensor<f32, CpuStorage<f32>>>,
+        depth: Option<Depth>,
         map: &mut WorldMap,
     ) -> Result<(Pose, Vec<usize>), String> {
         // The device must be chosen to match where the *data* is, not just what
@@ -202,7 +203,7 @@ impl Tracker {
 
         if map.points.is_empty() {
             return match depth {
-                Some(d) => self.bootstrap_rgbd(frame, d, map),
+                Some(d) => self.bootstrap_from_depth(frame, d, map),
                 None => self.initialize_monocular(&device, frame, map),
             };
         }
@@ -232,14 +233,14 @@ impl Tracker {
         if needs_keyframe(&frame.pose, tracked.map_indices.len(), map, depth.is_none()) {
             match depth {
                 Some(d) => {
-                    let fresh = depth_points(&self.intrinsics, &frame, d, &tracked.query_indices)?;
-                    add_keyframe(&frame, &tracked, fresh, true, map);
+                    let fresh = d.points(&self.intrinsics, &frame, &tracked.query_indices)?;
+                    add_keyframe(&frame, &tracked, fresh, Some(&d), map);
                 }
                 None => {
                     // Monocular: the keyframe links what it tracked, then new
                     // points are triangulated against its predecessors from
                     // features neither has mapped yet.
-                    add_keyframe(&frame, &tracked, Vec::new(), false, map);
+                    add_keyframe(&frame, &tracked, Vec::new(), None, map);
                     local_map::triangulate_new_points(
                         &self.intrinsics,
                         map,
@@ -516,12 +517,12 @@ impl Tracker {
         Ok(pose)
     }
 
-    /// RGB-D bootstrap: the first frame defines the world (identity pose), and
+    /// Bootstrap from depth: the first frame defines the world (identity pose), and
     /// every keypoint with valid depth is back-projected into a map point.
-    fn bootstrap_rgbd(
+    fn bootstrap_from_depth(
         &mut self,
         mut frame: TrackingFrame<CpuStorage<u8>>,
-        depth: &Tensor<f32, CpuStorage<f32>>,
+        depth: Depth,
         map: &mut WorldMap,
     ) -> Result<(Pose, Vec<usize>), String> {
         frame.pose = Pose::identity();
@@ -530,18 +531,18 @@ impl Tracker {
             map_indices: Vec::new(),
             query_indices: Vec::new(),
         };
-        let candidates = depth_points(&self.intrinsics, &frame, depth, &empty.query_indices)?;
+        let candidates = depth.points(&self.intrinsics, &frame, &empty.query_indices)?;
         if candidates.len() < MIN_BOOTSTRAP_POINTS {
             self.state = TrackingState::NotInitialized;
             return Err(format!(
-                "RGB-D bootstrap failed: only {} keypoints (of {} descriptors) have valid \
+                "Bootstrap from depth failed: only {} keypoints (of {} descriptors) have valid \
                  depth, need {}. The map is still empty.",
                 candidates.len(),
                 frame.descriptors.len(),
                 MIN_BOOTSTRAP_POINTS
             ));
         }
-        let created = add_keyframe(&frame, &empty, candidates, true, map);
+        let created = add_keyframe(&frame, &empty, candidates, Some(&depth), map);
         self.state = TrackingState::Tracking;
         self.init_reference = None;
         let pose = frame.pose;
@@ -612,6 +613,40 @@ impl Tracker {
         }
     }
 
+    /// Track one frame of a rectified stereo pair. The left camera is the one
+    /// that is tracked; [`Tracker::intrinsics`] are those of both.
+    ///
+    /// The features of the left image are matched along the rows of the right
+    /// one, wherever the map needs new points, and get a metric depth from the
+    /// disparity. From there on a frame goes the way of an RGB-D frame
+    /// ([`Tracker::process_frame_with_depth`]), except that the local bundle
+    /// adjustment trusts these depths less the further away they are.
+    pub fn process_stereo_frame<S: Storage<u8> + cv_core::StorageFactory<u8> + 'static>(
+        &mut self,
+        left: &Tensor<u8, S>,
+        right: &Tensor<u8, S>,
+        rig: &StereoRig,
+        map: &mut WorldMap,
+    ) -> Result<(Pose, Vec<usize>), String> {
+        if !(rig.baseline.is_finite() && rig.baseline > 0.0) {
+            return Err(format!(
+                "the stereo baseline must be positive, not {}",
+                rig.baseline
+            ));
+        }
+        if left.shape != right.shape {
+            return Err(format!(
+                "the left image is {:?} but the right one is {:?}",
+                left.shape.hw(),
+                right.shape.hw()
+            ));
+        }
+        let device = device_for_u8_tensor::<S>(right, &self.group)?;
+        let right = convert_to_cpu(&device, right)
+            .map_err(|e| format!("Failed to convert image to CPU: {e}"))?;
+        self.track(left, Some(Depth::Stereo(&right, rig)), map)
+    }
+
     /// Track one RGB-D frame. `depth` is metric depth (camera z) with the same
     /// height and width as `image`; non-finite or non-positive values are
     /// treated as missing.
@@ -679,7 +714,7 @@ impl Tracker {
             ));
         }
 
-        let (mut pose, tracked_indices) = self.track(image, Some(&depth_cpu), map)?;
+        let (mut pose, tracked_indices) = self.track(image, Some(Depth::Image(&depth_cpu)), map)?;
 
         // Attempt ICP refinement if we have GPU support and previous depth data
         if let (Some(last_depth), Some(last_frame)) = (&self.last_depth, &self.last_frame) {
@@ -888,6 +923,79 @@ fn needs_keyframe(pose: &Pose, n_tracked: usize, map: &WorldMap, monocular: bool
     }
 }
 
+/// Where the depth of a frame's features comes from.
+#[derive(Clone, Copy)]
+enum Depth<'a> {
+    Image(&'a Tensor<f32, CpuStorage<f32>>),
+    /// The right image of a rectified pair.
+    Stereo(&'a Tensor<u8, CpuStorage<u8>>, &'a StereoRig),
+}
+
+impl Depth<'_> {
+    /// Camera points of the descriptors that have a depth, without those in
+    /// `skip`: `(descriptor index, camera point)`.
+    fn points(
+        &self,
+        k: &CameraIntrinsics,
+        frame: &TrackingFrame<CpuStorage<u8>>,
+        skip: &[usize],
+    ) -> Result<Vec<(usize, Point3<f64>)>, String> {
+        match self {
+            Self::Image(depth) => depth_points(k, frame, depth, skip),
+            Self::Stereo(right, rig) => stereo_points(k, frame, right, rig, skip),
+        }
+    }
+
+    /// See [`MapPoint::depth_weight`].
+    fn weight(&self, z: f64) -> f64 {
+        match self {
+            Self::Image(_) => 1.0,
+            Self::Stereo(_, rig) => rig.depth_weight(z),
+        }
+    }
+}
+
+/// [`Depth::points`] by matching the left image with the right one.
+fn stereo_points(
+    k: &CameraIntrinsics,
+    frame: &TrackingFrame<CpuStorage<u8>>,
+    right: &Tensor<u8, CpuStorage<u8>>,
+    rig: &StereoRig,
+    skip: &[usize],
+) -> Result<Vec<(usize, Point3<f64>)>, String> {
+    fn view(t: &Tensor<u8, CpuStorage<u8>>) -> Result<stereo::Image<'_>, String> {
+        let (height, width) = t.shape.hw();
+        match t.storage.as_slice() {
+            Some(data) if data.len() == width * height => Ok(stereo::Image {
+                data,
+                width,
+                height,
+            }),
+            _ => Err("a stereo image must be grey and readable by the CPU".to_string()),
+        }
+    }
+    let (left, right) = (view(&frame.image)?, view(right)?);
+    let mut skipped = vec![false; frame.descriptors.len()];
+    for &i in skip {
+        skipped[i] = true;
+    }
+    let mut out = Vec::new();
+    for (i, d) in frame.descriptors.descriptors.iter().enumerate() {
+        let (u, v) = (d.keypoint.x, d.keypoint.y);
+        if skipped[i] {
+            continue;
+        }
+        if let Some(disparity) = stereo::disparity(&left, &right, u, v, rig.max_disparity) {
+            let z = k.fx * rig.baseline / disparity;
+            out.push((
+                i,
+                Point3::new((u - k.cx) * z / k.fx, (v - k.cy) * z / k.fy, z),
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// Back-project every descriptor's keypoint that has valid depth, skipping the
 /// descriptor indices in `skip`. Returns `(descriptor index, camera point)`.
 ///
@@ -946,8 +1054,7 @@ fn depth_points(
 /// (camera coordinates, keyed by descriptor index) to the map. Returns the map
 /// indices of the created points.
 ///
-/// `from_depth` is set only when `new_points` were back-projected from a depth
-/// image. Monocular initialisation also passes points here, but those are
+/// `depth` is given only when `new_points` were back-projected from it. Monocular initialisation also passes points here, but those are
 /// triangulated in the reference camera and their z is not a measurement: the
 /// scale is arbitrary, and stamping it made local bundle adjustment pin that
 /// gauge.
@@ -955,7 +1062,7 @@ fn add_keyframe(
     frame: &TrackingFrame<CpuStorage<u8>>,
     tracked: &MapTrack,
     new_points: Vec<(usize, Point3<f64>)>,
-    from_depth: bool,
+    depth: Option<&Depth>,
     map: &mut WorldMap,
 ) -> Vec<usize> {
     let kf_id = map.keyframes.len() as u64;
@@ -993,8 +1100,12 @@ fn add_keyframe(
             frame.descriptors.descriptors[qi].data.clone(),
         );
         mp.observations.push((kf_id, qi));
-        if from_depth && p_cam.z.is_finite() && p_cam.z > 0.0 {
+        if let Some(depth) = depth
+            && p_cam.z.is_finite()
+            && p_cam.z > 0.0
+        {
             mp.depth_m = Some(p_cam.z as f32);
+            mp.depth_weight = depth.weight(p_cam.z) as f32;
         }
         map.add_point(mp);
         kf.map_points[qi] = Some(idx as u64);
@@ -1263,14 +1374,14 @@ fn insert_two_view_map(
         ref_points.push((ri, x));
         query_indices.push(qi);
     }
-    let created = add_keyframe(reference, &none, ref_points, false, map);
+    let created = add_keyframe(reference, &none, ref_points, None, map);
     // Current keyframe observes the same points.
     let tracked = MapTrack {
         pose: frame.pose,
         map_indices: created.clone(),
         query_indices,
     };
-    add_keyframe(frame, &tracked, Vec::new(), false, map);
+    add_keyframe(frame, &tracked, Vec::new(), None, map);
     created
 }
 

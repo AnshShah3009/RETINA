@@ -90,21 +90,26 @@ pub fn camera_pose(c: Vector3<f64>, yaw: f64, pitch: f64) -> Pose {
 
 /// Render the intensity image and the metric depth (camera z) for `pose`.
 pub fn render(scene: &[Aabb], pose: &Pose) -> (CpuTensor<u8>, CpuTensor<f32>) {
+    render_with(scene, pose, 3)
+}
+
+/// [`render`] with `ss * ss` rays per pixel. An edge is placed to `1 / ss` of a
+/// pixel, which limits what a comparison of two images can find out.
+pub fn render_with(scene: &[Aabb], pose: &Pose, ss: usize) -> (CpuTensor<u8>, CpuTensor<f32>) {
     let inv = pose.inverse(); // camera -> world
     let origin = inv.translation;
     let r_wc = inv.rotation;
     let (cx, cy) = (W as f64 / 2.0, H as f64 / 2.0);
     let mut img = vec![0u8; W * H];
     let mut depth = vec![0f32; W * H];
-    const SS: usize = 3;
     for y in 0..H {
         for x in 0..W {
             let mut acc = 0.0;
             let mut n = 0.0;
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let u = x as f64 + (sx as f64 + 0.5) / SS as f64 - 0.5;
-                    let v = y as f64 + (sy as f64 + 0.5) / SS as f64 - 0.5;
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let u = x as f64 + (sx as f64 + 0.5) / ss as f64 - 0.5;
+                    let v = y as f64 + (sy as f64 + 0.5) / ss as f64 - 0.5;
                     let d_cam = Vector3::new((u - cx) / F, (v - cy) / F, 1.0);
                     if let Some((_, i)) = cast(&origin, &(r_wc * d_cam), scene) {
                         acc += i;
