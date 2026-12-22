@@ -6,6 +6,7 @@
 use std::sync::OnceLock;
 
 use cubecl::RuntimeId;
+use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::Shape;
@@ -147,8 +148,8 @@ pub fn tensor_from_slice(
             data.len()
         )));
     }
-    let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let handle = client.create_from_slice(&bytes);
+    // Not `create_from_slice`, which copies the slice twice on the host.
+    let handle = client.create(Bytes::from_elems(data.to_vec()));
     Ok(TensorHandle::new_contiguous(shape, handle, f32_storage()))
 }
 
@@ -157,29 +158,21 @@ pub fn tensor_from_slice(
 /// CubeCL 0.11 launches are fire-and-forget: a kernel that fails to compile
 /// or launch records the error on the stream, and the next synchronising call
 /// returns it. This read is that call, so it is where launch failures surface.
-fn read_bytes(client: &Client, tensor: &TensorHandle) -> crate::Result<Vec<u8>> {
+fn read_vec<T: bytemuck::Pod>(client: &Client, tensor: &TensorHandle) -> crate::Result<Vec<T>> {
     let mut bytes = client
         .read_tensor(vec![packed(client, tensor).into_copy_descriptor()])
         .map_err(|e| crate::Error::RuntimeError(format!("cubecl readback failed: {e:?}")))?;
-    Ok(bytes.remove(0).to_vec())
+    Ok(bytemuck::pod_collect_to_vec(&bytes.remove(0)))
 }
 
 /// Download a `f32` tensor to the host.
 pub fn tensor_to_slice(client: &Client, tensor: &TensorHandle) -> crate::Result<Vec<f32>> {
-    let bytes = read_bytes(client, tensor)?;
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect())
+    read_vec(client, tensor)
 }
 
 /// Download a `u32` tensor to the host.
 pub fn tensor_to_slice_u32(client: &Client, tensor: &TensorHandle) -> crate::Result<Vec<u32>> {
-    let bytes = read_bytes(client, tensor)?;
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect())
+    read_vec(client, tensor)
 }
 
 // ============================================================================

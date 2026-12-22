@@ -9,8 +9,14 @@
 
 use cubecl::RuntimeId;
 use cubecl::std::tensor::TensorHandle;
+use cv_hal::context::BorderMode;
+use cv_hal::gpu::GpuContext;
+use cv_hal::gpu_kernels::buffer_utils;
+use cv_hal::gpu_kernels::convolve::convolve_2d;
 use cv_hal::gpu_kernels::cubecl_backend as be;
 use cv_hal::gpu_kernels::cubecl_proto as proto;
+use cv_hal::gpu_kernels::subtract::subtract;
+use cv_hal::storage::WgpuGpuStorage;
 
 /// With CUDA in the build and an NVIDIA device present, CUDA is the pick;
 /// otherwise wgpu.
@@ -224,4 +230,247 @@ fn kernels_accept_padded_inputs() {
         let zeros = TensorHandle::zeros(client, vec![5, 7], proto::f32_storage());
         assert_eq!(down(&ctx, &zeros), [0.0; 35], "zeros {id:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Timings
+// ---------------------------------------------------------------------------
+
+/// Median milliseconds of `op`, after 10 unmeasured runs. `op` has to wait for
+/// the device itself.
+fn median_ms(mut op: impl FnMut()) -> f64 {
+    for _ in 0..10 {
+        op();
+    }
+    let mut samples: Vec<f64> = (0..60)
+        .map(|_| {
+            let start = std::time::Instant::now();
+            op();
+            start.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+/// Runs a WGSL compute shader the way the kernels in `gpu_kernels` do: cached
+/// pipeline, new output buffer, one bind group, one pass.
+fn dispatch_wgsl(
+    gpu: &GpuContext,
+    source: &str,
+    storage: &[&wgpu::Buffer],
+    out_len: usize,
+    uniforms: &[&[u32]],
+    groups: (u32, u32, u32),
+) -> wgpu::Buffer {
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+    let out = buffer_utils::create_buffer_uninit(&gpu.device, out_len * 4, usage);
+    let uniforms: Vec<wgpu::Buffer> = uniforms
+        .iter()
+        .map(|u| buffer_utils::create_buffer(&gpu.device, u, wgpu::BufferUsages::UNIFORM))
+        .collect();
+    let entries: Vec<wgpu::BindGroupEntry> = storage
+        .iter()
+        .copied()
+        .chain([&out])
+        .chain(&uniforms)
+        .enumerate()
+        .map(|(i, buffer)| wgpu::BindGroupEntry {
+            binding: i as u32,
+            resource: buffer.as_entire_binding(),
+        })
+        .collect();
+    let pipeline = gpu.create_compute_pipeline(source, "main");
+    let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &entries,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+    }
+    gpu.submit(encoder);
+    out
+}
+
+/// CubeCL on each runtime against the hand-written WGSL kernels, on the same
+/// adapter: transfers, the fixed cost of a launch, and four kernels.
+///
+///   cargo test -p cv-hal --features cubecl-cuda --test cubecl_runtime -- \
+///     --ignored --nocapture timings
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings() {
+    let noise = |n: usize| -> Vec<f32> {
+        let mut state = 1u32;
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 8) as f32 / (1 << 23) as f32 - 1.0
+            })
+            .collect()
+    };
+    let (h, w) = (1080, 1920);
+    let frame = noise(h * w);
+    let cloud = noise(4 << 20);
+    let taps = noise(25);
+    let n = 512;
+    let square = noise(n * n);
+
+    for (id, ctx) in runtimes() {
+        let client = ctx.client();
+        let sync = || futures::executor::block_on(client.sync()).unwrap();
+        println!("\nCubeCL {id:?} on {}", client.properties().identity.name);
+
+        for (label, data) in [("1080p", &frame), ("4M f32", &cloud)] {
+            let ms = median_ms(|| {
+                std::hint::black_box(up(&ctx, data, &[data.len()]));
+                sync();
+            });
+            println!("  upload {label}: {ms:.3} ms");
+            let on_device = up(&ctx, data, &[data.len()]);
+            let ms = median_ms(|| {
+                std::hint::black_box(down(&ctx, &on_device));
+            });
+            println!("  read back {label}: {ms:.3} ms");
+        }
+
+        let one = up(&ctx, &[1.0], &[1]);
+        let ms = median_ms(|| {
+            be::sub(&ctx, &one, &one).unwrap();
+            sync();
+        });
+        println!("  launch of 1 element: {ms:.3} ms");
+        let ms = median_ms(|| {
+            for _ in 0..100 {
+                be::sub(&ctx, &one, &one).unwrap();
+            }
+            sync();
+        });
+        println!("  100 launches of 1 element: {ms:.3} ms");
+
+        let a = up(&ctx, &frame, &[1, 1, h, w]);
+        let ms = median_ms(|| {
+            be::sub(&ctx, &a, &a).unwrap();
+            sync();
+        });
+        println!("  subtract 1080p: {ms:.3} ms");
+        let kernel = up(&ctx, &taps, &[1, 1, 5, 5]);
+        let ms = median_ms(|| {
+            be::conv2d(&ctx, &a, &kernel, 1, 2).unwrap();
+            sync();
+        });
+        println!("  5x5 convolution 1080p: {ms:.3} ms");
+        let m = up(&ctx, &square, &[n, n]);
+        let ms = median_ms(|| {
+            be::matmul(&ctx, &m, &m).unwrap();
+            sync();
+        });
+        println!("  matmul {n}x{n}: {ms:.3} ms");
+        let flat = up(&ctx, &frame, &[h * w]);
+        let ms = median_ms(|| {
+            be::sum(&ctx, &flat, 0).unwrap();
+            sync();
+        });
+        println!("  sum of 1080p: {ms:.3} ms");
+    }
+
+    let gpu = GpuContext::new().expect("a wgpu adapter");
+    let wait = || {
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+    };
+    let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+    let upload = |data: &[f32]| buffer_utils::create_buffer(&gpu.device, data, storage);
+    let tensor = |data: &[f32], h: usize, w: usize| cv_hal::GpuTensor::<f32> {
+        storage: WgpuGpuStorage::from_buffer(std::sync::Arc::new(upload(data)), data.len()),
+        shape: cv_core::TensorShape::new(1, h, w),
+        dtype: cv_core::DataType::F32,
+        _phantom: std::marker::PhantomData,
+    };
+    println!("\nhand-written WGSL");
+    for (label, data) in [("1080p", &frame), ("4M f32", &cloud)] {
+        let ms = median_ms(|| {
+            std::hint::black_box(upload(data));
+            gpu.queue.submit([]);
+            wait();
+        });
+        println!("  upload {label}: {ms:.3} ms");
+        let on_device = upload(data);
+        let ms = median_ms(|| {
+            let read = buffer_utils::read_buffer::<f32>(
+                gpu.device.clone(),
+                &gpu.queue,
+                &on_device,
+                0,
+                data.len() * 4,
+            );
+            std::hint::black_box(futures::executor::block_on(read).unwrap());
+        });
+        println!("  read back {label}: {ms:.3} ms");
+    }
+    let one = tensor(&[1.0], 1, 1);
+    let ms = median_ms(|| {
+        subtract(&gpu, &one, &one).unwrap();
+        wait();
+    });
+    println!("  launch of 1 element: {ms:.3} ms");
+    let ms = median_ms(|| {
+        for _ in 0..100 {
+            subtract(&gpu, &one, &one).unwrap();
+        }
+        wait();
+    });
+    println!("  100 launches of 1 element: {ms:.3} ms");
+    let a = tensor(&frame, h, w);
+    let ms = median_ms(|| {
+        subtract(&gpu, &a, &a).unwrap();
+        wait();
+    });
+    println!("  subtract 1080p: {ms:.3} ms");
+    let kernel = tensor(&taps, 5, 5);
+    let ms = median_ms(|| {
+        convolve_2d(&gpu, &a, &kernel, BorderMode::Constant(0.0)).unwrap();
+        wait();
+    });
+    println!("  5x5 convolution 1080p: {ms:.3} ms");
+    let m = upload(&square);
+    let side = n as u32;
+    let ms = median_ms(|| {
+        dispatch_wgsl(
+            &gpu,
+            include_str!("../shaders/matrix_multiply.wgsl"),
+            &[&m, &m],
+            n * n,
+            &[&[side; 3]],
+            (side.div_ceil(16), side.div_ceil(16), 1),
+        );
+        wait();
+    });
+    println!("  matmul {n}x{n}: {ms:.3} ms");
+    // parallel_reduce.wgsl folds 256 values per workgroup; repeat until one is
+    // left.
+    let ms = median_ms(|| {
+        let mut len = frame.len() as u32;
+        let mut values = a.storage.buffer().clone();
+        while len > 1 {
+            let groups = len.div_ceil(256);
+            values = dispatch_wgsl(
+                &gpu,
+                include_str!("../src/gpu_kernels/parallel_reduce.wgsl"),
+                &[&values],
+                groups as usize,
+                &[&[len], &[0]],
+                (groups, 1, 1),
+            );
+            len = groups;
+        }
+        wait();
+    });
+    println!("  sum of 1080p: {ms:.3} ms");
 }
