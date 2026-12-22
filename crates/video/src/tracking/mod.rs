@@ -103,45 +103,61 @@ pub(crate) fn complex_div(a: Complex, b: Complex) -> Complex {
     )
 }
 
-/// 1-D DFT (not in-place, O(n^2) -- fine for small n).
-#[allow(clippy::needless_range_loop)]
-pub(crate) fn dft_1d(input: &[Complex], inverse: bool) -> Vec<Complex> {
-    let n = input.len();
+/// The DFT matrix `exp(sign * 2 pi i * k * j / n)`, `n` rows of `n`.
+fn dft_matrix(n: usize, inverse: bool) -> Vec<Complex> {
     let sign = if inverse { 1.0 } else { -1.0 };
-    let mut out = vec![(0.0, 0.0); n];
-    let scale = if inverse { 1.0 / n as f64 } else { 1.0 };
+    let mut matrix = Vec::with_capacity(n * n);
     for k in 0..n {
-        let mut sum = (0.0, 0.0);
-        for (j, inp) in input.iter().enumerate() {
+        for j in 0..n {
             let angle = sign * 2.0 * std::f64::consts::PI * (k * j) as f64 / n as f64;
-            let w = (angle.cos(), angle.sin());
-            sum.0 += inp.0 * w.0 - inp.1 * w.1;
-            sum.1 += inp.0 * w.1 + inp.1 * w.0;
+            matrix.push((angle.cos(), angle.sin()));
         }
-        out[k] = (sum.0 * scale, sum.1 * scale);
     }
-    out
+    matrix
 }
 
-/// 2-D DFT via row-then-column 1-D DFTs.
+/// 2-D DFT via row-then-column 1-D DFTs, each O(n^2) -- fine for small n.
+///
+/// The twiddle factors are tabulated once per axis, and the inner loops run
+/// along contiguous rows; every output still sums its terms in input order.
 pub(crate) fn dft_2d(data: &[Complex], rows: usize, cols: usize, inverse: bool) -> Vec<Complex> {
+    if rows == 0 || cols == 0 {
+        return Vec::new();
+    }
+    let scale = |n: usize| if inverse { 1.0 / n as f64 } else { 1.0 };
+    let row_matrix = dft_matrix(cols, inverse);
+    let col_matrix = (rows != cols).then(|| dft_matrix(rows, inverse));
+    let col_matrix = col_matrix.as_ref().unwrap_or(&row_matrix);
+
     // Row transforms
     let mut buf = vec![(0.0, 0.0); rows * cols];
-    for r in 0..rows {
-        let row = &data[r * cols..(r + 1) * cols];
-        let transformed = dft_1d(row, inverse);
-        buf[r * cols..(r + 1) * cols].copy_from_slice(&transformed);
-    }
-    // Column transforms
-    let mut result = vec![(0.0, 0.0); rows * cols];
-    let mut col_buf = vec![(0.0, 0.0); rows];
-    for c in 0..cols {
-        for r in 0..rows {
-            col_buf[r] = buf[r * cols + c];
+    let row_scale = scale(cols);
+    for (out, input) in buf.chunks_exact_mut(cols).zip(data.chunks_exact(cols)) {
+        for (inp, twiddles) in input.iter().zip(row_matrix.chunks_exact(cols)) {
+            for (o, w) in out.iter_mut().zip(twiddles) {
+                o.0 += inp.0 * w.0 - inp.1 * w.1;
+                o.1 += inp.0 * w.1 + inp.1 * w.0;
+            }
         }
-        let transformed = dft_1d(&col_buf, inverse);
-        for r in 0..rows {
-            result[r * cols + c] = transformed[r];
+        for o in out {
+            *o = (o.0 * row_scale, o.1 * row_scale);
+        }
+    }
+    // Column transforms, all columns of an output row at a time
+    let mut result = vec![(0.0, 0.0); rows * cols];
+    let col_scale = scale(rows);
+    for (out, twiddles) in result
+        .chunks_exact_mut(cols)
+        .zip(col_matrix.chunks_exact(rows))
+    {
+        for (input, w) in buf.chunks_exact(cols).zip(twiddles) {
+            for (o, inp) in out.iter_mut().zip(input) {
+                o.0 += inp.0 * w.0 - inp.1 * w.1;
+                o.1 += inp.0 * w.1 + inp.1 * w.0;
+            }
+        }
+        for o in out {
+            *o = (o.0 * col_scale, o.1 * col_scale);
         }
     }
     result
@@ -326,6 +342,54 @@ mod tests {
     use super::*;
     use cv_core::TensorShape;
     use image::Luma;
+
+    /// The tabulated, row-major transform sums exactly the terms of the
+    /// definition, in the same order: equal to the last bit.
+    #[test]
+    fn dft_2d_is_the_direct_sum_to_the_bit() {
+        fn direct(input: &[Complex], inverse: bool) -> Vec<Complex> {
+            let n = input.len() as f64;
+            let (sign, scale) = if inverse { (1.0, 1.0 / n) } else { (-1.0, 1.0) };
+            (0..input.len())
+                .map(|k| {
+                    let mut sum = (0.0, 0.0);
+                    for (j, v) in input.iter().enumerate() {
+                        let angle = sign * 2.0 * std::f64::consts::PI * (k * j) as f64 / n;
+                        let w = (angle.cos(), angle.sin());
+                        sum.0 += v.0 * w.0 - v.1 * w.1;
+                        sum.1 += v.0 * w.1 + v.1 * w.0;
+                    }
+                    (sum.0 * scale, sum.1 * scale)
+                })
+                .collect()
+        }
+        let mut s = 1u32;
+        let mut next = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 24) as f64 / 255.0 - 0.5
+        };
+        for (rows, cols) in [(1, 1), (1, 6), (5, 1), (4, 4), (7, 12), (15, 10)] {
+            let data: Vec<Complex> = (0..rows * cols).map(|_| (next(), next())).collect();
+            for inverse in [false, true] {
+                let by_row: Vec<Complex> = data
+                    .chunks_exact(cols)
+                    .flat_map(|r| direct(r, inverse))
+                    .collect();
+                let mut want = vec![(0.0, 0.0); rows * cols];
+                for c in 0..cols {
+                    let column: Vec<Complex> = (0..rows).map(|r| by_row[r * cols + c]).collect();
+                    for (r, v) in direct(&column, inverse).into_iter().enumerate() {
+                        want[r * cols + c] = v;
+                    }
+                }
+                let got = dft_2d(&data, rows, cols, inverse);
+                let bits = |v: &[Complex]| -> Vec<(u64, u64)> {
+                    v.iter().map(|c| (c.0.to_bits(), c.1.to_bits())).collect()
+                };
+                assert_eq!(bits(&got), bits(&want), "{rows}x{cols} inverse={inverse}");
+            }
+        }
+    }
 
     fn create_test_sequence() -> Vec<GrayImage> {
         let mut frames = Vec::new();

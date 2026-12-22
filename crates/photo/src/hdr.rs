@@ -578,7 +578,7 @@ pub fn tonemap_drago(hdr: &CpuTensor<f64>, gamma: f64, saturation: f64) -> Resul
     let l_max = lum.iter().cloned().fold(0.0f64, f64::max);
     let l_max_scaled = l_max / log_avg;
 
-    let mut out = vec![0.0f32; channels * n_pixels];
+    let mut mapped = vec![0.0f64; channels * n_pixels];
 
     for c in 0..channels {
         let ch_offset = c * n_pixels;
@@ -602,8 +602,11 @@ pub fn tonemap_drago(hdr: &CpuTensor<f64>, gamma: f64, saturation: f64) -> Resul
             // exactly - log_base(a)/log_base(b) = ln a / ln b for every base - so
             // the adaptive term, the whole point of this operator, was dead code.
             // The reference divides 1 + L_scaled by the adaptive log base, which
-            // needs no clamp: the result is in [0, 1] with the maximum at
-            // L_scaled = L_max_scaled, and it is monotone in the luminance.
+            // needs no clamp: the result is non-negative, monotone in the
+            // luminance, and largest at L_scaled = L_max_scaled. It is *not*
+            // bounded by 1 (L_scaled = 9 already gives ln 10 / ln base >= 1),
+            // so nothing may be clamped before the normalisation below:
+            // clamping here used to turn every highlight into the same white.
             //
             // The reference also scales by the constant
             // (L_dmax / 100) / log10(1 + L_max_scaled); the [0, 1]
@@ -620,18 +623,14 @@ pub fn tonemap_drago(hdr: &CpuTensor<f64>, gamma: f64, saturation: f64) -> Resul
                 0.0
             };
 
-            let mapped = ratio.powf(inv_gamma);
-            out[ch_offset + pixel] = mapped.clamp(0.0, 1.0) as f32;
+            mapped[ch_offset + pixel] = ratio.powf(inv_gamma);
         }
     }
 
     // Normalize to [0, 1] range.
-    let max_val = out.iter().cloned().fold(0.0f32, f32::max);
-    if max_val > 1e-10 {
-        for v in out.iter_mut() {
-            *v /= max_val;
-        }
-    }
+    let max_val = mapped.iter().cloned().fold(0.0f64, f64::max);
+    let norm = if max_val > 1e-10 { max_val } else { 1.0 };
+    let out: Vec<f32> = mapped.iter().map(|v| (v / norm) as f32).collect();
 
     CpuTensor::<f32>::from_vec(out, TensorShape::new(channels, height, width))
 }

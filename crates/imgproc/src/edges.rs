@@ -8,33 +8,30 @@ use tracing::{info, warn};
 
 use crate::convolve::{
     BorderMode, Kernel, convolve_with_border_into_ctx, gaussian_blur_with_border_into_ctx,
+    separable_convolve_linear_into_ctx,
 };
 
-fn sobel_kernels_1d(ksize: usize) -> Option<(Vec<f32>, Vec<f32>)> {
-    match ksize {
-        3 => Some((vec![-1.0, 0.0, 1.0], vec![1.0, 2.0, 1.0])),
-        5 => Some((
-            vec![-1.0, -2.0, 0.0, 2.0, 1.0],
-            vec![1.0, 4.0, 6.0, 4.0, 1.0],
-        )),
-        7 => Some((
-            vec![-1.0, -4.0, -5.0, 0.0, 5.0, 4.0, 1.0],
-            vec![1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0],
-        )),
-        _ => None,
+/// OpenCV's `getSobelKernels` for one axis: the `ksize`-tap binomial
+/// smoothing kernel differentiated `order` times, i.e. the coefficients of
+/// `(1 + t)^(ksize - 1 - order) * (t - 1)^order`.
+///
+/// `order` must be below `ksize`.
+fn sobel_kernel_1d(order: usize, ksize: usize) -> Vec<f32> {
+    debug_assert!(order < ksize);
+    let mut k = vec![0i32; ksize];
+    k[0] = 1;
+    for step in 0..ksize - 1 {
+        // Multiply by (1 + t), or by (t - 1) for the last `order` steps.
+        let sign = if step < ksize - 1 - order { 1 } else { -1 };
+        for i in (0..ksize).rev() {
+            k[i] = sign * k[i] + if i > 0 { k[i - 1] } else { 0 };
+        }
     }
+    k.into_iter().map(|v| v as f32).collect()
 }
 
 fn scharr_kernels_1d() -> (Vec<f32>, Vec<f32>) {
     (vec![-1.0, 0.0, 1.0], vec![3.0, 10.0, 3.0])
-}
-
-fn apply_linear_transform(mut img: GrayImage, scale: f32, delta: f32) -> GrayImage {
-    img.as_mut().par_iter_mut().for_each(|px| {
-        let v = (*px as f32) * scale + delta;
-        *px = v.round_ties_even().clamp(0.0, 255.0) as u8;
-    });
-    img
 }
 
 /// The `ksize` values [`sobel_ex`] can build separable Sobel kernels for.
@@ -58,13 +55,31 @@ pub fn validate_sobel_ksize(ksize: usize) -> crate::Result<()> {
     }
 }
 
-/// Compute a Sobel derivative image with an explicit kernel size.
+/// Validate a Sobel derivative order pair as `cv::getSobelKernels` does:
+/// neither order negative, at least one positive, both below `ksize`.
+fn validate_sobel_order(dx: i32, dy: i32, ksize: usize) -> crate::Result<(usize, usize)> {
+    match (usize::try_from(dx), usize::try_from(dy)) {
+        (Ok(ox), Ok(oy)) if ox + oy > 0 && ox < ksize && oy < ksize => Ok((ox, oy)),
+        _ => Err(crate::ImgprocError::InvalidInput(format!(
+            "sobel_ex: invalid derivative order dx = {dx}, dy = {dy} for ksize = {ksize}; \
+             each must be in 0..ksize and at least one positive"
+        ))),
+    }
+}
+
+/// Compute a Sobel derivative image with an explicit kernel size,
+/// `cv2.Sobel(src, CV_8U, dx, dy, ksize, scale, delta, border)`.
 ///
-/// `ksize` must be one of [`SOBEL_SUPPORTED_KSIZES`] (3, 5, 7).
+/// `dx` and `dy` are derivative orders and `ksize` must be one of
+/// [`SOBEL_SUPPORTED_KSIZES`] (3, 5, 7). The output is
+/// `gradient * scale + delta` rounded and saturated to `u8`; the transform is
+/// applied to the signed gradient, so `scale = 0.25, delta = 128` keeps both
+/// signs of a 3x3 first derivative.
 ///
 /// # Errors
 /// Returns [`crate::ImgprocError::InvalidInput`] if `ksize` is not supported,
-/// instead of silently substituting the 3x3 kernel.
+/// instead of silently substituting the 3x3 kernel, or if an order is
+/// negative, not below `ksize`, or both are zero (OpenCV raises there too).
 #[allow(clippy::too_many_arguments)]
 pub fn sobel_ex(
     src: &GrayImage,
@@ -99,7 +114,8 @@ pub fn sobel_ex(
 ///
 /// # Errors
 /// Returns [`crate::ImgprocError::InvalidInput`] if `ksize` is not one of
-/// [`SOBEL_SUPPORTED_KSIZES`].
+/// [`SOBEL_SUPPORTED_KSIZES`] or the derivative orders are invalid; see
+/// [`sobel_ex`].
 #[allow(clippy::too_many_arguments)]
 pub fn sobel_ex_ctx(
     src: &GrayImage,
@@ -112,6 +128,7 @@ pub fn sobel_ex_ctx(
     group: &RuntimeRunner,
 ) -> crate::Result<GrayImage> {
     validate_sobel_ksize(ksize)?;
+    let (order_x, order_y) = validate_sobel_order(dx, dy, ksize)?;
     if let Ok(ComputeDevice::Gpu(gpu)) = group.device() {
         // NOTE: GPU Sobel shader (sobel.wgsl) expects packed u8-in-u32 input but the Rust
         // host side uploads f32 tensors. The GPU path only works for ksize==3 single-axis
@@ -121,7 +138,7 @@ pub fn sobel_ex_ctx(
         // upload.  Until then, all other cases fall through to the CPU separable path.
         if ksize == 3
             && ((dx == 1 && dy == 0) || (dx == 0 && dy == 1))
-            && let Ok(result) = sobel_gpu(gpu, src, ksize)
+            && let Ok(result) = sobel_gpu(gpu, src, ksize, scale, delta)
         {
             info!(
                 "GPU sobel_ex: executed on GPU ({}x{})",
@@ -130,39 +147,25 @@ pub fn sobel_ex_ctx(
             );
             let (gx, gy) = result;
             let target = if dx == 1 { gx } else { gy };
-            return Ok(apply_linear_transform(target, scale, delta));
+            return Ok(target);
         }
     }
 
     let mut out = GrayImage::new(src.width(), src.height());
-    // `ksize` was validated above, so this cannot take the fallback branch.
-    let (deriv, smooth) = sobel_kernels_1d(ksize).ok_or_else(|| {
-        crate::ImgprocError::InvalidInput(format!(
-            "sobel_ex: no separable Sobel kernel for ksize = {}",
-            ksize
-        ))
-    })?;
-
-    let kx = if dx > 0 {
-        deriv.as_slice()
-    } else {
-        smooth.as_slice()
-    };
-    let ky = if dy > 0 {
-        deriv.as_slice()
-    } else {
-        smooth.as_slice()
-    };
+    let kx = sobel_kernel_1d(order_x, ksize);
+    let ky = sobel_kernel_1d(order_y, ksize);
 
     // Use separable convolution for performance
-    crate::convolve::separable_convolve_into_ctx(src, &mut out, kx, ky, border, group);
-    Ok(apply_linear_transform(out, scale, delta))
+    separable_convolve_linear_into_ctx(src, &mut out, &kx, &ky, scale, delta, border, group);
+    Ok(out)
 }
 
 fn sobel_gpu(
     gpu: &cv_hal::gpu::GpuContext,
     src: &GrayImage,
     ksize: usize,
+    scale: f32,
+    delta: f32,
 ) -> cv_hal::Result<(GrayImage, GrayImage)> {
     use cv_hal::context::ComputeContext;
     let src_f32: Vec<f32> = src.as_raw().iter().map(|&p| p as f32).collect();
@@ -183,14 +186,14 @@ fn sobel_gpu(
         .as_slice()
         .unwrap()
         .iter()
-        .map(|&v| v.round_ties_even().clamp(0.0, 255.0) as u8)
+        .map(|&v| (v * scale + delta).round_ties_even().clamp(0.0, 255.0) as u8)
         .collect();
     let gy_data: Vec<u8> = gy_cpu
         .storage
         .as_slice()
         .unwrap()
         .iter()
-        .map(|&v| v.round_ties_even().clamp(0.0, 255.0) as u8)
+        .map(|&v| (v * scale + delta).round_ties_even().clamp(0.0, 255.0) as u8)
         .collect();
 
     let gx = GrayImage::from_raw(src.width(), src.height(), gx_data)
@@ -201,6 +204,10 @@ fn sobel_gpu(
     Ok((gx, gy))
 }
 
+/// Scharr derivative, `cv2.Scharr(src, CV_8U, dx, dy, scale, delta, border)`.
+///
+/// Like [`sobel_ex`], `scale` and `delta` are applied to the signed gradient
+/// before it is saturated to `u8`.
 pub fn scharr_ex(
     src: &GrayImage,
     dx: i32,
@@ -249,8 +256,8 @@ pub fn scharr_ex_ctx(
     };
 
     // Use separable convolution for performance (Scharr is separable: [-1,0,1] x [3,10,3])
-    crate::convolve::separable_convolve_into_ctx(src, &mut out, kx, ky, border, group);
-    apply_linear_transform(out, scale, delta)
+    separable_convolve_linear_into_ctx(src, &mut out, kx, ky, scale, delta, border, group);
+    out
 }
 
 pub fn sobel_with_border(src: &GrayImage, border: BorderMode) -> (GrayImage, GrayImage) {
