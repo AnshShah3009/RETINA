@@ -8,7 +8,7 @@ use tracing::{info, warn};
 
 use crate::convolve::{
     BorderMode, Kernel, convolve_with_border_into_ctx, gaussian_blur_with_border_into_ctx,
-    separable_convolve_linear_into_ctx,
+    hal_border, separable_convolve_linear_into_ctx,
 };
 
 /// OpenCV's `getSobelKernels` for one axis: the `ksize`-tap binomial
@@ -138,7 +138,7 @@ pub fn sobel_ex_ctx(
         // upload.  Until then, all other cases fall through to the CPU separable path.
         if ksize == 3
             && ((dx == 1 && dy == 0) || (dx == 0 && dy == 1))
-            && let Ok(result) = sobel_gpu(gpu, src, ksize, scale, delta)
+            && let Ok(result) = sobel_gpu(gpu, src, ksize, scale, delta, border)
         {
             info!(
                 "GPU sobel_ex: executed on GPU ({}x{})",
@@ -166,6 +166,7 @@ fn sobel_gpu(
     ksize: usize,
     scale: f32,
     delta: f32,
+    border: BorderMode,
 ) -> cv_hal::Result<(GrayImage, GrayImage)> {
     use cv_hal::context::ComputeContext;
     let src_f32: Vec<f32> = src.as_raw().iter().map(|&p| p as f32).collect();
@@ -176,7 +177,7 @@ fn sobel_gpu(
     .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?;
     let input_gpu = input_tensor.to_gpu_ctx(gpu)?;
 
-    let (gx_gpu, gy_gpu) = gpu.sobel(&input_gpu, 1, 1, ksize)?;
+    let (gx_gpu, gy_gpu) = gpu.sobel_with_border(&input_gpu, 1, 1, ksize, hal_border(border))?;
 
     let gx_cpu: Tensor<f32, cv_core::CpuStorage<f32>> = gx_gpu.to_cpu()?;
     let gy_cpu: Tensor<f32, cv_core::CpuStorage<f32>> = gy_gpu.to_cpu()?;
