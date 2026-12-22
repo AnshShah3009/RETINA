@@ -6,7 +6,7 @@
 #![allow(deprecated)]
 
 use crate::descriptor::{Descriptor, DescriptorExtractor, Descriptors};
-use crate::fast::{self, fast_detect};
+use crate::fast;
 use cv_core::{KeyPoint, KeyPoints, Tensor, storage::Storage};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::tensor_ext::TensorCast;
@@ -275,13 +275,15 @@ impl Orb {
                 // candidates. Collect every candidate and let the final
                 // `truncate(self.n_features)` after the response sort enforce the
                 // keypoint budget.
-                let kps = fast_detect(scaled, self.fast_threshold, usize::MAX);
+                //
+                // Suppression is OpenCV's: a corner stays if its FAST score
+                // beats its 8 neighbours. A greedy 5-pixel exclusion radius was
+                // used here before; it dropped real corners that sit next to a
+                // stronger one and moved others onto a neighbouring pixel.
+                let kps = fast::fast_detect_opencv(scaled, self.fast_threshold, true);
 
-                // Bug 5 fix: apply non-maximum suppression to FAST keypoints
-                let kps = fast::non_max_suppression(kps, scaled, self.fast_threshold);
-
-                // Bug 7 fix: compute FAST corner score so keypoints have a real response
-                // Bug 4 fix: if Harris scoring is selected, re-score with Harris response.
+                // Bug 4 fix: if Harris scoring is selected, re-score with Harris
+                // response; the FAST score is already the keypoint's response.
                 // The response of each keypoint depends only on the level image, so
                 // this maps in parallel and preserves the input order.
                 let candidates = kps.keypoints;
@@ -292,12 +294,7 @@ impl Orb {
                             ScoreType::Harris => {
                                 compute_harris_response(scaled, kp.x as i32, kp.y as i32)
                             }
-                            ScoreType::Fast => fast::corner_score(
-                                scaled,
-                                kp.x as i32,
-                                kp.y as i32,
-                                self.fast_threshold,
-                            ) as f64,
+                            ScoreType::Fast => kp.response,
                         };
 
                         KeyPoint::new(kp.x * scale as f64, kp.y * scale as f64)
@@ -872,44 +869,55 @@ fn scale_image(image: &GrayImage, scale: f32) -> GrayImage {
     crate::resize::resize_triangle(image, new_width, new_height)
 }
 
-/// Compute Harris corner response at a single pixel using the same
-/// formulation as [`harris::harris_detect`]: `det(M) - k * trace(M)^2`
-/// with a 3x3 Sobel gradient window and `k = 0.04`.
+/// Harris corner response at a single pixel, as OpenCV's ORB computes it
+/// (`HarrisResponses`): `det(M) - 0.04 * trace(M)^2` with `M` summed unweighted
+/// over a 7x7 window of 3x3 Sobel gradients, scaled by `1 / (4 * 7 * 255)` per
+/// gradient so that it is comparable with `cv2.ORB`'s `KeyPoint.response`.
+///
+/// A pixel whose window (plus the Sobel aperture) leaves the image scores 0.
 fn compute_harris_response(image: &GrayImage, x: i32, y: i32) -> f64 {
+    const HALF_WINDOW: i32 = 3;
+    const BLOCK_SIZE: usize = 2 * HALF_WINDOW as usize + 1;
+    const K: f64 = 0.04;
+
     let width = image.width() as i32;
     let height = image.height() as i32;
-    let half_window = 1i32;
-    let k = 0.04;
-
-    // Ensure we have enough border for the Sobel + window
-    if x < half_window + 1
-        || x >= width - half_window - 1
-        || y < half_window + 1
-        || y >= height - half_window - 1
-    {
+    let border = HALF_WINDOW + 1;
+    if x < border || x >= width - border || y < border || y >= height - border {
         return 0.0;
     }
 
-    let mut i_xx = 0.0f64;
-    let mut i_yy = 0.0f64;
-    let mut i_xy = 0.0f64;
+    let raw = image.as_raw();
+    let left = (x - border) as usize;
+    let row = |y: i32| -> &[u8; BLOCK_SIZE + 2] {
+        let start = y as usize * width as usize + left;
+        raw[start..start + BLOCK_SIZE + 2]
+            .try_into()
+            .expect("the slice has BLOCK_SIZE + 2 elements")
+    };
 
-    for by in -half_window..=half_window {
-        for bx in -half_window..=half_window {
-            let gx = image.get_pixel((x + bx + 1) as u32, (y + by) as u32)[0] as f64
-                - image.get_pixel((x + bx - 1) as u32, (y + by) as u32)[0] as f64;
-            let gy = image.get_pixel((x + bx) as u32, (y + by + 1) as u32)[0] as f64
-                - image.get_pixel((x + bx) as u32, (y + by - 1) as u32)[0] as f64;
-
-            i_xx += gx * gx;
-            i_yy += gy * gy;
-            i_xy += gx * gy;
+    // Each |gradient| is at most 4 * 255, so the sums stay far inside i32.
+    let (mut xx, mut yy, mut xy) = (0i32, 0i32, 0i32);
+    for wy in y - HALF_WINDOW..=y + HALF_WINDOW {
+        let (above, here, below) = (row(wy - 1), row(wy), row(wy + 1));
+        for i in 1..=BLOCK_SIZE {
+            let at = |r: &[u8; BLOCK_SIZE + 2], i: usize| r[i] as i32;
+            let gx = 2 * (at(here, i + 1) - at(here, i - 1)) + at(above, i + 1) - at(above, i - 1)
+                + at(below, i + 1)
+                - at(below, i - 1);
+            let gy = 2 * (at(below, i) - at(above, i)) + at(below, i - 1) - at(above, i - 1)
+                + at(below, i + 1)
+                - at(above, i + 1);
+            xx += gx * gx;
+            yy += gy * gy;
+            xy += gx * gy;
         }
     }
 
-    let det = i_xx * i_yy - i_xy * i_xy;
-    let trace = i_xx + i_yy;
-    det - k * trace * trace
+    let (xx, yy, xy) = (xx as f64, yy as f64, xy as f64);
+    let scale = 1.0 / (4.0 * BLOCK_SIZE as f64 * 255.0);
+    let trace = xx + yy;
+    (xx * yy - xy * xy - K * trace * trace) * scale.powi(4)
 }
 
 /// Detect ORB keypoints and compute descriptors on the CPU.
@@ -1034,7 +1042,7 @@ mod tests {
         let raw = orb_with(1.0, 8, usize::MAX).detect(&img).keypoints;
         assert_eq!(
             raw.len(),
-            481 * 8,
+            961 * 8, // cv2.FastFeatureDetector finds 961 on one level
             "the defect needs every level to contribute its full candidate list"
         );
         assert!(
@@ -1804,8 +1812,7 @@ mod tests {
                     image::imageops::FilterType::Triangle,
                 )
             };
-            let kps = fast_detect(&scaled, orb.fast_threshold, usize::MAX);
-            let kps = fast::non_max_suppression(kps, &scaled, orb.fast_threshold);
+            let kps = fast::fast_detect_opencv(&scaled, orb.fast_threshold, true);
             for kp in kps.keypoints {
                 let response = match orb.score_type {
                     ScoreType::Harris => compute_harris_response(&scaled, kp.x as i32, kp.y as i32),
