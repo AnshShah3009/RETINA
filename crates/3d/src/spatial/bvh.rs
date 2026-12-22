@@ -102,6 +102,12 @@ impl Aabb {
 
     /// Slab-based ray-AABB intersection. Returns true if ray hits the box.
     pub fn intersect_ray(&self, origin: &Point3<f32>, inv_dir: &Vector3<f32>) -> bool {
+        self.ray_entry(origin, inv_dir).is_some()
+    }
+
+    /// Ray parameter at which the ray enters the box (0 when it starts inside),
+    /// or `None` when it misses.
+    fn ray_entry(&self, origin: &Point3<f32>, inv_dir: &Vector3<f32>) -> Option<f32> {
         // An empty box contains nothing, so no ray hits it.
         //
         // Measured before this guard: `intersect_ray` returned `true` for an
@@ -112,7 +118,7 @@ impl Aabb {
         // that is a subtree reported as hit for rays that pass nowhere near it,
         // so the traversal descends into boxes it should have culled.
         if self.is_empty {
-            return false;
+            return None;
         }
         // The slab interval of one axis. A ray parallel to the axis has
         // `inv = +/-inf`; with the origin exactly on a slab plane the product is
@@ -133,7 +139,7 @@ impl Aabb {
         let (ny, fy) = slab(self.min.y, self.max.y, origin.y, inv_dir.y);
         let (nz, fz) = slab(self.min.z, self.max.z, origin.z, inv_dir.z);
 
-        let tmin = nx.max(ny).max(nz);
+        let tmin = nx.max(ny).max(nz).max(0.0);
         let tmax = fx.min(fy).min(fz);
 
         // Each bound carries up to three roundings, so an oblique ray through
@@ -141,7 +147,7 @@ impl Aabb {
         // Widening the far bound by `2 * gamma(3)` (Ize, "Robust BVH Ray
         // Traversal", 2013) makes the test conservative; the triangle test
         // still decides the hit.
-        tmax * (1.0 + 4.0 * f32::EPSILON) >= tmin.max(0.0)
+        (tmax * (1.0 + 4.0 * f32::EPSILON) >= tmin).then_some(tmin)
     }
 
     /// Distance from `p` to the nearest point of the box. Zero when `p` is inside.
@@ -215,6 +221,23 @@ enum BvhNode {
         left: Box<BvhNode>,
         right: Box<BvhNode>,
     },
+}
+
+impl BvhNode {
+    fn bounds(&self) -> &Aabb {
+        match self {
+            BvhNode::Leaf { bounds, .. } | BvhNode::Internal { bounds, .. } => bounds,
+        }
+    }
+}
+
+/// Closest hit found so far during a traversal; `slot` indexes
+/// [`Bvh::tri_indices`].
+struct BestHit {
+    t: f32,
+    slot: usize,
+    u: f32,
+    v: f32,
 }
 
 /// A BVH built over triangle mesh faces for fast ray intersection.
@@ -321,13 +344,21 @@ impl Bvh {
         faces: &[[usize; 3]],
     ) -> Option<(f32, usize, f32, f32)> {
         let inv_dir = Vector3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
-        let mut best: Option<(f32, usize, f32, f32)> = None;
-        self.intersect_recursive(
-            &self.root, origin, dir, &inv_dir, vertices, faces, &mut best,
-        );
-        best
+        let mut best: Option<BestHit> = None;
+        if self.root.bounds().ray_entry(origin, &inv_dir).is_some() {
+            self.intersect_recursive(
+                &self.root, origin, dir, &inv_dir, vertices, faces, &mut best,
+            );
+        }
+        best.map(|b| (b.t, self.tri_indices[b.slot], b.u, b.v))
     }
 
+    /// Closest hit under `node`, whose box the ray is already known to meet.
+    ///
+    /// The nearer child goes first, and a box entered beyond the best hit is
+    /// skipped. On equal `t` the lower slot in `tri_indices` wins, which is the
+    /// face a plain left-to-right walk of the whole tree reports.
+    #[allow(clippy::too_many_arguments)]
     fn intersect_recursive(
         &self,
         node: &BvhNode,
@@ -336,20 +367,12 @@ impl Bvh {
         inv_dir: &Vector3<f32>,
         vertices: &[Point3<f32>],
         faces: &[[usize; 3]],
-        best: &mut Option<(f32, usize, f32, f32)>,
+        best: &mut Option<BestHit>,
     ) {
         match node {
-            BvhNode::Leaf {
-                bounds,
-                start,
-                count,
-            } => {
-                if !bounds.intersect_ray(origin, inv_dir) {
-                    return;
-                }
-                for i in *start..(*start + *count) {
-                    let fi = self.tri_indices[i];
-                    let f = &faces[fi];
+            BvhNode::Leaf { start, count, .. } => {
+                for slot in *start..(*start + *count) {
+                    let f = &faces[self.tri_indices[slot]];
                     if let Some((t, u, v)) = moller_trumbore(
                         origin,
                         dir,
@@ -360,24 +383,31 @@ impl Bvh {
                     {
                         let replace = match best {
                             None => true,
-                            Some((bt, _, _, _)) => t < *bt,
+                            Some(b) => t < b.t || (t == b.t && slot < b.slot),
                         };
                         if replace {
-                            *best = Some((t, fi, u, v));
+                            *best = Some(BestHit { t, slot, u, v });
                         }
                     }
                 }
             }
-            BvhNode::Internal {
-                bounds,
-                left,
-                right,
-            } => {
-                if !bounds.intersect_ray(origin, inv_dir) {
-                    return;
+            BvhNode::Internal { left, right, .. } => {
+                let entry = |n: &BvhNode| n.bounds().ray_entry(origin, inv_dir);
+                let (l, r) = (entry(left), entry(right));
+                let children = if r < l && r.is_some() || l.is_none() {
+                    [(r, right), (l, left)]
+                } else {
+                    [(l, left), (r, right)]
+                };
+                for (t_enter, child) in children {
+                    let Some(t_enter) = t_enter else { continue };
+                    // The box and triangle distances round differently, so a
+                    // box is skipped only when it is clearly behind the hit.
+                    if best.as_ref().is_some_and(|b| t_enter > b.t * 1.0001) {
+                        continue;
+                    }
+                    self.intersect_recursive(child, origin, dir, inv_dir, vertices, faces, best);
                 }
-                self.intersect_recursive(left, origin, dir, inv_dir, vertices, faces, best);
-                self.intersect_recursive(right, origin, dir, inv_dir, vertices, faces, best);
             }
         }
     }
