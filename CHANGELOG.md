@@ -12,6 +12,11 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Added
 
+- `cv-io`: binary PLY in both byte orders and PLY meshes with faces; COLMAP binary
+  models; `*_with_offset` readers and writers that keep map coordinates precise
+  in LAS, PCD, OBJ and PLY.
+- `cv-plot`: PNG export, histograms, heatmaps with colour bars, error bars and
+  filled bands.
 - Open-source project files: the MIT license, third-party notices, `CONTRIBUTING.md`,
   `CODE_OF_CONDUCT.md`, `SECURITY.md`, `GOVERNANCE.md`, issue forms, a pull
   request template, CODEOWNERS, Dependabot, `docs/ARCHITECTURE.md`, a docs index,
@@ -34,6 +39,8 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Changed
 
+- `cv-plot`: `Plot::save` picks the format from the file extension; it wrote SVG
+  into `.png` files.
 - **Breaking:** `GpuContext::create_compute_pipeline` returns a `ComputeKernel`
   (it dereferences to `wgpu::ComputePipeline`); launch it with `run_kernel`.
   `cv_hal::batch::BatchExecutor`, which nothing used and which could not be
@@ -92,6 +99,11 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- `cv-io`: the PLY and PCD writers round colours to the nearest byte instead of
+  truncating them, 16-bit PLY colours are scaled correctly, and `write_las` no
+  longer panics on UTM coordinates.
+- `cv-rendering`: Gaussian splats are drawn with spherical-harmonic bands 1 to 3;
+  only the constant band was used.
 - A long GPU kernel no longer freezes the desktop. On an integrated GPU a
   brute-force search held the graphics queue for seconds, until the driver reset
   the GPU and took the desktop session with it. Every launch is now split, and
@@ -281,6 +293,8 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Performance
 
+- `cv-hal`: GPU ICP normal equations of a million pairs take 3 ms instead of 7.5 s
+  on an RTX 5070 Ti.
 - TV-L1 optical flow −47% (fused primal/dual dispatch); ORB detect+compute 4x and
   FAST suppression 7x at 1080p; brute-force matching 3–4x; k-NN matching 3–6x;
   CubeCL conv2d autotuning −25..−44%; GPU uploads −27..−49% (wgpu 30).
