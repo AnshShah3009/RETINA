@@ -696,13 +696,31 @@ pub trait ComputeContext: Send + Sync {
 pub struct StereoMatchParams {
     pub method: StereoMatchMethod,
     pub min_disparity: i32,
+    /// How many disparities to try, from `min_disparity` up.
     pub num_disparities: i32,
+    /// Samples per side of the matching window.
     pub block_size: usize,
+}
+
+impl StereoMatchParams {
+    /// Refuse a method that no backend implements, rather than answer with
+    /// another one.
+    pub(crate) fn require_block_matching(&self) -> Result<()> {
+        match self.method {
+            StereoMatchMethod::BlockMatching => Ok(()),
+            StereoMatchMethod::SemiGlobalMatching => Err(crate::Error::NotSupported(
+                "stereo_match has no semi-global matching; cv-calib3d's SgmMatcher has it on the CPU"
+                    .into(),
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StereoMatchMethod {
+    /// Lowest sum of absolute differences over the window.
     BlockMatching,
+    /// Not implemented: `stereo_match` returns `Error::NotSupported`.
     SemiGlobalMatching,
 }
 

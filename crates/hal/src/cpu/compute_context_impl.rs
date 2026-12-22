@@ -695,6 +695,7 @@ impl ComputeContext for CpuBackend {
         right: &Tensor<T, S>,
         params: &StereoMatchParams,
     ) -> Result<Tensor<T, OS>> {
+        params.require_block_matching()?;
         let left_data = left
             .storage
             .as_slice()

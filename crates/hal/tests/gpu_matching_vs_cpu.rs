@@ -144,3 +144,58 @@ fn stereo_reports_untestable_pixels_as_on_the_cpu() {
         }
     }
 }
+
+/// The window has `block_size` samples a side, also when that is even, and no
+/// disparities to try means no match. The GPU used one row and one column more
+/// than the CPU for an even size, and took a negative count for four billion.
+#[test]
+fn stereo_even_blocks_and_empty_ranges_as_on_the_cpu() {
+    let Some(ctx) = gpu() else { return };
+    let (h, w) = (11usize, 40usize);
+    let image = |seed| {
+        let data = noise(seed, h * w).iter().map(|&v| v as f32).collect();
+        tensor(data, h, w, DataType::F32)
+    };
+    let (l, r) = (image(5), image(6));
+    let on_gpu = (l.to_gpu_ctx(&ctx).unwrap(), r.to_gpu_ctx(&ctx).unwrap());
+    for (block_size, num_disparities) in [(1, 9), (2, 9), (4, 9), (6, 9), (5, 0), (5, -3), (12, 9)]
+    {
+        let params = StereoMatchParams {
+            method: StereoMatchMethod::BlockMatching,
+            min_disparity: -2,
+            num_disparities,
+            block_size,
+        };
+        let cpu: CpuTensor<f32> = CpuBackend::new()
+            .unwrap()
+            .stereo_match(&l, &r, &params)
+            .unwrap();
+        let gpu: cv_hal::GpuTensor<f32> = ctx.stereo_match(&on_gpu.0, &on_gpu.1, &params).unwrap();
+        assert_eq!(
+            gpu.to_cpu_ctx(&ctx).unwrap().storage.as_slice().unwrap(),
+            cpu.storage.as_slice().unwrap(),
+            "block {block_size}, {num_disparities} disparities"
+        );
+    }
+}
+
+/// No backend has a semi-global matcher. Both used to run block matching for
+/// it, so `SgmMatcher` in cv-calib3d gave a different result with a GPU.
+#[test]
+fn semi_global_matching_is_refused() {
+    let image = tensor(vec![1.0; 64], 8, 8, DataType::F32);
+    let params = StereoMatchParams {
+        method: StereoMatchMethod::SemiGlobalMatching,
+        min_disparity: 0,
+        num_disparities: 4,
+        block_size: 1,
+    };
+    let cpu: cv_hal::Result<CpuTensor<f32>> = CpuBackend::new()
+        .unwrap()
+        .stereo_match(&image, &image, &params);
+    assert!(matches!(cpu, Err(cv_hal::Error::NotSupported(_))));
+    let Some(ctx) = gpu() else { return };
+    let image = image.to_gpu_ctx(&ctx).unwrap();
+    let gpu: cv_hal::Result<cv_hal::GpuTensor<f32>> = ctx.stereo_match(&image, &image, &params);
+    assert!(matches!(gpu, Err(cv_hal::Error::NotSupported(_))));
+}
