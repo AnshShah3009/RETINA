@@ -205,12 +205,15 @@ where
         };
         let (inliers, score, mask) = scorer(&model, points);
 
-        // Local optimization
+        // Local optimization. The refit replaces the model only when it scores
+        // better: it minimises the estimator's own error over the old inlier
+        // set, which need not lower the scorer's cost.
         let (model, inliers, score, mask) = if inliers
             >= (n as f64 * params.lo_inlier_ratio) as usize
             && params.local_optim != LocalOptimMethod::Null
         {
             refine_local(points, &model, &mask, params, estimator, scorer)
+                .filter(|refit| refit.2 < score)
                 .unwrap_or((model, inliers, score, mask))
         } else {
             (model, inliers, score, mask)
