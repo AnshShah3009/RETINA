@@ -62,6 +62,8 @@ macro_rules! with_data {
     };
 }
 
+pub(crate) use with_data;
+
 impl TensorData {
     /// Number of values.
     pub fn len(&self) -> usize {
@@ -194,5 +196,48 @@ impl NamedTensor {
     /// Take the values out without copying them.
     pub fn into_data(self) -> TensorData {
         self.data
+    }
+}
+
+/// What a network says about one of its inputs or outputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TensorSpec {
+    /// The name in the model file.
+    pub name: String,
+    /// Type of the values.
+    pub element_type: ElementType,
+    /// Size along each axis, or `None` where the model leaves it free.
+    pub shape: Vec<Option<usize>>,
+}
+
+impl TensorSpec {
+    /// The shape, when every axis has a fixed size.
+    pub fn fixed_shape(&self) -> Option<Vec<usize>> {
+        self.shape.iter().copied().collect()
+    }
+
+    /// Whether a tensor of this shape fits.
+    pub(crate) fn accepts(&self, shape: &[usize]) -> bool {
+        self.shape.len() == shape.len()
+            && self
+                .shape
+                .iter()
+                .zip(shape)
+                .all(|(want, got)| want.is_none_or(|w| w == *got))
+    }
+}
+
+impl std::fmt::Display for TensorSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}: {} [", self.name, self.element_type)?;
+        for (i, d) in self.shape.iter().enumerate() {
+            let comma = if i == 0 { "" } else { ", " };
+            match d {
+                Some(d) => write!(f, "{comma}{d}")?,
+                None => write!(f, "{comma}?")?,
+            }
+        }
+        f.write_str("]")
     }
 }

@@ -1,46 +1,54 @@
 #![forbid(unsafe_code)]
-//! Deep Learning Neural Network Inference
+//! Neural network inference
 //!
-//! Provides a high-level interface for running pre-trained neural network models
-//! using the `tract` library (Pure Rust ONNX inference engine).
+//! Runs ONNX models with [`tract`](https://github.com/sonos/tract), an
+//! inference engine written in Rust.
 //!
-//! # Features
-//!
-//! - **ONNX Model Loading**: Load pre-trained models in ONNX format
-//! - **Inference**: Execute forward passes with preprocessing/postprocessing
-//! - **Image Processing**: Built-in image resize and normalization
-//! - **Batching**: A batch of 1 is supported. An output batch greater than 1 is
-//!   rejected: cv-core tensors are CHW and have no batch axis.
-//!
-//! # Supported Formats
-//!
-//! - ONNX (Open Neural Network Exchange) models
-//! - Common architectures: ResNet, VGG, MobileNet, YOLO, etc.
+//! - [`DnnNet::load`] reads a model and [`DnnNet::run`] runs it. A network can
+//!   have any number of named inputs and outputs, of any rank, with float,
+//!   integer or boolean values.
+//! - [`blob_from_images`] turns images into network input, like
+//!   `cv2.dnn.blobFromImages`: plane order, mean, scale, standard deviation,
+//!   crop or letterbox, and batches.
+//! - [`DnnNet::preprocess`] and [`DnnNet::forward`] are the short way for a
+//!   network with one image input and float outputs. They use
+//!   [`cv_core::Tensor`], which has no batch axis, so they only take a batch
+//!   of 1.
 //!
 //! # Example
 //!
-//! ```ignore
-//! # use cv_dnn::DnnNet;
-//! # use image::ImageReader;
-//! let net = DnnNet::load("model.onnx")?;
-//! let img = ImageReader::open("image.jpg")?.decode()?;
-//! // Preprocess and run inference
+//! ```
+//! use cv_dnn::{BlobParams, DnnNet, blob_from_images};
+//! use image::{DynamicImage, Rgb, RgbImage};
+//!
+//! # let model = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mean_colour.onnx");
+//! // This model gives the mean of each plane and the index of the largest one.
+//! let net = DnnNet::load(model)?;
+//! let sky = DynamicImage::from(RgbImage::from_pixel(64, 48, Rgb([51, 102, 255])));
+//! let leaf = DynamicImage::from(RgbImage::from_pixel(32, 32, Rgb([0, 204, 51])));
+//!
+//! let params = BlobParams { scale: 1.0 / 255.0, ..BlobParams::new(16, 16) };
+//! let outputs = net.run(&[blob_from_images(&[sky, leaf], &params)?])?;
+//!
+//! assert_eq!(outputs[1].name(), "strongest");
+//! assert_eq!(outputs[1].as_slice::<i64>(), Some(&[2, 1][..])); // blue, green
+//! # Ok::<(), cv_dnn::Error>(())
 //! ```
 
+mod backend;
 pub mod blob;
 mod preprocess;
 mod tensor;
 
+pub use backend::LoadOptions;
 pub use preprocess::{BlobParams, Placement, PlaneOrder, ResizeMode, blob_from_images};
-pub use tensor::{Element, ElementType, NamedTensor, TensorData};
+pub use tensor::{Element, ElementType, NamedTensor, TensorData, TensorSpec};
 
+use backend::{ModelSource, TractBackend};
 use cv_core::Tensor;
 use cv_runtime::orchestrator::ResourceGroup;
 use image::DynamicImage;
 use std::path::Path;
-use std::sync::Arc;
-use tract_onnx::prelude::*;
-use tract_onnx::tract_core::internal::SimplePlan;
 
 pub use cv_core::{Error, Result};
 
@@ -58,110 +66,23 @@ pub type DnnError = cv_core::Error;
 )]
 pub type DnnResult<T> = cv_core::Result<T>;
 
-type RunnableModel = SimplePlan<TypedFact, Box<dyn TypedOp>>;
-
-/// Neural network model for inference
+/// A neural network, loaded from an ONNX file and ready to run.
 ///
-/// Encapsulates a loaded ONNX model with associated metadata.
-/// Provides methods for preprocessing input and running inference.
-///
-/// # Model Loading
-///
-/// Models are loaded from ONNX files, optimized for inference,
-/// and compiled to a runnable form.
-///
-/// # Input/Output
-///
-/// - **Input**: Expects f32 tensors with shape matching model specification
-/// - **Output**: Returns vector of f32 tensors with model outputs
+/// [`Self::run`] takes `&self`, so one network can serve several threads.
 pub struct DnnNet {
-    /// Loaded and optimized ONNX model
-    model: Arc<RunnableModel>,
-    /// Input tensor shape (typically [batch, channels, height, width])
+    backend: TractBackend,
+    /// Shape of the first input, or empty when it has free dimensions.
     input_shape: Vec<usize>,
 }
 
-/// Derive the network input shape from the model's declared input fact.
-///
-/// The shape must be fully static (every dimension a positive integer, rank 4)
-/// because `forward` and `preprocess` both index it positionally
-/// (`self.input_shape[0..4]`) and cannot supply a value for a symbolic or
-/// absent dimension.
-///
-/// # Returns
-/// `Ok(shape)` when the model's first input fact pins a rank-4 shape,
-/// otherwise `Err` explaining exactly what could not be determined.
-fn fixed_rank4_input_shape(model: &RunnableModel) -> Result<Vec<usize>> {
-    let outlet = *model
-        .model()
-        .inputs
-        .first()
-        .ok_or_else(|| Error::InvalidInput("Model declares no input nodes".into()))?;
-
-    let fact = model.model().outlet_fact(outlet).map_err(|e| {
-        Error::InvalidInput(format!(
-            "Could not read the model's input fact ({outlet:?}): {e}"
-        ))
-    })?;
-
-    let dims: &[tract_onnx::prelude::TDim] = fact.shape.dims();
-    if dims.len() != 4 {
-        return Err(Error::InvalidInput(format!(
-            "Model input must be a rank-4 tensor [batch, channels, height, width], got rank {} \
-             (shape {:?})",
-            dims.len(),
-            dims
-        )));
-    }
-    let mut shape = Vec::with_capacity(4);
-    for (axis, dim) in dims.iter().enumerate() {
-        match dim.as_i64() {
-            Some(v) if v > 0 => shape.push(v as usize),
-            Some(v) => {
-                return Err(Error::InvalidInput(format!(
-                    "Model input dimension {axis} is {v}; every dimension must be a positive \
-                     integer"
-                )));
-            }
-            None => {
-                return Err(Error::InvalidInput(format!(
-                    "Model input dimension {axis} is not statically known ({dim}); DnnNet cannot \
-                     resolve symbolic or unknown dimensions"
-                )));
-            }
-        }
-    }
-    Ok(shape)
-}
-
 impl DnnNet {
-    /// Load an ONNX neural network model from file.
-    ///
-    /// The network input shape is read from the model's own input fact. It is
-    /// never guessed: a model whose input is not a fully static rank-4 tensor
-    /// is rejected with an explicit error (this used to be silently hardcoded
-    /// to `[1, 3, 224, 224]` in both branches of a dead `if`, so any other model
-    /// either raised a `RuntimeError` on the first forward pass or silently got
-    /// a layout mismatch).
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Path to ONNX model file
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(DnnNet)` - Loaded and optimized model ready for inference
-    /// * `Err(Error)` - If model loading, optimization, or compilation fails, or
-    ///   if the input shape cannot be determined
+    /// Load an ONNX model from a file.
     ///
     /// # Errors
     ///
-    /// May return `Error` if:
-    /// - File not found or cannot be read
-    /// - Invalid ONNX format
-    /// - Model optimization fails
-    /// - Model compilation to runnable form fails
-    /// - The model's input is missing, dynamic, or not rank 4
+    /// When the file cannot be read, is not ONNX, uses operators the engine
+    /// does not know, or has inputs or outputs of a type that [`ElementType`]
+    /// does not list.
     ///
     /// # Example
     ///
@@ -171,52 +92,95 @@ impl DnnNet {
     /// # Ok::<(), cv_core::Error>(())
     /// ```
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let model = tract_onnx::onnx()
-            .model_for_path(&path)
-            .map_err(|e| cv_core::Error::RuntimeError(format!("Failed to load ONNX model: {}", e)))?
-            .into_optimized()
-            .map_err(|e| {
-                cv_core::Error::RuntimeError(format!("Failed to optimize ONNX model: {}", e))
-            })?
-            .into_runnable()
-            .map_err(|e| {
-                cv_core::Error::RuntimeError(format!("Failed to create runnable ONNX model: {}", e))
-            })?;
-
-        let input_shape = fixed_rank4_input_shape(&model)?;
-
-        Ok(Self { model, input_shape })
+        Self::load_with(path, &LoadOptions::default())
     }
 
-    /// The network input shape, as read from the model at load time.
+    /// Load an ONNX model from a file, with options.
     ///
-    /// Format: `[batch, channels, height, width]`.
+    /// # Errors
+    ///
+    /// As for [`Self::load`], and when the options do not fit the model.
+    pub fn load_with<P: AsRef<Path>>(path: P, options: &LoadOptions) -> Result<Self> {
+        Self::open(ModelSource::File(path.as_ref()), options)
+    }
+
+    /// Load an ONNX model that is already in memory. Models that keep their
+    /// weights in separate files need [`Self::load_with`].
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::load_with`].
+    pub fn from_bytes(model: &[u8], options: &LoadOptions) -> Result<Self> {
+        Self::open(ModelSource::Bytes(model), options)
+    }
+
+    fn open(source: ModelSource<'_>, options: &LoadOptions) -> Result<Self> {
+        let backend = TractBackend::load(source, options)?;
+        let input_shape = backend
+            .inputs()
+            .first()
+            .and_then(TensorSpec::fixed_shape)
+            .unwrap_or_default();
+        Ok(Self {
+            backend,
+            input_shape,
+        })
+    }
+
+    /// The network's inputs, in the order of the model file.
+    pub fn inputs(&self) -> &[TensorSpec] {
+        self.backend.inputs()
+    }
+
+    /// The network's outputs, in the order [`Self::run`] returns them.
+    pub fn outputs(&self) -> &[TensorSpec] {
+        self.backend.outputs()
+    }
+
+    /// Run the network.
+    ///
+    /// Give one tensor per network input, in any order; names decide which is
+    /// which. A tensor without a name is accepted when the network has a single
+    /// input. The outputs come back in the order of [`Self::outputs`].
+    ///
+    /// ```
+    /// use cv_dnn::{DnnNet, NamedTensor};
+    ///
+    /// # let model = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/weighted_sum.onnx");
+    /// // total = a + b * weight, where a and b are float and weight is an integer
+    /// let net = DnnNet::load(model)?;
+    /// let outputs = net.run(&[
+    ///     NamedTensor::new("weight", [1], vec![10i64])?,
+    ///     NamedTensor::new("b", [1, 2], vec![1.0f32, 2.0])?,
+    ///     NamedTensor::new("a", [1, 2], vec![0.5f32, 0.25])?,
+    /// ])?;
+    /// assert_eq!(outputs[0].name(), "total");
+    /// assert_eq!(outputs[0].as_slice::<f32>(), Some(&[10.5, 20.25][..]));
+    /// # Ok::<(), cv_dnn::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when an input is missing, unknown or given twice, or has
+    /// the wrong type or shape. `RuntimeError` when the network itself fails.
+    pub fn run(&self, inputs: &[NamedTensor]) -> Result<Vec<NamedTensor>> {
+        self.backend.run(&match_inputs(self.inputs(), inputs)?)
+    }
+
+    /// Shape of the first input, as read from the model at load time.
+    ///
+    /// `[batch, channels, height, width]` for an image network. Empty when the
+    /// model leaves a dimension free; [`Self::inputs`] tells which.
     pub fn input_shape(&self) -> &[usize] {
         &self.input_shape
     }
 
-    /// Run a forward pass (inference) through the network
-    ///
-    /// Executes the neural network on the provided input tensor and returns
-    /// all output tensors.
+    /// Run a network with one image input and float outputs.
     ///
     /// # Arguments
     ///
-    /// * `input` - Input tensor with f32 values, shape must match model expectations
-    ///   - Typically [batch, channels, height, width] for vision models
-    ///   - Values should be preprocessed (normalized to [0,1] or standardized)
-    ///
-    /// # Returns
-    ///
-    /// * `Ok(Vec<Tensor<f32>>)` - Output tensors from all output nodes
-    /// * `Err(DnnError)` - If inference fails
-    ///
-    /// # Errors
-    ///
-    /// May return `DnnError` if:
-    /// - Input tensor shape doesn't match model expectations
-    /// - Inference computation fails
-    /// - Output tensor conversion fails
+    /// * `input` - Preprocessed `(channels, height, width)` tensor of exactly
+    ///   the size in [`Self::input_shape`], which must have a batch of 1
     ///
     /// # Output Format
     ///
@@ -226,19 +190,19 @@ impl DnnNet {
     /// - 3D outputs: (C, H, W)
     /// - 4D outputs: (C, H, W) when the NCHW batch dimension is 1. A batch other
     ///   than 1 is an error; the tensor type cannot store it.
+    ///
+    /// # Errors
+    ///
+    /// When the input does not fit, the network fails, or an output is not f32.
+    /// [`Self::run`] has none of these limits.
     pub fn forward(&self, input: &Tensor<f32>) -> Result<Vec<Tensor<f32>>> {
-        let input_shape_vec: Vec<usize> = self.input_shape.clone();
-        if input_shape_vec.len() != 4 {
+        let &[batch, channels, height, width] = self.input_shape.as_slice() else {
             return Err(Error::InvalidInput(format!(
-                "DnnNet was loaded with a rank-{} input shape {:?}; forward requires a rank-4 \
-                 [batch, channels, height, width] shape",
-                input_shape_vec.len(),
-                input_shape_vec
+                "forward requires a fixed [batch, channels, height, width] input; this network \
+                 has {}. Use `run`, or fix the shape with `LoadOptions::input_shape`",
+                list(self.inputs())
             )));
-        }
-
-        let (channels, height, width) =
-            (input_shape_vec[1], input_shape_vec[2], input_shape_vec[3]);
+        };
         let got = (input.shape.channels, input.shape.height, input.shape.width);
         if got != (channels, height, width) {
             return Err(Error::InvalidInput(format!(
@@ -249,35 +213,23 @@ impl DnnNet {
             )));
         }
 
-        let slice = input
+        let values = input
             .as_slice()
             .map_err(|e| Error::RuntimeError(e.to_string()))?;
-        // Create tract tensor from slice
-        let tensor =
-            tract_onnx::prelude::Tensor::from_shape(&input_shape_vec, slice).map_err(|e| {
-                Error::RuntimeError(format!("Failed to create tensor from shape: {}", e))
-            })?;
-
-        let result = self
-            .model
-            .run(tvec!(tensor.into()))
-            .map_err(|e| Error::RuntimeError(format!("Model forward pass failed: {}", e)))?;
-
-        let mut outputs = Vec::new();
-        for t in result {
-            let shape = t.shape();
-            let data = t
-                .try_as_plain_ram()
-                .and_then(|view| view.as_slice::<f32>().map(|slice| slice.to_vec()))
-                .map_err(|e| {
-                    Error::RuntimeError(format!("Failed to extract slice from tensor: {}", e))
-                })?;
-
-            let dims: Vec<usize> = (0..shape.len()).map(|i| shape[i]).collect();
-            outputs.push(tensor_from_model_output(&dims, data)?);
-        }
-
-        Ok(outputs)
+        let input = NamedTensor::new("", [batch, channels, height, width], values.to_vec())?;
+        self.run(&[input])?
+            .into_iter()
+            .map(|t| {
+                let (name, dims) = (t.name().to_owned(), t.shape().to_vec());
+                match t.into_data() {
+                    TensorData::F32(data) => tensor_from_model_output(&dims, data),
+                    other => Err(Error::InvalidInput(format!(
+                        "forward returns f32 tensors but output {name:?} holds {}; use `run`",
+                        other.element_type()
+                    ))),
+                }
+            })
+            .collect()
     }
 
     /// Turn an image into this network's input with the plainest recipe:
@@ -317,6 +269,56 @@ impl DnnNet {
             _ => None,
         }
     }
+}
+
+fn list(specs: &[TensorSpec]) -> String {
+    let specs: Vec<String> = specs.iter().map(TensorSpec::to_string).collect();
+    specs.join(", ")
+}
+
+/// Put the caller's tensors in the network's order and check that they fit.
+fn match_inputs<'a>(
+    specs: &[TensorSpec],
+    given: &'a [NamedTensor],
+) -> Result<Vec<&'a NamedTensor>> {
+    let invalid = |what: String| {
+        Error::InvalidInput(format!("{what}; the network's inputs are {}", list(specs)))
+    };
+    let is_for = |t: &NamedTensor, spec: &TensorSpec| {
+        t.name() == spec.name || (t.name().is_empty() && specs.len() == 1)
+    };
+    for (i, t) in given.iter().enumerate() {
+        if !specs.iter().any(|spec| is_for(t, spec)) {
+            return Err(invalid(match t.name() {
+                "" => "an input tensor has no name".into(),
+                name => format!("there is no input {name:?}"),
+            }));
+        }
+        if given[..i].iter().any(|other| other.name() == t.name()) {
+            return Err(invalid(format!("input {:?} is given twice", t.name())));
+        }
+    }
+    specs
+        .iter()
+        .map(|spec| {
+            let mut found = given.iter().filter(|t| is_for(t, spec));
+            let t = found
+                .next()
+                .ok_or_else(|| invalid(format!("input {:?} is missing", spec.name)))?;
+            if found.next().is_some() {
+                return Err(invalid(format!("input {:?} is given twice", spec.name)));
+            }
+            if t.element_type() != spec.element_type || !spec.accepts(t.shape()) {
+                return Err(invalid(format!(
+                    "input {:?} is a {} tensor of shape {:?}, which does not fit",
+                    spec.name,
+                    t.element_type(),
+                    t.shape()
+                )));
+            }
+            Ok(t)
+        })
+        .collect()
 }
 
 /// Wrap a model output in a cv-core tensor.
@@ -388,6 +390,10 @@ fn preprocess_unit_range(
 }
 
 #[cfg(test)]
+#[path = "../tests/common/onnx.rs"]
+mod onnx;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use image::GrayImage;
@@ -438,100 +444,13 @@ mod tests {
         assert_eq!(tensor.as_slice().expect("slice"), data.as_slice());
     }
 
-    // -- a minimal in-memory ONNX Identity model, so `forward` can be exercised
-    // without a binary fixture ------------------------------------------------
-
-    fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
-        loop {
-            let mut b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v != 0 {
-                b |= 0x80;
-            }
-            out.push(b);
-            if v == 0 {
-                break;
-            }
-        }
-    }
-
-    fn pb_key(field: u64, wire: u64, out: &mut Vec<u8>) {
-        pb_varint((field << 3) | wire, out);
-    }
-
-    fn pb_len(field: u64, bytes: &[u8], out: &mut Vec<u8>) {
-        pb_key(field, 2, out);
-        pb_varint(bytes.len() as u64, out);
-        out.extend_from_slice(bytes);
-    }
-
-    fn pb_int(field: u64, v: i64, out: &mut Vec<u8>) {
-        pb_key(field, 0, out);
-        pb_varint(v as u64, out);
-    }
-
-    fn pb_str(field: u64, s: &str, out: &mut Vec<u8>) {
-        pb_len(field, s.as_bytes(), out);
-    }
-
-    fn pb_value_info(name: &str, dims: &[i64]) -> Vec<u8> {
-        let mut shape = Vec::new();
-        for &d in dims {
-            let mut dim = Vec::new();
-            pb_int(1, d, &mut dim);
-            pb_len(1, &dim, &mut shape);
-        }
-        let mut tensor = Vec::new();
-        pb_int(1, 1, &mut tensor); // elem_type = FLOAT
-        pb_len(2, &shape, &mut tensor);
-        let mut ty = Vec::new();
-        pb_len(1, &tensor, &mut ty);
-        let mut vi = Vec::new();
-        pb_str(1, name, &mut vi);
-        pb_len(2, &ty, &mut vi);
-        vi
-    }
-
-    fn identity_onnx(dims: &[i64]) -> Vec<u8> {
-        let mut node = Vec::new();
-        pb_str(1, "x", &mut node);
-        pb_str(2, "y", &mut node);
-        pb_str(4, "Identity", &mut node);
-
-        let mut graph = Vec::new();
-        pb_len(1, &node, &mut graph);
-        pb_str(2, "g", &mut graph);
-        pb_len(11, &pb_value_info("x", dims), &mut graph);
-        pb_len(12, &pb_value_info("y", dims), &mut graph);
-
-        let mut opset = Vec::new();
-        pb_int(2, 13, &mut opset);
-
-        let mut model = Vec::new();
-        pb_int(1, 7, &mut model); // ir_version
-        pb_len(7, &graph, &mut model);
-        pb_len(8, &opset, &mut model);
-        model
-    }
-
-    fn runnable_identity(dims: &[i64]) -> Arc<RunnableModel> {
-        let bytes = identity_onnx(dims);
-        let mut reader: &[u8] = &bytes;
-        tract_onnx::onnx()
-            .model_for_read(&mut reader)
-            .expect("parse")
-            .into_optimized()
-            .expect("optimize")
-            .into_runnable()
-            .expect("runnable")
+    fn identity_net(dims: &str) -> DnnNet {
+        DnnNet::from_bytes(&onnx::identity(dims), &LoadOptions::default()).expect("load")
     }
 
     #[test]
     fn a_tensor_with_the_wrong_shape_is_rejected_not_reinterpreted() {
-        let net = DnnNet {
-            model: runnable_identity(&[1, 1, 2, 3]),
-            input_shape: vec![1, 1, 2, 3],
-        };
+        let net = identity_net("1,1,2,3");
         // The model wants CHW (1, 2, 3). This tensor is (1, 3, 2): the same six
         // values, but a different image - a transposed one. Re-labelling the
         // flat buffer as (1, 2, 3) silently returns a different picture.
@@ -553,10 +472,7 @@ mod tests {
 
     #[test]
     fn a_matching_tensor_still_runs_through_identity() {
-        let net = DnnNet {
-            model: runnable_identity(&[1, 1, 2, 3]),
-            input_shape: vec![1, 1, 2, 3],
-        };
+        let net = identity_net("1,1,2,3");
         let data = vec![0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6];
         let input = cv_core::Tensor::from_vec(data.clone(), cv_core::TensorShape::new(1, 2, 3))
             .expect("input tensor");
