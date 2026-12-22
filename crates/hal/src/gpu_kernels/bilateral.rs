@@ -24,7 +24,8 @@ struct BilateralParams {
 unsafe impl bytemuck::Pod for BilateralParams {}
 unsafe impl bytemuck::Zeroable for BilateralParams {}
 
-/// Bilateral filter of a single-channel image.
+/// Bilateral filter of a single-channel image, with OpenCV's kernel (see
+/// [`crate::context::ComputeContext::bilateral_filter`]).
 ///
 /// f32 runs `bilateral_f32.wgsl`. f16 and bf16 run `bilateral_packed16.wgsl`
 /// on every device (no `SHADER_F16` needed): the same f32 arithmetic on the
@@ -40,8 +41,7 @@ pub fn bilateral_filter<T: cv_core::float::Float + bytemuck::Pod + bytemuck::Zer
     let sigma_color_f = sigma_color.to_f32();
     let sigma_space_f = sigma_space.to_f32();
     // Same guard as the CPU filter: a sigma of 0 gives -inf coefficients and
-    // NaN weights, so a non-positive (or NaN) sigma weights with 1 instead. The
-    // radius below still comes from the caller's sigma_space, as on the CPU.
+    // NaN weights, so a non-positive (or NaN) sigma weights with 1 instead.
     let sigma_color_eff = if sigma_color_f > 0.0 {
         sigma_color_f
     } else {
@@ -100,11 +100,7 @@ pub fn bilateral_filter<T: cv_core::float::Float + bytemuck::Pod + bytemuck::Zer
         mapped_at_creation: false,
     });
 
-    let radius = if d <= 0 {
-        (sigma_space_f * 1.5).ceil() as i32
-    } else {
-        d / 2
-    };
+    let radius = crate::context::bilateral_radius(d, sigma_space_f);
     let params = BilateralParams {
         width: w as u32,
         height: h as u32,

@@ -173,8 +173,13 @@ fn bilateral_integer_image_matches_the_direct_exp() {
             let mut norm = 0.0f32;
             for j in -radius..=radius {
                 for i in -radius..=radius {
-                    let sy = (y as i32 + j).clamp(0, h as i32 - 1) as usize;
-                    let sx = (x as i32 + i).clamp(0, w as i32 - 1) as usize;
+                    // OpenCV's disc kernel and reflect-101 border.
+                    if i * i + j * j > radius * radius {
+                        continue;
+                    }
+                    let reflect = |p: i32, n: i32| if p >= n { 2 * n - 2 - p } else { p.abs() };
+                    let sy = reflect(y as i32 + j, h as i32) as usize;
+                    let sx = reflect(x as i32 + i, w as i32) as usize;
                     let val = src[sy * w + sx];
                     let dist_sq = (i * i + j * j) as f32;
                     let range_sq = (val - center) * (val - center);

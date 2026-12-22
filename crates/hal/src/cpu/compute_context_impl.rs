@@ -3854,11 +3854,7 @@ impl ComputeContext for CpuBackend {
             .as_mut_slice()
             .ok_or_else(|| crate::Error::MemoryError("Output not on CPU".into()))?;
 
-        let radius = if d <= 0 {
-            (sigma_space.to_f32() * 1.5).ceil() as i32
-        } else {
-            d / 2
-        };
+        let radius = crate::context::bilateral_radius(d, sigma_space.to_f32());
         // Guard degenerate sigmas: sigma == 0 yields -inf coefficients and
         // NaN weights (0 * -inf) whenever a neighbor equals the center.
         // OpenCV derives sigma from the kernel size when sigma <= 0; use
@@ -3876,18 +3872,35 @@ impl ComputeContext for CpuBackend {
         };
         let color_coeff = T::from_f32(-0.5) / (sigma_color_eff * sigma_color_eff);
         let space_coeff = T::from_f32(-0.5) / (sigma_space_eff * sigma_space_eff);
-        // Spatial factor of each offset, computed once. Integer intensity
+        // The disc of offsets, in OpenCV's raster order, each with its spatial
+        // factor. Rows and columns are offset by `radius` so they index the
+        // border tables below. Integer intensity
         // gaps reuse the same `d² * color_coeff` product. The exp stays
         // `exp(space_term + range_term)`: `exp(a) * exp(b)` is a different
         // f32 and would change output bytes.
-        let span = (2 * radius + 1).max(0) as usize;
-        let mut space_term = vec![T::ZERO; span * span];
+        let mut taps = Vec::new();
         for (jy, j) in (-radius..=radius).enumerate() {
             for (ix, i) in (-radius..=radius).enumerate() {
-                let dist_sq = T::from_f32((i * i + j * j) as f32);
-                space_term[jy * span + ix] = dist_sq * space_coeff;
+                let dist_sq = i * i + j * j;
+                if dist_sq <= radius * radius {
+                    taps.push((jy, ix, T::from_f32(dist_sq as f32) * space_coeff));
+                }
             }
         }
+        // Source index of each coordinate in `-radius..len + radius`, under
+        // OpenCV's default border (reflect-101).
+        let border = |len: usize| -> Vec<usize> {
+            (-(radius as isize)..len as isize + radius as isize)
+                .filter_map(|p| {
+                    crate::cpu::border::map_border_coord_1d::<T>(
+                        p,
+                        len,
+                        &crate::context::BorderMode::Reflect101,
+                    )
+                })
+                .collect()
+        };
+        let (rows, cols) = (border(h), border(w));
         let mut range_term = [T::ZERO; 256];
         for gap in 0..256 {
             range_term[gap] = T::from_f32((gap * gap) as f32) * color_coeff;
@@ -3899,29 +3912,24 @@ impl ComputeContext for CpuBackend {
                 let mut sum = T::ZERO;
                 let mut norm = T::ZERO;
 
-                for (jy, j) in (-radius..=radius).enumerate() {
-                    for (ix, i) in (-radius..=radius).enumerate() {
-                        let sy = (y as i32 + j).clamp(0, h as i32 - 1) as usize;
-                        let sx = (x as i32 + i).clamp(0, w as i32 - 1) as usize;
-
-                        let val = src[sy * w + sx];
-                        let diff = (val - center_val).to_f32();
-                        let range = if diff.is_finite() {
-                            let gap = diff.abs();
-                            let rounded = gap.round();
-                            if gap == rounded && rounded <= 255.0 {
-                                range_term[rounded as usize]
-                            } else {
-                                (val - center_val) * (val - center_val) * color_coeff
-                            }
+                for &(jy, ix, space_term) in &taps {
+                    let val = src[rows[y + jy] * w + cols[x + ix]];
+                    let diff = (val - center_val).to_f32();
+                    let range = if diff.is_finite() {
+                        let gap = diff.abs();
+                        let rounded = gap.round();
+                        if gap == rounded && rounded <= 255.0 {
+                            range_term[rounded as usize]
                         } else {
                             (val - center_val) * (val - center_val) * color_coeff
-                        };
+                        }
+                    } else {
+                        (val - center_val) * (val - center_val) * color_coeff
+                    };
 
-                        let weight = (space_term[jy * span + ix] + range).exp();
-                        sum += val * weight;
-                        norm += weight;
-                    }
+                    let weight = (space_term + range).exp();
+                    sum += val * weight;
+                    norm += weight;
                 }
                 row_out[x] = sum / norm;
             }
