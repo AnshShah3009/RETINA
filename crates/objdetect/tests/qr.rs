@@ -99,6 +99,142 @@ fn reads_symbols_of_other_writers() {
     }
 }
 
+/// The same data in the same version and mask give the same modules as
+/// OpenCV and libqrencode, for every symbol. (The choice of the mask is not
+/// compared: writers read the standard's penalty rules differently, and any
+/// mask is valid.)
+#[test]
+fn writes_the_symbols_of_other_writers() {
+    let symbols = symbols();
+    for s in &symbols {
+        let code = decode_qr_modules(&s.modules).unwrap();
+        let mut encoder = QrEncoder {
+            error_correction: s.level,
+            version: Some(s.version as u8),
+            mask: Some(code.mask),
+        };
+        let written = encoder.encode_segments(&code.segments).unwrap();
+        let side = written.side();
+        for (i, (ours, theirs)) in written.modules().iter().zip(&s.modules).enumerate() {
+            // The up to 7 modules after the last codeword, in the two columns
+            // on the left, are 0 bits masked like the others in the standard
+            // and in libqrencode; OpenCV fills them differently.
+            let remainder = s.writer == "opencv" && i % side < 2 && s.version < 7;
+            assert!(
+                ours == theirs || remainder,
+                "{}: module ({}, {}) {ours}",
+                s.name,
+                i % side,
+                i / side
+            );
+        }
+        encoder.mask = None;
+        let written = encoder.encode_segments(&code.segments).unwrap();
+        if written.mask() != code.mask {
+            println!("OUT {} {} {}", s.name, written.mask(), code.mask);
+        }
+        assert_eq!(
+            decode_qr_modules(written.modules()).unwrap().bytes(),
+            s.data
+        );
+
+        // Split for the shortest message, the data never need more room.
+        if s.mode != "kanji" {
+            encoder.version = None;
+            let written = encoder.encode(&s.data).unwrap();
+            assert!(usize::from(written.version()) <= s.version, "{}", s.name);
+            assert_eq!(
+                decode_qr_modules(written.modules()).unwrap().bytes(),
+                s.data
+            );
+        }
+    }
+}
+
+/// The most characters a symbol holds, and one more.
+#[test]
+fn fills_symbols_to_the_last_bit() {
+    use QrErrorCorrection::{H, L};
+    for (level, version, character, most) in [
+        (L, 1, b'7', 41),
+        (H, 1, b'A', 10),
+        (L, 9, b'a', 230),
+        (L, 10, b'a', 271),
+        (H, 26, b'7', 1425),
+        (L, 40, b'7', 7089),
+        (L, 40, b'A', 4296),
+        (L, 40, b'a', 2953),
+        (H, 40, b'a', 1273),
+    ] {
+        let mut encoder = QrEncoder {
+            error_correction: level,
+            ..Default::default()
+        };
+        let full = encoder.encode(&vec![character; most]).unwrap();
+        assert_eq!(full.version(), version);
+        let code = decode_qr_modules(full.modules()).unwrap();
+        assert_eq!(code.bytes(), vec![character; most]);
+        encoder.version = Some(version);
+        assert_eq!(encoder.encode(&vec![character; most]).unwrap(), full);
+        assert!(encoder.encode(&vec![character; most + 1]).is_err());
+    }
+}
+
+#[test]
+fn writes_empty_and_split_messages() {
+    let encoder = QrEncoder::default();
+    let empty = encoder.encode(b"").unwrap();
+    assert_eq!(empty.version(), 1);
+    assert_eq!(decode_qr_modules(empty.modules()).unwrap().bytes(), b"");
+
+    let data = b"0123456789 split over several symbols";
+    let parts = encoder.encode_structured_append(data, 5).unwrap();
+    let mut joined = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let code = decode_qr_modules(part.modules()).unwrap();
+        let place = code.structured_append.unwrap();
+        assert_eq!((usize::from(place.index), place.count), (i, 5));
+        assert_eq!(place.parity, data.iter().fold(0, |p, b| p ^ b));
+        joined.extend(code.bytes());
+    }
+    assert_eq!(joined, data);
+    assert!(encoder.encode_structured_append(data, 1).is_err());
+    assert!(encoder.encode_structured_append(data, 17).is_err());
+    assert!(encoder.encode_structured_append(b"a", 2).is_err());
+}
+
+#[test]
+fn refuses_bad_encoder_settings() {
+    let with = |version, mask| QrEncoder {
+        version,
+        mask,
+        ..Default::default()
+    };
+    for encoder in [
+        with(Some(0), None),
+        with(Some(41), None),
+        with(None, Some(8)),
+    ] {
+        assert!(encoder.encode(b"a").is_err());
+    }
+    assert!(with(None, None).encode(&[b'a'; 10_000]).is_err());
+    let symbol = with(Some(1), Some(3)).encode(b"a").unwrap();
+    assert_eq!((symbol.version(), symbol.mask()), (1, 3));
+    assert!(symbol.draw(0, 4).is_err());
+    assert!(symbol.draw(usize::MAX, 4).is_err());
+    assert!(symbol.draw(1, usize::MAX).is_err());
+    let image = symbol.draw(3, 2).unwrap();
+    let pixels = image.as_slice().unwrap();
+    assert_eq!((image.shape.width, image.shape.height), (75, 75));
+    for y in 0..75 {
+        for x in 0..75 {
+            let inside = (6..69).contains(&x) && (6..69).contains(&y);
+            let dark = inside && symbol.modules()[(y / 3 - 2) * 21 + x / 3 - 2];
+            assert_eq!(pixels[y * 75 + x], if dark { 0 } else { 255 });
+        }
+    }
+}
+
 /// Damaged symbols: a square of inverted modules is corrected while the
 /// error correction allows, and never read as something else.
 #[test]

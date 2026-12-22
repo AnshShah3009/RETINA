@@ -1,13 +1,16 @@
 //! QR codes (ISO/IEC 18004, model 2, versions 1 to 40).
 //!
 //! [`decode_qr_modules`] reads the modules of a symbol: format information,
-//! Reed-Solomon correction and the data.
+//! Reed-Solomon correction and the data. [`QrEncoder`] writes symbols.
 
 use cv_core::{Error, Result};
 
 mod data;
+mod encode;
 mod reed_solomon;
 mod symbol;
+
+pub use encode::{QrEncoder, QrSymbol};
 
 /// Error-correction level of a QR code: the share of damaged codewords it
 /// can restore.

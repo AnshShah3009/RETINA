@@ -2,6 +2,7 @@
 //! kanji with their headers (ISO/IEC 18004, "Data encodation").
 
 use super::{QrMode, QrSegment, QrStructuredAppend};
+use cv_core::{Error, Result};
 
 /// The characters of alphanumeric mode, by value.
 const ALPHANUMERIC: &[u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
@@ -216,6 +217,194 @@ fn read_kanji(bits: &mut BitReader, count: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Bits collected into bytes, most significant first.
+#[derive(Debug, Clone, Default)]
+pub(super) struct BitWriter {
+    pub(super) bytes: Vec<u8>,
+    len: usize,
+}
+
+impl BitWriter {
+    /// Appends the `n` low bits of `value`.
+    fn write(&mut self, value: u32, n: usize) {
+        for i in (0..n).rev() {
+            if self.len.is_multiple_of(8) {
+                self.bytes.push(0);
+            }
+            if value >> i & 1 != 0 {
+                self.bytes[self.len / 8] |= 0x80 >> (self.len % 8);
+            }
+            self.len += 1;
+        }
+    }
+
+    /// Ends the message and fills it up to `codewords`: terminator, zero bits
+    /// to the next byte, then the standard's alternating pad codewords.
+    /// `false` when the message is longer than that.
+    pub(super) fn finish(&mut self, codewords: usize) -> bool {
+        if self.len > codewords * 8 {
+            return false;
+        }
+        self.write(TERMINATOR, 4.min(codewords * 8 - self.len));
+        let pads = [0xec, 0x11].into_iter().cycle();
+        self.bytes.extend(pads.take(codewords - self.bytes.len()));
+        self.len = codewords * 8;
+        true
+    }
+}
+
+/// The data stream of a message in a symbol of `version`, without terminator.
+///
+/// `Ok(None)` when a segment is too long for its count field. Fails when a
+/// segment holds characters its mode cannot carry.
+pub(super) fn write_message(
+    segments: &[QrSegment],
+    structured_append: Option<QrStructuredAppend>,
+    version: usize,
+) -> Result<Option<BitWriter>> {
+    let mut out = BitWriter::default();
+    if let Some(part) = structured_append {
+        out.write(STRUCTURED_APPEND, 4);
+        out.write(u32::from(part.index), 4);
+        out.write(u32::from(part.count) - 1, 4);
+        out.write(u32::from(part.parity), 8);
+    }
+    let bad = |what: &str| Err(Error::InvalidInput(format!("QR code segment: {what}")));
+    let mut eci = None;
+    for s in segments {
+        if s.eci != eci {
+            let Some(number) = s.eci else {
+                return bad("without a character set after one that declares it");
+            };
+            out.write(ECI, 4);
+            match number {
+                0..=127 => out.write(number, 8),
+                128..=16_383 => out.write(0x8000 | number, 16),
+                16_384..=999_999 => out.write(0xc0_0000 | number, 24),
+                _ => return bad("character set number above 999999"),
+            }
+            eci = s.eci;
+        }
+        let characters = match s.mode {
+            QrMode::Kanji => s.data.len() / 2,
+            _ => s.data.len(),
+        };
+        let count_bits = s.mode.count_bits(version);
+        if characters >> count_bits != 0 {
+            return Ok(None);
+        }
+        out.write(s.mode.indicator(), 4);
+        out.write(characters as u32, count_bits);
+        match s.mode {
+            QrMode::Numeric => {
+                if !s.data.iter().all(u8::is_ascii_digit) {
+                    return bad("numeric mode holds digits only");
+                }
+                for digits in s.data.chunks(3) {
+                    let value = digits.iter().fold(0, |v, d| v * 10 + u32::from(d - b'0'));
+                    out.write(value, [4, 7, 10][digits.len() - 1]);
+                }
+            }
+            QrMode::Alphanumeric => {
+                for pair in s.data.chunks(2) {
+                    let mut value = 0;
+                    for &c in pair {
+                        let Some(v) = alphanumeric_value(c) else {
+                            return bad("character outside the alphanumeric set");
+                        };
+                        value = value * 45 + v;
+                    }
+                    out.write(value, [6, 11][pair.len() - 1]);
+                }
+            }
+            QrMode::Byte => s.data.iter().for_each(|&b| out.write(u32::from(b), 8)),
+            QrMode::Kanji => {
+                if s.data.len() % 2 != 0 {
+                    return bad("kanji mode holds two-byte characters");
+                }
+                for pair in s.data.chunks(2) {
+                    let code = u32::from(pair[0]) << 8 | u32::from(pair[1]);
+                    let packed = match code {
+                        0x8140..=0x9ffc => code - 0x8140,
+                        0xe040..=0xebbf => code - 0xc140,
+                        _ => return bad("character outside the kanji set"),
+                    };
+                    if !matches!(pair[1], 0x40..=0x7e | 0x80..=0xfc) {
+                        return bad("character outside the kanji set");
+                    }
+                    out.write((packed >> 8) * 0xc0 + (packed & 0xff), 13);
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+fn alphanumeric_value(c: u8) -> Option<u32> {
+    ALPHANUMERIC.iter().position(|&a| a == c).map(|p| p as u32)
+}
+
+/// Splits `data` into digit, letter and byte segments so that the message is
+/// as short as possible in a symbol of `version`.
+pub(super) fn best_segments(data: &[u8], version: usize) -> Vec<QrSegment> {
+    const MODES: [QrMode; 3] = [QrMode::Byte, QrMode::Alphanumeric, QrMode::Numeric];
+    // `cost[m]`: the fewest sixths of a bit for the characters so far when the
+    // last one is in mode `m`; `from[i][m]` the mode of the one before it.
+    let header = MODES.map(|m| 6 * (4 + m.count_bits(version)));
+    let mut cost = header;
+    let mut from: Vec<[u8; 3]> = Vec::with_capacity(data.len());
+    for (i, &c) in data.iter().enumerate() {
+        let per_character = [
+            Some(48),
+            alphanumeric_value(c).map(|_| 33),
+            c.is_ascii_digit().then_some(20),
+        ];
+        let mut next = [usize::MAX; 3];
+        let mut origin = [0u8; 3];
+        for to in 0..3 {
+            let Some(price) = per_character[to] else {
+                continue;
+            };
+            for before in 0..3 {
+                if cost[before] == usize::MAX || (i == 0 && before != to) {
+                    continue;
+                }
+                // A new segment starts on a whole bit.
+                let total = if before == to {
+                    cost[before] + price
+                } else {
+                    cost[before].div_ceil(6) * 6 + header[to] + price
+                };
+                if total < next[to] {
+                    next[to] = total;
+                    origin[to] = before as u8;
+                }
+            }
+        }
+        cost = next;
+        from.push(origin);
+    }
+
+    let mut modes = vec![0usize; data.len()];
+    let mut mode = (0..3).min_by_key(|&m| cost[m].div_ceil(6)).unwrap_or(0);
+    for i in (0..data.len()).rev() {
+        modes[i] = mode;
+        mode = usize::from(from[i][mode]);
+    }
+    let mut segments: Vec<QrSegment> = Vec::new();
+    for (&c, &m) in data.iter().zip(&modes) {
+        match segments.last_mut() {
+            Some(s) if s.mode == MODES[m] => s.data.push(c),
+            _ => segments.push(QrSegment {
+                mode: MODES[m],
+                data: vec![c],
+                eci: None,
+            }),
+        }
+    }
+    segments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +511,83 @@ mod tests {
         assert_eq!(read_message(&pack("0110 0000"), 1), None);
         // An ECI number that starts with 111.
         assert_eq!(read_message(&pack("0111 11100000 0000"), 1), None);
+    }
+
+    /// The best split is at least as short as any single mode, and holds the
+    /// data in order.
+    #[test]
+    fn best_split_is_no_longer_than_one_segment() {
+        let length = |segments: &[QrSegment], version| {
+            write_message(segments, None, version).unwrap().unwrap().len
+        };
+        for (text, modes) in [
+            ("", vec![]),
+            ("7", vec![QrMode::Numeric]),
+            ("A7", vec![QrMode::Alphanumeric]),
+            ("https://a.b/c", vec![QrMode::Byte]),
+            // Seven digits after bytes are worth a segment, two are not.
+            ("serial 1234567890", vec![QrMode::Byte, QrMode::Numeric]),
+            ("serial 12", vec![QrMode::Byte]),
+        ] {
+            for version in [1, 10, 27] {
+                let best = best_segments(text.as_bytes(), version);
+                let data: Vec<u8> = best.iter().flat_map(|s| s.data.clone()).collect();
+                assert_eq!(data, text.as_bytes());
+                if version == 1 {
+                    let got: Vec<QrMode> = best.iter().map(|s| s.mode).collect();
+                    assert_eq!(got, modes, "{text}");
+                }
+                let bytes = [segment(QrMode::Byte, text.as_bytes(), None)];
+                assert!(length(&best, version) <= length(&bytes, version));
+            }
+        }
+        // Against every split of short strings over {1, A, a}.
+        for n in 0..3usize.pow(6) {
+            let text: Vec<u8> = (0..6).map(|i| b"1Aa"[n / 3usize.pow(i) % 3]).collect();
+            let text = [text.clone(), text, b"11111".to_vec()].concat();
+            let best = length(&best_segments(&text, 1), 1);
+            for cut in 0..text.len() {
+                let split: usize = [&text[..cut], &text[cut..]]
+                    .iter()
+                    .map(|part| {
+                        [QrMode::Numeric, QrMode::Alphanumeric, QrMode::Byte]
+                            .iter()
+                            .filter_map(|&m| {
+                                let s = [segment(m, part, None)];
+                                let stream = write_message(&s, None, 1).ok()??;
+                                Some(if part.is_empty() { 0 } else { stream.len })
+                            })
+                            .min()
+                            .unwrap()
+                    })
+                    .sum();
+                assert!(best <= split, "{text:?} at {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_characters_a_mode_cannot_carry() {
+        for (mode, data) in [
+            (QrMode::Numeric, &b"12a"[..]),
+            (QrMode::Alphanumeric, b"abc"),
+            (QrMode::Kanji, b"\x93"),
+            (QrMode::Kanji, b"\x93\x7f"),
+            (QrMode::Kanji, b"AB"),
+        ] {
+            assert!(write_message(&[segment(mode, data, None)], None, 1).is_err());
+        }
+        let far = [segment(QrMode::Byte, b"a", Some(1_000_000))];
+        assert!(write_message(&far, None, 1).is_err());
+        let mixed = [
+            segment(QrMode::Byte, b"a", Some(26)),
+            segment(QrMode::Byte, b"b", None),
+        ];
+        assert!(write_message(&mixed, None, 1).is_err());
+        // 256 bytes do not fit the 8-bit count of version 9, but do the
+        // 16-bit count of version 10.
+        let long = [segment(QrMode::Byte, &[b'a'; 256], None)];
+        assert!(write_message(&long, None, 9).unwrap().is_none());
+        assert!(write_message(&long, None, 10).unwrap().is_some());
     }
 }
