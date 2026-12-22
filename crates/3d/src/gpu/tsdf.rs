@@ -7,7 +7,8 @@ use nalgebra::Matrix4;
 /// cube with side length `n = cbrt(vol.len())`.
 ///
 /// Parameters:
-/// - `d`: Depth map (row-major, H x W)
+/// - `d`: Depth map (row-major, H x W); zero, negative and non-finite samples
+///   are missing measurements
 /// - `w`, `h`: Image dimensions
 /// - `p`: Camera extrinsics (world-to-camera transform)
 /// - `i`: Intrinsics `[fx, fy, cx, cy]`
@@ -95,7 +96,8 @@ pub fn integrate_depth(
                 }
 
                 let depth = d[py_i as usize * w_img + px_i as usize];
-                if depth <= 0.0 {
+                // NaN and infinity mean "no measurement", like zero.
+                if depth <= 0.0 || !depth.is_finite() {
                     continue;
                 }
 
