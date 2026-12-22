@@ -18,7 +18,7 @@ python -c "import cv_native; print(cv_native.__version__)"
 | `optimize` | factor graphs, iSAM2, Nelder-Mead, conjugate gradients |
 | `signal` | Fourier transform, Welch, Butterworth, peaks |
 | `photo` | inpainting, denoising, tone mapping |
-| `video` | GIF files and image sequences |
+| `video` | GIF files, image sequences and, with the `ffmpeg` program installed, other video files |
 | `dnn` | ONNX networks |
 | `runtime` | device choice and shared GPU memory |
 

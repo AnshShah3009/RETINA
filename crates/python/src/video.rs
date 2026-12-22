@@ -12,10 +12,12 @@ use crate::helpers::{gray_to_py, run};
 /// Reads the frames of a video as gray images.
 ///
 /// Args:
-///     path: a GIF file, or a directory with an image sequence.
+///     path: a GIF file, a directory with an image sequence, or any other
+///         video file. The last needs the programs ``ffmpeg`` and ``ffprobe``.
 ///
 /// Raises:
-///     RuntimeError: the file cannot be opened.
+///     OSError: the file cannot be read.
+///     RuntimeError: the file is not a video, or a program is missing.
 ///
 /// Iterating yields the remaining frames.
 ///
@@ -74,11 +76,7 @@ fn end_of_stream(
 ) -> Result<Option<image::GrayImage>> {
     match frame {
         Ok(frame) => Ok(Some(frame)),
-        Err(VideoError::CaptureFailed(msg))
-            if msg == "End of stream" || msg == "End of sequence" =>
-        {
-            Ok(None)
-        }
+        Err(e) if e.is_end_of_stream() => Ok(None),
         Err(e) => Err(Error::from(e)),
     }
 }

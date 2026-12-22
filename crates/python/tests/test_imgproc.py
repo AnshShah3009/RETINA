@@ -194,6 +194,8 @@ def test_warps(cv2, name):
         tolerance = {"most": 30, "share": 0.25}
     elif name == "lanczos4":
         tolerance = {"most": 6, "share": 0.2}
+    elif name == "nearest":  # near a tie, rounding errors decide between two pixels
+        tolerance = {"most": 255, "share": 0.001}
     affine = imgproc.rotation_matrix_2d((60, 40), 25, 1.1)
     np.testing.assert_allclose(affine, cv2.getRotationMatrix2D((60, 40), 25, 1.1), atol=1e-12)
     for border, border_code in BORDERS.items():

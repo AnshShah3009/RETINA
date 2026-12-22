@@ -1,6 +1,8 @@
 """cv_native.video on files written by the tests."""
 
+import shutil
 import struct
+import subprocess
 import threading
 import zlib
 
@@ -58,6 +60,17 @@ def test_gif_files(tmp_path):
     assert np.abs(np.int16(frames) - np.int16(FRAMES)).max() <= 1
 
 
+@pytest.mark.skipif(
+    not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="needs the ffmpeg program"
+)
+def test_other_files_through_the_ffmpeg_program(sequence):
+    path = sequence / "clip.mkv"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", sequence / "frame%d.png", "-c:v", "ffv1", path], check=True
+    )
+    assert np.array_equal(list(video.VideoCapture(path)), FRAMES)
+
+
 def test_a_broken_frame_is_an_error_not_the_end(sequence):
     (sequence / "frame1.png").write_bytes(b"not a png")
     capture = video.VideoCapture(sequence)
@@ -71,8 +84,9 @@ def test_what_cannot_be_opened(tmp_path):
         video.VideoCapture(tmp_path)
     with pytest.raises((OSError, RuntimeError)):
         video.VideoCapture(tmp_path / "missing.gif")
-    with pytest.raises(RuntimeError, match="Supported"):
-        video.VideoCapture(tmp_path / "clip.mp4")
+    (tmp_path / "notes.txt").write_text("not a video")
+    with pytest.raises(RuntimeError):
+        video.VideoCapture(tmp_path / "notes.txt")
     with pytest.raises(TypeError):
         video.VideoCapture(3)
 
