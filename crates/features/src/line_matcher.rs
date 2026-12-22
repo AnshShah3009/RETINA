@@ -71,10 +71,47 @@ impl LineMatcher {
     }
 }
 
+/// Hamming distance; the maximum, which is never a match, between descriptors
+/// of different lengths.
 fn hamming_dist(a: &[u8], b: &[u8]) -> u32 {
+    if a.len() != b.len() {
+        return u32::MAX;
+    }
     let mut dist = 0;
-    for i in 0..a.len().min(b.len()) {
+    for i in 0..a.len() {
         dist += (a[i] ^ b[i]).count_ones();
     }
     dist
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A descriptor of another length is not comparable. Counting only the
+    /// shared prefix matched it at distance 0, ahead of the right line.
+    #[test]
+    fn a_descriptor_of_another_length_is_not_a_match() {
+        let line = |data: Vec<u8>| LineDescriptor {
+            data,
+            segment: LineSegment {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 1.0,
+                y2: 1.0,
+            },
+        };
+        let query = [line(vec![0xaa; 32])];
+        let mut near = vec![0xaa; 32];
+        near[0] ^= 1;
+        let train = [line(vec![0xaa; 8]), line(vec![]), line(near)];
+        let matches = LineMatcher::new(64.0).match_lines(&query, &train);
+        assert_eq!(matches.len(), 1);
+        assert_eq!((matches[0].train_idx, matches[0].distance), (2, 1.0));
+        assert!(
+            LineMatcher::new(f32::INFINITY)
+                .match_lines(&query, &train[..2])
+                .is_empty()
+        );
+    }
 }

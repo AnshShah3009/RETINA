@@ -27,10 +27,13 @@
 //! assert_eq!(detections[0].id, 7);
 //! ```
 
-use cv_calib3d::{corner_subpix, solve_dlt_homography};
-use cv_core::{CpuTensor, Error, Float, Result, TensorShape};
+use crate::charuco::{Camera, estimate_planar_pose};
+use cv_calib3d::{
+    corner_subpix, project_points_with_distortion, solve_dlt_homography, undistort_points,
+};
+use cv_core::{CameraIntrinsics, CpuTensor, Distortion, Error, Float, Result, TensorShape};
 use cv_imgproc::{Contour, approx_poly_dp, find_contours};
-use nalgebra::Point2;
+use nalgebra::{Point2, Point3};
 use rayon::prelude::*;
 
 #[cfg(test)]
@@ -395,7 +398,8 @@ impl ArucoDetector {
 
     /// Detect ArUco markers in a single-channel floating-point grayscale image.
     ///
-    /// The image tensor must have shape (1, H, W) with values in [0, 1].
+    /// The image tensor must have shape (1, H, W) with values in [0, 1], or
+    /// in [0, 255] when any of them is above 2.
     ///
     /// # Pipeline (OpenCV `detectMarkers`)
     /// 1. Adaptive mean threshold (inverted) with each window size from
@@ -831,7 +835,18 @@ impl ArucoDetector {
 // Pose estimation
 // ---------------------------------------------------------------------------
 
-/// Estimate the pose of a detected marker using the DLT (Direct Linear Transform) method.
+/// Largest corner reprojection error [`estimate_marker_pose`] accepts, as a
+/// fraction of the marker's longest side in the image. Detection noise is a
+/// pixel or less; an error this large means the corners are not a square seen
+/// by this camera.
+const MAX_POSE_ERROR: f64 = 0.25;
+
+/// Estimate the pose of a detected marker, as OpenCV's
+/// `estimatePoseSingleMarkers` (`solvePnP` with `SOLVEPNP_ITERATIVE`).
+///
+/// The marker-to-image homography gives a first pose, which
+/// Levenberg-Marquardt then refines on the pixel reprojection error, so corners
+/// that carry detection noise get the best-fitting pose.
 ///
 /// # Arguments
 /// * `marker` - detected marker with image-space corners
@@ -840,11 +855,12 @@ impl ArucoDetector {
 /// * `dist_coeffs` - 5-element distortion coefficients `[k1, k2, p1, p2, k3]`
 ///
 /// # Returns
-/// `(rotation_vec, translation_vec)` in Rodrigues form, **only if** that pose
-/// reproduces the four corners it was given. Four coplanar points leave a
-/// 4-dimensional null space, so the linear system does not by itself determine
-/// a pose; when no rigid pose explains the corners (degenerate or inconsistent
-/// detections) this returns an error instead of a plausible-looking result.
+/// `(rotation_vec, translation_vec)` in Rodrigues form.
+///
+/// # Errors
+/// When no pose explains the corners: they are not finite, do not form a
+/// convex quadrilateral (coincident, collinear or folded), or the best pose
+/// misses one of them by more than a quarter of the marker's size.
 pub fn estimate_marker_pose(
     marker: &DetectedMarker,
     marker_length: f64,
@@ -858,36 +874,67 @@ pub fn estimate_marker_pose(
         [half, -half, 0.0],
         [half, half, 0.0],
         [-half, half, 0.0],
-    ];
+    ]
+    .map(Point3::from);
+    let corners = marker.corners.map(|(x, y)| Point2::new(x, y));
 
-    // Undistort the 2D image points.
-    let img_pts: Vec<[f64; 2]> = marker
-        .corners
-        .iter()
-        .map(|&(px, py)| undistort_point(px, py, camera_matrix, dist_coeffs))
+    let [k1, k2, p1, p2, k3] = *dist_coeffs;
+    let camera = Camera {
+        intrinsics: CameraIntrinsics::new(
+            camera_matrix[0][0],
+            camera_matrix[1][1],
+            camera_matrix[0][2],
+            camera_matrix[1][2],
+            0,
+            0,
+        ),
+        distortion: Distortion::new(k1, k2, p1, p2, k3),
+    };
+
+    let undistorted = undistort_points(&corners, &camera.intrinsics, &camera.distortion)?;
+    if !is_strictly_convex(&undistorted) {
+        return Err(Error::AlgorithmError(
+            "marker pose: the corners are not a convex quadrilateral, so they are not a \
+             square seen in perspective"
+                .into(),
+        ));
+    }
+    let pose = estimate_planar_pose(&obj_pts, &corners, &camera).ok_or_else(|| {
+        Error::AlgorithmError("marker pose: the marker-to-image homography is undefined".into())
+    })?;
+
+    let projected =
+        project_points_with_distortion(&obj_pts, &camera.intrinsics, &pose, &camera.distortion)?;
+    let error = (0..4)
+        .map(|i| (projected[i] - corners[i]).norm())
+        .fold(0.0, f64::max);
+    let side = (0..4)
+        .map(|i| (corners[(i + 1) % 4] - corners[i]).norm())
+        .fold(0.0, f64::max);
+    if !(error <= MAX_POSE_ERROR * side) {
+        return Err(Error::AlgorithmError(format!(
+            "marker pose: the best pose misses a corner by {error:.1} px on a marker {side:.1} px \
+             wide, so the corners are not a square seen by this camera"
+        )));
+    }
+
+    // The quaternion keeps the axis of a half turn, which the
+    // `(R - R^T) / (2 sin(angle))` formula loses.
+    Ok((pose.rotation.scaled_axis(), pose.translation))
+}
+
+/// Whether the four points turn the same way, and by a real angle, at every
+/// corner. `false` when any coordinate is not finite.
+fn is_strictly_convex(quad: &[Point2<f64>]) -> bool {
+    let turns: Vec<f64> = (0..4)
+        .map(|i| {
+            let a = quad[(i + 1) % 4] - quad[i];
+            let b = quad[(i + 2) % 4] - quad[(i + 1) % 4];
+            a.perp(&b) / (a.norm() * b.norm())
+        })
         .collect();
-
-    // Build DLT system: for each correspondence (X, x) we get two rows.
-    let fx = camera_matrix[0][0];
-    let fy = camera_matrix[1][1];
-    let cx = camera_matrix[0][2];
-    let cy = camera_matrix[1][2];
-
-    // Normalised image coordinates
-    let norm: Vec<[f64; 2]> = img_pts
-        .iter()
-        .map(|p| [(p[0] - cx) / fx, (p[1] - cy) / fy])
-        .collect();
-
-    // Solve the planar PnP from the four corners. `solve_pnp_dlt` verifies the
-    // pose it returns against these same four normalised observations and
-    // reports an error rather than returning a pose that does not reproject
-    // them - four coplanar points leave a 4-dimensional null space, so the
-    // linear system alone does not determine a pose. The homography DLT that
-    // backs it is `cv_calib3d::solve_dlt_homography`, which Hartley-normalises
-    // and pads its `8 x 9` system so the null vector is the one returned.
-    let (r, t) = solve_pnp_dlt(&obj_pts, &norm)?;
-    Ok((r, t))
+    // About 0.06 degrees: below that the quadrilateral is a triangle.
+    turns.iter().all(|&t| t > 1e-3) || turns.iter().all(|&t| t < -1e-3)
 }
 
 // ---------------------------------------------------------------------------
@@ -957,8 +1004,18 @@ pub(crate) fn tensor_to_gray<T: Float>(image: &CpuTensor<T>) -> Result<(Vec<u8>,
             "aruco detect requires single-channel (1, H, W) image".into(),
         ));
     }
+    // The range belongs to the image, not to the pixel: 1.0 is white in a
+    // 0-to-1 image and nearly black in a 0-to-255 one. Smoothing and resizing
+    // overshoot 1, so the line is drawn at 2; a 0-to-255 image that dark shows
+    // no marker anyway.
     let data = image.as_slice()?;
-    Ok((data.iter().map(|&v| float_to_u8(v)).collect(), w, h))
+    let brightest = data.iter().fold(0.0, |m, &v| f64::max(m, v.to_f64()));
+    let scale = if brightest <= 2.0 { 255.0 } else { 1.0 };
+    let gray = data
+        .iter()
+        .map(|&v| (v.to_f64() * scale).round().clamp(0.0, 255.0) as u8)
+        .collect();
+    Ok((gray, w, h))
 }
 
 /// Hamming distance between a payload sampled in image orientation and the
@@ -978,17 +1035,6 @@ pub(crate) fn payload_distance_to_id(
     let side = dictionary.marker_size();
     let upright = rotate_variants(payload, side)[(4 - top_left % 4) % 4];
     Some((upright ^ code).count_ones())
-}
-
-/// Convert a Float pixel value to u8. Assumes [0,1] for floats and [0,255] for u8-like values.
-fn float_to_u8<T: Float>(v: T) -> u8 {
-    let f = v.to_f64();
-    // Heuristic: if max plausible value <= 1.0, treat as normalised.
-    if (0.0..=1.0).contains(&f) {
-        (f * 255.0).round().clamp(0.0, 255.0) as u8
-    } else {
-        f.clamp(0.0, 255.0).round() as u8
-    }
 }
 
 /// Adaptive mean threshold. Output: 1 = foreground (dark), 0 = background.
@@ -1266,227 +1312,6 @@ fn decode_code(bytes: &[u8], side: usize) -> u64 {
     code
 }
 
-// ---------------------------------------------------------------------------
-// Minimal PnP solver (DLT)
-// ---------------------------------------------------------------------------
-
-fn undistort_point(px: f64, py: f64, cam: &[[f64; 3]; 3], dist: &[f64; 5]) -> [f64; 2] {
-    let fx = cam[0][0];
-    let fy = cam[1][1];
-    let cx = cam[0][2];
-    let cy = cam[1][2];
-    let xn = (px - cx) / fx;
-    let yn = (py - cy) / fy;
-    let k1 = dist[0];
-    let k2 = dist[1];
-    let p1 = dist[2];
-    let p2 = dist[3];
-    let k3 = dist[4];
-    // Iterative undistortion (5 iterations).
-    let (mut xu, mut yu) = (xn, yn);
-    for _ in 0..5 {
-        let r2 = xu * xu + yu * yu;
-        let r4 = r2 * r2;
-        let r6 = r4 * r2;
-        let radial = 1.0 + k1 * r2 + k2 * r4 + k3 * r6;
-        let dx = 2.0 * p1 * xu * yu + p2 * (r2 + 2.0 * xu * xu);
-        let dy = p1 * (r2 + 2.0 * yu * yu) + 2.0 * p2 * xu * yu;
-        xu = (xn - dx) / radial;
-        yu = (yn - dy) / radial;
-    }
-    [xu * fx + cx, yu * fy + cy]
-}
-
-/// Solve PnP from exactly 4 coplanar correspondences (a square in `z = 0`),
-/// returning `(rodrigues_rotation, translation)` if and only if a rigid planar
-/// pose actually reproduces the four observations.
-///
-/// # What was wrong, and why the answer is a homography
-///
-/// The old code assembled the `8 x 12` DLT system for the `3 x 4` projection
-/// `P` and took `vt.row(vt.nrows() - 1)`. Two independent defects:
-///
-/// **(a) Thin-SVD row bug.** `A` is `8 x 12`, so the null vector is row 11 of
-/// `V^T`. nalgebra's *thin* SVD returns only `min(8, 12) = 8` rows, so row 11
-/// does not exist and the old read took **row 7** - an arbitrary vector with a
-/// strictly positive `‖A v‖`. Same defect class as `cv_calib3d`'s `m x 9`
-/// systems, and the same fix (`crate::dlt::smallest_right_singular_vector`
-/// pads an `m x k` system to `k x k` before the SVD) does not rescue this one:
-///
-/// **(b) The 4-point planar system has a 4-dimensional null space, so there is
-/// no single right answer to read.** For a frontal 0.05 m marker at 0.40 m,
-/// `f = 200`, no distortion, the measured singular values of `A` (padded to
-/// 12 x 12) are
-///
-/// ```text
-/// [35.355, 2.1044, 2.1044, 0.59400, 0.59400, 0.050000, 0.050000, 0.050000, 0, 0, 0, 0]
-/// ```
-///
-/// - four zero singular values, i.e. a 4-dimensional null space, and the
-/// smallest non-zero ones cluster four deep at 0.05. The null vector LAPACK
-/// happens to return for that matrix is
-/// `[0, 0, 0.99354, 0, 0, 0, 0.11351, 0, 0, 0, 0, 0]`: its first column is
-/// *exactly* zero, so `‖h1‖ = 4.8e-16` and the recovered `R` has determinant
-/// 0.24 - it is not a rotation and never can be. Picking row 11 correctly would
-/// not have helped; any single member of a 4-dimensional null space may have a
-/// zero column.
-///
-/// The fix is to stop asking the 12-unknown system the wrong question. For four
-/// coplanar points the `3 x 4` projection is exactly `P = K [r1 r2 t]`, so
-/// `H = K^-1 P` is a homography and the *planar* DLT applies - a `3 x 3` system
-/// with a one-dimensional null space. That is the canonical treatment, and this
-/// crate already has a hardened, Hartley-normalised implementation of it, so
-/// the linear algebra is delegated to `cv_calib3d::solve_dlt_homography`
-/// rather than reimplemented here. `cv_calib3d::pnp::solve_pnp_dlt` does the
-/// same thing (planarity detection, then Malis/Vargas decomposition with a
-/// rank check) and documents the degeneracy this class of solve needs.
-///
-/// The sign ambiguity is real and is not ignored: `[-R|-t]` and `[R|t]`
-/// reproject identically, so `lambda = ±1/‖h1‖` is enumerated and the corner
-/// test below - every corner re-projected through `R`, `t` and the camera
-/// matrix, compared with the observation it came from - selects the one whose
-/// control points are in front of the camera. A returned pose has therefore
-/// demonstrably reproduced its own input.
-///
-/// Measured on the case above, the old code returned
-/// `rvec = [0.0004, 2.2213, 2.2213]`, `t = [-0.0016, 640.0016, -4.9e-9]`:
-/// 2.22 rad of rotation error, depth 0.0 instead of 0.4, and 1159% of the
-/// marker size of reprojection error on its own four corners - reported as
-/// success. The controls in `tests/aruco_pose.rs` (including a distorted case,
-/// which exercises the unchanged undistort step) all pass through the same
-/// path.
-fn solve_pnp_dlt(
-    obj: &[[f64; 3]; 4],
-    img_norm: &[[f64; 2]],
-) -> Result<(nalgebra::Vector3<f64>, nalgebra::Vector3<f64>)> {
-    let n = 4usize;
-    // `img_norm` is already undistorted and normalised, so the target of the
-    // homography is that same space: H maps marker (x, y) metres to normalised
-    // image coordinates.
-    let src: Vec<[f64; 2]> = obj.iter().map(|p| [p[0], p[1]]).collect();
-    let dst: Vec<[f64; 2]> = (0..n).map(|i| img_norm[i]).collect();
-
-    let h = cv_calib3d::solve_dlt_homography(&src, &dst).ok_or_else(|| {
-        Error::AlgorithmError(
-            "PnP DLT: the normalised 4-point homography is undefined (the marker \
-             corners are coincident or collinear)"
-                .into(),
-        )
-    })?;
-
-    // H = [h1 h2 h3] is proportional to [r1 r2 t], and a rigid pose has
-    // ‖r1‖ = 1, so the scale is 1/‖h1‖.
-    let h1 = h.column(0);
-    let h2 = h.column(1);
-    let h3 = h.column(2);
-    let n1 = h1.norm();
-    let n2 = h2.norm();
-    if !(n1 > 1e-12) || !(n2 > 1e-12) {
-        return Err(Error::AlgorithmError(
-            "PnP DLT: degenerate homography columns (the marker corners are \
-             collinear or coincident in normalised coordinates)"
-                .into(),
-        ));
-    }
-
-    // Tolerance for the corner test below, in normalised image units, so it is
-    // independent of focal length and marker size: 1e-6 of the observed
-    // baseline. Measured corner errors on exact geometry are ~1e-15, so this
-    // leaves three orders of magnitude of headroom for detection noise while
-    // still being ~13 orders of magnitude tighter than the bug it guards: the
-    // old code was 11.59 - its own error, as a fraction of the marker's
-    // projected side - on a case it claimed to have solved.
-    let span = dst
-        .iter()
-        .flat_map(|p| [p[0], p[1]])
-        .fold(f64::NEG_INFINITY, f64::max)
-        - dst
-            .iter()
-            .flat_map(|p| [p[0], p[1]])
-            .fold(f64::INFINITY, f64::min);
-    if !(span > 1e-12) {
-        return Err(Error::AlgorithmError(
-            "PnP DLT: all four corners project to the same point".into(),
-        ));
-    }
-    let tol = 1e-6 * span;
-
-    // Both signs of the scale are the only two admissible candidates, and the
-    // corner test is the accept criterion. The gate is deliberately the
-    // *reprojection*, not a stand-in like "‖h1‖ == ‖h2‖": that stand-in is
-    // only O(theta^2) in the viewing angle, so it is 1e-8 frontal but 6e-4 for
-    // a ~25 degree oblique view of a *perfectly valid* marker. Judge the pose
-    // by whether it reproduces its input, which is exact at any obliquity and
-    // admits noisy corners too.
-    let mut best: Option<(nalgebra::Matrix3<f64>, nalgebra::Vector3<f64>, f64)> = None;
-    let mut best_reproj: Option<f64> = None;
-    for sign in [1.0f64, -1.0] {
-        let lambda = sign / n1;
-        let r1 = lambda * h1;
-        let r2 = lambda * h2;
-        let r3 = r1.cross(&r2);
-        let r_orth = nalgebra::Matrix3::from_columns(&[r1, r2, r3]);
-        // |det| is 1 by construction for a valid H, and +1 for exactly one of
-        // the two signs. Checking (rather than unconditionally flipping) keeps a
-        // genuinely non-rotation input from being silently "repaired" into one.
-        if (r_orth.determinant() - 1.0).abs() > 1e-6 {
-            continue;
-        }
-        let t_vec = lambda * h3;
-
-        let mut worst = 0.0f64;
-        for i in 0..n {
-            let o = nalgebra::Vector3::new(obj[i][0], obj[i][1], obj[i][2]);
-            let c = r_orth * o + t_vec;
-            if !(c.z > 0.0) {
-                worst = f64::INFINITY;
-                break;
-            }
-            // Compare in the same undistorted, normalised space the
-            // observations were given in.
-            let eu = c.x / c.z - img_norm[i][0];
-            let ev = c.y / c.z - img_norm[i][1];
-            worst = worst.max((eu * eu + ev * ev).sqrt());
-        }
-        if best_reproj.map(|b| worst < b).unwrap_or(true) {
-            best_reproj = Some(worst);
-        }
-        if worst < tol && best.as_ref().map(|b| worst < b.2).unwrap_or(true) {
-            best = Some((r_orth, t_vec, worst));
-        }
-    }
-
-    let (r_orth, t_vec, _) = best.ok_or_else(|| {
-        Error::AlgorithmError(format!(
-            "PnP DLT: no rigid pose reproduces the four marker corners. Four \
-             coplanar points admit a family of plane-to-plane homographies, and \
-             none of them corresponds to a rigid pose for this correspondence \
-             set - so this marker cannot be posed from a single detection. \
-             Worst reprojection error of the best candidate: {:.3e} normalised \
-             units (tolerance {:.3e}). (cv-calib3d::solve_pnp_refine needs >= 6 \
-             points, which no single marker provides.)",
-            best_reproj.unwrap_or(f64::INFINITY),
-            tol
-        ))
-    })?;
-
-    Ok((rotation_matrix_to_rodrigues(&r_orth), t_vec))
-}
-
-fn rotation_matrix_to_rodrigues(r: &nalgebra::Matrix3<f64>) -> nalgebra::Vector3<f64> {
-    let angle = ((r.trace() - 1.0) * 0.5).clamp(-1.0, 1.0).acos();
-    if angle.abs() < 1e-10 {
-        return nalgebra::Vector3::zeros();
-    }
-    let k = 0.5 / angle.sin();
-    let axis = nalgebra::Vector3::new(
-        k * (r[(2, 1)] - r[(1, 2)]),
-        k * (r[(0, 2)] - r[(2, 0)]),
-        k * (r[(1, 0)] - r[(0, 1)]),
-    );
-    axis * angle
-}
-
 // ===========================================================================
 // Tests
 // ===========================================================================
@@ -1656,6 +1481,41 @@ mod tests {
             "marker id=3 not detected in f32 image; found {:?}",
             detections.iter().map(|d| d.id).collect::<Vec<_>>()
         );
+    }
+
+    /// A camera image as floats finds what the same image as `u8` finds,
+    /// whether it runs from 0 to 255 or from 0 to 1. The range was guessed per
+    /// pixel, so in a 0-to-255 image the darkest pixels, those of value 1,
+    /// became white; and in a 0-to-1 image a pixel a little above 1, as any
+    /// smoothing or resizing leaves behind, became black.
+    #[test]
+    fn a_float_image_is_read_like_the_u8_one() {
+        let (w, h, size) = (200usize, 160usize, 60usize);
+        let code = draw_marker(ArucoDictionary::Dict4x4_50, 3, size).unwrap();
+        let code = code.as_slice().unwrap();
+        // Black prints as 1, white as 200.
+        let mut img = vec![200u8; w * h];
+        for y in 0..size {
+            for x in 0..size {
+                img[(40 + y) * w + 50 + x] = if code[y * size + x] == 0 { 1 } else { 200 };
+            }
+        }
+        let shape = TensorShape::new(1, h, w);
+        let detector = ArucoDetector::new(ArucoDictionary::Dict4x4_50);
+        let corners = |found: Vec<DetectedMarker>| -> Vec<(usize, [(f64, f64); 4])> {
+            found.iter().map(|m| (m.id, m.corners)).collect()
+        };
+        let as_u8 = CpuTensor::from_vec(img.clone(), shape).unwrap();
+        let expected = corners(detector.detect_u8(&as_u8).unwrap());
+        assert_eq!(expected.len(), 1);
+
+        // 0 to 255, then 0 to 1 with white at 1.02.
+        for scale in [1.0f32, 1.02 / 200.0] {
+            let float: Vec<f32> = img.iter().map(|&v| f32::from(v) * scale).collect();
+            let float = CpuTensor::from_vec(float, shape).unwrap();
+            let found = corners(detector.detect(&float).unwrap());
+            assert_eq!(found, expected, "scale {scale}");
+        }
     }
 
     #[test]

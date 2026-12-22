@@ -192,20 +192,18 @@ impl Akaze {
                     .as_slice()
                     .unwrap()
                     .iter()
-                    .map(|&v| v as f32)
+                    .map(|&v| v as f32 / 255.0)
                     .collect();
                 let img_f32 = CpuTensor::from_vec(data, img_h_w).unwrap();
 
-                let current_f32 = ctx.gaussian_blur(&img_f32, 1.0, 5).map_err(|e| {
+                // The GPU context only accepts GPU tensors, so upload before the
+                // blur: passing the host tensor made every GPU call fail.
+                let img_gpu = <Tensor<f32, _> as TensorToGpu<f32>>::to_gpu_ctx(&img_f32, gpu)
+                    .map_err(|e| {
+                        Error::AlgorithmError(format!("Failed to transfer tensor to GPU: {}", e))
+                    })?;
+                let mut current_gpu_f32 = gpu.gaussian_blur(&img_gpu, 1.0, 5).map_err(|e| {
                     Error::AlgorithmError(format!("Gaussian blur failed on GPU: {}", e))
-                })?;
-
-                let mut current_gpu_f32 = <Tensor<f32, _> as TensorToGpu<f32>>::to_gpu_ctx(
-                    &current_f32,
-                    gpu,
-                )
-                .map_err(|e| {
-                    Error::AlgorithmError(format!("Failed to transfer tensor to GPU: {}", e))
                 })?;
                 let k = ctx.akaze_contrast_k(&current_gpu_f32).unwrap_or(0.03);
 
@@ -217,9 +215,7 @@ impl Akaze {
                         let dt = esigma - t;
 
                         if dt > 0.0 {
-                            let n_steps = self.get_fed_steps(dt);
-                            let step_tau = dt / (n_steps as f32);
-                            for _ in 0..n_steps {
+                            for step_tau in fed_steps(dt) {
                                 current_gpu_f32 = gpu
                                     .akaze_diffusion(
                                         &current_gpu_f32,
@@ -283,7 +279,7 @@ impl Akaze {
                     .as_slice()
                     .unwrap()
                     .iter()
-                    .map(|&v| v as f32)
+                    .map(|&v| v as f32 / 255.0)
                     .collect();
                 let img_f32 = CpuTensor::from_vec(data, img_h_w).unwrap();
 
@@ -308,9 +304,7 @@ impl Akaze {
                         let dt = esigma - t;
 
                         if dt > 0.0 {
-                            let n_steps = self.get_fed_steps(dt);
-                            let step_tau = dt / (n_steps as f32);
-                            for _ in 0..n_steps {
+                            for step_tau in fed_steps(dt) {
                                 current_f32 = cpu
                                     .akaze_diffusion(
                                         &current_f32,
@@ -352,11 +346,6 @@ impl Akaze {
         Ok(evolution)
     }
 
-    fn get_fed_steps(&self, dt: f32) -> usize {
-        let tau_max = 0.25;
-        ((dt / tau_max).sqrt().ceil() as usize).max(1)
-    }
-
     fn find_extrema(&self, evolution: &[EvolutionLevel]) -> Result<Vec<KeyPoint>> {
         let mut keypoints = Vec::new();
         let threshold = self.params.threshold;
@@ -369,11 +358,11 @@ impl Akaze {
                 .as_slice()
                 .map_err(|e| Error::AlgorithmError(format!("Failed to get det slice: {}", e)))?;
 
-            let mut level_kps: Vec<KeyPoint> = (1..h - 1)
+            let mut level_kps: Vec<KeyPoint> = (1..h.saturating_sub(1))
                 .into_par_iter()
                 .flat_map(|y| {
                     let mut row_kps = Vec::new();
-                    for x in 1..w - 1 {
+                    for x in 1..w.saturating_sub(1) {
                         let val = det_slice[y * w + x];
                         if val > threshold {
                             let mut is_max = true;
@@ -512,6 +501,40 @@ impl Akaze {
     }
 }
 
+/// Step sizes that carry the diffusion forward by `time`: Fast Explicit
+/// Diffusion (Grewenig et al. 2010, OpenCV's `fed_tau_by_process_time`).
+///
+/// An explicit step is stable up to `tau = 0.25`. A FED cycle of `n` steps
+/// `0.125 / cos^2(pi (2j + 1) / (4n + 2))` contains longer ones, but is stable as
+/// a whole and covers `0.25 (n^2 + n) / 3`. The same number of *equal* steps,
+/// which is what this used before, is not: the steps reached 2.4 here, the
+/// coarse levels oscillated and gained extrema instead of losing them.
+///
+/// The guarantee assumes one diffusivity per cycle. Ours is recomputed at every
+/// step, so cycles are kept short (at most 8 steps) and start with their longest
+/// step, whose ringing the shorter ones then damp.
+fn fed_steps(time: f32) -> Vec<f32> {
+    const TAU_MAX: f64 = 0.25;
+    const MAX_CYCLE_STEPS: usize = 8;
+    let cycle_time = |n: usize| TAU_MAX * (n * n + n) as f64 / 3.0;
+
+    let time = time as f64;
+    let cycles = (time / cycle_time(MAX_CYCLE_STEPS)).ceil().max(1.0) as usize;
+    let time = time / cycles as f64;
+    let n = (1..MAX_CYCLE_STEPS)
+        .find(|&n| cycle_time(n) >= time)
+        .unwrap_or(MAX_CYCLE_STEPS);
+    let shrink = time / cycle_time(n);
+    let cycle: Vec<f32> = (0..n)
+        .rev()
+        .map(|j| {
+            let c = (std::f64::consts::PI * (2 * j + 1) as f64 / (4 * n + 2) as f64).cos();
+            (shrink * TAU_MAX / (2.0 * c * c)) as f32
+        })
+        .collect();
+    cycle.repeat(cycles)
+}
+
 /// Single evolution level in the AKAZE non-linear diffusion scale-space
 ///
 /// Represents the state at one scale in the image pyramid, storing the current
@@ -548,6 +571,146 @@ mod tests {
             }
         }
         Tensor::from_vec(data, TensorShape::new(1, size, size)).unwrap()
+    }
+
+    /// Rectangles with sharp edges and mild noise, which have the high frequencies that an unstable diffusion step amplifies.
+    fn rectangles(w: usize, h: usize) -> Tensor<u8, CpuStorage<u8>> {
+        let mut state = 5u64;
+        let mut next = move |m: u64| -> usize {
+            state = (state * 1_103_515_245 + 12_345) & 0x7fff_ffff;
+            ((state >> 16) % m) as usize
+        };
+        let mut data = vec![128u8; w * h];
+        for _ in 0..80 {
+            let (x, y) = (next(w as u64), next(h as u64));
+            let (rw, rh) = (next(30) + 4, next(30) + 4);
+            let v = next(256) as u8;
+            for row in data.chunks_mut(w).skip(y).take(rh) {
+                row[x..(x + rw).min(w)].fill(v);
+            }
+        }
+        for p in &mut data {
+            *p = (*p as usize + next(7)).saturating_sub(3).min(255) as u8;
+        }
+        Tensor::from_vec(data, TensorShape::new(1, h, w)).unwrap()
+    }
+
+    #[test]
+    fn fed_steps_cover_the_requested_time() {
+        for time in [0.01f32, 0.2, 0.25, 0.5, 1.7, 6.0, 6.1, 53.0] {
+            let steps = fed_steps(time);
+            let sum: f32 = steps.iter().sum();
+            assert!((sum - time).abs() < 1e-5 * time, "{time}: {steps:?}");
+        }
+        // One cycle of three steps, from OpenCV's formula with tau_max = 0.25.
+        let expect = [0.663_992_64, 0.204_495_48, 0.131_511_89];
+        for (a, b) in fed_steps(1.0).iter().zip(expect) {
+            assert!((a - b).abs() < 1e-6, "{a} against {b}");
+        }
+        assert_eq!(fed_steps(1.0).len(), 3);
+    }
+
+    /// Diffusion only smooths: no level may leave the range of the one before,
+    /// and each must be the solution at its evolution time. The reference
+    /// integrates the same equation with explicit steps of 0.05, a fifth of the
+    /// stability limit.
+    #[test]
+    fn scale_space_is_stable_and_converged() {
+        let cpu = CpuBackend::new().unwrap();
+        let device = ComputeDevice::Cpu(&cpu);
+        let akaze = Akaze::new(AkazeParams::default());
+        let levels = akaze
+            .create_scale_space(&device, &rectangles(160, 120))
+            .unwrap();
+        let range = |t: &CpuTensor<f32>| {
+            let s = t.as_slice().unwrap();
+            let lo = s.iter().copied().fold(f32::INFINITY, f32::min);
+            let hi = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            (lo, hi)
+        };
+
+        // Level 0 is at time 0.5; restart the reference from it.
+        let k = {
+            // The contrast is measured on the blurred input, before level 0.
+            let img = rectangles(160, 120);
+            let data = img.storage.as_slice().unwrap();
+            let data = data.iter().map(|&v| v as f32 / 255.0).collect();
+            let img = CpuTensor::from_vec(data, img.shape).unwrap();
+            let blurred = cpu.gaussian_blur(&img, 1.0, 5).unwrap();
+            cpu.akaze_contrast_k(&blurred).unwrap()
+        };
+        let mut reference = levels[0].image.clone();
+        for pair in levels.windows(2) {
+            let (before, after) = (&pair[0], &pair[1]);
+            let time = (after.sigma * after.sigma - before.sigma * before.sigma) / 2.0;
+            let steps = (time / 0.05).ceil() as usize;
+            for _ in 0..steps {
+                reference = cpu
+                    .akaze_diffusion(
+                        &reference,
+                        k,
+                        time / steps as f32,
+                        DiffusivityType::PeronaMalik2,
+                    )
+                    .unwrap();
+            }
+            let (lo, hi) = range(&before.image);
+            let (new_lo, new_hi) = range(&after.image);
+            assert!(
+                new_lo >= lo - 1e-4 && new_hi <= hi + 1e-4,
+                "sigma {}: range [{new_lo}, {new_hi}] left [{lo}, {hi}]",
+                after.sigma
+            );
+            let (a, b) = (
+                after.image.as_slice().unwrap(),
+                reference.as_slice().unwrap(),
+            );
+            let mse = a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / a.len() as f32;
+            assert!(
+                mse.sqrt() < 0.002,
+                "sigma {}: {} rms from the converged solution",
+                after.sigma,
+                mse.sqrt()
+            );
+        }
+    }
+
+    /// Grey levels are scaled to `[0, 1]`, so the default threshold means what it
+    /// means in OpenCV: `cv2.AKAZE_create()` finds nothing in +-3 grey levels of
+    /// noise. On the raw 0..255 values the Hessian determinant is 65025 times
+    /// larger, and every noise pixel passed.
+    #[test]
+    fn sensor_noise_is_not_a_feature() {
+        let mut state = 9u64;
+        let data: Vec<u8> = (0..200 * 200)
+            .map(|_| {
+                state = (state * 1_103_515_245 + 12_345) & 0x7fff_ffff;
+                125 + ((state >> 16) % 7) as u8
+            })
+            .collect();
+        let noise: Tensor<u8, CpuStorage<u8>> =
+            Tensor::from_vec(data, TensorShape::new(1, 200, 200)).unwrap();
+        let cpu = CpuBackend::new().unwrap();
+        let device = ComputeDevice::Cpu(&cpu);
+        let kps = Akaze::new(AkazeParams::default())
+            .detect_ctx(&device, &noise)
+            .unwrap();
+        assert_eq!(kps.len(), 0);
+    }
+
+    /// An image without interior pixels has no extrema; `1..h - 1` underflowed.
+    #[test]
+    fn an_empty_image_has_no_keypoints() {
+        let cpu = CpuBackend::new().unwrap();
+        let device = ComputeDevice::Cpu(&cpu);
+        for (w, h) in [(0, 0), (5, 0), (1, 1), (2, 7)] {
+            let image: Tensor<u8, CpuStorage<u8>> =
+                Tensor::from_vec(vec![9; w * h], TensorShape::new(1, h, w)).unwrap();
+            let kps = Akaze::new(AkazeParams::default())
+                .detect_ctx(&device, &image)
+                .unwrap();
+            assert!(kps.is_empty(), "{w}x{h}");
+        }
     }
 
     #[test]
