@@ -3,7 +3,8 @@ from . import features as features
 from . import geometry as geometry
 from . import imgproc as imgproc
 from . import runtime as runtime
+from . import signal as signal
 
-__all__ = ["__version__", "dnn", "features", "geometry", "imgproc", "runtime"]
+__all__ = ["__version__", "dnn", "features", "geometry", "imgproc", "runtime", "signal"]
 
 __version__: str

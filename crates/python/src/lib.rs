@@ -11,6 +11,7 @@ mod geometry;
 pub mod helpers;
 mod imgproc;
 mod runtime;
+mod signal;
 
 use pyo3::prelude::*;
 
@@ -28,6 +29,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     submodule(m, "imgproc", imgproc::register)?;
     submodule(m, "features", features::register)?;
     submodule(m, "geometry", geometry::register)?;
+    submodule(m, "signal", signal::register)?;
     submodule(m, "dnn", dnn::register)?;
     submodule(m, "runtime", runtime::register)?;
     Ok(())
