@@ -28,6 +28,7 @@ pub mod simd;
 pub mod stitching;
 pub mod template_matching;
 pub mod threshold;
+pub mod transform;
 pub mod yuv;
 
 pub use bayer::*;
@@ -50,6 +51,7 @@ pub use morphology_advanced::*;
 pub use resize::*;
 pub use template_matching::*;
 pub use threshold::*;
+pub use transform::*;
 pub use yuv::*;
 
 pub type ImgprocError = cv_core::Error;
