@@ -48,8 +48,10 @@
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 
+use crate::gpu_kernels::cubecl_optimized as opt;
 use crate::gpu_kernels::cubecl_proto as proto;
 
+use opt::{empty_contiguous, expect_points};
 use proto::{CUBE_DIM, cubes_for, f32_storage, u32_storage};
 
 // ============================================================================
@@ -367,31 +369,6 @@ pub(crate) fn launch_conv2d_into(
 mod pointcloud {
     use super::*;
 
-    /// Squared Euclidean distance between all pairs of points.
-    ///
-    /// `points` is `[num_points, 3]`, output is `[num_points, num_points]`.
-    #[cube(launch_unchecked)]
-    pub fn pairwise_distance_kernel(
-        points: &Tensor<f32>,
-        output: &mut Tensor<f32>,
-        num_points: u32,
-    ) {
-        let idx = ABSOLUTE_POS;
-        let n = num_points as usize;
-        if idx >= n * n {
-            terminate!();
-        }
-
-        let i = idx / n;
-        let j = idx % n;
-
-        let dx = points[i * 3] - points[j * 3];
-        let dy = points[i * 3 + 1] - points[j * 3 + 1];
-        let dz = points[i * 3 + 2] - points[j * 3 + 2];
-
-        output[idx] = dx * dx + dy * dy + dz * dz;
-    }
-
     /// K-nearest-neighbours, one unit per query.
     ///
     /// Insertion sort into a fixed-size register array of capacity 32.
@@ -503,27 +480,24 @@ mod pointcloud {
 
 /// Compute pairwise squared distances between all points.
 ///
-/// `points` is `[num_points, 3]`.
+/// `points` is `[num_points, 3]`; a `num_points` that disagrees with the tensor
+/// is an error, because the launch is unchecked and would read past its end.
+/// Runs [`opt::pairwise_squared_distance`].
 pub fn pairwise_squared_distance(
     ctx: &CubeCLContext,
     points: &TensorHandle,
     num_points: usize,
 ) -> crate::Result<TensorHandle> {
-    let client = &ctx.client;
-    let output = TensorHandle::empty(client, vec![num_points, num_points], f32_storage());
-
-    unsafe {
-        pointcloud::pairwise_distance_kernel::launch_unchecked(
-            client,
-            cubes_for(num_points * num_points),
-            CubeDim::new_1d(CUBE_DIM),
-            points.clone().into_arg(),
-            output.clone().into_arg(),
-            num_points as u32,
-        )
-    };
-
-    Ok(output)
+    if expect_points(points, "points")? != num_points {
+        return Err(crate::Error::InvalidInput(format!(
+            "num_points is {num_points}, but points is {:?}",
+            points.shape()
+        )));
+    }
+    opt::pairwise_squared_distance(
+        &opt::OptimizedContext::new(ctx.client.clone(), false),
+        points,
+    )
 }
 
 /// K-nearest-neighbours search.
@@ -556,8 +530,8 @@ pub fn knn(
     let num_points = points.shape()[0];
     let num_queries = queries.shape()[0];
 
-    let distances = TensorHandle::empty(client, vec![num_queries, k], f32_storage());
-    let indices = TensorHandle::empty(client, vec![num_queries, k], u32_storage());
+    let distances = empty_contiguous(client, vec![num_queries, k], f32_storage());
+    let indices = empty_contiguous(client, vec![num_queries, k], u32_storage());
 
     unsafe {
         pointcloud::knn_kernel::launch_unchecked(
@@ -590,14 +564,11 @@ pub fn voxel_hash(
     if voxel_size <= 0.0 {
         return Err(crate::Error::InvalidInput("voxel_size must be > 0".into()));
     }
-    if points.shape().len() != 2 || points.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(
-            "voxel_hash points must be [n, 3]".into(),
-        ));
+    let num_points = expect_points(points, "voxel_hash points")?;
+    let output = empty_contiguous(client, vec![num_points, 2], u32_storage());
+    if num_points == 0 {
+        return Ok(output);
     }
-
-    let num_points = points.shape()[0];
-    let output = TensorHandle::empty(client, vec![num_points, 2], u32_storage());
 
     unsafe {
         pointcloud::voxel_hash_kernel::launch_unchecked(

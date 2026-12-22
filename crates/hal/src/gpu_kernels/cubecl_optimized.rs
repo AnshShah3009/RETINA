@@ -91,6 +91,43 @@ impl OptimizedContext {
     }
 }
 
+/// An uninitialised tensor with row-major strides.
+///
+/// `TensorHandle::empty` asks the runtime for its preferred layout, and CUDA
+/// pads the rows of a rank-2 or higher tensor to a pitch. Every kernel here
+/// writes at a flat row-major offset, so on CUDA a read-back through the padded
+/// strides returned rows from the wrong place and uninitialised memory after
+/// them. wgpu never pads, which is why the same code was right there.
+pub(crate) fn empty_contiguous(
+    client: &Client,
+    shape: impl Into<cubecl::zspace::Shape>,
+    storage: ElemType,
+) -> TensorHandle {
+    let shape = shape.into();
+    let len: usize = shape.iter().product();
+    TensorHandle::new_contiguous(shape, client.empty(len * storage.size()), storage)
+}
+
+/// Point count of a `[n, 3]` tensor the kernels can index as flat `xyz` triples.
+///
+/// Padded rows are refused: CUDA pads the rows of `TensorHandle::empty`, and
+/// reading such a tensor at `3 * i` would mix the padding into the points.
+pub(crate) fn expect_points(t: &TensorHandle, what: &str) -> crate::Result<usize> {
+    if t.shape().len() != 2 || t.shape()[1] != 3 {
+        return Err(crate::Error::InvalidInput(format!(
+            "{what} must be [n, 3], got {:?}",
+            t.shape()
+        )));
+    }
+    if t.shape()[0] > 1 && t.strides()[..] != [3, 1] {
+        return Err(crate::Error::InvalidInput(format!(
+            "{what} must be contiguous, got strides {:?}",
+            t.strides()
+        )));
+    }
+    Ok(t.shape()[0])
+}
+
 /// Whether this device can do `Atomic<f32>` add.
 fn has_float_atomic_add(client: &Client) -> bool {
     client
@@ -269,7 +306,7 @@ fn fused_binary(
         )));
     }
     let n: usize = lhs.shape().iter().product();
-    let output = TensorHandle::empty(client, lhs.shape().clone(), f32_storage());
+    let output = empty_contiguous(client, lhs.shape().clone(), f32_storage());
 
     let op_code = match op {
         FusedOp::AddRelu => 0u32,
@@ -299,7 +336,7 @@ fn fused_unary(
 ) -> crate::Result<TensorHandle> {
     let client = ctx.client();
     let n: usize = input.shape().iter().product();
-    let output = TensorHandle::empty(client, input.shape().clone(), f32_storage());
+    let output = empty_contiguous(client, input.shape().clone(), f32_storage());
 
     unsafe {
         fused::fused_unary_kernel::launch_unchecked(
@@ -821,7 +858,7 @@ pub fn conv2d(
 
     let client = ctx.client();
     let (batch, c_out, out_h, out_w) = conv2d_output_shape(input, weights, stride, padding)?;
-    let output = TensorHandle::empty(client, vec![batch, c_out, out_h, out_w], f32_storage());
+    let output = empty_contiguous(client, vec![batch, c_out, out_h, out_w], f32_storage());
     if batch == 0 || c_out == 0 || out_h == 0 || out_w == 0 {
         return Ok(output);
     }
@@ -886,7 +923,7 @@ pub fn conv2d_tiled(
 ) -> crate::Result<TensorHandle> {
     let client = ctx.client();
     let (batch, c_out, out_h, out_w) = conv2d_output_shape(input, weights, stride, padding)?;
-    let output = TensorHandle::empty(client, vec![batch, c_out, out_h, out_w], f32_storage());
+    let output = empty_contiguous(client, vec![batch, c_out, out_h, out_w], f32_storage());
     if batch == 0 || c_out == 0 || out_h == 0 || out_w == 0 {
         return Ok(output);
     }
@@ -967,7 +1004,7 @@ pub fn depthwise_conv2d(
     let out_h = conv_output_extent(h, k, stride, padding)?;
     let out_w = conv_output_extent(w, k, stride, padding)?;
 
-    let output = TensorHandle::empty(client, vec![batch, channels, out_h, out_w], f32_storage());
+    let output = empty_contiguous(client, vec![batch, channels, out_h, out_w], f32_storage());
 
     unsafe {
         conv2d_opt::depthwise_conv2d_kernel::launch_unchecked(
@@ -1029,7 +1066,7 @@ pub fn transposed_conv2d(
     let out_h = out_h - 2 * padding + output_padding;
     let out_w = out_w - 2 * padding + output_padding;
 
-    let output = TensorHandle::empty(client, vec![batch, c_out, out_h, out_w], f32_storage());
+    let output = empty_contiguous(client, vec![batch, c_out, out_h, out_w], f32_storage());
 
     unsafe {
         conv2d_opt::transposed_conv2d_kernel::launch_unchecked(
@@ -1230,7 +1267,7 @@ pub fn partial_block_sum(
     }
     let blocks = (len + block_size - 1) / block_size;
 
-    let output = TensorHandle::empty(client, vec![blocks], f32_storage());
+    let output = empty_contiguous(client, vec![blocks], f32_storage());
 
     unsafe {
         reduction_opt::block_sum_kernel::launch_unchecked(
@@ -1327,8 +1364,8 @@ pub fn argmax(ctx: &OptimizedContext, input: &TensorHandle) -> crate::Result<(f3
     }
     let block_size = 256usize;
     let blocks = (len + block_size - 1) / block_size;
-    let values = TensorHandle::empty(client, vec![blocks], f32_storage());
-    let indices = TensorHandle::empty(client, vec![blocks], u32_storage());
+    let values = empty_contiguous(client, vec![blocks], f32_storage());
+    let indices = empty_contiguous(client, vec![blocks], u32_storage());
 
     unsafe {
         reduction_opt::block_argmax_kernel::launch_unchecked(
@@ -1371,8 +1408,8 @@ pub fn element_values_and_indices(
         return Err(crate::Error::InvalidInput("input must be non-empty".into()));
     }
 
-    let values = TensorHandle::empty(client, vec![len], f32_storage());
-    let indices = TensorHandle::empty(client, vec![len], u32_storage());
+    let values = empty_contiguous(client, vec![len], f32_storage());
+    let indices = empty_contiguous(client, vec![len], u32_storage());
 
     unsafe {
         reduction_opt::values_and_indices_kernel::launch_unchecked(
@@ -1593,21 +1630,18 @@ pub fn pairwise_squared_distance(
     points: &TensorHandle,
 ) -> crate::Result<TensorHandle> {
     let client = ctx.client();
-    if points.shape().len() != 2 || points.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(format!(
-            "points must be [n, 3], got {:?}",
-            points.shape()
-        )));
-    }
-    let num_points = points.shape()[0];
-    let total = num_points * num_points;
-    if (total as u64) > (u32::MAX as u64) {
-        return Err(crate::Error::InvalidInput(
-            "n^2 exceeds the addressable size of a 1D launch".into(),
-        ));
-    }
+    let num_points = expect_points(points, "points")?;
+    let total = num_points
+        .checked_mul(num_points)
+        .filter(|&total| total as u64 <= u32::MAX as u64)
+        .ok_or_else(|| {
+            crate::Error::InvalidInput("n^2 exceeds the addressable size of a 1D launch".into())
+        })?;
 
-    let output = TensorHandle::empty(client, vec![num_points, num_points], f32_storage());
+    let output = empty_contiguous(client, vec![num_points, num_points], f32_storage());
+    if num_points == 0 {
+        return Ok(output);
+    }
 
     unsafe {
         pointcloud_opt::pairwise_distance_kernel::launch_unchecked(
@@ -1636,12 +1670,6 @@ pub fn morton_codes(
     num_bits: u32,
 ) -> crate::Result<TensorHandle> {
     let client = ctx.client();
-    if points.shape().len() != 2 || points.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(format!(
-            "points must be [n, 3], got {:?}",
-            points.shape()
-        )));
-    }
     if num_bits == 0 || num_bits > 10 {
         return Err(crate::Error::InvalidInput(format!(
             "num_bits must be in 1..=10, got {num_bits}"
@@ -1652,9 +1680,12 @@ pub fn morton_codes(
             "max_bound ({max_bound}) must exceed min_bound ({min_bound})"
         )));
     }
-    let num_points = points.shape()[0];
+    let num_points = expect_points(points, "points")?;
 
-    let codes = TensorHandle::empty(client, vec![num_points], u32_storage());
+    let codes = empty_contiguous(client, vec![num_points], u32_storage());
+    if num_points == 0 {
+        return Ok(codes);
+    }
 
     unsafe {
         pointcloud_opt::morton_code_kernel::launch_unchecked(
@@ -1712,8 +1743,8 @@ pub fn knn(
     let num_points = points.shape()[0];
     let num_queries = queries.shape()[0];
 
-    let distances = TensorHandle::empty(client, vec![num_queries, k], f32_storage());
-    let indices = TensorHandle::empty(client, vec![num_queries, k], u32_storage());
+    let distances = empty_contiguous(client, vec![num_queries, k], f32_storage());
+    let indices = empty_contiguous(client, vec![num_queries, k], u32_storage());
 
     unsafe {
         pointcloud_opt::knn_early_stop_kernel::launch_unchecked(
@@ -1904,7 +1935,7 @@ pub fn point_to_plane_icp(
         ));
     }
 
-    let residuals = TensorHandle::empty(client, vec![num_points], f32_storage());
+    let residuals = empty_contiguous(client, vec![num_points], f32_storage());
 
     unsafe {
         icp_opt::point_to_plane_icp_kernel::launch_unchecked(
@@ -1954,7 +1985,7 @@ pub fn icp_jacobian_rows(
         ));
     }
 
-    let jacobian = TensorHandle::empty(client, vec![num_points, 6], f32_storage());
+    let jacobian = empty_contiguous(client, vec![num_points, 6], f32_storage());
 
     unsafe {
         icp_opt::jacobian_row_kernel::launch_unchecked(
@@ -2006,16 +2037,6 @@ pub fn accumulate_normal_equations(
         }
     }
     Ok((jtj, jtr))
-}
-
-fn expect_points(t: &TensorHandle, what: &str) -> crate::Result<usize> {
-    if t.shape().len() != 2 || t.shape()[1] != 3 {
-        return Err(crate::Error::InvalidInput(format!(
-            "{what} must be [n, 3], got {:?}",
-            t.shape()
-        )));
-    }
-    Ok(t.shape()[0])
 }
 
 // ============================================================================
