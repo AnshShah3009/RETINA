@@ -11,6 +11,8 @@ use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 use cubecl::zspace::Shape;
 
+use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
+
 /// Storage type for `f32` tensors.
 #[inline]
 pub fn f32_storage() -> ElemType {
@@ -196,8 +198,15 @@ pub enum UnOp {
 }
 
 #[cube(launch_unchecked)]
-fn bin_kernel(lhs: &Tensor<f32>, rhs: &Tensor<f32>, output: &mut Tensor<f32>, n: usize, op: u32) {
-    let i = ABSOLUTE_POS;
+fn bin_kernel(
+    grid: Grid,
+    lhs: &Tensor<f32>,
+    rhs: &Tensor<f32>,
+    output: &mut Tensor<f32>,
+    n: usize,
+    op: u32,
+) {
+    let i = grid.unit();
     if i >= n {
         terminate!();
     }
@@ -214,8 +223,8 @@ fn bin_kernel(lhs: &Tensor<f32>, rhs: &Tensor<f32>, output: &mut Tensor<f32>, n:
 }
 
 #[cube(launch_unchecked)]
-fn un_kernel(input: &Tensor<f32>, output: &mut Tensor<f32>, n: usize, op: u32) {
-    let i = ABSOLUTE_POS;
+fn un_kernel(grid: Grid, input: &Tensor<f32>, output: &mut Tensor<f32>, n: usize, op: u32) {
+    let i = grid.unit();
     if i >= n {
         terminate!();
     }
@@ -254,18 +263,27 @@ pub fn binary_elemwise(
         BinOp::Mul => 2u32,
     };
 
-    unsafe {
-        bin_kernel::launch_unchecked(
-            client,
-            cubes_for(n),
-            CubeDim::new_1d(CUBE_DIM),
-            packed(client, lhs).into_arg(),
-            packed(client, rhs).into_arg(),
-            output.clone().into_arg(),
-            n,
-            op_code,
-        )
-    };
+    let lhs = packed(client, lhs);
+    let rhs = packed(client, rhs);
+    launch::run(
+        client,
+        Kernel::new("proto::bin_kernel"),
+        1,
+        cubes_for(n),
+        |cubes, grid| unsafe {
+            bin_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                lhs.clone().into_arg(),
+                rhs.clone().into_arg(),
+                output.clone().into_arg(),
+                n,
+                op_code,
+            )
+        },
+    );
 
     Ok(output)
 }
@@ -285,17 +303,25 @@ pub fn unary_elemwise(
         UnOp::Tanh => 2u32,
     };
 
-    unsafe {
-        un_kernel::launch_unchecked(
-            client,
-            cubes_for(n),
-            CubeDim::new_1d(CUBE_DIM),
-            packed(client, input).into_arg(),
-            output.clone().into_arg(),
-            n,
-            op_code,
-        )
-    };
+    let input = packed(client, input);
+    launch::run(
+        client,
+        Kernel::new("proto::un_kernel"),
+        1,
+        cubes_for(n),
+        |cubes, grid| unsafe {
+            un_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                input.clone().into_arg(),
+                output.clone().into_arg(),
+                n,
+                op_code,
+            )
+        },
+    );
 
     Ok(output)
 }
@@ -306,8 +332,16 @@ pub fn unary_elemwise(
 
 /// `C[i, j] = sum_k A[i, k] * B[k, j]`, one unit per output element.
 #[cube(launch_unchecked)]
-fn matmul_kernel(a: &Tensor<f32>, b: &Tensor<f32>, c: &mut Tensor<f32>, m: u32, n: u32, k: u32) {
-    let idx = ABSOLUTE_POS;
+fn matmul_kernel(
+    grid: Grid,
+    a: &Tensor<f32>,
+    b: &Tensor<f32>,
+    c: &mut Tensor<f32>,
+    m: u32,
+    n: u32,
+    k: u32,
+) {
+    let idx = grid.unit();
     let mi = m as usize;
     let ni = n as usize;
     let ki = k as usize;
@@ -349,19 +383,28 @@ pub fn launch_matmul(
 
     let c = empty(client, vec![m, n], f32_storage());
 
-    unsafe {
-        matmul_kernel::launch_unchecked(
-            client,
-            cubes_for(m * n),
-            CubeDim::new_1d(CUBE_DIM),
-            packed(client, a).into_arg(),
-            packed(client, b).into_arg(),
-            c.clone().into_arg(),
-            m as u32,
-            n as u32,
-            k as u32,
-        )
-    };
+    let a = packed(client, a);
+    let b = packed(client, b);
+    launch::run(
+        client,
+        Kernel::new("proto::matmul_kernel"),
+        k,
+        cubes_for(m * n),
+        |cubes, grid| unsafe {
+            matmul_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                a.clone().into_arg(),
+                b.clone().into_arg(),
+                c.clone().into_arg(),
+                m as u32,
+                n as u32,
+                k as u32,
+            )
+        },
+    );
 
     Ok(c)
 }
@@ -386,6 +429,7 @@ const REDUCE_RUN: usize = 64;
 /// `[outer, ceil(axis_len / run), inner]`, and each unit folds one run.
 #[cube(launch_unchecked)]
 fn reduce_kernel(
+    grid: Grid,
     input: &Tensor<f32>,
     output: &mut Tensor<f32>,
     outputs: usize,
@@ -395,7 +439,7 @@ fn reduce_kernel(
     divisor: f32,
     op: u32,
 ) {
-    let idx = ABSOLUTE_POS;
+    let idx = grid.unit();
     if idx >= outputs {
         terminate!();
     }
@@ -472,21 +516,28 @@ pub fn reduce(
             1.0
         };
         let output = empty(client, vec![outputs], f32_storage());
-        unsafe {
-            reduce_kernel::launch_unchecked(
-                client,
-                cubes_for(outputs),
-                CubeDim::new_1d(CUBE_DIM),
-                current.into_arg(),
-                output.clone().into_arg(),
-                outputs,
-                axis_len,
-                inner,
-                REDUCE_RUN,
-                divisor,
-                op_code,
-            )
-        };
+        launch::run(
+            client,
+            Kernel::new("proto::reduce_kernel"),
+            REDUCE_RUN.min(axis_len),
+            cubes_for(outputs),
+            |cubes, grid| unsafe {
+                reduce_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(CUBE_DIM),
+                    grid,
+                    current.clone().into_arg(),
+                    output.clone().into_arg(),
+                    outputs,
+                    axis_len,
+                    inner,
+                    REDUCE_RUN,
+                    divisor,
+                    op_code,
+                )
+            },
+        );
         current = output;
         axis_len = runs;
         if runs == 1 {

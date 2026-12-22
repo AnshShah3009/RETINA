@@ -94,45 +94,37 @@ pub fn normals_cpu_analytic(
     normals
 }
 
-pub fn compute_normals(
+/// Minimum and maximum corner of the first `num_points` (at least one) points
+/// `(x, y, z, _)` in `points`.
+pub(super) fn bounds(
     ctx: &GpuContext,
-    points: &Tensor<f32, GpuStorage<f32>>,
-    k_neighbors: u32,
-) -> Result<Tensor<f32, GpuStorage<f32>>> {
-    let num_points = points.shape.height;
-    // No points - also a cloud with rows but no channels, whose zero-size
-    // buffer cannot be bound: no normals, as on the CPU.
-    if num_points == 0 || points.shape.len() == 0 {
-        return Ok(points.clone());
-    }
-
-    let device = &ctx.device;
-    let queue = &ctx.queue;
-    let num_points_u32 = num_points as u32;
-
-    // 1. Compute Bounds (Min/Max)
+    points: &wgpu::Buffer,
+    num_points: u32,
+) -> Result<([f32; 3], [f32; 3])> {
     let workgroup_size = 256u32;
-    let num_workgroups = num_points_u32.div_ceil(workgroup_size);
+    let num_workgroups = num_points.div_ceil(workgroup_size);
     let bounds_buf = ctx.get_buffer(
         (num_workgroups * 32) as u64, // 32 bytes per Bounds (2x vec4)
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     );
-    let num_points_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Num Points Uniform"),
-        // WebGPU/Metal require uniform bindings to be a multiple of 16 bytes.
-        contents: bytemuck::bytes_of(&[num_points_u32, 0u32, 0u32, 0u32]),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
+    let num_points_buf = ctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Num Points Uniform"),
+            // WebGPU/Metal require uniform bindings to be a multiple of 16 bytes.
+            contents: bytemuck::bytes_of(&[num_points, 0u32, 0u32, 0u32]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
 
     let bounds_source = include_str!("pointcloud_bounds.wgsl");
     let bounds_pipeline = ctx.create_compute_pipeline(bounds_source, "main");
-    let bounds_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let bounds_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("PC Bounds BG"),
         layout: &bounds_pipeline.get_bind_group_layout(0),
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: points.storage.buffer().as_entire_binding(),
+                resource: points.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
@@ -145,21 +137,18 @@ pub fn compute_normals(
         ],
     });
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&bounds_pipeline);
-        pass.set_bind_group(0, &bounds_bg, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(num_workgroups);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    queue.submit(std::iter::once(encoder.finish()));
+    ctx.run_kernel(
+        &bounds_pipeline,
+        &[&bounds_bg],
+        crate::gpu_kernels::dispatch_groups_1d(num_workgroups),
+        1,
+    );
 
     // Download and finish bounds on CPU
     use crate::gpu_kernels::buffer_utils::read_buffer;
     let partial_bounds: Vec<f32> = pollster::block_on(read_buffer(
-        device.clone(),
-        queue,
+        ctx.device.clone(),
+        &ctx.queue,
         &bounds_buf,
         0,
         (num_workgroups * 32) as usize,
@@ -177,6 +166,26 @@ pub fn compute_normals(
             max_bound[i] = max_bound[i].max(chunk[i + 4]);
         }
     }
+    Ok((min_bound, max_bound))
+}
+
+pub fn compute_normals(
+    ctx: &GpuContext,
+    points: &Tensor<f32, GpuStorage<f32>>,
+    k_neighbors: u32,
+) -> Result<Tensor<f32, GpuStorage<f32>>> {
+    let num_points = points.shape.height;
+    // No points - also a cloud with rows but no channels, whose zero-size
+    // buffer cannot be bound: no normals, as on the CPU.
+    if num_points == 0 || points.shape.len() == 0 {
+        return Ok(points.clone());
+    }
+
+    let device = &ctx.device;
+    let num_points_u32 = num_points as u32;
+
+    // 1. Compute Bounds (Min/Max)
+    let (min_bound, max_bound) = bounds(ctx, points.storage.buffer(), num_points_u32)?;
 
     let span = (max_bound[0] - min_bound[0])
         .max(max_bound[1] - min_bound[1])
@@ -240,15 +249,12 @@ pub fn compute_normals(
         ],
     });
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&morton_pipeline);
-        pass.set_bind_group(0, &morton_bg, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_points_u32, 256);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    queue.submit(std::iter::once(encoder.finish()));
+    ctx.run_kernel(
+        &morton_pipeline,
+        &[&morton_bg],
+        crate::gpu_kernels::dispatch_1d(num_points_u32, 256),
+        1,
+    );
 
     // 3. GPU Radix Sort (Key-Value)
     let codes_tensor = Tensor {
@@ -326,15 +332,12 @@ pub fn compute_normals(
         ],
     });
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&knn_pipeline);
-        pass.set_bind_group(0, &knn_bg, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_points_u32, 256);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    queue.submit(std::iter::once(encoder.finish()));
+    ctx.run_kernel(
+        &knn_pipeline,
+        &[&knn_bg],
+        crate::gpu_kernels::dispatch_1d(num_points_u32, 256),
+        1,
+    );
 
     // 5. Batch PCA
     let normals_buf = ctx.get_buffer(
@@ -343,6 +346,12 @@ pub fn compute_normals(
     );
     let pca_source = include_str!("pointcloud_normals_batch_pca.wgsl");
     let pca_pipeline = ctx.create_compute_pipeline(pca_source, "main");
+    let num_points_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Num Points Uniform"),
+        // WebGPU/Metal require uniform bindings to be a multiple of 16 bytes.
+        contents: bytemuck::bytes_of(&[num_points_u32, 0u32, 0u32, 0u32]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
     let pca_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Batch PCA BG"),
         layout: &pca_pipeline.get_bind_group_layout(0),
@@ -362,15 +371,12 @@ pub fn compute_normals(
         ],
     });
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pca_pipeline);
-        pass.set_bind_group(0, &pca_bg, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_points_u32, 256);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    queue.submit(std::iter::once(encoder.finish()));
+    ctx.run_kernel(
+        &pca_pipeline,
+        &[&pca_bg],
+        crate::gpu_kernels::dispatch_1d(num_points_u32, 256),
+        1,
+    );
 
     ctx.return_buffer(
         covs_buf,
@@ -434,15 +440,12 @@ pub fn compute_normals_from_covariances_gpu(
         ],
     });
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(n as u32, 256);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    queue.submit(std::iter::once(encoder.finish()));
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        crate::gpu_kernels::dispatch_1d(n as u32, 256),
+        1,
+    );
 
     let result_raw: Vec<[f32; 4]> =
         pollster::block_on(read_buffer(device.clone(), queue, &normals_buf, 0, n * 16))?;
@@ -456,10 +459,13 @@ pub fn compute_normals_from_covariances_gpu(
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct FastGpuParams {
-    num_points: f32,
-    k_neighbors: f32,
-    voxel_size: f32,
-    padding: f32,
+    num_points: u32,
+    k_neighbors: u32,
+    first: u32,
+    end: u32,
+    first_query: u32,
+    end_query: u32,
+    _pad: [u32; 2],
 }
 
 pub fn compute_normals_fast_gpu(
@@ -475,57 +481,47 @@ pub fn compute_normals_fast_gpu(
     }
 
     let device = &ctx.device;
-    let queue = &ctx.queue;
 
     let normals_buf = ctx.get_buffer(
         (num_points * 16) as u64,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     );
 
-    let params = FastGpuParams {
-        num_points: num_points as f32,
-        k_neighbors: k_neighbors as f32,
-        voxel_size: 0.0,
-        padding: 0.0,
-    };
-    let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Fast GPU Params"),
-        contents: bytemuck::bytes_of(&params),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-
     let shader_source = include_str!("pointcloud_normals_fast_gpu.wgsl");
     let pipeline = ctx.create_compute_pipeline(shader_source, "main");
 
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Fast GPU Normals BG"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: points.storage.buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: normals_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: params_buf.as_entire_binding(),
-            },
-        ],
+    // The neighbours found so far, kept between passes over the points, for a
+    // bounded number of queries at a time: 128 bytes each.
+    const QUERIES: u32 = 1 << 16;
+    let num_points_u32 = num_points as u32;
+    let neighbors = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Fast GPU Normals Neighbours"),
+        size: u64::from(num_points_u32.min(QUERIES)) * 128,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
     });
-
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        // Shader is @workgroup_size(256): one workgroup per 256 points.
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_points as u32, 256);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
+    for first_query in (0..num_points_u32).step_by(QUERIES as usize) {
+        let end_query = num_points_u32.min(first_query.saturating_add(QUERIES));
+        let groups = super::dispatch_1d(end_query - first_query, 256);
+        super::run_in_passes(ctx, &pipeline, groups, num_points_u32, |range| {
+            let params = FastGpuParams {
+                num_points: num_points_u32,
+                k_neighbors,
+                first: range.start,
+                end: range.end,
+                first_query,
+                end_query,
+                _pad: [0; 2],
+            };
+            let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Fast GPU Params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let buffers = [points.storage.buffer(), &normals_buf, &params, &neighbors];
+            vec![super::bind_buffers(ctx, &pipeline, 0, &buffers)]
+        });
     }
-    queue.submit(std::iter::once(encoder.finish()));
 
     Ok(Tensor {
         storage: GpuStorage::from_buffer(Arc::new(normals_buf), num_points * 4),

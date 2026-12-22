@@ -883,8 +883,8 @@ fn as_vec4(points: &[f32]) -> Vec<[f32; 4]> {
         .collect()
 }
 
-/// Submit one compute pass of `source` over `buffers`, bound in order.
-fn dispatch_wgsl(source: &str, buffers: &[&wgpu::Buffer], groups: u32) {
+/// Run `source` over `buffers`, bound in order. `work` as for `run_kernel`.
+fn dispatch_wgsl(source: &str, buffers: &[&wgpu::Buffer], groups: u32, work: u64) {
     let gpu = gpu();
     let pipeline = gpu.create_compute_pipeline(source, "main");
     let entries: Vec<_> = buffers
@@ -900,14 +900,7 @@ fn dispatch_wgsl(source: &str, buffers: &[&wgpu::Buffer], groups: u32) {
         layout: &pipeline.get_bind_group_layout(0),
         entries: &entries,
     });
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(groups, 1, 1);
-    }
-    gpu.queue.submit([encoder.finish()]);
+    gpu.run_kernel(&pipeline, &[&group], (groups, 1, 1), work);
 }
 
 fn read_wgsl(buffer: &wgpu::Buffer, bytes: usize) -> Vec<f32> {
@@ -944,19 +937,25 @@ fn timing_knn_against_knn_bruteforce_wgsl() {
                 create_buffer(&gpu.device, &as_vec4(&points), Usage::STORAGE),
                 create_buffer(&gpu.device, &as_vec4(&queries), Usage::STORAGE),
                 create_buffer_uninit(&gpu.device, bytes, Usage::STORAGE | Usage::COPY_SRC),
-                create_buffer(
-                    &gpu.device,
-                    &[[n as u32, k as u32, nq as u32, 0]],
-                    Usage::UNIFORM,
-                ),
             ];
             let want = std::cell::RefCell::new(Vec::new());
             let run_wgsl = || {
-                dispatch_wgsl(
-                    include_str!("../src/gpu_kernels/knn_bruteforce.wgsl"),
-                    &buffers.each_ref(),
-                    (nq as u32).div_ceil(64),
-                );
+                // The passes of `gpu_kernels::run_in_passes`.
+                for first in (0..n as u32).step_by(1 << 14) {
+                    let end = (n as u32).min(first + (1 << 14));
+                    let params = create_buffer(
+                        &gpu.device,
+                        &[[first, end, k as u32, nq as u32]],
+                        Usage::UNIFORM,
+                    );
+                    let [points, queries, results] = &buffers;
+                    dispatch_wgsl(
+                        include_str!("../src/gpu_kernels/knn_bruteforce.wgsl"),
+                        &[points, queries, results, &params],
+                        (nq as u32).div_ceil(64),
+                        (end - first).into(),
+                    );
+                }
                 *want.borrow_mut() = read_wgsl(&buffers[2], bytes);
             };
             let mut runs: Vec<(&str, Box<dyn FnMut()>)> = vec![("WGSL", Box::new(run_wgsl))];
@@ -993,14 +992,10 @@ fn wgsl_cloud(points: &[f32]) -> cv_hal::GpuTensor<f32> {
     }
 }
 
-/// Normal equations over given pairs. "WGSL fn" is `icp::icp_accumulate`, which
-/// reads both clouds back to interleave them on the host; "WGSL kernel" is its
-/// shader alone, with every input resident.
+/// Normal equations over given pairs.
 #[test]
 #[ignore = "timing"]
 fn timing_icp_accumulate_against_wgsl() {
-    use cv_hal::gpu_kernels::buffer_utils::create_buffer;
-    use wgpu::BufferUsages as Usage;
     for n in [10_000, 100_000, 1_000_000] {
         let (target, normals) = surface(n, 12345);
         let (source, _) = surface(n, 777);
@@ -1012,41 +1007,13 @@ fn timing_icp_accumulate_against_wgsl() {
             wgsl_cloud(&normals),
         );
 
-        let device = &gpu().device;
-        let interleaved: Vec<[f32; 4]> = as_vec4(&source)
-            .into_iter()
-            .zip(as_vec4(&target))
-            .flat_map(|(s, t)| [s, t])
-            .collect();
-        let mut params = [0f32; 20];
-        params[4..].copy_from_slice(pose().as_slice());
-        let accumulator = Usage::STORAGE | Usage::COPY_SRC;
-        let point_pairs = create_buffer(device, &interleaved, Usage::STORAGE);
-        let normal_buffer = create_buffer(device, &as_vec4(&normals), Usage::STORAGE);
-        let pair_buffer = create_buffer(device, &flat, Usage::STORAGE);
-        let params = create_buffer(device, &params, Usage::UNIFORM);
-
-        let mut runs: Vec<(&str, Box<dyn FnMut()>)> = vec![
-            (
-                "WGSL fn",
-                Box::new(|| {
-                    cv_hal::gpu_kernels::icp::icp_accumulate(gpu(), &ws, &wt, &wn, &pairs, &pose())
-                        .unwrap();
-                }),
-            ),
-            (
-                "WGSL kernel",
-                Box::new(|| {
-                    let sums = create_buffer(device, &[0f32; 42], accumulator);
-                    dispatch_wgsl(
-                        include_str!("../shaders/icp_accumulate.wgsl"),
-                        &[&point_pairs, &normal_buffer, &pair_buffer, &sums, &params],
-                        (n as u32).div_ceil(256),
-                    );
-                    assert!(read_wgsl(&sums, 42 * 4)[0] > 0.0);
-                }),
-            ),
-        ];
+        let mut runs: Vec<(&str, Box<dyn FnMut()>)> = vec![(
+            "WGSL",
+            Box::new(|| {
+                cv_hal::gpu_kernels::icp::icp_accumulate(gpu(), &ws, &wt, &wn, &pairs, &pose())
+                    .unwrap();
+            }),
+        )];
         for (name, c) in clients() {
             let (s, t, m) = (
                 up_points(&c, &source),

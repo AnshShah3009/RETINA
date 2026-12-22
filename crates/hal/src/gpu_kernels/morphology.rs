@@ -138,12 +138,6 @@ pub fn morphology(
     let mut current_dst: &wgpu::Buffer = &output_buffer;
 
     for i in 0..iterations {
-        let mut encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Morph Pass"),
-            });
-
         let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Morph Bind Group"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -168,13 +162,13 @@ pub fn morphology(
         });
 
         {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            let (x, y, z) = super::dispatch_1d(len_u32.div_ceil(4), 64);
-            pass.dispatch_workgroups(x, y, z);
+            ctx.run_kernel(
+                &pipeline,
+                &[&bind_group],
+                super::dispatch_1d(len_u32.div_ceil(4), 64),
+                (kw * kh) as u64,
+            );
         }
-        ctx.submit(encoder);
 
         // Swap for next iteration
         if i + 1 < iterations {
