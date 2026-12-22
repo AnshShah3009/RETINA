@@ -1,13 +1,14 @@
-//! RGB/BGR to and from HSV, HLS, Lab, Luv, YCrCb, YUV and XYZ, with the
+//! RGB/BGR to and from HSV, HLS, Lab, Luv, YCrCb, YUV, XYZ and Oklab, with the
 //! numbers `cv2.cvtColor` produces.
 //!
-//! The formulas, fixed-point constants and lookup tables follow OpenCV 4.13's
-//! `color_hsv.simd.hpp`, `color_lab.cpp` and `color_yuv.simd.hpp` (Apache-2.0).
+//! The formulas, fixed-point constants and lookup tables follow OpenCV 5.1's
+//! `color_hsv.simd.hpp`, `color_lab.cpp`, `color_yuv.simd.hpp` and
+//! `color_oklab.cpp` (Apache-2.0).
 //! The 8-bit conversions are checked against `cv2` on all 2^24 colours, see
 //! `tests/color_space_opencv_parity.rs`.
 
 use crate::Result;
-use fearless_simd::{Level, Simd, dispatch, f32x4, f32x8, mask32x8, prelude::*};
+use fearless_simd::{Level, Simd, dispatch, f32x4, f32x8, f64x4, mask32x8, prelude::*};
 use fearless_simd::{u8x16, u8x32, u32x8};
 use rayon::prelude::*;
 use std::sync::LazyLock;
@@ -27,9 +28,9 @@ pub enum ChannelOrder {
 /// [`model_to_rgb`] convert to and from.
 ///
 /// `f32` input and output is in OpenCV's `CV_32F` ranges: RGB, S, V, L (of
-/// HLS), Y, Cr, Cb, X and Z are nominally `0..=1`, hue is in degrees
+/// HLS and Oklab), Y, Cr, Cb, X and Z are nominally `0..=1`, hue is in degrees
 /// `0..=360`, and Lab and Luv have `L` in `0..=100` with signed `a`, `b`, `u`
-/// and `v`.
+/// and `v`. Oklab's `a` and `b` are signed and small, `-0.4..=0.4` for sRGB.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColorModel {
     /// Hue, saturation, value (`COLOR_RGB2HSV`). 8-bit hue is degrees / 2, so
@@ -59,6 +60,11 @@ pub enum ColorModel {
     Yuv,
     /// CIE XYZ of RGB taken as linear, D65 white point (`COLOR_RGB2XYZ`).
     Xyz,
+    /// Bjorn Ottosson's Oklab of sRGB (`COLOR_RGB2Oklab`, new in OpenCV 5): a
+    /// perceptual space whose distances and gradients follow the eye better
+    /// than Lab's, mostly for blues. 8-bit channels are `L * 255`,
+    /// `a * 255 + 128`, `b * 255 + 128`.
+    Oklab,
 }
 
 /// Channel type of [`rgb_to_model`] and [`model_to_rgb`]: `u8` or `f32`.
@@ -79,7 +85,7 @@ mod private {
 ///
 /// `src` and `dst` hold three channels per pixel and must have the same
 /// length; any number of pixels is accepted, including none. 8-bit results are
-/// the bytes OpenCV 4.13 returns. (Its Intel IPP path rounds
+/// the bytes OpenCV 5.1 returns. (Its Intel IPP path rounds
 /// [`ColorModel::HlsFull`] differently; this follows OpenCV's own code.) `f32`
 /// results agree with OpenCV to a few units in the last place.
 ///
@@ -481,6 +487,7 @@ impl private::Convert for u8 {
             ColorModel::YCrCb => run.vector(RgbToYCrCbBytes(11682.0, 9241.0)),
             ColorModel::Yuv => run.vector(RgbToYuvBytes(14369.0, 8061.0)),
             ColorModel::Xyz => run.vector(MatrixBytes(&RGB_TO_XYZ_Q12)),
+            ColorModel::Oklab => run.vector(RgbToOklabBytes(&OKLAB)),
         }
     }
 
@@ -502,6 +509,7 @@ impl private::Convert for u8 {
             ColorModel::YCrCb => run.vector(YCrCbBytesToRgb([22987.0, -11698.0, -5636.0, 29049.0])),
             ColorModel::Yuv => run.vector(YuvBytesToRgb([18678.0, -9519.0, -6472.0, 33292.0])),
             ColorModel::Xyz => run.vector(MatrixBytes(&XYZ_TO_RGB_Q12)),
+            ColorModel::Oklab => run.vector(OklabBytesToRgb(&OKLAB)),
         }
     }
 }
@@ -522,6 +530,7 @@ impl private::Convert for f32 {
             ColorModel::YCrCb => run.vector(RgbToYCrCb(0.713, 0.564)),
             ColorModel::Yuv => run.vector(RgbToYuv(0.877, 0.492)),
             ColorModel::Xyz => run.vector(Matrix(&RGB_TO_XYZ)),
+            ColorModel::Oklab => run.vector(RgbToOklab()),
         }
     }
 
@@ -540,6 +549,7 @@ impl private::Convert for f32 {
             ColorModel::YCrCb => run.vector(YCrCbToRgb([1.403, -0.714, -0.344, 1.773])),
             ColorModel::Yuv => run.vector(YuvToRgb([1.140, -0.581, -0.395, 2.032])),
             ColorModel::Xyz => run.vector(Matrix(&XYZ_TO_RGB)),
+            ColorModel::Oklab => run.vector(OklabToRgb()),
         }
     }
 }
@@ -1337,5 +1347,199 @@ fn luv_to_rgb_u8() -> impl Fn([u8; 3]) -> [u8; 3] {
         let z = zm / 256 + zm / 65536;
         let xyz = [(x as i32).clamp(0, 2 * BASE), y, z.clamp(0, 2 * BASE)];
         linear_to_rgb_u8(&m, xyz, inv_gamma)
+    }
+}
+
+/// Linear light of an sRGB value, in `f32` like `color_oklab.cpp`; the Lab
+/// tables are made in `f64`.
+#[inline(always)]
+fn srgb_to_linear_f32(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c * (1.0 / 12.92)
+    } else {
+        ((c + 0.055) * (1.0 / 1.055)).powf(2.4)
+    }
+}
+
+/// sRGB value of linear light. Less than none is black.
+#[inline(always)]
+fn linear_to_srgb_f32(c: f32) -> f32 {
+    let c = if c < 0.0 { 0.0 } else { c };
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Oklab of linear sRGB, <https://bottosson.github.io/posts/oklab/>.
+#[inline(always)]
+#[allow(clippy::excessive_precision)] // the published digits
+fn linear_to_oklab<S: Simd>(rgb: [f32x8<S>; 3]) -> [f32x8<S>; 3] {
+    let l = cube_root_lanes(dot_lanes(
+        [0.412_221_470_8, 0.536_332_536_3, 0.051_445_992_9],
+        rgb,
+    ));
+    let m = cube_root_lanes(dot_lanes(
+        [0.211_903_498_2, 0.680_699_545_1, 0.107_396_956_6],
+        rgb,
+    ));
+    let s = cube_root_lanes(dot_lanes(
+        [0.088_302_461_9, 0.281_718_837_6, 0.629_978_700_5],
+        rgb,
+    ));
+    let cones = [l, m, s];
+    [
+        dot_lanes([0.210_454_255_3, 0.793_617_785_0, -0.004_072_046_8], cones),
+        dot_lanes([1.977_998_495_1, -2.428_592_205_0, 0.450_593_709_9], cones),
+        dot_lanes([0.025_904_037_1, 0.782_771_766_2, -0.808_675_766_0], cones),
+    ]
+}
+
+/// Linear sRGB of Oklab.
+#[inline(always)]
+#[allow(clippy::excessive_precision)] // the published digits
+fn oklab_to_linear<S: Simd>(lab: [f32x8<S>; 3]) -> [f32x8<S>; 3] {
+    let l = dot_lanes([1.0, 0.396_337_777_4, 0.215_803_757_3], lab);
+    let m = dot_lanes([1.0, -0.105_561_345_8, -0.063_854_172_8], lab);
+    let s = dot_lanes([1.0, -0.089_484_177_5, -1.291_485_548_0], lab);
+    let cones = [l * l * l, m * m * m, s * s * s];
+    [
+        dot_lanes([4.076_741_662_1, -3.307_711_591_3, 0.230_969_929_2], cones),
+        dot_lanes([-1.268_438_004_6, 2.609_757_401_1, -0.341_319_396_5], cones),
+        dot_lanes([-0.004_196_086_3, -0.703_418_614_7, 1.707_614_701_0], cones),
+    ]
+}
+
+/// OpenCV's `cubeRoot`: the approximation of [`cube_root`] rounded to the
+/// nearest `f32`, for either sign. Zero, NaN and the infinities stay as they
+/// are.
+#[inline(always)]
+fn cube_root_lanes<S: Simd>(x: f32x8<S>) -> f32x8<S> {
+    let magnitude = x.abs();
+    let bits: u32x8<S> = magnitude.bitcast();
+    // |x| = fraction * 8^exponent with the fraction in 0.125..1. `steps` is
+    // the exponent plus 42: a third of the biased exponent, rounded up.
+    let biased = bits >> 23;
+    let steps = ((biased + 2) * 0x5556) >> 16;
+    let fraction: f32x8<S> = (bits - ((steps * 3 - 126) << 23)).bitcast();
+    let scale: f32x8<S> = ((steps + (127 - 42)) << 23).bitcast();
+    let (low, high) = fraction.widen();
+    let root = cube_root_of_fraction(low).narrow(cube_root_of_fraction(high));
+    let special = magnitude.simd_eq(0.0) | !magnitude.simd_lt(f32::INFINITY);
+    special.select(x, (root * scale).copysign(x))
+}
+
+/// Ken Turkowski's rational approximation for `0.125..1.0`.
+#[inline(always)]
+fn cube_root_of_fraction<S: Simd>(x: f64x4<S>) -> f64x4<S> {
+    let above = x * 45.254_833_975_680_3 + 192.279_836_835_506_1;
+    let above = above * x + 119.165_482_428_558_16;
+    let above = above * x + 13.432_501_390_862_4;
+    let above = above * x + 0.163_616_122_658_575_4;
+    let below = x * 14.808_840_932_191_35 + 151.971_405_104_405_06;
+    let below = below * x + 168.525_441_410_156_83;
+    let below = below * x + 33.990_594_135_021_56;
+    let below = below * x + 1.0;
+    above / below
+}
+
+/// Applies a scalar function to every lane.
+#[inline(always)]
+fn each_lane<S: Simd>(simd: S, v: f32x8<S>, f: impl Fn(f32) -> f32) -> f32x8<S> {
+    let mut lanes = v.to_array();
+    for lane in &mut lanes {
+        *lane = f(*lane);
+    }
+    f32x8::load_array(simd, lanes)
+}
+
+kernels! {
+    RgbToOklab() = |simd, [r, g, b]| {
+        linear_to_oklab([
+            each_lane(simd, r, srgb_to_linear_f32),
+            each_lane(simd, g, srgb_to_linear_f32),
+            each_lane(simd, b, srgb_to_linear_f32),
+        ])
+    };
+
+    OklabToRgb() = |simd, lab| {
+        let [r, g, b] = oklab_to_linear(lab);
+        [
+            each_lane(simd, r, linear_to_srgb_f32),
+            each_lane(simd, g, linear_to_srgb_f32),
+            each_lane(simd, b, linear_to_srgb_f32),
+        ]
+    };
+
+    RgbToOklabBytes(tables: &'static Oklab) = |simd, [r, g, b]| {
+        let [l, a, b] = linear_to_oklab([
+            each_lane(simd, r, #[inline(always)] |v| tables.linear[usize::from(v as u8)]),
+            each_lane(simd, g, #[inline(always)] |v| tables.linear[usize::from(v as u8)]),
+            each_lane(simd, b, #[inline(always)] |v| tables.linear[usize::from(v as u8)]),
+        ]);
+        let (a, b) = (a * 255.0, b * 255.0);
+        [l * 255.0, a.round_ties_even() + 128.0, b.round_ties_even() + 128.0]
+    };
+
+    OklabBytesToRgb(tables: &'static Oklab) = |simd, [l, a, b]| {
+        let inv = 1.0 / 255.0;
+        let [r, g, b] = oklab_to_linear([l * inv, (a - 128.0) * inv, (b - 128.0) * inv]);
+        [
+            each_lane(simd, r, #[inline(always)] |v| tables.encode(v)),
+            each_lane(simd, g, #[inline(always)] |v| tables.encode(v)),
+            each_lane(simd, b, #[inline(always)] |v| tables.encode(v)),
+        ]
+    };
+}
+
+/// Steps of `Oklab::first` over `0..=1`.
+const ENCODE_STEPS: usize = 4096;
+
+/// The sRGB curve for bytes, both ways.
+struct Oklab {
+    /// Linear light of every byte.
+    linear: [f32; 256],
+    /// The least linear light that gives each byte, then infinity.
+    limits: [f32; 257],
+    /// The byte at the start of each step.
+    first: Vec<u8>,
+}
+
+static OKLAB: LazyLock<Oklab> = LazyLock::new(|| {
+    let byte = |c: f32| (linear_to_srgb_f32(c) * 255.0).round_ties_even() as u8;
+    let limits: [f32; 257] = std::array::from_fn(|k| {
+        if k > 255 {
+            return f32::INFINITY;
+        }
+        // Positive floats are in the order of their bits.
+        let (mut low, mut high) = (0, 1.0f32.to_bits());
+        while low < high {
+            let middle = (low + high) / 2;
+            if usize::from(byte(f32::from_bits(middle))) >= k {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        f32::from_bits(low)
+    });
+    Oklab {
+        linear: std::array::from_fn(|i| srgb_to_linear_f32(i as f32 * (1.0 / 255.0))),
+        limits,
+        first: (0..=ENCODE_STEPS)
+            .map(|i| byte(i as f32 / ENCODE_STEPS as f32))
+            .collect(),
+    }
+});
+
+impl Oklab {
+    /// The rounded sRGB byte of linear light, as `powf` would give it. The
+    /// curve is nowhere steeper than 12.92, so a step holds at most one limit.
+    #[inline(always)]
+    fn encode(&self, light: f32) -> f32 {
+        let light = light.clamp(0.0, 1.0);
+        let first = self.first[(light * ENCODE_STEPS as f32) as usize];
+        f32::from(first + u8::from(light >= self.limits[usize::from(first) + 1]))
     }
 }
