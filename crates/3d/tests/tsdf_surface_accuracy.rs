@@ -215,9 +215,8 @@ fn no_crack_at_block_seams() {
 fn point_cloud_sits_on_the_plane_with_outward_normals() {
     let mut vol = TSDFVolume::new(VOXEL, TRUNC).with_depth_scale(1.0);
     let k = CameraIntrinsics::new(FX, FX, 32.0, 32.0, W as u32, H as u32);
-    // Off the voxel lattice on purpose: `extract_point_cloud` keeps voxels with
-    // |tsdf| < 0.1, i.e. centres within 0.1 * trunc = 6 mm of the surface, and
-    // at z = 1.005 that is exactly the voxel centred on 1.01.
+    // Off the voxel lattice on purpose: voxel centres are at 0.99 and 1.01, so
+    // this crossing is not halfway between two of them.
     let plane = 1.005;
     let depth = vec![plane; W * H];
     vol.integrate(&depth, None, &k, &Matrix4::identity(), W, H)
