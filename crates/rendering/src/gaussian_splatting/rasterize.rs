@@ -684,11 +684,16 @@ impl RasterizationResult {
 /// [`background`](Self::background), and the loss is [`compute_loss`]
 /// (masked mean squared error). [`backward`](Self::backward) returns the exact
 /// gradient of that loss with respect to every parameter the forward pass
-/// reads, following the reference CUDA rasterizer of Kerbl et al. 2023
-/// (`backward.cu`): back-to-front through the alpha compositing, through the
+/// reads, for the image model of Kerbl et al. 2023: back-to-front through the
+/// alpha compositing, through the
 /// 2-D Gaussian (conic and centre), through the EWA projection
 /// `Sigma_2D = J W Sigma W^T J^T` including the dependence of the Jacobian `J`
 /// on the mean, and through `Sigma = R S S^T R^T` to scale and quaternion.
+///
+/// The authors' CUDA rasterizer (`backward.cu`, non-commercial licence) computes
+/// the same chain and was consulted for its order. No code is taken from it:
+/// the gradients here are derived in matrix form from the equations above and
+/// checked against finite differences in `tests/gaussian_backward_fd.rs`.
 ///
 /// [`compute_loss`]: Self::compute_loss
 pub struct DifferentiableRasterizer {
