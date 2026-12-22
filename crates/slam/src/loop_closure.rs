@@ -791,7 +791,7 @@ fn merge_sides(
 ///
 /// For monocular maps only. The points of an RGB-D map have their place from the
 /// depth image already, and adjusting them as well (with the depths as
-/// measurements) made four of six test sequences worse and one better.
+/// measurements) made five of six test sequences worse and one better.
 fn refine_map(k: &CameraIntrinsics, map: &WorldMap, iterations: usize) -> bool {
     if iterations == 0 {
         return false;
