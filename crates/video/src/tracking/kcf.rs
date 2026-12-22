@@ -206,12 +206,7 @@ impl KcfTracker {
         for (p, w) in new_patch.iter_mut().zip(self.cos_window.iter()) {
             *p *= w;
         }
-        let new_alphaf = self.compute_alphaf(&new_patch);
-        let new_xf = fft2(
-            &new_patch.iter().map(|&v| (v, 0.0)).collect::<Vec<_>>(),
-            rows,
-            cols,
-        );
+        let (new_alphaf, new_xf) = self.compute_alphaf(&new_patch);
 
         // Interpolate model
         let lr = self.config.interp_factor;
@@ -236,7 +231,8 @@ impl KcfTracker {
 
     // --- internal helpers ---
 
-    fn compute_alphaf(&self, patch: &[f64]) -> Vec<Complex> {
+    /// The dual coefficients trained on `patch`, and the patch's spectrum.
+    fn compute_alphaf(&self, patch: &[f64]) -> (Vec<Complex>, Vec<Complex>) {
         let (rows, cols) = (self.patch_rows, self.patch_cols);
         let n = rows * cols;
         let pf = fft2(
@@ -252,17 +248,11 @@ impl KcfTracker {
         for i in 0..n {
             alphaf[i] = complex_div(target_f[i], (kf[i].0 + lambda, kf[i].1));
         }
-        alphaf
+        (alphaf, pf)
     }
 
     fn train(&mut self, patch: &[f64]) {
-        let (rows, cols) = (self.patch_rows, self.patch_cols);
-        let alphaf = self.compute_alphaf(patch);
-        let xf = fft2(
-            &patch.iter().map(|&v| (v, 0.0)).collect::<Vec<_>>(),
-            rows,
-            cols,
-        );
+        let (alphaf, xf) = self.compute_alphaf(patch);
         self.model_alphaf = Some(alphaf);
         self.model_xf = Some(xf);
     }

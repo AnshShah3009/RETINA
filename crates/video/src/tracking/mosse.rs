@@ -19,6 +19,9 @@ pub struct MosseTracker {
     filter_num: Option<Vec<Complex>>,
     /// Filter denominator B in frequency domain (complex).
     filter_den: Option<Vec<Complex>>,
+    /// Spectrum of the Gaussian regression target. It depends only on the box
+    /// size, which is fixed by `init`.
+    target_f: Vec<Complex>,
     /// Learning rate for online update.
     learning_rate: f64,
     cos_window: Vec<f64>,
@@ -36,6 +39,7 @@ impl MosseTracker {
             bbox: BoundingBox::new(0.0, 0.0, 1.0, 1.0),
             filter_num: None,
             filter_den: None,
+            target_f: Vec::new(),
             learning_rate,
             cos_window: Vec::new(),
             patch_rows: 0,
@@ -126,6 +130,7 @@ impl MosseTracker {
 
         self.filter_num = Some(a_sum);
         self.filter_den = Some(b_sum);
+        self.target_f = gf;
         self.initialized = true;
     }
 
@@ -212,11 +217,7 @@ impl MosseTracker {
             cols,
         );
 
-        // Gaussian target
-        let sigma = (self.bbox.width.min(self.bbox.height)) * 0.1;
-        let g = create_gaussian_target(rows, cols, sigma.max(1.0));
-        let gf = fft2(&g.iter().map(|&v| (v, 0.0)).collect::<Vec<_>>(), rows, cols);
-
+        let gf = &self.target_f;
         let lr = self.learning_rate;
         let a_mut = self.filter_num.as_mut().unwrap();
         let b_mut = self.filter_den.as_mut().unwrap();
