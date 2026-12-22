@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 use cubecl::std::tensor::TensorHandle;
 use cubecl_wgpu::WgpuDevice;
 use cv_core::{CpuTensor, Descriptor, FeatureMatch, KeyPoint, Storage, Tensor, TensorShape};
-use cv_hal::context::ComputeContext;
+use cv_hal::context::{ComputeContext, TemplateMatchMethod};
+use cv_hal::cpu::template_match::match_template_f64;
 use cv_hal::cpu::{CpuBackend, canny_opencv};
 use cv_hal::gpu::GpuContext;
 use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
@@ -1285,6 +1286,133 @@ fn sift_takes_empty_input_and_rejects_bad_input() {
     }
 }
 
+// ============================================================================
+// Template matching
+// ============================================================================
+
+include!("fixtures/cubecl_features/template_cv2.rs");
+
+const METHODS: [TemplateMatchMethod; 6] = [
+    TemplateMatchMethod::SqDiff,
+    TemplateMatchMethod::SqDiffNormed,
+    TemplateMatchMethod::Ccorr,
+    TemplateMatchMethod::CcorrNormed,
+    TemplateMatchMethod::Ccoeff,
+    TemplateMatchMethod::CcoeffNormed,
+];
+
+/// Fails unless the scores are within `relative` of the largest, or of 1.
+fn assert_scores(got: &[f32], want: impl Iterator<Item = f64>, relative: f64, label: &str) {
+    let want: Vec<f64> = want.collect();
+    assert_eq!(got.len(), want.len(), "{label}");
+    let size = want.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+    for (i, (&g, w)) in got.iter().zip(&want).enumerate() {
+        let off = (f64::from(g) - w).abs();
+        assert!(off <= relative * size, "{label}: score {i} is {g}, not {w}");
+    }
+}
+
+#[test]
+fn template_scores_are_those_of_opencv() {
+    let (c, h, w) = (3, 12, 14);
+    let mut img: Vec<f32> = noise(51, c * h * w).into_iter().map(f32::from).collect();
+    let mut template: Vec<f32> = noise(53, c * 4 * 5).into_iter().map(f32::from).collect();
+    for plane in 0..c {
+        for y in 6..10 {
+            img[(plane * h + y) * w + 8..][..5].fill(0.0);
+        }
+        for y in 0..2 {
+            let part = &img[(plane * h + 3 + y) * w + 2..][..3];
+            template[(plane * 4 + 1 + y) * 5 + 1..][..3].copy_from_slice(part);
+        }
+    }
+    for (rt, ctx) in runtimes() {
+        let on_device = |data: &[f32], shape: [usize; 3]| {
+            proto::tensor_from_slice(ctx.client(), data, shape.to_vec()).unwrap()
+        };
+        let img = on_device(&img, [c, h, w]);
+        for &(method, first, want) in TEMPLATE_CV2 {
+            let template = if first == 7.0 {
+                vec![7.0; template.len()]
+            } else {
+                assert_eq!(first, template[0]);
+                template.clone()
+            };
+            let template = on_device(&template, [c, 4, 5]);
+            let out = feat::match_template(&ctx, &img, &template, method).unwrap();
+            assert_eq!(out.shape()[..], [9, 10]);
+            let got = proto::tensor_to_slice(ctx.client(), &out).unwrap();
+            // OpenCV finds its correlations through a Fourier transform.
+            let label = format!("{rt}: {method:?}, {first}");
+            assert_scores(&got, want.iter().copied(), 2e-6, &label);
+        }
+    }
+}
+
+/// Templates of one pixel, of the whole image and of a whole row, and one that
+/// a cube visits in several launches.
+#[test]
+fn template_scores_agree_with_the_cpu() {
+    for (rt, ctx) in runtimes() {
+        for (c, (h, w), (th, tw)) in [
+            (1, (1, 1), (1, 1)),
+            (2, (9, 13), (1, 1)),
+            (1, (9, 13), (9, 13)),
+            (3, (9, 13), (1, 13)),
+            (1, (40, 33), (7, 4)),
+            (4, (33, 40), (8, 9)),
+            (1, (150, 160), (133, 131)),
+        ] {
+            // Bright, with little contrast: the mean is 100 times the spread.
+            let img: Vec<f32> = noise(61, c * h * w)
+                .into_iter()
+                .map(|v| 240.0 + f32::from(v) / 32.0)
+                .collect();
+            let template: Vec<f32> = noise(67, c * th * tw)
+                .into_iter()
+                .map(|v| 100.0 + f32::from(v) / 8.0)
+                .collect();
+            let wide = |v: &[f32]| v.iter().map(|&v| f64::from(v)).collect::<Vec<_>>();
+            let client = ctx.client();
+            let on_device = proto::tensor_from_slice(client, &img, vec![c, h, w]).unwrap();
+            let small = proto::tensor_from_slice(client, &template, vec![c, th, tw]).unwrap();
+            for method in METHODS {
+                let want =
+                    match_template_f64(&wide(&img), w, h, &wide(&template), tw, th, c, method);
+                let out = feat::match_template(&ctx, &on_device, &small, method).unwrap();
+                let got = proto::tensor_to_slice(client, &out).unwrap();
+                let label = format!("{rt}: {method:?}, {c}x{h}x{w}, {th}x{tw}");
+                assert_scores(&got, want.into_iter(), 3e-6, &label);
+            }
+        }
+    }
+}
+
+#[test]
+fn template_matching_rejects_bad_input() {
+    for (_, ctx) in runtimes() {
+        let tensor = |shape: &[usize]| {
+            let data = vec![1.0; shape.iter().product()];
+            proto::tensor_from_slice(ctx.client(), &data, shape.to_vec()).unwrap()
+        };
+        let score = |image: &[usize], template: &[usize]| {
+            let (image, template) = (tensor(image), tensor(template));
+            feat::match_template(&ctx, &image, &template, TemplateMatchMethod::Ccorr)
+        };
+        assert!(score(&[4, 4], &[1, 2, 2]).is_ok());
+        for (image, template) in [
+            (&[0, 4][..], &[1, 1][..]),
+            (&[4, 4], &[0, 1]),
+            (&[4, 4], &[5, 1]),
+            (&[4, 4], &[1, 5]),
+            (&[2, 4, 4], &[1, 1]),
+            (&[4], &[1, 1]),
+        ] {
+            assert!(score(image, template).is_err(), "{image:?}, {template:?}");
+        }
+    }
+}
+
 /// A launch cut into short slices gives the results of a whole one.
 #[test]
 fn slices_change_nothing() {
@@ -1322,7 +1450,18 @@ fn slices_change_nothing() {
                 format!("{corners:?}"),
                 feat::orb_orientations(&ctx, &img, &points, 31).unwrap(),
                 words,
-                read(feat::canny(&ctx, &img, 50.0, 700.0, false).unwrap()),
+                [
+                    read(feat::canny(&ctx, &img, 50.0, 700.0, false).unwrap()),
+                    read(
+                        feat::match_template(
+                            &ctx,
+                            &noisy,
+                            &image(&ctx, &boxes[..5000], 50, 100),
+                            TemplateMatchMethod::CcoeffNormed,
+                        )
+                        .unwrap(),
+                    ),
+                ],
                 feat::sift_descriptors(&ctx, &img, &points)
                     .unwrap()
                     .descriptors
@@ -1673,5 +1812,48 @@ fn timings_sift() {
         };
         contenders.push(("WGSL".into(), Box::new(run)));
         race(20, &mut contenders);
+    }
+}
+
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_match_template() {
+    let wgsl = pollster::block_on(GpuContext::init_global()).unwrap();
+    println!("WGSL on {}", wgsl.device.adapter_info().name);
+    let runtimes = runtimes();
+    let (data, h, w) = frame(16);
+    let on_wgsl = cpu_tensor(data.clone(), h, w).to_gpu_ctx(wgsl).unwrap();
+    for (th, tw) in [(16, 16), (32, 32), (64, 64)] {
+        let part: Vec<f32> = (0..th)
+            .flat_map(|y| data[(300 + y) * w + 700..][..tw].to_vec())
+            .collect();
+        let sets: Vec<_> = runtimes
+            .iter()
+            .map(|(_, ctx)| (image(ctx, &data, h, w), image(ctx, &part, th, tw)))
+            .collect();
+        let part_wgsl = cpu_tensor(part.clone(), th, tw).to_gpu_ctx(wgsl).unwrap();
+        for method in [
+            TemplateMatchMethod::SqDiff,
+            TemplateMatchMethod::CcorrNormed,
+            TemplateMatchMethod::CcoeffNormed,
+        ] {
+            println!("1920x1080 match_template, {tw}x{th}, {method:?}");
+            let mut contenders: Vec<(String, Box<dyn FnMut() + '_>)> = Vec::new();
+            for ((rt, ctx), (img, part)) in runtimes.iter().zip(&sets) {
+                let run = move || {
+                    black_box(feat::match_template(ctx, img, part, method).unwrap());
+                    wait(ctx);
+                };
+                contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+            }
+            let run = || {
+                let out: cv_hal::GpuTensor<f32> =
+                    wgsl.match_template(&on_wgsl, &part_wgsl, method).unwrap();
+                black_box(out);
+                wait_wgsl(wgsl);
+            };
+            contenders.push(("WGSL".into(), Box::new(run)));
+            race(16, &mut contenders);
+        }
     }
 }

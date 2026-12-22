@@ -10,7 +10,9 @@ use cubecl::std::tensor::TensorHandle;
 use cv_core::{Descriptor, Descriptors, FeatureMatch, KeyPoint, KeyPointF32, Matches};
 use rayon::prelude::*;
 
+use crate::context::TemplateMatchMethod;
 use crate::cpu::canny_opencv::{CANNY_TG_SHIFT, canny_tg22, canny_thresholds};
+use crate::cpu::template_match::{TemplateTerms, is_normed};
 use crate::gpu_kernels::ITEMS_PER_PASS;
 use crate::gpu_kernels::cubecl_advanced::AdvancedContext;
 use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
@@ -395,27 +397,41 @@ fn image_cubes(h: usize, w: usize, tile: usize) -> CubeCount {
     CubeCount::new_2d(w.div_ceil(tile) as u32, h.div_ceil(tile) as u32)
 }
 
-/// `(height, width)` of a `[height, width]` or `[1, height, width]` `f32`
-/// image, which may be empty.
-fn expect_gray(tensor: &TensorHandle, what: &str) -> crate::Result<(usize, usize)> {
+/// `(channels, height, width)` of a `[height, width]` or planar
+/// `[channels, height, width]` `f32` image, which may be empty.
+fn expect_planes(tensor: &TensorHandle, what: &str) -> crate::Result<(usize, usize, usize)> {
     expect_elem(tensor, f32_storage(), what)?;
-    let (h, w) = match tensor.shape()[..] {
-        [h, w] | [1, h, w] => (h, w),
+    let (c, h, w) = match tensor.shape()[..] {
+        [h, w] => (1, h, w),
+        [c, h, w] => (c, h, w),
         _ => {
             return Err(crate::Error::InvalidInput(format!(
-                "{what} must be a single-channel [height, width] image, got {:?}",
+                "{what} must be [height, width] or [channels, height, width], got {:?}",
                 tensor.shape()
             )));
         }
     };
     // The kernels index with i32.
-    if h.saturating_mul(w) > i32::MAX as usize || h.max(w) > i32::MAX as usize / 2 {
+    let most = i32::MAX as usize;
+    if c.saturating_mul(h).saturating_mul(w) > most || h.max(w) > most / 2 {
         return Err(crate::Error::InvalidInput(format!(
             "{what} is too large: {:?}",
             tensor.shape()
         )));
     }
-    Ok((h, w))
+    Ok((c, h, w))
+}
+
+/// `(height, width)` of a `[height, width]` or `[1, height, width]` `f32`
+/// image, which may be empty.
+fn expect_gray(tensor: &TensorHandle, what: &str) -> crate::Result<(usize, usize)> {
+    match expect_planes(tensor, what)? {
+        (1, h, w) => Ok((h, w)),
+        _ => Err(crate::Error::InvalidInput(format!(
+            "{what} must be a single-channel [height, width] image, got {:?}",
+            tensor.shape()
+        ))),
+    }
 }
 
 mod pixels {
@@ -2334,4 +2350,416 @@ fn launch_sift_descriptors(
         );
     }
     Ok(output)
+}
+
+// ============================================================================
+// Template matching
+// ============================================================================
+
+mod template {
+    use super::*;
+
+    /// Mean and sum of squared deviations of `(count, mean, spread)` values
+    /// joined with another such set. No difference of large sums is taken, so
+    /// a small spread about a large mean keeps its digits in `f32`.
+    #[cube]
+    fn join(a: (f32, f32, f32), b: (f32, f32, f32)) -> (f32, f32) {
+        let (count_a, mean_a, spread_a) = a;
+        let (count_b, mean_b, spread_b) = b;
+        let part = count_b / (count_a + count_b);
+        let apart = mean_b - mean_a;
+        (
+            mean_a + apart * part,
+            spread_a + spread_b + apart * apart * count_a * part,
+        )
+    }
+
+    /// Statistics of a run of `window` values, or of `window` runs above each
+    /// other, one launch for each plane, one unit per result.
+    ///
+    /// Along x (`vertical` off) `input` is the image and a result covers the
+    /// pixels to the right. Then `input` holds the results of the first step,
+    /// each over `weight` pixels, and a result covers the rows below. Results
+    /// are `[height, width, 2]`: the mean and the sum of squared deviations.
+    ///
+    /// One launch takes the values `from..to` of the run; `output` carries the
+    /// result for those before.
+    #[cube(launch_unchecked)]
+    pub fn window_kernel(
+        grid: Grid,
+        input: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        first: usize,
+        stride: usize,
+        width: usize,
+        height: usize,
+        weight: f32,
+        from: usize,
+        to: usize,
+        #[comptime] vertical: bool,
+    ) {
+        let x = grid.unit_x() as usize;
+        let y = grid.unit_y() as usize;
+        if x >= width || y >= height {
+            terminate!();
+        }
+        let mut sum = 0.0f32;
+        for t in from..to {
+            if comptime!(vertical) {
+                sum += input[((y + t) * stride + x) * 2];
+            } else {
+                sum += input[first + y * stride + x + t];
+            }
+        }
+        let mut mean = sum / (to - from) as f32;
+        let mut spread = 0.0f32;
+        for t in from..to {
+            if comptime!(vertical) {
+                let at = ((y + t) * stride + x) * 2;
+                let d = input[at] - mean;
+                spread += input[at + 1] + d * d * weight;
+            } else {
+                let d = input[first + y * stride + x + t] - mean;
+                spread += d * d;
+            }
+        }
+        let at = (y * width + x) * 2;
+        if from > 0 {
+            let before = (from as f32 * weight, output[at], output[at + 1]);
+            let joined = join(before, ((to - from) as f32 * weight, mean, spread));
+            mean = joined.0;
+            spread = joined.1;
+        }
+        output[at] = mean;
+        output[at + 1] = spread;
+    }
+
+    /// Correlation or squared difference of one plane, one unit per window,
+    /// added to `output`.
+    ///
+    /// One launch takes a part of the template, from row `top` and column
+    /// `left`. With `centre` the mean of the window is subtracted from its
+    /// pixels: against a template without a mean that changes nothing but the
+    /// rounding error, which grows with the brightness otherwise.
+    #[cube(launch_unchecked)]
+    pub fn correlate_kernel(
+        grid: Grid,
+        image: &Tensor<f32>,
+        template: &Tensor<f32>,
+        windows: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        plane: usize,
+        image_width: usize,
+        template_first: usize,
+        template_width: usize,
+        width: usize,
+        height: usize,
+        top: usize,
+        bottom: usize,
+        left: usize,
+        right: usize,
+        resume: u32,
+        #[comptime] difference: bool,
+        #[comptime] centre: bool,
+    ) {
+        let x = grid.unit_x() as usize;
+        let y = grid.unit_y() as usize;
+        if x >= width || y >= height {
+            terminate!();
+        }
+        let at = y * width + x;
+        let mut mean = 0.0f32;
+        if comptime!(centre) {
+            mean = windows[at * 2];
+        }
+        let mut sum = 0.0f32;
+        for j in top..bottom {
+            let from = plane + (y + j) * image_width + x;
+            let taps = template_first + j * template_width;
+            // Row by row the partial sums stay small, and so does the error.
+            let mut row = 0.0f32;
+            for i in left..right {
+                let v = image[from + i];
+                let t = template[taps + i];
+                if comptime!(difference) {
+                    row += (v - t) * (v - t);
+                } else {
+                    row += (v - mean) * t;
+                }
+            }
+            sum += row;
+        }
+        if resume != 0u32 {
+            sum += output[at];
+        }
+        output[at] = sum;
+    }
+
+    /// Add the squares of one plane to `sums`, `[height, width, 2]`: the sum
+    /// of the squares of a window, and that of the squared deviations if
+    /// `centred`.
+    #[cube(launch_unchecked)]
+    pub fn add_plane_kernel(
+        grid: Grid,
+        windows: &Tensor<f32>,
+        sums: &mut Tensor<f32>,
+        num_windows: usize,
+        count: f32,
+        resume: u32,
+        #[comptime] centred: bool,
+    ) {
+        let at = grid.unit();
+        if at < num_windows {
+            let mean = windows[at * 2];
+            let spread = windows[at * 2 + 1];
+            let mut square = spread + mean * mean * count;
+            let mut diff = square;
+            if comptime!(centred) {
+                diff = spread;
+            }
+            if resume != 0u32 {
+                square += sums[at * 2];
+                diff += sums[at * 2 + 1];
+            }
+            sums[at * 2] = square;
+            sums[at * 2 + 1] = diff;
+        }
+    }
+
+    /// `cpu::template_match::normalise` in `f32`, in place. `otherwise` is the
+    /// score of a window that cannot be normalised.
+    #[cube(launch_unchecked)]
+    pub fn normalise_kernel(
+        grid: Grid,
+        sums: &Tensor<f32>,
+        scores: &mut Tensor<f32>,
+        num_windows: usize,
+        norm: f32,
+        otherwise: f32,
+    ) {
+        let at = grid.unit();
+        if at < num_windows {
+            let score = scores[at];
+            let square = sums[at * 2];
+            let diff = sums[at * 2 + 1];
+            let mut scale = 0.0f32;
+            if diff > min(0.5f32, 10.0f32 * f32::EPSILON * square) {
+                scale = diff.sqrt() * norm;
+            }
+            let mut out = otherwise;
+            if score.abs() < scale {
+                out = score / scale;
+            } else if score.abs() < scale * 1.125f32 {
+                out = select(score > 0.0f32, 1.0f32, -1.0f32);
+            }
+            scores[at] = out;
+        }
+    }
+}
+
+/// `cv2.matchTemplate`, every method.
+///
+/// * `image`, `template`: `[height, width]` or planar
+///   `[channels, height, width]`, the same number of channels
+///
+/// Returns `[height - template height + 1, width - template width + 1]`
+/// scores. As in OpenCV they add up over the channels, and the normalised
+/// methods have its rules for windows and templates without contrast; see
+/// [`crate::cpu::template_match`].
+pub fn match_template(
+    ctx: &AdvancedContext,
+    image: &TensorHandle,
+    template: &TensorHandle,
+    method: TemplateMatchMethod,
+) -> crate::Result<TensorHandle> {
+    use TemplateMatchMethod::{Ccoeff, CcoeffNormed, SqDiff, SqDiffNormed};
+
+    let client = ctx.client();
+    let (c, h, w) = expect_planes(image, "match_template image")?;
+    let (tc, th, tw) = expect_planes(template, "match_template template")?;
+    if c * h * w == 0 || tc * th * tw == 0 {
+        return Err(crate::Error::InvalidInput(format!(
+            "match_template: empty image {:?} or template {:?}",
+            image.shape(),
+            template.shape()
+        )));
+    }
+    if tc != c {
+        return Err(crate::Error::InvalidInput(format!(
+            "match_template: the image has {c} channels, the template {tc}"
+        )));
+    }
+    if th > h || tw > w {
+        return Err(crate::Error::InvalidInput(format!(
+            "match_template: the template ({tw}x{th}) is larger than the image ({w}x{h})"
+        )));
+    }
+    let (out_h, out_w) = (h - th + 1, w - tw + 1);
+
+    let taps: Vec<f64> = proto::tensor_to_slice(client, template)?
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    let terms = TemplateTerms::new(&taps, c, th * tw, method);
+    if terms.constant_ccoeff_normed {
+        let ones = vec![1.0; out_h * out_w];
+        return proto::tensor_from_slice(client, &ones, vec![out_h, out_w]);
+    }
+    let taps: Vec<f32> = terms.corr_template.iter().map(|&v| v as f32).collect();
+    let taps = proto::tensor_from_slice(client, &taps, vec![c, th, tw])?;
+
+    let normed = is_normed(method);
+    let centre = matches!(method, Ccoeff | CcoeffNormed);
+    let difference = matches!(method, SqDiff | SqDiffNormed);
+    let image = proto::packed(client, image);
+    let output = proto::empty(client, vec![out_h, out_w], f32_storage());
+    let sums = if normed {
+        proto::empty(client, vec![out_h, out_w, 2], f32_storage())
+    } else {
+        proto::empty(client, vec![1], f32_storage())
+    };
+
+    for plane in 0..c {
+        let windows = if normed || centre {
+            window_statistics(client, &image, plane, (h, w), (th, tw))
+        } else {
+            proto::empty(client, vec![1], f32_storage())
+        };
+        if normed {
+            let centred = method == CcoeffNormed;
+            launch::run(
+                client,
+                Kernel::new("template::add_plane_kernel").variant(centred.into()),
+                1,
+                cubes_for(out_h * out_w),
+                |cubes, grid| unsafe {
+                    template::add_plane_kernel::launch_unchecked(
+                        client,
+                        cubes,
+                        CubeDim::new_1d(CUBE_DIM),
+                        grid,
+                        windows.clone().into_arg(),
+                        sums.clone().into_arg(),
+                        out_h * out_w,
+                        (th * tw) as f32,
+                        (plane > 0).into(),
+                        centred,
+                    )
+                },
+            );
+        }
+
+        let pass = ITEMS_PER_PASS as usize;
+        for left in (0..tw).step_by(pass) {
+            let right = tw.min(left + pass);
+            let rows = (pass / (right - left)).max(1);
+            for top in (0..th).step_by(rows) {
+                let bottom = th.min(top + rows);
+                launch::run(
+                    client,
+                    Kernel::new("template::correlate_kernel")
+                        .variant((u64::from(difference) << 1) | u64::from(centre)),
+                    (bottom - top) * (right - left),
+                    image_cubes(out_h, out_w, PIXEL_EDGE),
+                    |cubes, grid| unsafe {
+                        template::correlate_kernel::launch_unchecked(
+                            client,
+                            cubes,
+                            CubeDim::new_2d(PIXEL_EDGE as u32, PIXEL_EDGE as u32),
+                            grid,
+                            image.clone().into_arg(),
+                            taps.clone().into_arg(),
+                            windows.clone().into_arg(),
+                            output.clone().into_arg(),
+                            plane * h * w,
+                            w,
+                            plane * th * tw,
+                            tw,
+                            out_w,
+                            out_h,
+                            top,
+                            bottom,
+                            left,
+                            right,
+                            (plane + left + top > 0).into(),
+                            difference,
+                            centre,
+                        )
+                    },
+                );
+            }
+        }
+    }
+
+    if normed {
+        launch::run(
+            client,
+            Kernel::new("template::normalise_kernel"),
+            1,
+            cubes_for(out_h * out_w),
+            |cubes, grid| unsafe {
+                template::normalise_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(CUBE_DIM),
+                    grid,
+                    sums.clone().into_arg(),
+                    output.clone().into_arg(),
+                    out_h * out_w,
+                    terms.norm as f32,
+                    if difference { 1.0 } else { 0.0 },
+                )
+            },
+        );
+    }
+    Ok(output)
+}
+
+/// Mean and sum of squared deviations of every `th x tw` window of a plane of
+/// a packed image, first along the rows and then down the columns.
+fn window_statistics(
+    client: &Client,
+    image: &TensorHandle,
+    plane: usize,
+    (h, w): (usize, usize),
+    (th, tw): (usize, usize),
+) -> TensorHandle {
+    let out_w = w - tw + 1;
+    let along = |vertical: bool, input: &TensorHandle| {
+        let (rows, window, stride, weight) = if vertical {
+            (h - th + 1, th, out_w, tw as f32)
+        } else {
+            (h, tw, w, 1.0)
+        };
+        let output = proto::empty(client, vec![rows, out_w, 2], f32_storage());
+        for from in (0..window).step_by(ITEMS_PER_PASS as usize) {
+            let to = window.min(from + ITEMS_PER_PASS as usize);
+            launch::run(
+                client,
+                Kernel::new("template::window_kernel").variant(vertical.into()),
+                to - from,
+                image_cubes(rows, out_w, PIXEL_EDGE),
+                |cubes, grid| unsafe {
+                    template::window_kernel::launch_unchecked(
+                        client,
+                        cubes,
+                        CubeDim::new_2d(PIXEL_EDGE as u32, PIXEL_EDGE as u32),
+                        grid,
+                        input.clone().into_arg(),
+                        output.clone().into_arg(),
+                        if vertical { 0 } else { plane * h * w },
+                        stride,
+                        out_w,
+                        rows,
+                        weight,
+                        from,
+                        to,
+                        vertical,
+                    )
+                },
+            );
+        }
+        output
+    };
+    along(true, &along(false, image))
 }
