@@ -7,7 +7,8 @@
 
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
-use cv_core::{FeatureMatch, Matches};
+use cv_core::{Descriptor, Descriptors, FeatureMatch, KeyPoint, KeyPointF32, Matches};
+use rayon::prelude::*;
 
 use crate::gpu_kernels::cubecl_advanced::AdvancedContext;
 use crate::gpu_kernels::cubecl_proto as proto;
@@ -334,4 +335,851 @@ fn launch_match(
         })
         .collect();
     Ok(Matches { matches, ..none })
+}
+
+// ============================================================================
+// Image helpers
+// ============================================================================
+
+/// Units per cube of the kernels that work on square tiles, the most WebGPU
+/// guarantees.
+const TILE_UNITS: usize = 256;
+
+/// Edge of a cube of the kernels with one unit per pixel, [`TILE_UNITS`] in all.
+const PIXEL_EDGE: usize = 16;
+
+/// Cubes of `tile x tile` output pixels covering an `h x w` image.
+fn image_cubes(h: usize, w: usize, tile: usize) -> CubeCount {
+    CubeCount::new_2d(w.div_ceil(tile) as u32, h.div_ceil(tile) as u32)
+}
+
+/// `(height, width)` of a `[height, width]` or `[1, height, width]` `f32`
+/// image, which may be empty.
+fn expect_gray(tensor: &TensorHandle, what: &str) -> crate::Result<(usize, usize)> {
+    expect_elem(tensor, f32_storage(), what)?;
+    let (h, w) = match tensor.shape()[..] {
+        [h, w] | [1, h, w] => (h, w),
+        _ => {
+            return Err(crate::Error::InvalidInput(format!(
+                "{what} must be a single-channel [height, width] image, got {:?}",
+                tensor.shape()
+            )));
+        }
+    };
+    // The kernels index with i32.
+    if h.saturating_mul(w) > i32::MAX as usize || h.max(w) > i32::MAX as usize / 2 {
+        return Err(crate::Error::InvalidInput(format!(
+            "{what} is too large: {:?}",
+            tensor.shape()
+        )));
+    }
+    Ok((h, w))
+}
+
+mod pixels {
+    use super::*;
+
+    /// BORDER_REPLICATE.
+    #[cube]
+    pub fn replicate(p: i32, n: i32) -> i32 {
+        clamp(p, 0, n - 1)
+    }
+
+    /// The 8-bit value of a pixel: rounded half to even and saturated to
+    /// 0..=255, NaN to 0, as `cpu::canny_opencv::quantize_u8`.
+    #[cube]
+    pub fn quantize_u8(v: f32) -> i32 {
+        // The bounds are tested first, so that no infinity, NaN or value out
+        // of range of an integer reaches the conversion.
+        let mut out = 0i32;
+        if v >= 255.0 {
+            out = 255;
+        } else if v > 0.0 {
+            out = v.round() as i32;
+        }
+        out
+    }
+}
+
+// ============================================================================
+// FAST-9 corners
+// ============================================================================
+
+/// Output edge of one cube of [`fast::fast_nms_kernel`].
+const FAST_TILE: usize = 32;
+
+/// Radius of the FAST ring.
+const FAST_RADIUS: usize = 3;
+
+/// `(dx, dy)` of the 16 pixels of the FAST ring, clockwise from the top, the
+/// order in which the CPU backend adds them up.
+const FAST_RING: [(i32, i32); 16] = [
+    (0, -3),
+    (1, -3),
+    (2, -2),
+    (3, -1),
+    (3, 0),
+    (3, 1),
+    (2, 2),
+    (1, 3),
+    (0, 3),
+    (-1, 3),
+    (-2, 2),
+    (-3, 1),
+    (-3, 0),
+    (-3, -1),
+    (-2, -2),
+    (-1, -3),
+];
+
+/// Index of ring pixel `i` in a row-major tile of `edge` columns, counted from
+/// the top left of the ring's bounding box.
+const fn ring_offset(i: usize, edge: usize) -> usize {
+    let radius = FAST_RADIUS as i32;
+    let (dx, dy) = FAST_RING[i];
+    (dy + radius) as usize * edge + (dx + radius) as usize
+}
+
+/// Most keypoints [`extract_keypoints`] returns before reporting an error, as
+/// on the WGSL side.
+const MAX_KEYPOINTS: usize = 1_000_000;
+
+/// Keypoints [`extract_keypoints`] reads back together with their count.
+const FIRST_KEYPOINTS: usize = 16384;
+
+/// Pixels one cube of [`fast::compact_kernel`] looks at.
+const COMPACT_BLOCK: usize = 1024;
+
+mod fast {
+    use super::*;
+
+    /// Whether the 16-bit ring `mask` has nine set bits in a row, going round.
+    #[cube]
+    fn nine_in_a_row(mask: u32) -> bool {
+        let ring = mask | (mask << 16u32);
+        // Runs of 2, 4 and 8, then of 9 that start in the first turn.
+        let two = ring & (ring >> 1u32);
+        let four = two & (two >> 2u32);
+        let eight = four & (four >> 4u32);
+        (eight & (ring >> 8u32) & 0xffffu32) != 0u32
+    }
+
+    /// FAST-9 score of a pixel of value `p`: the mean absolute difference to
+    /// its `ring`, 0 if it is no corner.
+    #[cube]
+    fn score(p: f32, ring: &Array<f32>, threshold: f32) -> f32 {
+        let high = p + threshold;
+        let low = p - threshold;
+        let mut brighter = 0u32;
+        let mut darker = 0u32;
+        let mut sum = 0.0f32;
+        #[unroll]
+        for i in 0..16usize {
+            let v = ring[i];
+            // Two independent tests: with a negative threshold a value can be
+            // both.
+            brighter |= select(v > high, comptime!(1u32 << i), 0u32);
+            darker |= select(v < low, comptime!(1u32 << i), 0u32);
+            // The order of the CPU's sum, which has no products to contract:
+            // the result is the same to the bit.
+            sum += select(v > p, v - p, p - v);
+        }
+        let corner = nine_in_a_row(brighter) || nine_in_a_row(darker);
+        select(corner, sum / 16.0f32, 0.0f32)
+    }
+
+    /// Whether the whole ring of a pixel is inside the image, which a corner
+    /// needs.
+    #[cube]
+    fn has_ring(x: i32, y: i32, width: i32, height: i32) -> bool {
+        let radius = comptime!(FAST_RADIUS as i32);
+        x >= radius && x < width - radius && y >= radius && y < height - radius
+    }
+
+    /// FAST-9 scores, one unit per pixel.
+    #[cube(launch_unchecked)]
+    pub fn fast_kernel(
+        input: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        threshold: f32,
+    ) {
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x >= width || y >= height {
+            terminate!();
+        }
+        let at = y * width + x;
+        let mut s = 0.0f32;
+        if has_ring(x, y, width, height) {
+            let mut ring = Array::<f32>::new(16usize);
+            #[unroll]
+            for i in 0..16usize {
+                let (dx, dy) = comptime!(FAST_RING[i]);
+                ring[i] = input[(at + dy * width + dx) as usize];
+            }
+            s = score(input[at as usize], &ring, threshold);
+        }
+        output[at as usize] = s;
+    }
+
+    /// FAST-9 scores with 3x3 suppression, a tile per cube.
+    ///
+    /// The cube stages its tile and the rings around it, then the scores of
+    /// the tile and a border of one pixel, so that one launch does the work of
+    /// two.
+    #[cube(launch_unchecked)]
+    pub fn fast_nms_kernel(
+        input: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        threshold: f32,
+    ) {
+        let radius = comptime!(FAST_RADIUS as i32);
+        let scored = comptime!(FAST_TILE + 2);
+        let edge = comptime!(scored + 2 * FAST_RADIUS);
+
+        // The first scored pixel, one up and left of the tile.
+        let ox = (CUBE_POS_X * comptime!(FAST_TILE as u32)) as i32 - 1;
+        let oy = (CUBE_POS_Y * comptime!(FAST_TILE as u32)) as i32 - 1;
+
+        let mut tile = Shared::<[f32]>::new_slice(comptime!(edge * edge));
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(edge * edge) {
+            let sx = pixels::replicate(ox - radius + (i % edge) as i32, width);
+            let sy = pixels::replicate(oy - radius + (i / edge) as i32, height);
+            tile[i] = input[(sy * width + sx) as usize];
+            i += TILE_UNITS;
+        }
+        sync_cube();
+
+        let mut scores = Shared::<[f32]>::new_slice(comptime!(scored * scored));
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(scored * scored) {
+            let x = i % scored;
+            let y = i / scored;
+            let mut s = 0.0f32;
+            if has_ring(ox + x as i32, oy + y as i32, width, height) {
+                let at = y * edge + x;
+                let mut ring = Array::<f32>::new(16usize);
+                #[unroll]
+                for k in 0..16usize {
+                    ring[k] = tile[at + comptime!(ring_offset(k, edge))];
+                }
+                let centre = tile[at + comptime!(FAST_RADIUS * (edge + 1))];
+                s = score(centre, &ring, threshold);
+            }
+            scores[i] = s;
+            i += TILE_UNITS;
+        }
+        sync_cube();
+
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(FAST_TILE * FAST_TILE) {
+            let x = ox + 1 + (i % FAST_TILE) as i32;
+            let y = oy + 1 + (i / FAST_TILE) as i32;
+            if x < width && y < height {
+                let first = (i / FAST_TILE) * scored + i % FAST_TILE;
+                let s = scores[first + comptime!(scored + 1)];
+                let mut beaten = false;
+                #[unroll]
+                for k in 0..9usize {
+                    if comptime!(k != 4) {
+                        let other = scores[first + comptime!(k / 3 * scored + k % 3)];
+                        // Of equal scores the last in row-major order stays.
+                        if comptime!(k > 4) {
+                            beaten = beaten || other >= s;
+                        } else {
+                            beaten = beaten || other > s;
+                        }
+                    }
+                }
+                output[(y * width + x) as usize] = select(beaten, 0.0f32, s);
+            }
+            i += TILE_UNITS;
+        }
+    }
+
+    /// Collect `(index, score)` of every positive pixel in `points`.
+    ///
+    /// A cube takes the next [`COMPACT_BLOCK`] pixels, claims a run of
+    /// `points` with one atomic addition to `count[0]` and fills it in
+    /// row-major order. `runs`, `[cubes, 2]`, holds the start and the length
+    /// of the run of every cube: the runs themselves come in any order.
+    #[cube(launch_unchecked)]
+    pub fn compact_kernel(
+        scores: &Tensor<f32>,
+        count: &mut Tensor<Atomic<u32>>,
+        runs: &mut Tensor<u32>,
+        points: &mut Tensor<u32>,
+        num_pixels: usize,
+        capacity: u32,
+    ) {
+        let each = comptime!(COMPACT_BLOCK / CUBE_DIM as usize);
+        let from = ABSOLUTE_POS * each;
+        let mut mine = 0u32;
+        for i in from..min(from + each, num_pixels) {
+            if scores[i] > 0.0f32 {
+                mine += 1u32;
+            }
+        }
+        let mut found = Shared::<[u32]>::new_slice(comptime!(CUBE_DIM as usize));
+        found[UNIT_POS as usize] = mine;
+        sync_cube();
+
+        let mut before = 0u32;
+        for u in 0..UNIT_POS as usize {
+            before += found[u];
+        }
+        let mut start = Shared::<[u32]>::new_slice(1usize);
+        if UNIT_POS == comptime!(CUBE_DIM - 1) {
+            let total = before + mine;
+            let mut run = 0u32;
+            if total > 0u32 {
+                run = count[0].fetch_add(total);
+            }
+            start[0] = run;
+            if CUBE_POS * COMPACT_BLOCK < num_pixels {
+                runs[CUBE_POS * 2] = run;
+                runs[CUBE_POS * 2 + 1] = total;
+            }
+        }
+        sync_cube();
+
+        if mine > 0u32 {
+            let mut slot = start[0] + before;
+            for i in from..min(from + each, num_pixels) {
+                let score = scores[i];
+                if score > 0.0f32 {
+                    if slot < capacity {
+                        points[slot as usize * 2] = i as u32;
+                        points[slot as usize * 2 + 1] = u32::reinterpret(score);
+                    }
+                    slot += 1u32;
+                }
+            }
+        }
+    }
+}
+
+/// FAST-9 corner scores with an optional 3x3 non-maximum suppression, as
+/// [`crate::context::ComputeContext::fast_detect`] on the CPU backend.
+///
+/// * `input`: `[height, width]`
+/// * `threshold` is in the image's own units
+///
+/// The score of a corner is the mean absolute difference to the 16 pixels of
+/// the ring; everything else, a border of three pixels included, is 0. Of
+/// equal neighbouring scores the last in row-major order stays.
+pub fn fast_detect(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    threshold: f32,
+    nonmax_suppression: bool,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let (h, w) = expect_gray(input, "fast_detect input")?;
+    let output = proto::empty(client, input.shape().clone(), f32_storage());
+    if h * w == 0 {
+        return Ok(output);
+    }
+    let input = proto::packed(client, input);
+    if nonmax_suppression {
+        unsafe {
+            fast::fast_nms_kernel::launch_unchecked(
+                client,
+                image_cubes(h, w, FAST_TILE),
+                CubeDim::new_1d(TILE_UNITS as u32),
+                input.into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                threshold,
+            )
+        };
+    } else {
+        unsafe {
+            fast::fast_kernel::launch_unchecked(
+                client,
+                image_cubes(h, w, PIXEL_EDGE),
+                CubeDim::new_2d(PIXEL_EDGE as u32, PIXEL_EDGE as u32),
+                input.into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                threshold,
+            )
+        };
+    }
+    Ok(output)
+}
+
+/// Keypoints of a score map from [`fast_detect`]: one per pixel with a score
+/// above zero, in row-major order, as the WGSL side's `extract_keypoints`.
+///
+/// More than a million keypoints are an error.
+pub fn extract_keypoints(
+    ctx: &AdvancedContext,
+    score_map: &TensorHandle,
+) -> crate::Result<Vec<KeyPointF32>> {
+    let client = ctx.client();
+    let (h, w) = expect_gray(score_map, "score map")?;
+    let num_pixels = h * w;
+    if num_pixels == 0 {
+        return Ok(Vec::new());
+    }
+    let capacity = num_pixels.min(MAX_KEYPOINTS);
+    let blocks = num_pixels.div_ceil(COMPACT_BLOCK);
+    let count = u32_tensor(client, vec![0], vec![1]);
+    let runs = proto::empty(client, vec![blocks, 2], u32_storage());
+    let points = proto::empty(client, vec![capacity, 2], u32_storage());
+    unsafe {
+        fast::compact_kernel::launch_unchecked(
+            client,
+            cube_per_item(blocks),
+            CubeDim::new_1d(CUBE_DIM),
+            proto::packed(client, score_map).into_arg(),
+            count.clone().into_arg(),
+            runs.clone().into_arg(),
+            points.clone().into_arg(),
+            num_pixels,
+            capacity as u32,
+        )
+    };
+
+    // Usually one read brings everything back. More keypoints need another.
+    let read = |handles| {
+        client
+            .read(handles)
+            .map_err(|e| crate::Error::RuntimeError(format!("cubecl readback failed: {e:?}")))
+    };
+    let prefix = |len: usize| {
+        let rest = (capacity - len) * std::mem::size_of::<[u32; 2]>();
+        points.handle.clone().offset_end(rest as u64)
+    };
+    let ahead = capacity.min(FIRST_KEYPOINTS);
+    let mut bytes = read(vec![count.handle, runs.handle, prefix(ahead)])?;
+    let found = bytemuck::pod_read_unaligned::<u32>(&bytes[0][..4]) as usize;
+    if found > MAX_KEYPOINTS {
+        return Err(crate::Error::InvalidInput(format!(
+            "Too many keypoints detected: {found}"
+        )));
+    }
+    if found > ahead {
+        bytes[2] = read(vec![prefix(found)])?.swap_remove(0);
+    }
+    let runs: Vec<[u32; 2]> = bytemuck::pod_collect_to_vec(&bytes[1][..blocks * 8]);
+    let points: Vec<[u32; 2]> = bytemuck::pod_collect_to_vec(&bytes[2][..found * 8]);
+
+    let mut keypoints = Vec::with_capacity(found);
+    for [start, len] in runs {
+        let run = &points[start as usize..][..len as usize];
+        keypoints.extend(run.iter().map(|&[i, score]| KeyPointF32 {
+            x: (i % w as u32) as f32,
+            y: (i / w as u32) as f32,
+            size: 7.0,
+            angle: -1.0,
+            response: f32::from_bits(score),
+            octave: 0,
+            class_id: 0,
+            padding: 0,
+        }));
+    }
+    Ok(keypoints)
+}
+
+// ============================================================================
+// ORB: intensity-centroid orientation and rotated BRIEF
+// ============================================================================
+
+/// Units per cube of the ORB kernels. A cube works on one keypoint.
+const ORB_UNITS: usize = 64;
+
+/// Largest patch radius of [`orb_orientations`]: its moments, at most about
+/// `255 * 4 / 3 * r^3`, are below 2^31.
+const ORB_MAX_RADIUS: usize = 180;
+
+/// Most test pairs of [`orb_descriptors`]: with it, shared memory holds a bit
+/// per pair and two products per distinct coordinate, at most 4 per pair.
+const BRIEF_MAX_PAIRS: usize = 256;
+
+/// Fewest keypoints per thread worth handing to another one, for the few dozen
+/// nanoseconds of `f64` trigonometry each takes on the host.
+const PAR_KEYPOINTS: usize = 1000;
+
+mod orb {
+    use super::*;
+
+    /// Intensity moments `(m10, m01)` about every keypoint over the patch
+    /// whose pixel offsets are `taps`, `[count, 2]`. Pixels outside the image
+    /// count as 0.
+    ///
+    /// The sums are integers, so the order of the additions does not matter.
+    #[cube(launch_unchecked)]
+    pub fn moments_kernel(
+        image: &Tensor<f32>,
+        centres: &Tensor<i32>,
+        taps: &Tensor<i32>,
+        output: &mut Tensor<i32>,
+        width: i32,
+        height: i32,
+        num_keypoints: usize,
+        num_taps: usize,
+    ) {
+        let kp = CUBE_POS;
+        let mut m10 = 0i32;
+        let mut m01 = 0i32;
+        if kp < num_keypoints {
+            let cx = centres[kp * 2];
+            let cy = centres[kp * 2 + 1];
+            let mut t = UNIT_POS as usize;
+            while t < num_taps {
+                let dx = taps[t * 2];
+                let dy = taps[t * 2 + 1];
+                let x = cx + dx;
+                let y = cy + dy;
+                if x >= 0 && x < width && y >= 0 && y < height {
+                    let v = pixels::quantize_u8(image[(y * width + x) as usize]);
+                    m10 += dx * v;
+                    m01 += dy * v;
+                }
+                t += ORB_UNITS;
+            }
+        }
+
+        let mut sums = Shared::<[i32]>::new_slice(comptime!(2 * ORB_UNITS));
+        sums[UNIT_POS as usize * 2] = m10;
+        sums[UNIT_POS as usize * 2 + 1] = m01;
+        sync_cube();
+        if UNIT_POS == 0 && kp < num_keypoints {
+            let mut sx = 0i32;
+            let mut sy = 0i32;
+            for u in 0..ORB_UNITS {
+                sx += sums[u * 2];
+                sy += sums[u * 2 + 1];
+            }
+            output[kp * 2] = sx;
+            output[kp * 2 + 1] = sy;
+        }
+    }
+
+    /// `f32::round`, half away from zero.
+    #[cube]
+    fn round_away(v: f32) -> i32 {
+        let a = v.abs();
+        let whole = a.floor();
+        // The difference is exact, where `floor(a + 0.5)` is not.
+        let n = select(a - whole >= 0.5f32, whole + 1.0f32, whole) as i32;
+        select(v < 0.0f32, -n, n)
+    }
+
+    /// Rotated BRIEF, one keypoint per cube, `words` words of 32 bits each.
+    ///
+    /// A test pair is two points `(x, y)`, held in `pairs` as
+    /// `x index | y index << 16` into the distinct `coordinates`.
+    ///
+    /// The CPU rounds `cos * x`, `sin * y` and their difference one after the
+    /// other. A GPU compiler may contract the three into one fused operation,
+    /// which lands on the other side of a half now and then and samples the
+    /// next pixel. So the products go through shared memory and a barrier
+    /// first, where nothing can be fused.
+    #[cube(launch_unchecked)]
+    pub fn brief_kernel(
+        image: &Tensor<f32>,
+        centres: &Tensor<i32>,
+        rotations: &Tensor<f32>,
+        coordinates: &Tensor<f32>,
+        pairs: &Tensor<u32>,
+        output: &mut Tensor<u32>,
+        width: i32,
+        height: i32,
+        num_keypoints: usize,
+        #[comptime] num_coordinates: usize,
+        #[comptime] num_pairs: usize,
+    ) {
+        let kp = CUBE_POS;
+        let live = kp < num_keypoints;
+        let words = comptime!(num_pairs.div_ceil(32));
+
+        let mut turned = Shared::<[f32]>::new_slice(comptime!(2 * num_coordinates));
+        let mut bits = Shared::<[u32]>::new_slice(num_pairs);
+        if live {
+            let cos = rotations[kp * 2];
+            let sin = rotations[kp * 2 + 1];
+            let mut i = UNIT_POS as usize;
+            while i < num_coordinates {
+                turned[i * 2] = cos * coordinates[i];
+                turned[i * 2 + 1] = sin * coordinates[i];
+                i += ORB_UNITS;
+            }
+        }
+        sync_cube();
+
+        if live {
+            let cx = centres[kp * 2];
+            let cy = centres[kp * 2 + 1];
+            let mut i = UNIT_POS as usize;
+            while i < num_pairs {
+                let mut inside = true;
+                let mut values = Array::<f32>::new(2usize);
+                #[unroll]
+                for p in 0..2usize {
+                    let point = pairs[i * 2 + p];
+                    let xi = (point & 0xffffu32) as usize * 2;
+                    let yi = (point >> 16u32) as usize * 2;
+                    let x = cx + round_away(turned[xi] - turned[yi + 1]);
+                    let y = cy + round_away(turned[xi + 1] + turned[yi]);
+                    values[p] = 0.0f32;
+                    if x >= 0 && x < width && y >= 0 && y < height {
+                        values[p] = image[(y * width + x) as usize];
+                    } else {
+                        inside = false;
+                    }
+                }
+                let bit = inside && values[0] < values[1];
+                bits[i] = select(bit, 1u32, 0u32) << (i as u32 % 32u32);
+                i += ORB_UNITS;
+            }
+        }
+        sync_cube();
+
+        let word = UNIT_POS as usize;
+        if live && word < words {
+            let mut packed = 0u32;
+            for i in word * 32..min(word * 32 + 32, num_pairs) {
+                packed |= bits[i];
+            }
+            output[kp * words + word] = packed;
+        }
+    }
+}
+
+/// Half-width of ORB's circular patch on rows `0..=radius` away from the
+/// keypoint, OpenCV's `umax` table: `round(sqrt(r^2 - dy^2))` up to 45 degrees
+/// and the mirror image of that beyond, so that the patch is symmetric in `x`
+/// and `y`.
+fn patch_half_widths(radius: usize) -> Vec<usize> {
+    let diagonal = radius as f64 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut widths: Vec<usize> = (0..=radius)
+        .map(|dy| {
+            ((radius * radius - dy * dy) as f64)
+                .sqrt()
+                .round_ties_even() as usize
+        })
+        .collect();
+    let mut mirrored = 0;
+    for dy in (diagonal.ceil() as usize..=radius).rev() {
+        while mirrored < radius && widths[mirrored] == widths[mirrored + 1] {
+            mirrored += 1;
+        }
+        widths[dy] = mirrored;
+        mirrored += 1;
+    }
+    widths
+}
+
+/// The pixels the keypoints sit on, `[count, 2]`. Far outside any image the
+/// coordinate is cut off, so that adding a patch offset does not overflow.
+fn keypoint_centres(client: &Client, centres: &[(i32, i32)]) -> TensorHandle {
+    let far = 1 << 30;
+    let flat: Vec<u32> = centres
+        .iter()
+        .flat_map(|&(x, y)| [x, y].map(|c| c.clamp(-far, far) as u32))
+        .collect();
+    let handle = client.create(cubecl::bytes::Bytes::from_elems(flat));
+    let i32_storage = ElemType::Int(cubecl::ir::IntKind::I32);
+    TensorHandle::new_contiguous(vec![centres.len(), 2], handle, i32_storage)
+}
+
+/// Orientation of every keypoint by ORB's intensity centroid, in degrees,
+/// exactly as `Orb::compute_orientations` of `cv-features` finds it on the
+/// CPU.
+///
+/// * `image`: `[height, width]`, read as 8-bit values: rounded and saturated
+/// * `keypoints` are in pixels of `image`, that is of the pyramid level the
+///   keypoint was found on; a fraction is cut off
+/// * `patch_size`: diameter of the circular patch, 31 in ORB, up to 361
+pub fn orb_orientations(
+    ctx: &AdvancedContext,
+    image: &TensorHandle,
+    keypoints: &[KeyPoint],
+    patch_size: usize,
+) -> crate::Result<Vec<f64>> {
+    let client = ctx.client();
+    let (h, w) = expect_gray(image, "orb_orientations image")?;
+    let radius = patch_size / 2;
+    if radius > ORB_MAX_RADIUS {
+        return Err(crate::Error::NotSupported(format!(
+            "orb_orientations takes patches up to {}, got {patch_size}",
+            2 * ORB_MAX_RADIUS + 1
+        )));
+    }
+    if keypoints.is_empty() {
+        return Ok(Vec::new());
+    }
+    // No pixel, no moment: the angle of a patch of zeros.
+    if h * w == 0 {
+        return Ok(vec![0.0; keypoints.len()]);
+    }
+
+    let centres: Vec<(i32, i32)> = keypoints
+        .iter()
+        .map(|kp| (kp.x as i32, kp.y as i32))
+        .collect();
+    let mut taps = Vec::new();
+    for (dy, half) in patch_half_widths(radius).into_iter().enumerate() {
+        let (dy, half) = (dy as i32, half as i32);
+        for dx in -half..=half {
+            taps.push((dx, dy));
+            if dy > 0 {
+                taps.push((dx, -dy));
+            }
+        }
+    }
+    let centres = keypoint_centres(client, &centres);
+    let num_taps = taps.len();
+    let taps = keypoint_centres(client, &taps);
+    let output = proto::empty(client, vec![keypoints.len(), 2], u32_storage());
+    unsafe {
+        orb::moments_kernel::launch_unchecked(
+            client,
+            cube_per_item(keypoints.len()),
+            CubeDim::new_1d(ORB_UNITS as u32),
+            proto::packed(client, image).into_arg(),
+            centres.into_arg(),
+            taps.into_arg(),
+            output.clone().into_arg(),
+            w as i32,
+            h as i32,
+            keypoints.len(),
+            num_taps,
+        )
+    };
+    Ok(proto::tensor_to_slice_u32(client, &output)?
+        .as_chunks::<2>()
+        .0
+        .par_iter()
+        .with_min_len(PAR_KEYPOINTS)
+        .map(|&[m10, m01]| (m01 as i32 as f64).atan2(m10 as i32 as f64).to_degrees())
+        .collect())
+}
+
+/// ORB's rotated BRIEF descriptors, exactly as `Orb::extract` of `cv-features`
+/// computes them on one pyramid level on the CPU, which is OpenCV's rule.
+///
+/// * `image`: `[height, width]`, the pyramid level after ORB's 7x7 blur with
+///   sigma 2
+/// * `keypoints` are in pixels of `image`, a fraction is cut off; the angles
+///   are in degrees
+/// * `pattern`: up to 256 test pairs `[x1, y1, x2, y2]` relative to the
+///   keypoint; bit `i` of a descriptor, counted from the lowest bit of the
+///   first byte, is set if the first pixel of pair `i` is darker
+/// * `patch_size`: a keypoint closer to the border than half of it has no
+///   descriptor and is left out
+///
+/// Each descriptor carries its keypoint, unchanged.
+pub fn orb_descriptors(
+    ctx: &AdvancedContext,
+    image: &TensorHandle,
+    keypoints: &[KeyPoint],
+    pattern: &[[f32; 4]],
+    patch_size: usize,
+) -> crate::Result<Descriptors> {
+    let client = ctx.client();
+    let (h, w) = expect_gray(image, "orb_descriptors image")?;
+    if pattern.is_empty() || pattern.len() > BRIEF_MAX_PAIRS {
+        return Err(crate::Error::InvalidInput(format!(
+            "orb_descriptors takes 1 to {BRIEF_MAX_PAIRS} test pairs, got {}",
+            pattern.len()
+        )));
+    }
+    if pattern
+        .as_flattened()
+        .iter()
+        .any(|c| c.abs() > 1e6 || c.is_nan())
+    {
+        return Err(crate::Error::InvalidInput(
+            "orb_descriptors: a test pair is not near the keypoint".into(),
+        ));
+    }
+
+    let half = (patch_size / 2) as i64;
+    let kept: Vec<(KeyPoint, (i32, i32))> = keypoints
+        .iter()
+        .map(|kp| (*kp, (kp.x as i32, kp.y as i32)))
+        .filter(|&(_, (x, y))| {
+            half >= 2
+                && (half..w as i64 - half).contains(&(x as i64))
+                && (half..h as i64 - half).contains(&(y as i64))
+        })
+        .collect();
+    if kept.is_empty() {
+        return Ok(Descriptors::new());
+    }
+
+    let mut coordinates: Vec<f32> = pattern.as_flattened().to_vec();
+    coordinates.sort_unstable_by(f32::total_cmp);
+    coordinates.dedup_by_key(|c| c.to_bits());
+    let place = |c: f32| {
+        coordinates
+            .binary_search_by(|p| p.total_cmp(&c))
+            .expect("every coordinate is in the list") as u32
+    };
+    let pairs: Vec<u32> = pattern
+        .iter()
+        .flat_map(|&[x1, y1, x2, y2]| [(x1, y1), (x2, y2)])
+        .map(|(x, y)| place(x) | (place(y) << 16))
+        .collect();
+    let rotations: Vec<[f32; 2]> = kept
+        .par_iter()
+        .with_min_len(PAR_KEYPOINTS)
+        .map(|(kp, _)| {
+            let angle = kp.angle.to_radians();
+            [angle.cos() as f32, angle.sin() as f32]
+        })
+        .collect();
+    let centres: Vec<(i32, i32)> = kept.iter().map(|&(_, centre)| centre).collect();
+
+    let words = pattern.len().div_ceil(32);
+    let output = proto::empty(client, vec![kept.len(), words], u32_storage());
+    unsafe {
+        orb::brief_kernel::launch_unchecked(
+            client,
+            cube_per_item(kept.len()),
+            CubeDim::new_1d(ORB_UNITS as u32),
+            proto::packed(client, image).into_arg(),
+            keypoint_centres(client, &centres).into_arg(),
+            proto::tensor_from_slice(client, rotations.as_flattened(), vec![kept.len(), 2])?
+                .into_arg(),
+            proto::tensor_from_slice(client, &coordinates, vec![coordinates.len()])?.into_arg(),
+            u32_tensor(client, pairs, vec![pattern.len(), 2]).into_arg(),
+            output.clone().into_arg(),
+            w as i32,
+            h as i32,
+            kept.len(),
+            coordinates.len(),
+            pattern.len(),
+        )
+    };
+    let bits: Vec<u32> = proto::tensor_to_slice_u32(client, &output)?
+        .into_iter()
+        .map(u32::to_le)
+        .collect();
+    let descriptors = bits
+        .chunks_exact(words)
+        .zip(&kept)
+        .map(|(words, (kp, _))| {
+            let bytes: &[u8] = bytemuck::cast_slice(words);
+            Descriptor::new(bytes[..pattern.len().div_ceil(8)].to_vec(), *kp)
+        })
+        .collect();
+    Ok(Descriptors { descriptors })
+}
+
+/// One cube per item, for kernels indexed by `CUBE_POS`; see
+/// [`proto::cubes_for`] for the second dimension.
+fn cube_per_item(n: usize) -> CubeCount {
+    cubes_for(n * CUBE_DIM as usize)
 }

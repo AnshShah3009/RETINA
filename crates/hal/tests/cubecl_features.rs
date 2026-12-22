@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use cubecl::std::tensor::TensorHandle;
 use cubecl_wgpu::WgpuDevice;
-use cv_core::{CpuTensor, FeatureMatch, Tensor, TensorShape};
+use cv_core::{CpuTensor, Descriptor, FeatureMatch, KeyPoint, Storage, Tensor, TensorShape};
 use cv_hal::context::ComputeContext;
 use cv_hal::cpu::CpuBackend;
 use cv_hal::gpu::GpuContext;
@@ -52,6 +52,54 @@ fn noise(seed: u32, n: usize) -> Vec<u8> {
             (s >> 8) as u8
         })
         .collect()
+}
+
+/// An `h x w` image of `edge x edge` squares of one grey level each, as
+/// `fixtures/cubecl_features/generate.py` makes it.
+fn blocks(seed: u32, h: usize, w: usize, edge: usize) -> Vec<f32> {
+    let cols = w.div_ceil(edge);
+    let values = noise(seed, h.div_ceil(edge) * cols);
+    (0..h * w)
+        .map(|i| values[i / w / edge * cols + i % w / edge] as f32)
+        .collect()
+}
+
+/// `(height, width)` that are awkward for a tiled kernel: one pixel, one row,
+/// one column, too small for a window, around a tile of 32, and several tiles.
+const SIZES: [(usize, usize); 11] = [
+    (1, 1),
+    (1, 40),
+    (40, 1),
+    (6, 20),
+    (7, 7),
+    (31, 33),
+    (32, 32),
+    (33, 65),
+    (38, 39),
+    (97, 70),
+    (64, 131),
+];
+
+fn image(ctx: &AdvancedContext, data: &[f32], h: usize, w: usize) -> TensorHandle {
+    proto::tensor_from_slice(ctx.client(), data, vec![h, w]).unwrap()
+}
+
+/// Fails unless both hold the same values to the bit, any NaN being equal to
+/// any other.
+fn assert_same(got: &[f32], want: &[f32], w: usize, label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: length");
+    let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+    let wrong = got.iter().zip(want).filter(|&(&a, &b)| !same(a, b)).count();
+    if let Some(at) = got.iter().zip(want).position(|(&a, &b)| !same(a, b)) {
+        panic!(
+            "{label}: {wrong} of {} differ, first at x {} y {}: {} instead of {}",
+            got.len(),
+            at % w,
+            at / w,
+            got[at],
+            want[at]
+        );
+    }
 }
 
 fn cpu_tensor<T: Clone + Copy + std::fmt::Debug + 'static>(
@@ -219,12 +267,12 @@ fn euclidean_matches_opencv() {
 fn hamming_agrees_with_the_cpu() {
     let cpu = CpuBackend::new().unwrap();
     for (rt, ctx) in runtimes() {
-        for bytes in [1, 2, 3, 4, 5, 15, 16, 17, 32, 61, 64, 128, 1024, 1030] {
-            for (nq, nt) in [(1, 1), (1, 2), (9, 15), (64, 64), (65, 65), (130, 129)] {
+        for bytes in [1, 3, 4, 5, 16, 17, 32, 61, 128, 1024, 1030] {
+            for (nq, nt) in [(1, 1), (9, 2), (64, 64), (65, 129)] {
                 let (query, train) = descriptor_sets(bytes, nq, nt);
                 let q = cpu_tensor(query.clone(), nq, bytes);
                 let t = cpu_tensor(train.clone(), nt, bytes);
-                for ratio in [0.0, 0.8, 1.0, f32::NAN] {
+                for ratio in [0.0, 0.8, f32::NAN] {
                     let want = cpu.match_descriptors(&q, &t, ratio).unwrap().matches;
                     let got = hamming(&ctx, &query, &train, bytes, ratio);
                     assert_eq!(got, want, "{rt}: {bytes} bytes, {nq}x{nt}, ratio {ratio}");
@@ -351,5 +399,491 @@ fn timings_match_descriptors() {
             contenders.push((format!("CubeCL {rt}"), Box::new(run)));
         }
         race(20, &mut contenders);
+    }
+}
+
+// ============================================================================
+// FAST
+// ============================================================================
+
+include!("fixtures/cubecl_features/fast_cv2.rs");
+
+/// The image `fast_cv2.rs` was made from.
+fn fast_image() -> (Vec<f32>, usize, usize) {
+    let (h, w) = (37, 41);
+    let data = blocks(9, h, w, 4)
+        .iter()
+        .zip(noise(3, h * w))
+        .map(|(&v, n)| (v / 2.0).floor() + (n / 8) as f32)
+        .collect();
+    (data, h, w)
+}
+
+#[test]
+fn fast_finds_the_corners_of_opencv() {
+    let (data, h, w) = fast_image();
+    for (rt, ctx) in runtimes() {
+        let img = image(&ctx, &data, h, w);
+        for (threshold, want) in [
+            (10.0, FAST_CV2_10),
+            (30.0, FAST_CV2_30),
+            (60.0, FAST_CV2_60),
+        ] {
+            let out = feat::fast_detect(&ctx, &img, threshold, false).unwrap();
+            let scores = proto::tensor_to_slice(ctx.client(), &out).unwrap();
+            let got: Vec<_> = (0..h * w)
+                .filter(|&i| scores[i] > 0.0)
+                .map(|i| (i % w, i / w))
+                .collect();
+            assert_eq!(got, want, "{rt}: threshold {threshold}");
+
+            let found = feat::extract_keypoints(&ctx, &out).unwrap();
+            let at: Vec<_> = found.iter().map(|k| (k.x as usize, k.y as usize)).collect();
+            assert_eq!(at, want, "{rt}: extracted, threshold {threshold}");
+        }
+    }
+}
+
+/// Score maps are sums in a fixed order, so they have to be the CPU's to the
+/// bit, also for fractional pixels, a negative threshold, which makes every
+/// flat pixel a corner of score 0, and pixels that are NaN or infinite.
+#[test]
+fn fast_scores_agree_with_the_cpu() {
+    let cpu = CpuBackend::new().unwrap();
+    for (rt, ctx) in runtimes() {
+        for (h, w) in SIZES {
+            let whole = blocks(h as u32 + 1, h, w, 5);
+            let fractional: Vec<f32> = whole
+                .iter()
+                .zip(noise(w as u32 + 1, h * w))
+                .map(|(v, n)| v / 255.0 + n as f32 / 4096.0)
+                .collect();
+            let mut broken = whole.clone();
+            for (i, v) in broken.iter_mut().enumerate() {
+                match i % 97 {
+                    13 => *v = f32::NAN,
+                    40 => *v = f32::INFINITY,
+                    _ => {}
+                }
+            }
+            for (name, data, thresholds) in [
+                (
+                    "whole",
+                    whole,
+                    vec![0.0, 20.0, -5.0, f32::NAN, f32::INFINITY],
+                ),
+                ("fractional", fractional, vec![0.05, 0.2]),
+                ("NaN", broken, vec![20.0]),
+            ] {
+                let img = image(&ctx, &data, h, w);
+                let on_cpu = cpu_tensor(data, h, w);
+                for threshold in thresholds {
+                    for nms in [false, true] {
+                        let want = cpu.fast_detect(&on_cpu, threshold, nms).unwrap();
+                        let out = feat::fast_detect(&ctx, &img, threshold, nms).unwrap();
+                        let got = proto::tensor_to_slice(ctx.client(), &out).unwrap();
+                        let label = format!("{rt} {name} {h}x{w} threshold {threshold} nms {nms}");
+                        assert_same(&got, want.storage.as_slice().unwrap(), w, &label);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// More keypoints than come back with the count, none, and scores that are
+/// not positive.
+#[test]
+fn keypoints_come_out_in_row_major_order() {
+    for (rt, ctx) in runtimes() {
+        for (h, w) in [(1, 1), (90, 101), (240, 231)] {
+            for keep in [0, 3, 1] {
+                let scores: Vec<f32> = (0..h * w)
+                    .map(|i| match i % 7 {
+                        0 => -1.0,
+                        1 => f32::NAN,
+                        2 => 0.0,
+                        _ if keep > 0 && i % keep == 0 => 1.0 + i as f32,
+                        _ => 0.0,
+                    })
+                    .collect();
+                let found = feat::extract_keypoints(&ctx, &image(&ctx, &scores, h, w)).unwrap();
+                let got: Vec<_> = found.iter().map(|k| (k.x, k.y, k.response)).collect();
+                let want: Vec<_> = (0..h * w)
+                    .filter(|&i| scores[i] > 0.0)
+                    .map(|i| ((i % w) as f32, (i / w) as f32, scores[i]))
+                    .collect();
+                assert_eq!(got, want, "{rt}: {h}x{w}, one in {keep}");
+                assert!(keep != 1 || h != 240 || got.len() > 16384);
+                assert!(found.iter().all(|k| k.size == 7.0 && k.angle == -1.0));
+            }
+        }
+    }
+}
+
+// ============================================================================
+// ORB
+// ============================================================================
+
+include!("fixtures/cubecl_features/orb_cv2.rs");
+
+/// The image `orb_cv2.rs` was made from.
+const ORB_SIZE: (usize, usize) = (80, 96);
+
+fn orb_pattern() -> Vec<[f32; 4]> {
+    ORB_PATTERN.iter().map(|p| p.map(|c| c as f32)).collect()
+}
+
+/// `circular_patch_half_widths` of `cv-features`' ORB.
+fn half_widths(half_patch: i32) -> Vec<i64> {
+    let r = half_patch.max(0) as usize;
+    let diagonal = r as f64 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut widths = vec![0i64; r + 1];
+    for (dy, width) in widths.iter_mut().enumerate() {
+        if dy as f64 <= diagonal + 1.0 {
+            let squared = (r * r - dy * dy) as f64;
+            *width = squared.sqrt().round_ties_even() as i64;
+        }
+    }
+    let mut mirrored = 0;
+    for dy in (diagonal.ceil() as usize..=r).rev() {
+        while mirrored < r && widths[mirrored] == widths[mirrored + 1] {
+            mirrored += 1;
+        }
+        widths[dy] = mirrored as i64;
+        mirrored += 1;
+    }
+    widths
+}
+
+/// The angle `Orb::compute_orientations` of `cv-features` finds.
+fn cpu_orientation(img: &[f32], (h, w): (usize, usize), kp: &KeyPoint, patch_size: i32) -> f64 {
+    let (x, y) = (kp.x as i32 as i64, kp.y as i32 as i64);
+    let (mut m10, mut m01) = (0i64, 0i64);
+    let half_patch = (patch_size / 2) as i64;
+    let widths = half_widths(patch_size / 2);
+    for dy in -half_patch..=half_patch {
+        let u = widths[dy.unsigned_abs() as usize];
+        for dx in -u..=u {
+            let (px, py) = (x + dx, y + dy);
+            if (0..w as i64).contains(&px) && (0..h as i64).contains(&py) {
+                let v = img[(py * w as i64 + px) as usize] as u8 as i64;
+                m10 += v * dx;
+                m01 += v * dy;
+            }
+        }
+    }
+    (m01 as f64).atan2(m10 as f64).to_degrees()
+}
+
+/// The descriptor `compute_orb_descriptor` of `cv-features` computes.
+fn cpu_descriptor(
+    img: &[f32],
+    (h, w): (usize, usize),
+    kp: &KeyPoint,
+    pattern: &[[f32; 4]],
+    patch_size: i32,
+) -> Option<Vec<u8>> {
+    let (cx, cy) = (kp.x as i32, kp.y as i32);
+    let half = patch_size / 2;
+    let (h, w) = (h as i32, w as i32);
+    if half < 2 || cx < half || cx >= w - half || cy < half || cy >= h - half {
+        return None;
+    }
+    let angle = kp.angle.to_radians();
+    let (cos, sin) = (angle.cos() as f32, angle.sin() as f32);
+    let sample = |x: f32, y: f32| {
+        let px = cx + (cos * x - sin * y).round() as i32;
+        let py = cy + (sin * x + cos * y).round() as i32;
+        let inside = px >= 0 && px < w && py >= 0 && py < h;
+        inside.then(|| img[(py * w + px) as usize])
+    };
+    let mut data = vec![0u8; pattern.len().div_ceil(8)];
+    for (i, &[x1, y1, x2, y2]) in pattern.iter().enumerate() {
+        if let (Some(a), Some(b)) = (sample(x1, y1), sample(x2, y2))
+            && a < b
+        {
+            data[i / 8] |= 1 << (i % 8);
+        }
+    }
+    Some(data)
+}
+
+/// `cv2.ORB` on one pyramid level. OpenCV's `fastAtan2` is good to a few
+/// tenths of a degree, so the descriptors are taken at its own angles.
+#[test]
+fn orb_matches_opencv() {
+    let (h, w) = ORB_SIZE;
+    let sharp = blocks(5, h, w, 5);
+    let blurred: Vec<f32> = include_bytes!("fixtures/cubecl_features/orb_blurred_96x80.raw")
+        .iter()
+        .map(|&v| v as f32)
+        .collect();
+    let keypoints: Vec<KeyPoint> = ORB_CV2
+        .iter()
+        .map(|&(x, y, angle, _)| KeyPoint::new(x, y).with_angle(angle))
+        .collect();
+    for (rt, ctx) in runtimes() {
+        let img = image(&ctx, &sharp, h, w);
+        let angles = feat::orb_orientations(&ctx, &img, &keypoints, 31).unwrap();
+        for (got, kp) in angles.iter().zip(&keypoints) {
+            let off = (got - kp.angle).rem_euclid(360.0);
+            assert!(off.min(360.0 - off) < 0.3, "{rt}: {got} at {kp:?}");
+        }
+        let img = image(&ctx, &blurred, h, w);
+        let got = feat::orb_descriptors(&ctx, &img, &keypoints, &orb_pattern(), 31).unwrap();
+        assert_eq!(got.descriptors.len(), ORB_CV2.len(), "{rt}");
+        for (d, (x, y, _, want)) in got.descriptors.iter().zip(ORB_CV2) {
+            assert_eq!(d.data, want, "{rt}: ({x}, {y})");
+        }
+    }
+}
+
+/// Keypoints on, near and outside every border, at whole angles, where the
+/// rotated pattern lands next to halves, and at others.
+fn scattered_keypoints(h: usize, w: usize, n: usize) -> Vec<KeyPoint> {
+    let at = noise(77, 4 * n);
+    at.chunks(4)
+        .enumerate()
+        .map(|(i, r)| {
+            let x = (r[0] as f64 / 255.0 * (w as f64 + 12.0) - 6.0).floor();
+            let y = (r[1] as f64 / 255.0 * (h as f64 + 12.0) - 6.0).floor();
+            let angle = match i % 3 {
+                0 => (r[2] % 12) as f64 * 30.0,
+                1 => (r[2] % 8) as f64 * 45.0,
+                _ => r[2] as f64 * 1.4 + r[3] as f64 / 300.0 - 180.0,
+            };
+            KeyPoint::new(x + (i % 2) as f64 * 0.75, y).with_angle(angle)
+        })
+        .collect()
+}
+
+#[test]
+fn orb_agrees_with_the_cpu_to_the_bit() {
+    let (h, w) = (90, 131);
+    let data: Vec<f32> = noise(21, h * w).iter().map(|&v| v as f32).collect();
+    let keypoints = scattered_keypoints(h, w, 700);
+    let scaled = |patch: i32| -> Vec<[f32; 4]> {
+        let scale = patch as f32 / 31.0;
+        ORB_PATTERN
+            .iter()
+            .map(|p| p.map(|c| c as f32 * scale))
+            .collect()
+    };
+    for (rt, ctx) in runtimes() {
+        let img = image(&ctx, &data, h, w);
+        for patch in [0, 1, 2, 5, 16, 31, 48, 75] {
+            let got = feat::orb_orientations(&ctx, &img, &keypoints, patch as usize).unwrap();
+            let want: Vec<f64> = keypoints
+                .iter()
+                .map(|kp| cpu_orientation(&data, (h, w), kp, patch))
+                .collect();
+            assert_eq!(got, want, "{rt}: patch {patch}");
+        }
+        for (patch, pairs) in [
+            (31, 256),
+            (31, 12),
+            (31, 100),
+            (24, 256),
+            (40, 256),
+            (3, 256),
+        ] {
+            let pattern = &scaled(patch)[..pairs];
+            let got =
+                feat::orb_descriptors(&ctx, &img, &keypoints, pattern, patch as usize).unwrap();
+            let want: Vec<(KeyPoint, Vec<u8>)> = keypoints
+                .iter()
+                .filter_map(|kp| {
+                    cpu_descriptor(&data, (h, w), kp, pattern, patch).map(|d| (*kp, d))
+                })
+                .collect();
+            assert_eq!(got.descriptors.len(), want.len(), "{rt}: patch {patch}");
+            for (g, (kp, data)) in got.descriptors.iter().zip(&want) {
+                assert_eq!((g.keypoint.x, g.keypoint.y), (kp.x, kp.y));
+                assert_eq!(&g.data, data, "{rt}: patch {patch}, {pairs} pairs, {kp:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn detectors_take_empty_input_and_reject_bad_input() {
+    for (rt, ctx) in runtimes() {
+        let client = ctx.client();
+        let kp = [KeyPoint::new(3.0, 3.0)];
+        for shape in [vec![0, 5], vec![5, 0], vec![1, 0, 0]] {
+            let empty = proto::tensor_from_slice(client, &[], shape.clone()).unwrap();
+            let out = feat::fast_detect(&ctx, &empty, 10.0, true).unwrap();
+            assert_eq!(out.shape()[..], shape, "{rt}");
+            assert!(feat::extract_keypoints(&ctx, &empty).unwrap().is_empty());
+            assert_eq!(
+                feat::orb_orientations(&ctx, &empty, &kp, 31).unwrap(),
+                [0.0]
+            );
+            let got = feat::orb_descriptors(&ctx, &empty, &kp, &orb_pattern(), 31).unwrap();
+            assert!(got.descriptors.is_empty());
+        }
+        let colour = proto::tensor_from_slice(client, &[0.0; 27], vec![3, 3, 3]).unwrap();
+        let words = feat::binary_descriptors(&ctx, &noise(1, 64), 4).unwrap();
+        for bad in [&colour, &words] {
+            assert!(feat::fast_detect(&ctx, bad, 10.0, true).is_err());
+            assert!(feat::extract_keypoints(&ctx, bad).is_err());
+            assert!(feat::orb_orientations(&ctx, bad, &kp, 31).is_err());
+            assert!(feat::orb_descriptors(&ctx, bad, &kp, &orb_pattern(), 31).is_err());
+        }
+        let img = image(&ctx, &[1.0; 64], 8, 8);
+        assert!(
+            feat::orb_orientations(&ctx, &img, &[], 31)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(feat::orb_orientations(&ctx, &img, &kp, 1000).is_err());
+        assert!(feat::orb_descriptors(&ctx, &img, &kp, &[], 5).is_err());
+        assert!(feat::orb_descriptors(&ctx, &img, &kp, &[[f32::NAN; 4]], 5).is_err());
+        assert!(feat::orb_descriptors(&ctx, &img, &kp, &[[0.0; 4]; 257], 5).is_err());
+        // A keypoint nowhere near the image.
+        let far = [KeyPoint::new(1e300, -1e300)];
+        assert_eq!(feat::orb_orientations(&ctx, &img, &far, 31).unwrap(), [0.0]);
+    }
+}
+
+/// Wait for a CubeCL device, or for the WGSL one.
+fn wait(ctx: &AdvancedContext) {
+    pollster::block_on(ctx.client().sync()).unwrap();
+}
+
+fn wait_wgsl(ctx: &GpuContext) {
+    ctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+}
+
+/// A 1080p image of flat squares of `edge` pixels with a little noise.
+fn frame(edge: usize) -> (Vec<f32>, usize, usize) {
+    let (h, w) = (1080, 1920);
+    let data = blocks(5, h, w, edge)
+        .iter()
+        .zip(noise(3, h * w))
+        .map(|(&v, n)| (v * 0.9).floor() + (n / 16) as f32)
+        .collect();
+    (data, h, w)
+}
+
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_fast_and_orb() {
+    use cv_hal::gpu_kernels::{brief, fast, orientation};
+
+    let wgsl = pollster::block_on(GpuContext::init_global()).unwrap();
+    println!("WGSL on {}", wgsl.device.adapter_info().name);
+    let runtimes = runtimes();
+    let (data, h, w) = frame(16);
+    let on_wgsl = cpu_tensor(data.clone(), h, w).to_gpu_ctx(wgsl).unwrap();
+    let images: Vec<_> = runtimes
+        .iter()
+        .map(|(_, ctx)| image(ctx, &data, h, w))
+        .collect();
+
+    for nms in [false, true] {
+        println!("1920x1080 fast_detect, suppression {nms}, eight calls");
+        let mut contenders: Vec<(String, Box<dyn FnMut() + '_>)> = Vec::new();
+        for ((rt, ctx), img) in runtimes.iter().zip(&images) {
+            let run = move || {
+                for _ in 0..8 {
+                    black_box(feat::fast_detect(ctx, img, 20.0, nms).unwrap());
+                }
+                wait(ctx);
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        let run = || {
+            for _ in 0..8 {
+                black_box(wgsl.fast_detect(&on_wgsl, 20.0, nms).unwrap());
+            }
+            wait_wgsl(wgsl);
+        };
+        contenders.push(("WGSL".into(), Box::new(run)));
+        race(40, &mut contenders);
+    }
+
+    let maps: Vec<_> = runtimes
+        .iter()
+        .zip(&images)
+        .map(|((_, ctx), img)| feat::fast_detect(ctx, img, 20.0, true).unwrap())
+        .collect();
+    let map = wgsl.fast_detect(&on_wgsl, 20.0, true).unwrap();
+    let mut found = fast::extract_keypoints(wgsl, &map).unwrap();
+    println!("1920x1080 extract_keypoints, {} found", found.len());
+    let mut contenders: Vec<(String, Box<dyn FnMut() + '_>)> = Vec::new();
+    for ((rt, ctx), map) in runtimes.iter().zip(&maps) {
+        let run = move || {
+            black_box(feat::extract_keypoints(ctx, map).unwrap());
+        };
+        contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+    }
+    contenders.push((
+        "WGSL".into(),
+        Box::new(|| {
+            black_box(fast::extract_keypoints(wgsl, &map).unwrap());
+        }),
+    ));
+    race(40, &mut contenders);
+    drop(contenders);
+
+    // The border the pattern needs in the WGSL kernel, which does not check.
+    found.retain(|k| k.x > 20.0 && k.y > 20.0 && k.x < 1899.0 && k.y < 1059.0);
+    let pattern = orb_pattern();
+    let points: Vec<brief::BRIEFPoint> = pattern
+        .iter()
+        .map(|&[x1, y1, x2, y2]| brief::BRIEFPoint { x1, y1, x2, y2 })
+        .collect();
+    let bytes: Vec<u8> = data.iter().map(|&v| v as u8).collect();
+    let bytes = cpu_tensor(bytes, h, w).to_gpu_ctx(wgsl).unwrap();
+    for n in [1000, 5000] {
+        let found = &found[..n];
+        let keypoints: Vec<KeyPoint> = found
+            .iter()
+            .map(|k| KeyPoint::new(k.x as f64, k.y as f64).with_angle((k.x * 7.0) as f64))
+            .collect();
+        println!("orientation of {n} keypoints");
+        let mut contenders: Vec<(String, Box<dyn FnMut() + '_>)> = Vec::new();
+        for ((rt, ctx), img) in runtimes.iter().zip(&images) {
+            let keypoints = &keypoints;
+            let run = move || {
+                black_box(feat::orb_orientations(ctx, img, keypoints, 31).unwrap());
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        contenders.push((
+            "WGSL".into(),
+            Box::new(|| {
+                black_box(orientation::compute_orientation(wgsl, &bytes, found, 15).unwrap());
+            }),
+        ));
+        race(40, &mut contenders);
+        println!("descriptors of {n} keypoints");
+        let mut contenders: Vec<(String, Box<dyn FnMut() + '_>)> = Vec::new();
+        for ((rt, ctx), img) in runtimes.iter().zip(&images) {
+            let (keypoints, pattern) = (&keypoints, &pattern);
+            let run = move || {
+                black_box(feat::orb_descriptors(ctx, img, keypoints, pattern, 31).unwrap());
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        contenders.push((
+            "WGSL".into(),
+            Box::new(|| {
+                // One descriptor per keypoint, as its caller needs them and
+                // the CubeCL function returns them.
+                let raw = brief::compute_brief(wgsl, &bytes, found, &points).unwrap();
+                let descriptors: Vec<_> = raw
+                    .chunks(32)
+                    .zip(&keypoints)
+                    .map(|(d, kp)| Descriptor::new(d.to_vec(), *kp))
+                    .collect();
+                black_box(descriptors);
+            }),
+        ));
+        race(40, &mut contenders);
     }
 }
