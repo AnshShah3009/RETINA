@@ -759,6 +759,10 @@ pub fn resize(
 ///   with 2, 4 and 8 taps an axis and a replicated border. They are point
 ///   samples: a reduction aliases, as `cv2.INTER_AREA` would not.
 ///
+/// The positions have the bits of the CPU backend's, which computes them in
+/// `f32`. `cv2` does so in `f64`, so on an axis of more than a few thousand
+/// pixels the last bit of some differs.
+///
 /// The CPU backend has `Linear` only and runs it whatever filter is asked for;
 /// the WGSL backend runs `Lanczos` for `Cubic` and declines `Nearest`.
 ///
@@ -1930,7 +1934,10 @@ fn morph_element(
 mod pyramid {
     use super::*;
 
-    const WEIGHTS: [f32; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+    /// `[1 4 6 4 1]`.
+    fn weight(tap: usize) -> f32 {
+        [1.0, 4.0, 6.0, 4.0, 1.0][tap]
+    }
 
     /// Rows of the source a tile of the output depends on.
     const ROWS: usize = 2 * TILE + 3;
@@ -1966,7 +1973,7 @@ mod pyramid {
             for t in 0..5usize {
                 let column = left + comptime!(t as i32);
                 let column = border_index(column, src_w, Border::Reflect101);
-                sum += input[(row * src_w + column) as usize] * comptime!(WEIGHTS[t]);
+                sum += input[(row * src_w + column) as usize] * comptime!(weight(t));
             }
             rows[i] = sum;
             i += comptime!(TILE * TILE);
@@ -1980,7 +1987,7 @@ mod pyramid {
             let mut sum = 0.0f32;
             #[unroll]
             for t in 0..5usize {
-                sum += rows[base + comptime!(t * TILE)] * comptime!(WEIGHTS[t]);
+                sum += rows[base + comptime!(t * TILE)] * comptime!(weight(t));
             }
             output[((z * dst_h + y) * dst_w + x) as usize] = sum / 256.0f32;
         }

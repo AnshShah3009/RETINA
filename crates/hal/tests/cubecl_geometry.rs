@@ -184,8 +184,8 @@ fn compare(failures: &mut Vec<String>, label: String, got: &[f32], want: &[f32],
     }
     let bad = |g: f32, w: f32| {
         let same = g == w || (g.is_nan() && w.is_nan());
-        // A NaN difference is a failure too.
-        !same && !((g - w).abs() <= tol)
+        let off = (g - w).abs();
+        !same && (off > tol || off.is_nan())
     };
     let wrong: Vec<usize> = (0..got.len()).filter(|&i| bad(got[i], want[i])).collect();
     if let Some(&i) = wrong.iter().max_by(|&&a, &&b| {
