@@ -1,0 +1,586 @@
+//! The CubeCL volume, point-cloud and motion kernels against outside
+//! references and the CPU backend.
+//!
+//! Reference values come from Open3D 0.20, OpenCV 4.13 or geometry with a
+//! closed-form answer; each test says which. The CPU comparison then covers
+//! every value, sizes that are awkward for the kernels, and NaN.
+//!
+//! Every check runs on the wgpu runtime, and on CUDA as well when the build
+//! links it (`--features cubecl-cuda`) and the machine has a device.
+//!
+//! The ignored `timings_*` tests print how these kernels compare with the
+//! hand-written WGSL ones:
+//!
+//!   cargo test -p cv-hal --features cubecl-cuda --test cubecl_volume \
+//!     -- --ignored --nocapture --test-threads 1
+
+#![cfg(feature = "cubecl")]
+
+use std::hint::black_box;
+use std::time::Instant;
+
+use cubecl::std::tensor::TensorHandle;
+use cubecl_wgpu::WgpuDevice;
+use cv_core::{CpuTensor, Tensor, TensorShape};
+use cv_hal::context::ComputeContext;
+use cv_hal::cpu::CpuBackend;
+use cv_hal::gpu::GpuContext;
+use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
+use cv_hal::gpu_kernels::cubecl_proto as proto;
+use cv_hal::gpu_kernels::cubecl_volume as vol;
+use cv_hal::tensor_ext::TensorToGpu;
+
+/// Every runtime this build and machine offer: wgpu always, a missing wgpu
+/// adapter being a failure, and CUDA when it is linked and present.
+fn runtimes() -> Vec<(&'static str, AdvancedContext)> {
+    let wgpu = cubecl::Device::Wgpu(WgpuDevice::default());
+    let mut all = vec![("wgpu", AdvancedContext::from_device(&wgpu))];
+    match cubecl::Device::cuda(0) {
+        Ok(cuda) => all.push(("cuda", AdvancedContext::from_device(&cuda))),
+        Err(e) => println!("CUDA not covered: {e}"),
+    }
+    all
+}
+
+fn upload(ctx: &AdvancedContext, data: &[f32], shape: &[usize]) -> TensorHandle {
+    proto::tensor_from_slice(ctx.client(), data, shape.to_vec()).unwrap()
+}
+
+fn download(ctx: &AdvancedContext, tensor: &TensorHandle) -> Vec<f32> {
+    proto::tensor_to_slice(ctx.client(), tensor).unwrap()
+}
+
+/// `data` in rows padded with `-1000`, as a tensor whose strides say so.
+fn upload_padded(ctx: &AdvancedContext, data: &[f32], shape: &[usize]) -> TensorHandle {
+    let width = *shape.last().unwrap();
+    let stride = width + 3;
+    let mut rows = Vec::new();
+    for row in data.chunks(width) {
+        rows.extend_from_slice(row);
+        rows.extend([-1000.0f32; 3]);
+    }
+    let mut strides = vec![1; shape.len()];
+    let mut dense = stride;
+    for i in (0..shape.len() - 1).rev() {
+        strides[i] = dense;
+        dense *= shape[i];
+    }
+    let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let handle = ctx.client().create_from_slice(&bytes);
+    TensorHandle::new(handle, shape.to_vec(), strides, proto::f32_storage())
+}
+
+fn cpu_tensor(data: &[f32], c: usize, h: usize, w: usize) -> CpuTensor<f32> {
+    Tensor::from_vec(data.to_vec(), TensorShape::new(c, h, w)).unwrap()
+}
+
+/// Panics if `got` is further than `tol` from `want` anywhere. NaN matches
+/// only NaN.
+fn assert_close(label: &str, got: &[f32], want: &[f32], tol: f32) {
+    assert_eq!(got.len(), want.len(), "{label}: length");
+    let mut worst = (0.0f32, 0);
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        let off = match (g.is_nan(), w.is_nan()) {
+            (true, true) => 0.0,
+            (false, false) if g == w => 0.0,
+            (false, false) => (g - w).abs(),
+            _ => f32::INFINITY,
+        };
+        if off > worst.0 {
+            worst = (off, i);
+        }
+    }
+    let (off, i) = worst;
+    assert!(
+        off <= tol,
+        "{label}: off by {off} at {i} ({} vs {})",
+        got[i],
+        want[i]
+    );
+}
+
+/// What [`race`] times: run the operation this many times, then wait for the
+/// device.
+type Contender<'a> = (String, Box<dyn FnMut(usize) + 'a>);
+
+/// Median times in milliseconds: one call then a wait for the device, and
+/// eight calls then one wait, divided by eight, also at the 10th percentile.
+/// The contenders take turns, so a neighbour's load on the machine falls on all
+/// of them.
+fn race(title: &str, rounds: usize, contenders: &mut [Contender]) {
+    const BATCH: usize = 8;
+    let mut times = vec![[Vec::new(), Vec::new()]; contenders.len()];
+    for (_, run) in contenders.iter_mut() {
+        // Compiles the kernels and fills the allocators.
+        run(BATCH);
+        run(1);
+    }
+    for _ in 0..rounds {
+        for ((_, run), times) in contenders.iter_mut().zip(&mut times) {
+            for (calls, times) in [1, BATCH].into_iter().zip(times) {
+                let start = Instant::now();
+                run(calls);
+                times.push(start.elapsed().as_secs_f64() * 1e3 / calls as f64);
+            }
+        }
+    }
+    println!("{title}: ms, synced each call / every eighth / 10th percentile");
+    for ((name, _), [single, batched]) in contenders.iter().zip(&mut times) {
+        single.sort_by(f64::total_cmp);
+        batched.sort_by(f64::total_cmp);
+        println!(
+            "  {name:<14} {:>9.3} {:>9.3} {:>9.3}",
+            single[rounds / 2],
+            batched[rounds / 2],
+            batched[rounds / 10]
+        );
+    }
+}
+
+fn wgsl_context() -> &'static GpuContext {
+    let ctx = pollster::block_on(GpuContext::init_global()).unwrap();
+    println!("WGSL on {}", ctx.device.adapter_info().name);
+    ctx
+}
+
+fn wait_wgsl(ctx: &GpuContext) {
+    ctx.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+}
+
+fn wait(ctx: &AdvancedContext) {
+    pollster::block_on(ctx.client().sync()).unwrap();
+}
+
+// ============================================================================
+// TSDF
+// ============================================================================
+
+type Pose = [[f32; 4]; 4];
+
+const IDENTITY: Pose = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// Image, voxel size, truncation and intrinsics of the Open3D reference.
+const DEPTH_W: usize = 20;
+const DEPTH_H: usize = 16;
+const VOXEL: f32 = 0.05;
+const TRUNC: f32 = 0.12;
+const DEPTH_K: [f32; 4] = [22.0, 21.0, 9.3, 7.6];
+
+/// The depth image of frame `k`: a bumpy slope with holes (0) and readings
+/// beyond the 10 m limit. The last row and column are empty because Open3D
+/// drops voxels that project onto the outer half of them.
+fn frame_depth(k: usize) -> Vec<f32> {
+    let mut depth = Vec::new();
+    for v in 0..DEPTH_H {
+        for u in 0..DEPTH_W {
+            let bump = ((u * 7 + v * 5 + k * 3) % 11) as f32 / 11.0;
+            let mut d = 0.62 + 0.011 * u as f32 - 0.007 * v as f32 + 0.03 * bump;
+            if (u * 3 + v * 5 + k).is_multiple_of(13) || v == DEPTH_H - 1 || u == DEPTH_W - 1 {
+                d = 0.0;
+            } else if (u + v * 2 + k).is_multiple_of(17) {
+                d = 12.0;
+            }
+            depth.push(d);
+        }
+    }
+    depth
+}
+
+/// World-to-camera pose of frame `k`: a translation, then a rotation about two
+/// axes as well.
+fn frame_pose(k: usize) -> Pose {
+    let mut first = IDENTITY;
+    first[0][3] = -0.31;
+    first[1][3] = -0.28;
+    first[2][3] = 0.27;
+    let second = [
+        [0.978_030_9, -0.027_023_52, 0.206_700_9, -0.42],
+        [0.0, 0.991_561_9, 0.129_634_14, -0.27],
+        [-0.208_459_9, -0.126_786_2, 0.969_778_2, 0.36],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    [first, second][k]
+}
+
+/// `(voxel, tsdf, weight)` of Open3D 0.20's `t.geometry.VoxelBlockGrid` after
+/// integrating frames 0 and 1 into one 16^3 block: `sdf = depth - z`, a depth
+/// limit of 10, a running mean. Open3D places voxel `i` at `i * size`, so the
+/// extrinsics were shifted by half a voxel, and it truncates the projection,
+/// so the principal point was shifted by half a pixel.
+#[rustfmt::skip]
+const OPEN3D_TSDF: [((usize, usize, usize), f32, f32); 22] = [
+    ((3, 5, 4), 0.508797, 1.0), ((4, 1, 5), 0.923090, 2.0), ((1, 6, 5), 0.122727, 1.0),
+    ((2, 2, 6), 0.125002, 2.0), ((6, 5, 6), 0.717285, 1.0), ((7, 1, 7), 0.856061, 1.0),
+    ((0, 3, 7), -0.237121, 1.0), ((4, 6, 7), -0.077703, 2.0), ((8, 9, 7), 0.325758, 1.0),
+    ((5, 2, 8), -0.308175, 1.0), ((9, 5, 8), 0.626522, 2.0), ((2, 7, 8), -0.819697, 1.0),
+    ((10, 1, 9), 0.475516, 2.0), ((3, 3, 9), -0.867705, 2.0), ((7, 6, 9), -0.243132, 1.0),
+    ((11, 9, 9), -0.059849, 1.0), ((8, 2, 10), -0.414995, 2.0), ((12, 5, 10), 0.188720, 2.0),
+    ((5, 7, 10), -0.964307, 1.0), ((9, 10, 10), -0.923485, 1.0), ((10, 6, 11), -0.576413, 2.0),
+    ((11, 2, 12), -0.591201, 1.0),
+];
+
+/// Sums of tsdf and weight over the whole block, from the same run.
+const OPEN3D_SUMS: (f32, f32) = (264.0956, 1390.0);
+
+#[test]
+fn tsdf_integrate_matches_open3d() {
+    for (rt, ctx) in runtimes() {
+        let mut volume = upload(&ctx, &[0.0; 2 * 16 * 16 * 16], &[32, 16, 16]);
+        for k in 0..2 {
+            let depth = upload(&ctx, &frame_depth(k), &[DEPTH_H, DEPTH_W]);
+            let pose = frame_pose(k);
+            vol::tsdf_integrate(&ctx, &depth, &pose, &DEPTH_K, &mut volume, VOXEL, TRUNC).unwrap();
+        }
+        let got = download(&ctx, &volume);
+        for ((x, y, z), tsdf, weight) in OPEN3D_TSDF {
+            let i = 2 * ((z * 16 + y) * 16 + x);
+            assert_eq!(got[i + 1], weight, "{rt} weight at {x}, {y}, {z}");
+            assert!(
+                (got[i] - tsdf).abs() < 2e-5,
+                "{rt} tsdf at {x}, {y}, {z}: {} vs {tsdf}",
+                got[i]
+            );
+        }
+        let sum = |first: usize| got[first..].iter().step_by(2).sum::<f32>();
+        assert_eq!(sum(1), OPEN3D_SUMS.1, "{rt} weights");
+        assert!((sum(0) - OPEN3D_SUMS.0).abs() < 1e-2, "{rt} sum {}", sum(0));
+    }
+}
+
+/// `(tsdf, weight)` pairs with values the update has to respect: weights up to
+/// and beyond the cap of 50.
+fn used_volume(voxels: usize) -> Vec<f32> {
+    (0..voxels)
+        .flat_map(|i| {
+            [
+                (i * 37 % 201) as f32 / 100.0 - 1.0,
+                [0.0, 1.0, 7.0, 49.0, 50.0][i % 5],
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn tsdf_integrate_matches_the_cpu_backend() {
+    let cpu = CpuBackend::new().unwrap();
+    // NaN and infinity are missing measurements, and 10 m is the last valid
+    // depth.
+    let mut depth = frame_depth(1);
+    for (i, d) in depth.iter_mut().enumerate() {
+        match i % 9 {
+            2 => *d = f32::NAN,
+            4 => *d = f32::INFINITY,
+            5 => *d = -*d,
+            7 => *d = 10.0,
+            _ => {}
+        }
+    }
+    for (rt, ctx) in runtimes() {
+        let image = upload_padded(&ctx, &depth, &[DEPTH_H, DEPTH_W]);
+        let cpu_image = cpu_tensor(&depth, 1, DEPTH_H, DEPTH_W);
+        for (vx, vy, vz) in [(1, 1, 1), (17, 1, 9), (1, 13, 5), (11, 9, 13), (16, 16, 16)] {
+            let data = used_volume(vx * vy * vz);
+            let shape = [2 * vz, vy, vx];
+            for pose in [frame_pose(0), frame_pose(1), IDENTITY] {
+                let label = format!("{rt} {vx}x{vy}x{vz} {pose:?}");
+                let mut want = cpu_tensor(&data, 2 * vz, vy, vx);
+                cpu.tsdf_integrate(&cpu_image, &pose, &DEPTH_K, &mut want, VOXEL, TRUNC)
+                    .unwrap();
+                for mut volume in [
+                    upload(&ctx, &data, &shape),
+                    upload_padded(&ctx, &data, &shape),
+                ] {
+                    vol::tsdf_integrate(&ctx, &image, &pose, &DEPTH_K, &mut volume, VOXEL, TRUNC)
+                        .unwrap();
+                    assert_eq!(volume.shape()[..], shape);
+                    let got = download(&ctx, &volume);
+                    assert_close(&label, &got, want.as_slice().unwrap(), 2e-5);
+                }
+            }
+        }
+    }
+}
+
+/// A voxel that projects left of or above the image is not observed. One
+/// column of the volume is in front of the single pixel, its neighbours are
+/// not.
+#[test]
+fn tsdf_integrate_leaves_voxels_outside_the_image_alone() {
+    for (rt, ctx) in runtimes() {
+        let depth = upload(&ctx, &[0.3], &[1, 1]);
+        let mut volume = upload(&ctx, &[0.0; 2 * 5 * 5 * 2], &[4, 5, 5]);
+        let mut pose = IDENTITY;
+        pose[0][3] = -0.125;
+        pose[1][3] = -0.125;
+        pose[2][3] = 0.2;
+        // One voxel is about 2.2 pixels wide at this distance.
+        let k = [10.0, 10.0, 0.0, 0.0];
+        vol::tsdf_integrate(&ctx, &depth, &pose, &k, &mut volume, VOXEL, TRUNC).unwrap();
+        let got = download(&ctx, &volume);
+        let seen: Vec<usize> = (0..50).filter(|&i| got[2 * i + 1] > 0.0).collect();
+        assert_eq!(seen, [12, 37], "{rt}");
+    }
+}
+
+/// Signed distance to a sphere, clamped to the truncation band, `n` voxels a
+/// side with weight 1.
+fn sphere_volume(n: usize, centre: [f32; 3], radius: f32, voxel: f32, trunc: f32) -> Vec<f32> {
+    let mut data = Vec::with_capacity(2 * n * n * n);
+    for i in 0..n * n * n {
+        let at = [i % n, i / n % n, i / n / n];
+        let r2: f32 = (0..3)
+            .map(|a| ((at[a] as f32 + 0.5) * voxel - centre[a]).powi(2))
+            .sum();
+        data.extend([((r2.sqrt() - radius) / trunc).clamp(-1.0, 1.0), 1.0]);
+    }
+    data
+}
+
+/// Depth and normal of a sphere, whose rays have a closed-form answer. The
+/// field is not linear, so the tolerance is a tenth of a voxel.
+#[test]
+fn tsdf_raycast_finds_a_sphere() {
+    let (centre, radius) = ([1.0f32, 1.05, 1.1], 0.5f32);
+    let data = sphere_volume(40, centre, radius, VOXEL, 3.0 * VOXEL);
+    // Turned about y by 0.35 rad and placed so that the sphere is in view.
+    let (sin, cos) = 0.35f32.sin_cos();
+    let eye = [0.55f32, 1.0, -0.2];
+    let rows = [[cos, 0.0, -sin], [0.0, 1.0, 0.0], [sin, 0.0, cos]];
+    let mut pose = IDENTITY;
+    for r in 0..3 {
+        pose[r][..3].copy_from_slice(&rows[r]);
+        pose[r][3] = -(0..3).map(|c| rows[r][c] * eye[c]).sum::<f32>();
+    }
+    let (w, h) = (37, 29);
+    let (f, cx, cy) = (60.0, 18.0, 14.0);
+    for (rt, ctx) in runtimes() {
+        let volume = upload(&ctx, &data, &[80, 40, 40]);
+        let out = vol::tsdf_raycast(
+            &ctx,
+            &volume,
+            &pose,
+            &[f, f, cx, cy],
+            (w as u32, h as u32),
+            (0.1, 3.0),
+            VOXEL,
+        )
+        .unwrap();
+        assert_eq!(out.shape()[..], [4, h, w]);
+        let got = download(&ctx, &out);
+        let mut hits = 0;
+        for p in 0..w * h {
+            let d = [((p % w) as f32 - cx) / f, ((p / w) as f32 - cy) / f, 1.0];
+            let ray: [f32; 3] = std::array::from_fn(|c| (0..3).map(|r| rows[r][c] * d[r]).sum());
+            // |eye + z * ray - centre| = radius
+            let o: [f32; 3] = std::array::from_fn(|a| eye[a] - centre[a]);
+            let dot = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| a[i] * b[i]).sum::<f32>();
+            let (a, b, c) = (dot(ray, ray), dot(ray, o), dot(o, o) - radius * radius);
+            let disc = b * b - a * c;
+            if disc < -0.05 {
+                assert_eq!(got[p], 0.0, "{rt} pixel {p} hit nothing");
+            }
+            // Grazing rays leave the band too soon to be exact.
+            if disc < 0.05 {
+                continue;
+            }
+            hits += 1;
+            let z = (-b - disc.sqrt()) / a;
+            assert!(
+                (got[p] - z).abs() < 0.1 * VOXEL,
+                "{rt} pixel {p}: {} vs {z}",
+                got[p]
+            );
+            for i in 0..3 {
+                let n = (o[i] + z * ray[i]) / radius;
+                let g = got[(i + 1) * w * h + p];
+                assert!(
+                    (g - n).abs() < 0.05,
+                    "{rt} pixel {p} normal {i}: {g} vs {n}"
+                );
+            }
+        }
+        assert!(hits > 300, "{hits} rays through the middle of the sphere");
+    }
+}
+
+#[test]
+fn tsdf_raycast_matches_the_cpu_backend() {
+    let cpu = CpuBackend::new().unwrap();
+    // An uneven volume, so that swapped axes show, with an unobserved part.
+    let (vx, vy, vz) = (23, 17, 29);
+    let mut data = Vec::new();
+    for i in 0..vx * vy * vz {
+        let (x, y, z) = (i % vx, i / vx % vy, i / vx / vy);
+        let wall = 0.9 + 0.013 * x as f32 - 0.017 * y as f32 - (z as f32 + 0.5) * VOXEL;
+        let seen = x + y > 6;
+        data.extend([
+            if seen {
+                (wall / TRUNC).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
+            seen as u8 as f32,
+        ]);
+    }
+    let shape = [2 * vz, vy, vx];
+    let cpu_volume = cpu_tensor(&data, 2 * vz, vy, vx);
+    let mut inside = IDENTITY;
+    inside[0][3] = -0.5;
+    inside[1][3] = -0.4;
+    inside[2][3] = -0.33;
+    for (rt, ctx) in runtimes() {
+        for volume in [
+            upload(&ctx, &data, &shape),
+            upload_padded(&ctx, &data, &shape),
+        ] {
+            for (pose, range) in [
+                (frame_pose(0), (0.1, 3.0)),
+                (frame_pose(1), (0.0, 5.0)),
+                (inside, (0.05, 2.0)),
+                // Starts behind the surface, ends before it, never starts.
+                (inside, (0.7, 2.0)),
+                (inside, (0.05, 0.3)),
+                (inside, (2.0, 1.0)),
+            ] {
+                for (w, h) in [(1, 1), (31, 1), (1, 17), (33, 25)] {
+                    let k = [30.0, 28.0, w as f32 / 2.0, h as f32 / 2.0];
+                    let size = (w as u32, h as u32);
+                    let want = cpu
+                        .tsdf_raycast(&cpu_volume, &pose, &k, size, range, VOXEL, TRUNC)
+                        .unwrap();
+                    let out =
+                        vol::tsdf_raycast(&ctx, &volume, &pose, &k, size, range, VOXEL).unwrap();
+                    let got = download(&ctx, &out);
+                    let want = want.as_slice().unwrap();
+                    let label = format!("{rt} {w}x{h} range {range:?} {pose:?}");
+                    assert_close(&label, &got[..w * h], &want[..w * h], 1e-4);
+                    assert_close(&label, &got[w * h..], &want[w * h..], 2e-3);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tsdf_arguments_are_checked() {
+    let (_, ctx) = runtimes().remove(0);
+    let zeros = |shape: &[usize]| upload(&ctx, &vec![0.0; shape.iter().product()], shape);
+    let depth = zeros(&[4, 5]);
+    let integrate = |depth: &TensorHandle, shape: &[usize], voxel: f32, trunc: f32| {
+        let mut volume = zeros(shape);
+        vol::tsdf_integrate(&ctx, depth, &IDENTITY, &DEPTH_K, &mut volume, voxel, trunc)
+            .map(|()| download(&ctx, &volume))
+    };
+    // As on the CPU: a volume without a voxel is an error, an empty depth
+    // image observes nothing.
+    assert!(integrate(&depth, &[1, 3, 3], VOXEL, TRUNC).is_err());
+    assert!(integrate(&depth, &[4, 0, 3], VOXEL, TRUNC).is_err());
+    assert!(integrate(&depth, &[4, 3, 0], VOXEL, TRUNC).is_err());
+    assert!(integrate(&depth, &[4, 9], VOXEL, TRUNC).is_err());
+    assert!(integrate(&zeros(&[20]), &[4, 3, 3], VOXEL, TRUNC).is_err());
+    assert!(integrate(&zeros(&[1, 4, 5]), &[4, 3, 3], VOXEL, TRUNC).is_err());
+    let empty = proto::empty(ctx.client(), vec![0, 5], proto::f32_storage());
+    assert_eq!(
+        integrate(&empty, &[4, 3, 3], VOXEL, TRUNC).unwrap(),
+        [0.0; 36]
+    );
+
+    let raycast = |volume: &TensorHandle, size, range, voxel| {
+        vol::tsdf_raycast(&ctx, volume, &IDENTITY, &DEPTH_K, size, range, voxel)
+    };
+    let volume = zeros(&[4, 3, 3]);
+    // A march that cannot advance never ends on the CPU.
+    assert!(raycast(&volume, (4, 3), (0.1, 3.0), 0.0).is_err());
+    assert!(raycast(&volume, (4, 3), (f32::NEG_INFINITY, 3.0), VOXEL).is_err());
+    assert!(raycast(&depth, (4, 3), (0.1, 3.0), VOXEL).is_err());
+    let out = raycast(&volume, (0, 3), (0.1, 3.0), VOXEL).unwrap();
+    assert_eq!(out.shape()[..], [4, 3, 0]);
+    let none = proto::empty(ctx.client(), vec![0, 3, 3], proto::f32_storage());
+    let out = raycast(&none, (4, 3), (0.1, 3.0), VOXEL).unwrap();
+    assert_eq!(download(&ctx, &out), [0.0; 48]);
+    let out = raycast(&volume, (4, 3), (f32::NAN, 3.0), VOXEL).unwrap();
+    assert_eq!(download(&ctx, &out), [0.0; 48]);
+}
+
+/// A 256^3 volume and a VGA camera, the setting of KinectFusion.
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_tsdf() {
+    let wgsl = wgsl_context();
+    let runtimes = runtimes();
+    let (n, w, h) = (256usize, 640usize, 480usize);
+    let voxel = 2.0 / n as f32;
+    let trunc = 4.0 * voxel;
+    let data = sphere_volume(n, [1.0; 3], 0.6, voxel, trunc);
+    let depth: Vec<f32> = (0..w * h)
+        .map(|i| 1.6 + 0.3 * ((i % w) as f32 / 90.0).sin())
+        .collect();
+    let mut pose = IDENTITY;
+    pose[0][3] = -1.0;
+    pose[1][3] = -1.0;
+    pose[2][3] = 0.8;
+    let k = [525.0, 525.0, 319.5, 239.5];
+    let size = (w as u32, h as u32);
+    let range = (0.1, 4.0);
+
+    let mut wgsl_volume = cpu_tensor(&data, 2 * n, n, n).to_gpu_ctx(wgsl).unwrap();
+    let wgsl_depth = cpu_tensor(&depth, 1, h, w).to_gpu_ctx(wgsl).unwrap();
+    let mut volumes: Vec<_> = runtimes
+        .iter()
+        .map(|(_, ctx)| upload(ctx, &data, &[2 * n, n, n]))
+        .collect();
+
+    let mut contenders: Vec<Contender> = Vec::new();
+    for ((rt, ctx), volume) in runtimes.iter().zip(&volumes) {
+        let run = move |calls| {
+            for _ in 0..calls {
+                let out = vol::tsdf_raycast(ctx, volume, &pose, &k, size, range, voxel);
+                black_box(out.unwrap());
+            }
+            wait(ctx);
+        };
+        contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+    }
+    contenders.push((
+        "WGSL".into(),
+        Box::new(|calls| {
+            for _ in 0..calls {
+                let out = wgsl.tsdf_raycast(&wgsl_volume, &pose, &k, size, range, voxel, trunc);
+                black_box(out.unwrap());
+            }
+            wait_wgsl(wgsl);
+        }),
+    ));
+    race("tsdf_raycast 640x480 of 256^3", 40, &mut contenders);
+    drop(contenders);
+
+    let mut contenders: Vec<Contender> = Vec::new();
+    for ((rt, ctx), volume) in runtimes.iter().zip(&mut volumes) {
+        let depth = upload(ctx, &depth, &[h, w]);
+        let run = move |calls| {
+            for _ in 0..calls {
+                vol::tsdf_integrate(ctx, &depth, &pose, &k, volume, voxel, trunc).unwrap();
+            }
+            wait(ctx);
+        };
+        contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+    }
+    contenders.push((
+        "WGSL".into(),
+        Box::new(|calls| {
+            for _ in 0..calls {
+                wgsl.tsdf_integrate(&wgsl_depth, &pose, &k, &mut wgsl_volume, voxel, trunc)
+                    .unwrap();
+            }
+            wait_wgsl(wgsl);
+        }),
+    ));
+    race("tsdf_integrate 640x480 into 256^3", 40, &mut contenders);
+}
