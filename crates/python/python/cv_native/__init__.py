@@ -9,7 +9,7 @@ One submodule per domain. Images are ``(H, W)`` or ``(H, W, C)`` arrays, points 
 'auto'
 """
 
-from . import dnn, features, geometry, imgproc, runtime, signal
+from . import dnn, features, geometry, imgproc, optimize, runtime, signal
 from ._native import __version__
 
-__all__ = ["__version__", "dnn", "features", "geometry", "imgproc", "runtime", "signal"]
+__all__ = ["__version__", "dnn", "features", "geometry", "imgproc", "optimize", "runtime", "signal"]
