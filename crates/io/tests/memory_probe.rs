@@ -4,25 +4,27 @@
 //! space, which is exactly what the warm-up in the first probe below records),
 //! so living in a large test binary made the measurement depend on how busy
 //! that process happened to be and failed nondeterministically under
-//! `cargo test`'s threaded runner. Here each probe is alone in its binary, and
-//! the two are additionally serialized with a mutex so both `cargo test` and
-//! `nextest` (process per test) see the same determinism.
+//! `cargo test`'s threaded runner. Here the probes are alone in their binary,
+//! and one test runs them one after the other. A mutex between two tests was
+//! not enough: the thread of the waiting test still allocated its 64 MiB glibc
+//! arena while the other one measured, which failed one run in thirty.
 
 #[path = "robustness/common/mod.rs"]
 mod common;
 
 use common::*;
-use std::sync::Mutex;
 
-static PROBE: Mutex<()> = Mutex::new(());
+#[test]
+fn hostile_pcd_headers_do_not_commit_gigabytes() {
+    pcd_ascii_hostile_points_reserves_2_4gb_for_an_empty_body();
+    pcd_hostile_points_does_not_commit_gigabytes();
+}
 
 /// The plain-binary path's cap holds, but the *ASCII* path clamps the
 /// reservation to 200M points - 2.4 GB - and commits it before looking at the
 /// body, so a 90-byte file with `POINTS 40000000000` costs 2.4 GB of memory to
 /// discover that it is empty. Not a crash, but a cheap amplification.
-#[test]
 fn pcd_ascii_hostile_points_reserves_2_4gb_for_an_empty_body() {
-    let _probe = PROBE.lock().unwrap();
     let file = pcd_ascii("40000000000", "POINTS 40000000000\n", "");
     // `run_with_budget` runs the parser on a dedicated 4 MiB stack, and the
     // *first* such thread in a process also gets glibc's per-thread malloc
@@ -48,9 +50,7 @@ fn pcd_ascii_hostile_points_reserves_2_4gb_for_an_empty_body() {
 
 /// The address-space probe: whatever the outcome, a hostile header must not
 /// commit a 48 GB virtual allocation. (Belt and braces for the byte cap.)
-#[test]
 fn pcd_hostile_points_does_not_commit_gigabytes() {
-    let _probe = PROBE.lock().unwrap();
     let _ = run_with_budget(DEFAULT_BUDGET, || Ok(0u8));
     let before = address_space_bytes();
     let _ = parse_hostile(run_pcd, &pcd_binary("4000000000", "", &[]));

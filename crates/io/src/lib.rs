@@ -6,6 +6,7 @@
 //! - OBJ (Wavefront Object)
 //! - STL (STereoLithography)
 //! - PCD (Point Cloud Data - PCL format)
+//! - SPLAT (scenes of 3D Gaussians, for web viewers)
 
 pub mod datasets;
 mod georef;
@@ -13,6 +14,7 @@ pub mod mesh;
 pub mod obj;
 pub mod pcd;
 pub mod ply;
+pub mod splat;
 pub mod stl;
 
 #[cfg(feature = "gltf")]
@@ -36,6 +38,7 @@ pub use ply::{
     PlyFormat, PlyOptions, read_ply, read_ply_mesh, read_ply_mesh_with_offset,
     read_ply_with_offset, write_ply, write_ply_mesh, write_ply_with,
 };
+pub use splat::{Splat, read_splat, write_splat};
 pub use stl::{read_stl, write_stl, write_stl_ascii, write_stl_binary};
 // TriangleMesh is now the authoritative definition from cv-3d, re-exported here for convenience
 pub use mesh::TriangleMesh;
