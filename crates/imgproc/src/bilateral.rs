@@ -43,11 +43,11 @@ impl Default for BilateralFilterParams {
 ///
 /// * `radius = kernel_size / 2` for `kernel_size > 0`, otherwise
 ///   `cvRound(1.5 * sigma_space)`; never below 1.
-/// * A non-positive `sigma_space` is replaced by 1, as OpenCV does.
+/// * `sigma_space` must be positive; see [`sigmas_are_positive`].
 /// * Weights are `exp(-r² / (2 sigma_space²))` evaluated in f64 and stored as
 ///   f32, like OpenCV's `space_weight` table.
 fn disc_taps(kernel_size: i32, sigma_space: f32) -> Vec<(i32, i32, f32)> {
-    let sigma_space = if sigma_space > 0.0 { sigma_space } else { 1.0 } as f64;
+    let sigma_space = sigma_space as f64;
     let radius = if kernel_size <= 0 {
         // cvRound: round half to even.
         (sigma_space * 1.5).round_ties_even() as i32
@@ -70,10 +70,29 @@ fn disc_taps(kernel_size: i32, sigma_space: f32) -> Vec<(i32, i32, f32)> {
     taps
 }
 
-/// `-0.5 / sigma²`, with OpenCV's replacement of a non-positive sigma by 1.
+/// `cv::bilateralFilter` (OpenCV 4.13) returns a copy of the input when either
+/// sigma is `<= 0`, and so does every filter in this module. NaN is treated the
+/// same way.
+fn sigmas_are_positive(sigma_color: f32, sigma_space: f32) -> bool {
+    sigma_color > 0.0 && sigma_space > 0.0
+}
+
+/// `-0.5 / sigma²` for a positive sigma.
 fn gauss_color_coeff(sigma_color: f32) -> f64 {
-    let sigma_color = if sigma_color > 0.0 { sigma_color } else { 1.0 } as f64;
+    let sigma_color = sigma_color as f64;
     -0.5 / (sigma_color * sigma_color)
+}
+
+/// OpenCV's range weight for 3-channel `u8` colour: `exp(-L1² / (2 sigma²))`,
+/// indexed by the L1 distance `|d0| + |d1| + |d2|`, which spans 0..=765.
+fn color_weights_l1(sigma_color: f32) -> Vec<f32> {
+    let color_coeff = gauss_color_coeff(sigma_color);
+    (0..3 * 256)
+        .map(|i| {
+            let d = i as f64;
+            (d * d * color_coeff).exp() as f32
+        })
+        .collect()
 }
 
 /// OpenCV's `borderInterpolate(p, len, BORDER_REFLECT_101)`: `gfedcb|abcdefgh|gfedcba`.
@@ -104,9 +123,8 @@ fn reflect_101(mut p: i32, len: i32) -> usize {
 ///   `cvRound(1.5 * sigma_space)`, and never below 1.
 /// * The image is extended with `BORDER_DEFAULT` (reflect-101), so every
 ///   output pixel averages the full disc.
-/// * A non-positive sigma is replaced by 1, as `bilateralFilter_8u` does.
-///   (OpenCV 4.13's `cv::bilateralFilter` returns a copy of the input before
-///   reaching that rule; this function keeps the documented replacement.)
+/// * With either sigma `<= 0` the result is a copy of the input, as in
+///   OpenCV 4.13.
 /// * The range weight is a 256-entry table `exp(-diff² / (2 sigma_color²))`;
 ///   weights and sums are `f32`, accumulated in OpenCV's tap order, and the
 ///   mean is rounded with `cvRound` (half to even).
@@ -122,6 +140,9 @@ pub fn bilateral_filter_gray(
     let mut dst = GrayImage::new(width, height);
     if width == 0 || height == 0 {
         return dst;
+    }
+    if !sigmas_are_positive(sigma_color, sigma_space) {
+        return src.clone();
     }
     let taps = disc_taps(d, sigma_space);
     let color_coeff = gauss_color_coeff(sigma_color);
@@ -212,7 +233,8 @@ pub fn bilateral_filter_depth(
 ///
 /// Depth-specific on top of OpenCV: a centre that is `<= 0` or NaN (no
 /// measurement) is passed through, and such neighbours are left out of the
-/// average.
+/// average. With either sigma `<= 0` the result is a copy of `depth`, as in
+/// OpenCV.
 #[allow(clippy::needless_range_loop)]
 fn bilateral_filter_depth_internal(
     depth: &[f32],
@@ -222,6 +244,10 @@ fn bilateral_filter_depth_internal(
     params: BilateralFilterParams,
 ) {
     if width == 0 || height == 0 {
+        return;
+    }
+    if !sigmas_are_positive(params.sigma_range, params.sigma_space) {
+        output.copy_from_slice(depth);
         return;
     }
     let taps = disc_taps(params.kernel_size, params.sigma_space);
@@ -317,7 +343,8 @@ pub fn bilateral_filter_rgb(
 /// intensity). The range weight is OpenCV's: a table over the **L1** colour
 /// distance `|d0| + |d1| + |d2|`, `exp(-L1² / (2 sigmaColor²))`. Taps are
 /// the disc of [`disc_taps`] over a reflect-101 border, accumulated in f32 in
-/// OpenCV's order and rounded with `cvRound`.
+/// OpenCV's order and rounded with `cvRound`. With either sigma `<= 0` the
+/// result is a copy of `image`.
 fn bilateral_filter_rgb_internal(
     image: &[u8],
     output: &mut [u8],
@@ -328,15 +355,12 @@ fn bilateral_filter_rgb_internal(
     if width == 0 || height == 0 {
         return;
     }
+    if !sigmas_are_positive(params.sigma_range, params.sigma_space) {
+        output.copy_from_slice(image);
+        return;
+    }
     let taps = disc_taps(params.kernel_size, params.sigma_space);
-    let color_coeff = gauss_color_coeff(params.sigma_range * 255.0);
-    // L1 distance over three u8 channels spans 0..=765.
-    let color_w: Vec<f32> = (0..3 * 256)
-        .map(|i| {
-            let d = i as f64;
-            (d * d * color_coeff).exp() as f32
-        })
-        .collect();
+    let color_w = color_weights_l1(params.sigma_range * 255.0);
 
     let channels = 3;
     let stride = width as usize * channels;
@@ -432,8 +456,11 @@ pub fn joint_bilateral_filter(
 /// Uses the same kernel geometry as [`bilateral_filter_depth`] and
 /// `cv::bilateralFilter` (disc taps from [`disc_taps`], reflect-101 border,
 /// radius never below 1); the range weight is the Gaussian of the guidance's
-/// L2 colour distance with `sigma = sigma_range * 255`. Invalid depth (`<= 0`
-/// or NaN) is passed through at the centre and skipped as a neighbour.
+/// L1 colour distance `|d0| + |d1| + |d2|` with `sigma = sigma_range * 255`,
+/// the distance [`bilateral_filter_rgb`], `cv::bilateralFilter` and
+/// `cv::ximgproc::jointBilateralFilter` use. Invalid depth (`<= 0` or NaN) is
+/// passed through at the centre and skipped as a neighbour. With either sigma
+/// `<= 0` the result is a copy of `depth`.
 #[allow(clippy::needless_range_loop)]
 fn joint_bilateral_filter_internal(
     depth: &[f32],
@@ -446,8 +473,12 @@ fn joint_bilateral_filter_internal(
     if width == 0 || height == 0 {
         return;
     }
+    if !sigmas_are_positive(params.sigma_range, params.sigma_space) {
+        output.copy_from_slice(depth);
+        return;
+    }
     let taps = disc_taps(params.kernel_size, params.sigma_space);
-    let color_coeff = gauss_color_coeff(params.sigma_range * 255.0) as f32;
+    let color_w = color_weights_l1(params.sigma_range * 255.0);
     let (w, h) = (width as i32, height as i32);
     let channels = 3;
 
@@ -466,11 +497,9 @@ fn joint_bilateral_filter_internal(
                 }
 
                 let gidx = idx * channels;
-                let center_gi = [
-                    guidance[gidx] as f32,
-                    guidance[gidx + 1] as f32,
-                    guidance[gidx + 2] as f32,
-                ];
+                let g0 = guidance[gidx];
+                let g1 = guidance[gidx + 1];
+                let g2 = guidance[gidx + 2];
 
                 let mut sum = 0.0f32;
                 let mut weight_sum = 0.0f32;
@@ -486,12 +515,11 @@ fn joint_bilateral_filter_internal(
                     }
 
                     let ngidx = nidx * channels;
-                    let range_dist_sq = (center_gi[0] - guidance[ngidx] as f32).powi(2)
-                        + (center_gi[1] - guidance[ngidx + 1] as f32).powi(2)
-                        + (center_gi[2] - guidance[ngidx + 2] as f32).powi(2);
-                    let range_weight = (range_dist_sq * color_coeff).exp();
+                    let l1 = guidance[ngidx].abs_diff(g0) as usize
+                        + guidance[ngidx + 1].abs_diff(g1) as usize
+                        + guidance[ngidx + 2].abs_diff(g2) as usize;
 
-                    let weight = space_w * range_weight;
+                    let weight = space_w * color_w[l1];
                     sum += neighbor_depth * weight;
                     weight_sum += weight;
                 }
@@ -679,8 +707,6 @@ mod tests {
         let width = src.width() as usize;
         let height = src.height() as usize;
         let mut dst = GrayImage::new(src.width(), src.height());
-        let sigma_color = if sigma_color > 0.0 { sigma_color } else { 1.0 };
-        let sigma_space = if sigma_space > 0.0 { sigma_space } else { 1.0 };
         let radius = if d <= 0 {
             (sigma_space * 1.5).round_ties_even() as i32
         } else {

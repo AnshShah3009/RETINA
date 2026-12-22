@@ -208,27 +208,21 @@ fn gray_bilateral_matches_opencv_exactly() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A non-positive sigma is replaced by 1, the rule inside OpenCV's
-/// `bilateralFilter_8u` and the one `cv_photo::bilateral_filter` has always
-/// documented.
-///
-/// OpenCV 4.13's `cv::bilateralFilter` entry point no longer reaches that
-/// rule: with either sigma `<= 0` it returns a copy of the input. Following it
-/// would change this function's documented behaviour (and the shared kernel of
-/// the colour and depth filters), so it is left as a follow-up.
+/// With either sigma `<= 0`, OpenCV 4.13's `cv2.bilateralFilter` returns a copy
+/// of the input, whatever `d` is and for every depth and channel count.
 #[test]
-fn non_positive_sigma_is_replaced_by_one() {
+fn non_positive_sigma_returns_a_copy() {
     let img = input();
-    for (d, sigma_color, sigma_space) in [(7, 0.0f32, 3.0f32), (5, -4.0, 3.0), (0, 30.0, 0.0)] {
+    for (d, sigma_color, sigma_space) in [
+        (7, 0.0f32, 3.0f32),
+        (5, -4.0, 3.0),
+        (0, 30.0, 0.0),
+        (5, 30.0, -1.0),
+        (0, 0.0, 0.0),
+    ] {
         let got = bilateral_filter_gray(&img, d, sigma_color, sigma_space);
-        let want = bilateral_filter_gray(
-            &img,
-            d,
-            if sigma_color > 0.0 { sigma_color } else { 1.0 },
-            if sigma_space > 0.0 { sigma_space } else { 1.0 },
-        );
         assert_eq!(
-            got, want,
+            got, img,
             "d={d} sigma_color={sigma_color} sigma_space={sigma_space}"
         );
     }
