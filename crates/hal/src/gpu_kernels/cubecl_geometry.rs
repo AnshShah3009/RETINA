@@ -1803,3 +1803,101 @@ fn morph_element(
     }
     Ok(output)
 }
+
+// ============================================================================
+// Pyramid
+// ============================================================================
+
+mod pyramid {
+    use super::*;
+
+    const WEIGHTS: [f32; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+
+    /// Rows of the source a tile of the output depends on.
+    const ROWS: usize = 2 * TILE + 3;
+
+    /// `[1 4 6 4 1] / 16` along each axis at every second pixel, reflect-101
+    /// border, one 16x16 tile of the output per cube.
+    ///
+    /// The cube filters the 35 rows its tile depends on horizontally into
+    /// shared memory, then filters that vertically: 11 reads per output pixel
+    /// where the 5x5 window takes 25.
+    #[cube(launch_unchecked)]
+    pub fn pyramid_down_kernel(
+        input: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        src_w: i32,
+        src_h: i32,
+        dst_w: i32,
+        dst_h: i32,
+    ) {
+        let cells = comptime!(ROWS * TILE);
+        let mut rows = Shared::<[f32]>::new_slice(cells);
+        let z = CUBE_POS_Z as i32;
+        let ox = CUBE_POS_X as i32 * comptime!(TILE as i32);
+        let oy = CUBE_POS_Y as i32 * comptime!(TILE as i32);
+        let mut i = UNIT_POS as usize;
+        while i < cells {
+            let row = 2i32 * oy + (i / TILE) as i32 - 2i32;
+            let row = z * src_h + border_index(row, src_h, Border::Reflect101);
+            let left = 2i32 * (ox + (i % TILE) as i32) - 2i32;
+            let mut sum = 0.0f32;
+            #[unroll]
+            for t in 0..5usize {
+                let column = left + comptime!(t as i32);
+                let column = border_index(column, src_w, Border::Reflect101);
+                sum += input[(row * src_w + column) as usize] * comptime!(WEIGHTS[t]);
+            }
+            rows[i] = sum;
+            i += comptime!(TILE * TILE);
+        }
+        sync_cube();
+
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x < dst_w && y < dst_h {
+            let base = 2usize * UNIT_POS_Y as usize * TILE + UNIT_POS_X as usize;
+            let mut sum = 0.0f32;
+            #[unroll]
+            for t in 0..5usize {
+                sum += rows[base + comptime!(t * TILE)] * comptime!(WEIGHTS[t]);
+            }
+            output[((z * dst_h + y) * dst_w + x) as usize] = sum / 256.0f32;
+        }
+    }
+}
+
+/// One level of a Gaussian pyramid, as the CPU backend's `pyramid_down` and
+/// `cv2.pyrDown`: half the size, rounded up, filtered with
+/// `[1 4 6 4 1] / 16` along each axis and a reflect-101 border.
+///
+/// An image without pixels is an error, one without channels gives none.
+pub fn pyramid_down(ctx: &AdvancedContext, input: &TensorHandle) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let (c, h, w) = image_shape(input, "pyramid_down input")?;
+    if h == 0 || w == 0 {
+        return Err(crate::Error::InvalidInput(format!(
+            "pyramid_down requires a non-empty image, got {h}x{w}"
+        )));
+    }
+    let (nh, nw) = (h.div_ceil(2), w.div_ceil(2));
+    let output = proto::empty(client, with_size(input, nh, nw), f32_storage());
+    if c == 0 {
+        return Ok(output);
+    }
+    let cubes = tile_cubes(c, nh, nw, "pyramid_down output")?;
+    unsafe {
+        pyramid::pyramid_down_kernel::launch_unchecked(
+            client,
+            cubes,
+            tile_dim(),
+            proto::packed(client, input).into_arg(),
+            output.clone().into_arg(),
+            w as i32,
+            h as i32,
+            nw as i32,
+            nh as i32,
+        )
+    };
+    Ok(output)
+}

@@ -1089,3 +1089,48 @@ fn morphology_of_any_float() {
     }
     check(failures);
 }
+
+// -------------------------------------------------------------- pyramid_down
+
+#[test]
+fn pyramid_down_matches_opencv() {
+    let size = (W.div_ceil(2), H.div_ceil(2));
+    // `cv2.pyrDown` of the texture.
+    let want: [f32; 10] = [
+        149.2969, 151.2656, 135.4062, 105.8594, 105.5859, 125.3242, 136.3008, 120.1484, 76.5117,
+        122.1562,
+    ];
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        let img = upload(&ctx, &texture(H * W), &[H, W]);
+        let out = geo::pyramid_down(&ctx, &img).unwrap();
+        assert_eq!(out.shape()[..], [size.1, size.0]);
+        let got = sampled(&download(&ctx, &out), size.0, &at_size(size));
+        compare(&mut failures, rt.into(), &got, &want, TOL);
+    }
+    check(failures);
+}
+
+#[test]
+fn pyramid_down_matches_the_cpu_backend_at_every_pixel() {
+    let cpu = CpuBackend::new().unwrap();
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        for (h, w) in SIZES.into_iter().chain([(2, 2), (1, 2), (33, 34)]) {
+            let data = fractional(3 * h * w);
+            let img = upload(&ctx, &data, &[3, h, w]);
+            let out = geo::pyramid_down(&ctx, &img).unwrap();
+            assert_eq!(out.shape()[..], [3, h.div_ceil(2), w.div_ceil(2)]);
+            let want = cpu.pyramid_down(&cpu_tensor(&data, 3, h, w)).unwrap();
+            let want = want.as_slice().unwrap();
+            compare(
+                &mut failures,
+                format!("{rt} {h}x{w}"),
+                &download(&ctx, &out),
+                want,
+                1e-4,
+            );
+        }
+    }
+    check(failures);
+}
