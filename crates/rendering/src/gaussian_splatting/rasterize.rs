@@ -10,6 +10,9 @@ use super::types::{Gaussian, GaussianCloud, ProjectedGaussian, SphericalHarmonic
 /// outside it. See the note on the cull radius in `compute_tile_bounds`.
 pub(crate) const ALPHA_CUTOFF: f32 = 1e-4;
 
+/// The least work worth a thread in [`GaussianRasterizer::rasterize_over`].
+const PIXELS_PER_THREAD: usize = 8192;
+
 impl From<cv_core::CameraIntrinsicsF32> for Camera {
     /// Convert from cv-core CameraIntrinsicsF32 to a rendering Camera at identity pose.
     ///
@@ -458,6 +461,15 @@ impl GaussianRasterizer {
             });
         }
 
+        let tiles = tiles
+            .iter()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|&idx| Some(BinnedSplat::new(idx, &projected[idx], conics[idx]?)))
+                    .collect()
+            })
+            .collect();
+
         Prepared {
             projected,
             conics,
@@ -477,26 +489,28 @@ impl GaussianRasterizer {
         let tile_y = py / self.tile_height;
         let list = &prep.tiles[(tile_y * prep.tiles_x + tile_x) as usize];
         let mut t = 1.0f32;
-        for &idx in list {
+        for s in list {
             // Once the pixel is (almost) opaque nothing behind it is drawn.
             if t < 0.001 {
                 break;
             }
-            let pg = &prep.projected[idx];
-            let Some([a, b, c]) = prep.conics[idx] else {
-                continue;
-            };
-            let dx = px as f32 - pg.center.x;
-            let dy = py as f32 - pg.center.y;
+            let dx = px as f32 - s.center[0];
+            let dy = py as f32 - s.center[1];
+            let [a, b, c] = s.conic;
             let mahalanobis = a * dx * dx + 2.0 * b * dx * dy + c * dy * dy;
+            // Most splats binned to a tile miss any one of its pixels, and this
+            // tells without the exponential.
+            if mahalanobis > s.max_mahalanobis {
+                continue;
+            }
             let gauss = (-0.5 * mahalanobis).exp();
-            let raw = gauss * pg.opacity;
+            let raw = gauss * s.opacity;
             let alpha = raw.min(0.99);
             if alpha < ALPHA_CUTOFF {
                 continue;
             }
             visit(&Contribution {
-                idx,
+                idx: s.idx,
                 dx,
                 dy,
                 gauss,
@@ -530,9 +544,21 @@ impl GaussianRasterizer {
         let mut output_alpha = vec![0.0f32; n_pixels];
         let mut output_depth = vec![f32::MAX; n_pixels];
 
-        for py in 0..self.camera.height {
-            for px in 0..self.camera.width {
-                let pixel_idx = (py * self.camera.width + px) as usize;
+        // Pixels are independent, so bands of rows go to separate threads. A
+        // small image is done sooner than the threads would start.
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(n_pixels / PIXELS_PER_THREAD)
+            .max(1);
+        let band_rows = (self.camera.height as usize).div_ceil(threads).max(1);
+        let band_len = (band_rows * self.camera.width as usize).max(1);
+
+        let render_band = |first_row: usize, color: &mut [_], alpha: &mut [_], depth: &mut [_]| {
+            for (i, ((color_out, alpha_out), depth_out)) in
+                color.iter_mut().zip(alpha).zip(depth).enumerate()
+            {
+                let px = i as u32 % self.camera.width;
+                let py = first_row as u32 + i as u32 / self.camera.width;
                 let mut color = Vector3::zeros();
                 let mut alpha = 0.0f32;
                 let mut depth = f32::MAX;
@@ -543,11 +569,26 @@ impl GaussianRasterizer {
                     alpha += w;
                     depth = depth.min(pg.depth);
                 });
-                output_image[pixel_idx] = color + background * t_final;
-                output_alpha[pixel_idx] = alpha;
-                output_depth[pixel_idx] = depth;
+                *color_out = color + background * t_final;
+                *alpha_out = alpha;
+                *depth_out = depth;
             }
-        }
+        };
+        std::thread::scope(|scope| {
+            let bands = output_image
+                .chunks_mut(band_len)
+                .zip(output_alpha.chunks_mut(band_len))
+                .zip(output_depth.chunks_mut(band_len))
+                .enumerate();
+            for (band, ((color, alpha), depth)) in bands {
+                let render = &render_band;
+                if threads == 1 {
+                    render(0, color, alpha, depth);
+                } else {
+                    scope.spawn(move || render(band * band_rows, color, alpha, depth));
+                }
+            }
+        });
 
         RasterizationResult {
             color: output_image,
@@ -563,8 +604,38 @@ impl GaussianRasterizer {
 struct Prepared {
     projected: Vec<ProjectedGaussian>,
     conics: Vec<Option<[f32; 3]>>,
-    tiles: Vec<Vec<usize>>,
+    /// Per tile, the splats overlapping it, front to back.
+    tiles: Vec<Vec<BinnedSplat>>,
     tiles_x: u32,
+}
+
+/// What the per-pixel test of one splat reads, stored in the tile's list so the
+/// inner loop walks memory in order.
+struct BinnedSplat {
+    idx: usize,
+    /// Projected centre, in pixels.
+    center: [f32; 2],
+    /// The 2-D conic `(a, b, c)`.
+    conic: [f32; 3],
+    opacity: f32,
+    /// Beyond this squared distance the alpha is below [`ALPHA_CUTOFF`].
+    max_mahalanobis: f32,
+}
+
+impl BinnedSplat {
+    fn new(idx: usize, pg: &ProjectedGaussian, conic: [f32; 3]) -> Self {
+        // exp(-m / 2) * opacity < ALPHA_CUTOFF  <=>  m > 2 ln(opacity / ALPHA_CUTOFF).
+        // The margin is far above f32 rounding in either form, so this only
+        // drops what the exact test in `composite_pixel` would drop.
+        let max_mahalanobis = 2.0 * (pg.opacity / ALPHA_CUTOFF).max(1.0).ln() + 0.01;
+        Self {
+            idx,
+            center: [pg.center.x, pg.center.y],
+            conic,
+            opacity: pg.opacity,
+            max_mahalanobis,
+        }
+    }
 }
 
 /// One splat's contribution to one pixel during compositing.
