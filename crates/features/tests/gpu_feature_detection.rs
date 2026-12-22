@@ -207,6 +207,47 @@ fn akaze_runs_on_the_gpu_and_agrees_with_the_cpu() {
     assert!(shared * 10 > cpu.len().max(gpu.len()) * 8);
 }
 
+/// `Sift::compute` picks the GPU when there is one, and the GPU pipeline
+/// failed on its first blur. It must find the CPU's keypoints, with the same
+/// orientations.
+#[test]
+fn sift_runs_on_the_gpu_and_agrees_with_the_cpu() {
+    use cv_hal::compute::ComputeDevice;
+
+    let Some(ctx) = try_gpu_ctx() else {
+        return;
+    };
+    let (_, tensor) = scene();
+    let sift = Sift::default();
+    let backend = cv_hal::cpu::CpuBackend::new().expect("CPU backend");
+    let (cpu_kps, cpu) = sift
+        .detect_and_compute(&ComputeDevice::Cpu(&backend), &tensor)
+        .expect("CPU");
+    let (gpu_kps, gpu) = sift
+        .detect_and_compute(&ComputeDevice::Gpu(ctx), &tensor)
+        .expect("GPU");
+    assert!(cpu_kps.len() > 50, "only {} keypoints", cpu_kps.len());
+    assert_eq!(cpu_kps.len(), gpu_kps.len());
+
+    // The descriptors themselves are not compared: cv-hal's GPU kernel weights
+    // and interpolates the histogram as SIFT does, its CPU one does not.
+    let mut same_angle = 0;
+    for (a, b) in cpu.iter().zip(gpu.iter()) {
+        assert_eq!((a.keypoint.x, a.keypoint.y), (b.keypoint.x, b.keypoint.y));
+        assert_eq!(b.data.len(), 128);
+        let turn = (a.keypoint.angle - b.keypoint.angle + 180.0).rem_euclid(360.0) - 180.0;
+        same_angle += usize::from(turn.abs() < 1.0);
+    }
+    assert!(
+        same_angle * 100 >= cpu.len() * 95,
+        "only {same_angle} of {} orientations agree",
+        cpu.len()
+    );
+
+    let (kps, _) = sift.compute(&tensor).expect("best device");
+    assert_eq!(kps.len(), cpu_kps.len());
+}
+
 /// ORB must describe a corner the same way on both devices, up to the GPU
 /// shader's bilinear taps where the CPU (like OpenCV) reads the nearest pixel.
 ///

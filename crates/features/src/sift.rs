@@ -75,7 +75,8 @@ impl Sift {
     ///
     /// # Returns
     ///
-    /// * `Ok(Vec<Vec<Tensor<u8, S>>>>` - Pyramid[octave][layer] with `n_octaves` x `n_layers+3` layers
+    /// * `Ok(Vec<Vec<Tensor<u8, S>>>>` - Pyramid[octave][layer] with `n_octaves` x `n_layers+3` layers,
+    ///   or fewer octaves when halving the image leaves no pixels
     /// * `Err(FeatureError)` - If blur or resize operations fail
     ///
     /// # Errors
@@ -98,6 +99,8 @@ impl Sift {
         let mut pyramid: Vec<Vec<Tensor<f32, cv_core::storage::CpuStorage<f32>>>> =
             Vec::with_capacity(self.n_octaves);
         let input = convert_to_f32_cpu(ctx, image)?;
+        let host = HostDevice::new(ctx)?;
+        let ctx = &host.device(ctx);
         let blur = |t: &Tensor<f32, cv_core::storage::CpuStorage<f32>>, sigma: f32| {
             ctx.gaussian_blur(t, sigma, gaussian_ksize(sigma))
                 .map_err(|e| Error::AlgorithmError(format!("Gaussian blur failed: {}", e)))
@@ -123,6 +126,11 @@ impl Sift {
             } else {
                 decimate_2x(&pyramid[octave - 1][self.n_layers])?
             };
+            // Nothing is left to decimate: the image is too small for the
+            // remaining octaves, as OpenCV's octave count takes into account.
+            if octave > 0 && base_layer.shape.len() == 0 {
+                break;
+            }
             layers.push(base_layer);
 
             for i in 1..(self.n_layers + 3) {
@@ -166,6 +174,8 @@ impl Sift {
         ctx: &ComputeDevice,
         gaussian_pyramid: &[Vec<Tensor<f32, cv_core::storage::CpuStorage<f32>>>],
     ) -> crate::Result<Vec<Vec<Tensor<f32, cv_core::storage::CpuStorage<f32>>>>> {
+        let host = HostDevice::new(ctx)?;
+        let ctx = &host.device(ctx);
         let mut dog_pyramid = Vec::with_capacity(gaussian_pyramid.len());
 
         for octave_layers in gaussian_pyramid {
@@ -231,10 +241,11 @@ impl Sift {
         let gaussian_pyramid = self.build_scale_space(ctx, image)?;
         let dog_pyramid = self.compute_dog(ctx, &gaussian_pyramid)?;
 
+        let host = HostDevice::new(ctx)?;
+        let ctx = &host.device(ctx);
         let mut all_kps = Vec::new();
 
-        for octave in 0..self.n_octaves {
-            let dog_layers = &dog_pyramid[octave];
+        for (octave, dog_layers) in dog_pyramid.iter().enumerate() {
             let (h, w) = dog_layers[0].shape.hw();
 
             for s in 1..self.n_layers + 1 {
@@ -272,8 +283,8 @@ impl Sift {
                 // Use the candidate tensor's width as the stride.
                 let cand_stride = candidates.shape.width;
 
-                for y in 1..h - 1 {
-                    for x in 1..w - 1 {
+                for y in 1..h.saturating_sub(1) {
+                    for x in 1..w.saturating_sub(1) {
                         if cand_slice[y * cand_stride + x] > 0
                             && let Some(refined) = refine_point(
                                 dog_layers,
@@ -344,7 +355,7 @@ impl Sift {
         let mut all_descriptors = Vec::new();
         let mut valid_keypoints = Vec::new();
 
-        for octave in 0..self.n_octaves {
+        for octave in 0..gaussian_pyramid.len() {
             let octave_kps: Vec<KeyPoint> = keypoints
                 .keypoints
                 .iter()
@@ -598,6 +609,33 @@ impl Sift {
                 "Failed to get device: {}",
                 e
             ))),
+        }
+    }
+}
+
+/// The device for the stages that work on the host scale space.
+///
+/// [`Sift::build_scale_space`] returns host tensors, and `GpuContext` accepts
+/// only GPU ones, so with a GPU context the blur, the subtraction and the
+/// extrema search each returned an error - and [`Sift::detect`] and
+/// [`Sift::compute`] pick the GPU whenever there is one. These stages now run
+/// on the CPU backend; orientations and descriptors still use the GPU.
+struct HostDevice(Option<cv_hal::cpu::CpuBackend>);
+
+impl HostDevice {
+    fn new(ctx: &ComputeDevice) -> crate::Result<Self> {
+        match ctx {
+            ComputeDevice::Gpu(_) => cv_hal::cpu::CpuBackend::new()
+                .map(|backend| Self(Some(backend)))
+                .ok_or_else(|| Error::AlgorithmError("could not create CpuBackend".into())),
+            _ => Ok(Self(None)),
+        }
+    }
+
+    fn device<'a>(&'a self, ctx: &ComputeDevice<'a>) -> ComputeDevice<'a> {
+        match &self.0 {
+            Some(backend) => ComputeDevice::Cpu(backend),
+            None => *ctx,
         }
     }
 }
@@ -908,6 +946,36 @@ mod tests {
         if !descs.descriptors.is_empty() {
             assert_eq!(descs.descriptors[0].data.len(), 128);
         }
+    }
+
+    /// The image is halved per octave until nothing is left of it. Four octaves
+    /// of a 7-pixel side used to index an empty layer and panic, as did 8
+    /// octaves of a 100-pixel one.
+    #[test]
+    fn an_image_too_small_for_every_octave_is_not_a_panic() {
+        let cpu = CpuBackend::new().unwrap();
+        let device = ComputeDevice::Cpu(&cpu);
+        for (w, h) in [(0, 0), (0, 5), (1, 1), (3, 40), (7, 7), (40, 2)] {
+            let image: Tensor<u8, CpuStorage<u8>> =
+                Tensor::from_vec(vec![100; w * h], TensorShape::new(1, h, w)).unwrap();
+            let (kps, _) = Sift::new().detect_and_compute(&device, &image).unwrap();
+            assert!(kps.is_empty(), "{w}x{h}");
+        }
+
+        let image = create_test_image().unwrap();
+        let deep = Sift {
+            n_octaves: 12,
+            ..Sift::default()
+        };
+        let pyramid = deep.build_scale_space(&device, &image).unwrap();
+        assert_eq!(pyramid.len(), 8, "128 pixels can be halved seven times");
+        assert!(
+            !deep
+                .detect_and_refine(&device, &image)
+                .unwrap()
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
