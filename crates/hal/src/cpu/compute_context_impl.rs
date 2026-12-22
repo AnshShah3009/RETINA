@@ -4072,7 +4072,6 @@ impl ComputeContext for CpuBackend {
         })
     }
 
-    #[allow(clippy::needless_range_loop)]
     fn gaussian_blur<
         T: Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
@@ -4099,50 +4098,10 @@ impl ComputeContext for CpuBackend {
             .ok_or_else(|| crate::Error::MemoryError("Output not on CPU".into()))?;
 
         let kernel = gaussian_kernel_1d(sigma, k_size);
-        let rx = kernel.len() / 2;
-        let ry = kernel.len() / 2;
-        let kx = &kernel;
-        let ky = &kernel;
-
+        // One CHW plane at a time: index = c*(H*W) + y*W + x.
         let mut intermediate = vec![T::ZERO; w * h * c];
-
-        // Horizontal pass, one CHW plane at a time: index = c*(H*W) + y*W + x.
-        intermediate
-            .par_chunks_mut(w)
-            .enumerate()
-            .for_each(|(row_idx, row_inter)| {
-                let ch = row_idx / h;
-                let y = row_idx % h;
-                let plane = &src[ch * h * w..(ch + 1) * h * w];
-                let row_src = &plane[y * w..(y + 1) * w];
-                for x in 0..w {
-                    let mut sum = T::ZERO;
-                    for i in 0..kx.len() {
-                        let sx = (x as isize + i as isize - rx as isize).clamp(0, w as isize - 1)
-                            as usize;
-                        sum += row_src[sx] * kx[i];
-                    }
-                    row_inter[x] = sum;
-                }
-            });
-
-        // Vertical pass
-        dst.par_chunks_mut(w)
-            .enumerate()
-            .for_each(|(row_idx, row_dst)| {
-                let ch = row_idx / h;
-                let y = row_idx % h;
-                let plane = &intermediate[ch * h * w..(ch + 1) * h * w];
-                for x in 0..w {
-                    let mut sum = T::ZERO;
-                    for j in 0..ky.len() {
-                        let sy = (y as isize + j as isize - ry as isize).clamp(0, h as isize - 1)
-                            as usize;
-                        sum += plane[sy * w + x] * ky[j];
-                    }
-                    row_dst[x] = sum;
-                }
-            });
+        separable::filter_rows(&src[..w * h * c], &mut intermediate, w, &kernel);
+        separable::filter_columns(&intermediate, dst, w, h, &kernel);
 
         Ok(Tensor {
             storage: output_storage,

@@ -13,6 +13,7 @@ pub mod border;
 pub mod canny_opencv;
 pub mod hough_standard;
 pub mod morph_rect;
+mod separable;
 pub mod simd;
 pub mod stereo_sad;
 pub mod template_match;
@@ -158,7 +159,6 @@ impl ComputeBackend for CpuBackend {
 }
 
 impl CpuBackend {
-    #[allow(clippy::needless_range_loop)]
     pub(crate) fn convolve_separable<T: Float + bytemuck::Pod + std::fmt::Debug>(
         &self,
         src: &[T],
@@ -173,8 +173,6 @@ impl CpuBackend {
         if w == 0 || h == 0 {
             return Ok(());
         }
-        let rx = kx.len() / 2;
-        let ry = ky.len() / 2;
 
         let pool = cv_core::BufferPool::global();
         let required_bytes = w * h * std::mem::size_of::<T>();
@@ -192,35 +190,9 @@ impl CpuBackend {
         let intermediate: &mut [T] =
             bytemuck::cast_slice_mut(&mut intermediate_vec[..required_bytes]);
 
-        // Horizontal pass
-        intermediate
-            .par_chunks_mut(w)
-            .enumerate()
-            .for_each(|(y, row_inter)| {
-                let row_src = &src[y * w..(y + 1) * w];
-                for x in 0..w {
-                    let mut sum = T::ZERO;
-                    for i in 0..kx.len() {
-                        let sx = (x as isize + i as isize - rx as isize).clamp(0, w as isize - 1)
-                            as usize;
-                        sum += row_src[sx] * kx[i];
-                    }
-                    row_inter[x] = sum;
-                }
-            });
-
-        // Vertical pass
-        dst.par_chunks_mut(w).enumerate().for_each(|(y, row_dst)| {
-            for x in 0..w {
-                let mut sum = T::ZERO;
-                for j in 0..ky.len() {
-                    let sy =
-                        (y as isize + j as isize - ry as isize).clamp(0, h as isize - 1) as usize;
-                    sum += intermediate[sy * w + x] * ky[j];
-                }
-                row_dst[x] = sum;
-            }
-        });
+        let plane = w * h;
+        separable::filter_rows(&src[..plane], intermediate, w, kx);
+        separable::filter_columns(intermediate, &mut dst[..plane], w, h, ky);
 
         pool.return_buffer(intermediate_vec);
         Ok(())
