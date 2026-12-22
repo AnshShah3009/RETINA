@@ -683,7 +683,56 @@ impl ShmCoordinator {
         Ok(())
     }
 
-    /// Release a device reservation held by this process.
+    /// Release `memory_mb` of the reservation held by this process and keep the
+    /// rest. Releases at most what the process holds.
+    pub fn release_device_memory(&self, device_idx: u8, memory_mb: u32) -> io::Result<()> {
+        let idx = device_idx as usize;
+        let dev = Self::device_ptr(&self.mmap, idx).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid device index: {}", device_idx),
+            )
+        })?;
+
+        // Take the amount out of our slot first, so that two releases racing
+        // for the same megabytes cannot both subtract them from the device.
+        let slot = self.my_slot();
+        let budget = &slot.memory_budget_mb[idx];
+        let mut held = budget.load(Ordering::Acquire);
+        let released = loop {
+            let released = held.min(memory_mb);
+            match budget.compare_exchange_weak(
+                held,
+                held - released,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break released,
+                Err(actual) => held = actual,
+            }
+        };
+
+        saturating_sub_atomic(&dev.used_memory_mb, released);
+
+        if released > 0 && released == held {
+            // Nothing is left: this process no longer owns part of the device.
+            let bit = Self::slot_bit(self.slot_index);
+            dev.owner_mask.fetch_and(!bit, Ordering::AcqRel);
+            slot.compute_budget_pct[idx].store(0, Ordering::Release);
+            slot.device_mask.fetch_and(!(1u64 << idx), Ordering::AcqRel);
+            // Unless another thread has reserved again in the meantime.
+            if budget.load(Ordering::Acquire) > 0 {
+                dev.owner_mask.fetch_or(bit, Ordering::AcqRel);
+                slot.device_mask.fetch_or(1u64 << idx, Ordering::AcqRel);
+            }
+        }
+
+        self.bump_epoch();
+        Ok(())
+    }
+
+    /// Release a device reservation held by this process: all of it, whoever
+    /// in the process reserved it.
     pub fn release_device(&self, device_idx: u8) -> io::Result<()> {
         let idx = device_idx as usize;
         let dev = Self::device_ptr(&self.mmap, idx).ok_or_else(|| {
@@ -1351,6 +1400,10 @@ impl LoadCoordinator for ShmCoordinator {
         ShmCoordinator::release_device(self, device_idx)
     }
 
+    fn release_device_memory(&self, device_idx: u8, memory_mb: u32) -> io::Result<()> {
+        ShmCoordinator::release_device_memory(self, device_idx, memory_mb)
+    }
+
     fn join_group(&self, group_id: u32) -> io::Result<()> {
         ShmCoordinator::join_group(self, group_id)
     }
@@ -1685,6 +1738,32 @@ mod tests {
         // Verify cleared (both reservations released together since per-slot)
         let usage = coord.device_memory_usage();
         assert_eq!(usage[0].1, 0); // used should be 0 now
+    }
+
+    #[test]
+    fn test_partial_release_keeps_the_rest_of_the_reservation() {
+        let name = unique_name("partial_release");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        coord.init_device(0, 2048).unwrap();
+        coord.reserve_device(0, 1024, 0).unwrap();
+        coord.reserve_device(0, 512, 0).unwrap();
+        let held = || {
+            let slot = coord.my_slot();
+            (
+                coord.device_memory_usage()[0].1,
+                slot.memory_budget_mb[0].load(Ordering::Acquire),
+                slot.device_mask.load(Ordering::Acquire) & 1,
+            )
+        };
+
+        coord.release_device_memory(0, 512).unwrap();
+        assert_eq!(held(), (1024, 1024, 1));
+
+        // More than the process holds releases what it holds.
+        coord.release_device_memory(0, u32::MAX).unwrap();
+        assert_eq!(held(), (0, 0, 0));
+
+        assert!(coord.release_device_memory(MAX_DEVICES as u8, 1).is_err());
     }
 
     #[test]

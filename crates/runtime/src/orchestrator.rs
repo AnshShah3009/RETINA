@@ -967,7 +967,7 @@ impl TaskScheduler {
             let affinity_group: u32 = dev_idx as u32;
 
             let is_over_budget = usage.iter().any(|&(idx, used, total)| {
-                idx == dev_idx && total > 0 && (used + needed_mb) > total
+                idx == dev_idx && total > 0 && used.saturating_add(needed_mb) > total
             });
 
             if is_over_budget {
@@ -1136,7 +1136,21 @@ impl TaskScheduler {
         }
     }
 
-    /// Release a device reservation via the coordinator.
+    /// Release `memory_mb` of this process's reservation on a device, keeping
+    /// what the rest of the process holds there.
+    pub fn release_device_memory(&self, device_idx: u8, memory_mb: u32) -> Result<()> {
+        match self.coordinator.as_ref() {
+            Some(c) => c.release_device_memory(device_idx, memory_mb).map_err(|e| {
+                crate::Error::RuntimeError(format!("Failed to release device memory: {}", e))
+            }),
+            None => Err(crate::Error::RuntimeError(
+                "No coordinator available".into(),
+            )),
+        }
+    }
+
+    /// Release a device reservation via the coordinator: everything this
+    /// process reserved on the device, not only the caller's share.
     pub fn release_device(&self, device_idx: u8) -> Result<()> {
         match self.coordinator.as_ref() {
             Some(c) => c.release_device(device_idx).map_err(|e| {
