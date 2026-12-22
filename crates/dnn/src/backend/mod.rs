@@ -33,7 +33,9 @@ pub enum Device {
     /// The processor.
     #[default]
     Cpu,
-    /// An Nvidia GPU, through ONNX Runtime.
+    /// An Nvidia GPU, through ONNX Runtime. RETINA cannot split this work into
+    /// short slices as it does its own, so a slow network holds up a desktop that
+    /// the same GPU draws.
     Cuda,
     /// A neural processing unit, through ONNX Runtime. Only AMD's Ryzen AI
     /// units (the VitisAI provider) are supported, and they need AMD's own
