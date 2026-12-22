@@ -462,3 +462,57 @@ fn pcd_binary_huge_field_count_does_not_overflow_stride() {
         other => assert!(other.is_ok_or_err()),
     }
 }
+
+/// A `FIELDS x y z` file with the given `SIZE`, `COUNT` and `POINTS` values.
+fn pcd_xyz(size: &str, count: &str, points: &str, data: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "VERSION 0.7\nFIELDS x y z\nSIZE {size}\nTYPE F F F\nCOUNT {count}\nWIDTH 1\nHEIGHT 1\n\
+         POINTS {points}\nDATA {data}\n"
+    );
+    bytes(&[head.as_bytes(), body])
+}
+
+/// `COUNT 0` gives a field no column and no bytes. PCL refuses the header
+/// ("Invalid COUNT value specified."). Here the ASCII reader indexed past the
+/// end of the row, and the binary reader made up `z = 0`.
+#[test]
+fn pcd_zero_count_is_an_error_in_every_format() {
+    let ascii = pcd_xyz("4 4 4", "1 1 0", "1", "ascii", b"1 2\n");
+    let err = parse_err(run_pcd, &ascii, "ascii COUNT 0");
+    assert!(err.contains("COUNT"), "got: {err}");
+
+    let binary = pcd_xyz("4 4 4", "1 1 0", "1", "binary", &f32s(&[1.0, 2.0]));
+    let err = parse_err(run_pcd, &binary, "binary COUNT 0");
+    assert!(err.contains("COUNT"), "got: {err}");
+}
+
+/// The column a field starts at is a sum of file-controlled counts.
+#[test]
+fn pcd_ascii_column_count_overflow_is_an_error() {
+    let half = (usize::MAX / 2 + 1).to_string();
+    let file = pcd_xyz(
+        "4 4 4",
+        &format!("{half} {half} 1"),
+        "1",
+        "ascii",
+        b"1 2 3\n",
+    );
+    let err = parse_err(run_pcd, &file, "COUNT sum overflow");
+    assert!(err.contains("COUNT"), "got: {err}");
+}
+
+/// With `SIZE 0 0 0` no amount of data is too little for the declared points,
+/// so the de-interleave step looped over `POINTS` before anything noticed.
+#[test]
+fn pcd_binary_compressed_zero_stride_does_not_spin() {
+    // Both LZF size words are zero: an empty payload.
+    let file = pcd_xyz(
+        "0 0 0",
+        "1 1 1",
+        "1000000000000000000",
+        "binary_compressed",
+        &[0u8; 8],
+    );
+    let err = parse_err(run_pcd, &file, "compressed zero stride");
+    assert!(err.contains("stride"), "got: {err}");
+}

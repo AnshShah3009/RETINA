@@ -41,6 +41,16 @@ pub trait LoadCoordinator: Send + Sync {
         Ok(())
     }
 
+    /// Release `memory_mb` of this process's reservation on a device, keeping
+    /// the rest of it. The process has one reservation per device, shared by
+    /// everything in it that called `reserve_device`, so a holder of one part
+    /// must use this rather than `release_device`.
+    ///
+    /// By default this releases the whole reservation.
+    fn release_device_memory(&self, device_idx: u8, _memory_mb: u32) -> std::io::Result<()> {
+        self.release_device(device_idx)
+    }
+
     /// Join an affinity group (no-op by default).
     fn join_group(&self, _group_id: u32) -> std::io::Result<()> {
         Ok(())

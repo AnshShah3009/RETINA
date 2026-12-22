@@ -8,6 +8,7 @@
 
 use crate::chart::{Figure, PlotType, Series, SubPlot};
 use crate::style::COLORS;
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::Write;
 
@@ -215,12 +216,32 @@ fn panel_rects(figure: &Figure) -> Vec<Rect> {
 ///
 /// The legend walks the same function, so a swatch can never disagree with the
 /// series it names.
-fn series_color(series: &Series, panel: usize, index: usize, per_panel: usize) -> &str {
+///
+/// Escaped, because the colour is a free-form string that ends up in an
+/// attribute.
+fn series_color(series: &Series, panel: usize, index: usize, per_panel: usize) -> Cow<'_, str> {
     if series.style.color.is_empty() {
-        COLORS[(panel * per_panel + index) % COLORS.len()]
+        COLORS[(panel * per_panel + index) % COLORS.len()].into()
     } else {
-        &series.style.color
+        escape_markup(&series.style.color)
     }
+}
+
+/// `text` with the characters that mean something to XML and HTML replaced, so
+/// that it can be written as element text or inside a double-quoted attribute.
+///
+/// Every string that comes from the caller has to go through this: a title such
+/// as `a < b & c` otherwise makes the file unreadable, and one holding a tag
+/// adds it to the document.
+pub(crate) fn escape_markup(text: &str) -> Cow<'_, str> {
+    if !text.contains(['&', '<', '>', '"']) {
+        return text.into();
+    }
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .into()
 }
 
 /// Maximal runs of finite `(x, y)` pairs in a series.
@@ -585,7 +606,7 @@ pub fn to_svg(figure: &Figure) -> String {
 "#,
             figure.width / 2.0,
             MARGIN_TOP / 2.0 + 8.0,
-            heading
+            escape_markup(heading)
         ));
     }
 
@@ -606,7 +627,7 @@ pub fn to_svg(figure: &Figure) -> String {
 "#,
                 rect.center_x(),
                 rect.y - 10.0,
-                subplot.title
+                escape_markup(&subplot.title)
             ));
         }
 
@@ -671,7 +692,7 @@ pub fn to_svg(figure: &Figure) -> String {
 "#,
                         rect.center_x(),
                         rect.y + 20.0 + unsupported as f64 * 16.0,
-                        series.label,
+                        escape_markup(&series.label),
                         series.plot_type
                     ));
                     unsupported += 1;
@@ -708,7 +729,7 @@ pub fn to_svg(figure: &Figure) -> String {
                                         px,
                                         py,
                                         series.style.marker_size,
-                                        series_color,
+                                        &series_color,
                                         series.style.fill_alpha,
                                     );
                                 }
@@ -758,14 +779,14 @@ pub fn to_svg(figure: &Figure) -> String {
 "#,
                 rect.center_x(),
                 rect.bottom() + 26.0,
-                subplot.x_label
+                escape_markup(&subplot.x_label)
             ));
             let ly = rect.center_y();
             let lx = rect.x - 30.0;
             svg.push_str(&format!(
                 r#"  <text x="{}" y="{}" class="label" text-anchor="middle" transform="rotate(-90, {}, {})">{}</text>
 "#,
-                lx, ly, lx, ly, subplot.y_label
+                lx, ly, lx, ly, escape_markup(&subplot.y_label)
             ));
         } else {
             svg.push_str(&format!(
@@ -773,7 +794,7 @@ pub fn to_svg(figure: &Figure) -> String {
 "#,
                 figure.width / 2.0,
                 figure.height - 10.0,
-                subplot.x_label
+                escape_markup(&subplot.x_label)
             ));
             svg.push_str(&format!(
                 r#"  <text x="{}" y="{}" class="label" text-anchor="middle" transform="rotate(-90, 15, {})">{}</text>
@@ -781,7 +802,7 @@ pub fn to_svg(figure: &Figure) -> String {
                 15.0,
                 figure.height / 2.0,
                 figure.height / 2.0,
-                subplot.y_label
+                escape_markup(&subplot.y_label)
             ));
         }
     }
@@ -804,7 +825,7 @@ pub fn to_svg(figure: &Figure) -> String {
                     color,
                     legend_x + 18.0,
                     legend_y + 10.0 + legend_idx as f64 * 15.0,
-                    series.label
+                    escape_markup(&series.label)
                 ));
                 legend_idx += 1;
             }
@@ -836,7 +857,7 @@ pub fn to_html(figure: &Figure) -> String {
   </div>
 </body>
 </html>"#,
-        title = figure.title,
+        title = escape_markup(&figure.title),
         width = figure.width as i32,
         svg = svg,
     )

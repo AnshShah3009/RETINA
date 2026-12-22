@@ -25,6 +25,7 @@
 //! ```
 
 use crate::PlotError;
+use crate::export::escape_markup;
 use crate::style::Color;
 use std::io::Write;
 
@@ -528,7 +529,7 @@ impl Plot3D {
     </script>
 </body>
 </html>"#,
-            title = self.title,
+            title = escape_markup(&self.title),
             width = self.width,
             height = self.height,
             js_points = js_points,
@@ -603,7 +604,7 @@ impl Plot3D {
             self.width,
             self.height,
             self.width / 2.0,
-            self.title
+            escape_markup(&self.title)
         );
 
         if self.show_grid {

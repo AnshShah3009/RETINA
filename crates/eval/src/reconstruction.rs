@@ -23,6 +23,8 @@
 //! assert!((f_score(1.0, 1.0, 1.0) - 1.0).abs() < 1e-12);
 //! ```
 
+use crate::nearest::NearestIndex;
+
 /// Fraction of supplied views that were successfully registered.
 ///
 /// Returns `0.0` when `n_supplied == 0`.
@@ -94,23 +96,9 @@ pub fn f_score(precision: f64, recall: f64, beta: f64) -> f64 {
 }
 
 fn mean_nearest(from: &[[f64; 3]], to: &[[f64; 3]]) -> f64 {
-    let total: f64 = from
-        .iter()
-        .map(|p| {
-            to.iter()
-                .map(|q| squared_distance(p, q))
-                .fold(f64::INFINITY, f64::min)
-                .sqrt()
-        })
-        .sum();
+    let to = NearestIndex::new(to);
+    let total: f64 = from.iter().map(|p| to.squared_distance(p).sqrt()).sum();
     total / from.len() as f64
-}
-
-fn squared_distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
-    let dx = a[0] - b[0];
-    let dy = a[1] - b[1];
-    let dz = a[2] - b[2];
-    dx * dx + dy * dy + dz * dz
 }
 
 #[cfg(test)]

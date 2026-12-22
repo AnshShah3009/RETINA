@@ -400,3 +400,63 @@ fn stl_ascii_huge_file_without_keywords_terminates() {
         other => assert!(other.is_ok_or_err()),
     }
 }
+
+/// One facet at height `z`, without its solid.
+fn ascii_facet(z: u32) -> String {
+    format!(
+        "facet normal 0 0 1\nouter loop\nvertex 0 0 {z}\nvertex 1 0 {z}\nvertex 0 1 {z}\n\
+         endloop\nendfacet\n"
+    )
+}
+
+/// An ASCII STL may hold several solids. Open3D 0.20 reads both triangles of
+/// this file; the reader used to stop at the first `endsolid` and return one.
+#[test]
+fn stl_ascii_reads_every_solid() {
+    let file = format!(
+        "solid a\n{}endsolid a\n\nsolid b\n{}endsolid b\n",
+        ascii_facet(0),
+        ascii_facet(5)
+    );
+    let m = stl_expect_ok(file.as_bytes(), "two solids");
+    assert_eq!(m.faces, vec![[0, 1, 2], [3, 4, 5]]);
+    let heights: Vec<f32> = m.vertices.iter().map(|v| v.z).collect();
+    assert_eq!(heights, [0.0, 0.0, 0.0, 5.0, 5.0, 5.0]);
+}
+
+/// Every solid needs its own `endsolid`: the first one says nothing about
+/// whether the second is complete.
+#[test]
+fn stl_ascii_truncated_second_solid_is_reported() {
+    let file = format!(
+        "solid a\n{}endsolid a\nsolid b\n{}",
+        ascii_facet(0),
+        ascii_facet(5)
+    );
+    let err = stl_expect_err(file.as_bytes(), "second solid without endsolid");
+    assert!(err.contains("endsolid"), "got: {err}");
+}
+
+/// A triangle with no area has no normal. Both writers divided by its zero
+/// length and wrote NaN; Open3D 0.20 writes `0 0 0`.
+#[test]
+fn stl_degenerate_triangle_is_written_with_a_zero_normal() {
+    use nalgebra::Point3;
+    let mesh = cv_io::mesh::TriangleMesh::with_vertices_and_faces(
+        vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+        ],
+        vec![[0, 1, 2]],
+    );
+
+    let mut ascii = Vec::new();
+    cv_io::stl::write_stl_ascii(&mut ascii, &mesh).unwrap();
+    let text = String::from_utf8(ascii).unwrap();
+    assert!(text.contains("facet normal 0 0 0\n"), "got: {text}");
+
+    let mut binary = Vec::new();
+    cv_io::stl::write_stl_binary(&mut binary, &mesh).unwrap();
+    assert_eq!(binary[84..96], [0u8; 12]);
+}

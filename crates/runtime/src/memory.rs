@@ -206,7 +206,8 @@ impl<T: bytemuck::Pod + Clone + Default + Send + 'static + std::fmt::Debug> Unif
                 && let Some(old_id) = self.target_device_id
             {
                 if let Ok(s) = crate::orchestrator::scheduler()
-                    && let Err(e) = s.release_device((old_id.0 & 0xff) as u8)
+                    && let Err(e) =
+                        s.release_device_memory((old_id.0 & 0xff) as u8, self.reserved_mb)
                 {
                     #[cfg(feature = "tracing")]
                     tracing::warn!("Failed to release device reservation: {}", e);
@@ -303,7 +304,7 @@ impl<T: bytemuck::Pod + Clone + Default + Send + 'static + std::fmt::Debug> Unif
             && self.target_device_id == Some(target_id)
         {
             if let Ok(s) = crate::orchestrator::scheduler() {
-                let _ = s.release_device((target_id.0 & 0xff) as u8);
+                let _ = s.release_device_memory((target_id.0 & 0xff) as u8, self.reserved_mb);
             }
             self.reserved_mb = 0;
             self.target_device_id = None;
@@ -556,7 +557,7 @@ impl<T> Drop for UnifiedBuffer<T> {
         if let (Some(id), true) = (target_device_id, self.reserved_mb > 0)
             && let Ok(s) = crate::orchestrator::scheduler()
         {
-            let _ = s.release_device((id.0 & 0xff) as u8);
+            let _ = s.release_device_memory((id.0 & 0xff) as u8, self.reserved_mb);
         }
     }
 }
