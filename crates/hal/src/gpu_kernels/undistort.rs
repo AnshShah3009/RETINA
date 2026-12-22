@@ -241,7 +241,7 @@ pub fn undistort(
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
-        let x = dst_w.div_ceil(4).div_ceil(16);
+        let x = dst_w.div_ceil(16);
         let y = dst_h.div_ceil(16);
         pass.dispatch_workgroups(x, y, 1);
     }
