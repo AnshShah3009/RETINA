@@ -10,7 +10,7 @@ use cubecl::std::tensor::TensorHandle;
 use cv_core::{Descriptor, Descriptors, FeatureMatch, KeyPoint, KeyPointF32, Matches};
 use rayon::prelude::*;
 
-use crate::context::TemplateMatchMethod;
+use crate::context::{StereoMatchMethod, StereoMatchParams, TemplateMatchMethod};
 use crate::cpu::canny_opencv::{CANNY_TG_SHIFT, canny_tg22, canny_thresholds};
 use crate::cpu::template_match::{TemplateTerms, is_normed};
 use crate::gpu_kernels::ITEMS_PER_PASS;
@@ -2762,4 +2762,249 @@ fn window_statistics(
         output
     };
     along(true, &along(false, image))
+}
+
+// ============================================================================
+// Stereo block matching
+// ============================================================================
+
+/// Largest block edge of [`stereo_match`]: the sums a tile of one pixel needs
+/// then fit in shared memory.
+const STEREO_MAX_BLOCK: usize = SHARED_WORDS;
+
+/// Four-byte values in the workgroup storage WebGPU guarantees.
+const SHARED_WORDS: usize = 4096;
+
+/// Disparity of a pixel that matches nothing.
+const NO_DISPARITY: f32 = -1.0;
+
+/// How the cubes of [`stereo::block_kernel`] work for a block edge.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct StereoTile {
+    /// Edge of the tile of output pixels of a cube, which has a unit for each.
+    edge: usize,
+    /// Whether the differences go through shared memory, not only their sums
+    /// along the rows.
+    staged: bool,
+}
+
+impl StereoTile {
+    fn new(block: usize) -> Self {
+        let sums = |edge: usize| (edge + block.max(1) - 1) * edge;
+        let staged = |edge: usize| (edge + block.max(1) - 1).pow(2) + sums(edge);
+        if staged(PIXEL_EDGE) <= SHARED_WORDS {
+            return Self {
+                edge: PIXEL_EDGE,
+                staged: true,
+            };
+        }
+        let mut edge = PIXEL_EDGE;
+        while sums(edge) > SHARED_WORDS {
+            edge /= 2;
+        }
+        Self {
+            edge,
+            staged: false,
+        }
+    }
+}
+
+mod stereo {
+    use super::*;
+
+    /// Disparity of the least sum of absolute differences over a block, the
+    /// first one among equals, for a tile per cube.
+    ///
+    /// For each disparity the cube finds the differences around its tile, then
+    /// their sums along the rows, then down the columns, so a pixel costs two
+    /// block edges and not a whole block. Nothing is ever subtracted from a
+    /// sum: equal blocks have equal costs, whatever is next to them.
+    ///
+    /// One launch tries `count` disparities from `first` on. With `resume`,
+    /// `costs` and `output` hold the best of those before.
+    #[cube(launch_unchecked)]
+    pub fn block_kernel(
+        grid: Grid,
+        left: &Tensor<f32>,
+        right: &Tensor<f32>,
+        costs: &mut Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        first: i32,
+        count: i32,
+        resume: u32,
+        #[comptime] block: usize,
+        #[comptime] tile: StereoTile,
+    ) {
+        let edge = comptime!(tile.edge);
+        let units = comptime!(tile.edge * tile.edge);
+        let half = comptime!((block / 2) as i32);
+        // Edge of the region under the blocks of the tile.
+        let reach = comptime!(tile.edge + if block == 0 { 1 } else { block } - 1);
+        let unit = UNIT_POS as usize;
+        let ox = (grid.cube_x() as usize * edge) as i32;
+        let oy = (grid.cube_y() as usize * edge) as i32;
+        let x = ox + (unit % edge) as i32;
+        let y = oy + (unit / edge) as i32;
+        let live = x < width && y < height;
+        let whole = x >= half && x + half < width && y >= half && y + half < height;
+        let mut best = f32::MAX.runtime();
+        let mut found = NO_DISPARITY.runtime();
+        if live && resume != 0u32 {
+            best = costs[(y * width + x) as usize];
+            found = output[(y * width + x) as usize];
+        }
+
+        let staged_words = comptime!(if tile.staged { reach * reach } else { 1 });
+        let mut differences = Shared::<[f32]>::new_slice(staged_words);
+        let mut sums = Shared::<[f32]>::new_slice(comptime!(reach * tile.edge));
+        for k in 0..count {
+            let d = first + k;
+            if comptime!(tile.staged) {
+                let mut i = unit;
+                while i < comptime!(reach * reach) {
+                    let sx = ox - half + (i % reach) as i32;
+                    let sy = pixels::replicate(oy - half + (i / reach) as i32, height) * width;
+                    let l = left[(sy + pixels::replicate(sx, width)) as usize];
+                    let r = right[(sy + pixels::replicate(sx - d, width)) as usize];
+                    differences[i] = (l - r).abs();
+                    i += units;
+                }
+                sync_cube();
+            }
+
+            let mut i = unit;
+            while i < comptime!(reach * tile.edge) {
+                let mut sum = 0.0f32;
+                if comptime!(tile.staged) {
+                    let from = (i / edge) * reach + i % edge;
+                    for t in 0..block {
+                        sum += differences[from + t];
+                    }
+                } else {
+                    let sy = pixels::replicate(oy - half + (i / edge) as i32, height) * width;
+                    for t in 0..block as i32 {
+                        let sx = ox - half + (i % edge) as i32 + t;
+                        let l = left[(sy + pixels::replicate(sx, width)) as usize];
+                        let r = right[(sy + pixels::replicate(sx - d, width)) as usize];
+                        sum += (l - r).abs();
+                    }
+                }
+                sums[i] = sum;
+                i += units;
+            }
+            sync_cube();
+
+            // The block has to lie inside the right image as well.
+            if whole && x - d >= half && x - d + half < width {
+                let mut cost = 0.0f32;
+                for t in 0..block {
+                    cost += sums[unit + t * edge];
+                }
+                if cost < best {
+                    best = cost;
+                    found = d as f32;
+                }
+            }
+            sync_cube();
+        }
+
+        if live {
+            costs[(y * width + x) as usize] = best;
+            output[(y * width + x) as usize] = found;
+        }
+    }
+}
+
+/// Disparities of a rectified stereo pair by block matching on the sum of
+/// absolute differences, as [`crate::context::ComputeContext::stereo_match`]
+/// on the CPU backend.
+///
+/// * `left`, `right`: `[height, width]`
+///
+/// A pixel at `x` in the left image matches one at `x - disparity` in the right
+/// one. Of equal costs the smallest disparity wins; if the pixels are no
+/// integers, costs may be equal but for the rounding of their sums, and then
+/// either can win. Pixels whose block does not fit in the images for any
+/// disparity get -1.
+///
+/// Semi-global matching and blocks over 4096 pixels are `NotSupported`.
+pub fn stereo_match(
+    ctx: &AdvancedContext,
+    left: &TensorHandle,
+    right: &TensorHandle,
+    params: &StereoMatchParams,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let (h, w) = expect_gray(left, "stereo_match left image")?;
+    if expect_gray(right, "stereo_match right image")? != (h, w) {
+        return Err(crate::Error::InvalidInput(format!(
+            "stereo_match: the images {:?} and {:?} differ in size",
+            left.shape(),
+            right.shape()
+        )));
+    }
+    if params.method == StereoMatchMethod::SemiGlobalMatching {
+        return Err(crate::Error::NotSupported(
+            "stereo_match does block matching only, not semi-global matching".into(),
+        ));
+    }
+    let block = params.block_size;
+    if block > STEREO_MAX_BLOCK {
+        return Err(crate::Error::NotSupported(format!(
+            "stereo_match takes blocks up to {STEREO_MAX_BLOCK}, got {block}"
+        )));
+    }
+    let output = proto::empty(client, left.shape().clone(), f32_storage());
+    if h * w == 0 {
+        return Ok(output);
+    }
+    let left = proto::packed(client, left);
+    let right = proto::packed(client, right);
+    let costs = proto::empty(client, vec![h, w], f32_storage());
+
+    // No other disparity leaves a pixel of the row in both images.
+    let widest = w as i64 - 1;
+    let from = i64::from(params.min_disparity).max(-widest);
+    let to = (i64::from(params.min_disparity) + i64::from(params.num_disparities)).min(widest + 1);
+    let to = to.max(from);
+    let tile = StereoTile::new(block);
+    // Values a unit reads for each disparity.
+    let each = block.max(1) * (2 + block / tile.edge);
+    let pass = (ITEMS_PER_PASS as usize / each).max(1);
+    let mut first = from;
+    loop {
+        let count = (to - first).min(pass as i64);
+        launch::run(
+            client,
+            Kernel::new("stereo::block_kernel").variant(block as u64),
+            count as usize,
+            image_cubes(h, w, tile.edge),
+            |cubes, grid| unsafe {
+                stereo::block_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d((tile.edge * tile.edge) as u32),
+                    grid,
+                    left.clone().into_arg(),
+                    right.clone().into_arg(),
+                    costs.clone().into_arg(),
+                    output.clone().into_arg(),
+                    w as i32,
+                    h as i32,
+                    first as i32,
+                    count as i32,
+                    (first > from).into(),
+                    block,
+                    tile,
+                )
+            },
+        );
+        first += count;
+        if first >= to {
+            break;
+        }
+    }
+    Ok(output)
 }

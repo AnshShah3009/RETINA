@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use cubecl::std::tensor::TensorHandle;
 use cubecl_wgpu::WgpuDevice;
 use cv_core::{CpuTensor, Descriptor, FeatureMatch, KeyPoint, Storage, Tensor, TensorShape};
-use cv_hal::context::{ComputeContext, TemplateMatchMethod};
+use cv_hal::context::{ComputeContext, StereoMatchMethod, StereoMatchParams, TemplateMatchMethod};
 use cv_hal::cpu::template_match::match_template_f64;
 use cv_hal::cpu::{CpuBackend, canny_opencv};
 use cv_hal::gpu::GpuContext;
@@ -1413,6 +1413,120 @@ fn template_matching_rejects_bad_input() {
     }
 }
 
+// ============================================================================
+// Stereo
+// ============================================================================
+
+include!("fixtures/cubecl_features/stereo_cv2.rs");
+
+fn block_matching(
+    min_disparity: i32,
+    num_disparities: i32,
+    block_size: usize,
+) -> StereoMatchParams {
+    StereoMatchParams {
+        method: StereoMatchMethod::BlockMatching,
+        min_disparity,
+        num_disparities,
+        block_size,
+    }
+}
+
+#[test]
+fn stereo_finds_the_disparities_of_opencv_box_sums() {
+    let (h, w) = (28, 48);
+    let quarter = |seed| -> Vec<f32> {
+        let bytes = noise(seed, h * w);
+        bytes.into_iter().map(|v| f32::from(v / 4)).collect()
+    };
+    let (mut left, right) = (quarter(71), quarter(73));
+    for (rows, columns, d) in [(4..24, 14..40, 5), (10..18, 20..32, 9)] {
+        for y in rows {
+            for x in columns.clone() {
+                left[y * w + x] = right[y * w + x - d];
+            }
+        }
+    }
+    let want: Vec<f32> = STEREO_CV2.iter().map(|&d| f32::from(d)).collect();
+    for (rt, ctx) in runtimes() {
+        let (left, right) = (image(&ctx, &left, h, w), image(&ctx, &right, h, w));
+        let out = feat::stereo_match(&ctx, &left, &right, &block_matching(-1, 12, 7)).unwrap();
+        let got = proto::tensor_to_slice(ctx.client(), &out).unwrap();
+        assert_same(&got, &want, w, rt);
+    }
+}
+
+/// Integers, where the CPU keeps running sums, and eighths, where it adds up
+/// every block and still nothing is rounded; blocks of one pixel, of an even edge, and too large for shared
+/// memory to hold what a tile needs; disparities beyond the image.
+#[test]
+fn stereo_agrees_with_the_cpu() {
+    let cpu = CpuBackend::new().unwrap();
+    for (rt, ctx) in runtimes() {
+        for (i, (h, w)) in SIZES.into_iter().chain([(120, 150)]).enumerate() {
+            let scale = [1.0, 0.125][i % 2];
+            // Flat patches, where many disparities cost the same.
+            let mut left = blocks(90 + i as u32, h, w, 7);
+            for (v, n) in left.iter_mut().zip(noise(5, h * w)) {
+                *v = (*v / 64.0).floor() * 9.0 + f32::from(n / 200) * scale;
+            }
+            let right: Vec<f32> = (0..h * w)
+                .map(|at| left[at - at % w + (at % w + 3).min(w - 1)])
+                .collect();
+            let on_cpu = [&left, &right].map(|v| cpu_tensor(v.clone(), h, w));
+            let on_device = [&left, &right].map(|v| image(&ctx, v, h, w));
+            for (min, count, block) in [
+                (0, 16, 5),
+                (-4, 9, 4),
+                (0, 5, 1),
+                (0, 0, 3),
+                (-1000, 3000, 3),
+                (0, 40, 45),
+                (-1000, 3000, 101),
+                (i32::MIN, i32::MAX, 3),
+                (5, -1, 3),
+            ] {
+                let params = block_matching(min, count, block);
+                let out = feat::stereo_match(&ctx, &on_device[0], &on_device[1], &params).unwrap();
+                let got = proto::tensor_to_slice(ctx.client(), &out).unwrap();
+                // The CPU tries every disparity, of any size.
+                let near = block_matching(min.max(-1000), count.clamp(0, 3000), block);
+                let near = if min == i32::MIN {
+                    block_matching(-1000, 999, block)
+                } else {
+                    near
+                };
+                let want: CpuTensor<f32> = cpu.stereo_match(&on_cpu[0], &on_cpu[1], &near).unwrap();
+                let label = format!("{rt}: {h}x{w}, {params:?}");
+                assert_same(&got, want.storage.as_slice().unwrap(), w, &label);
+            }
+        }
+    }
+}
+
+#[test]
+fn stereo_takes_empty_input_and_rejects_bad_input() {
+    for (_, ctx) in runtimes() {
+        let tensor = |shape: &[usize]| {
+            let data = vec![1.0; shape.iter().product()];
+            proto::tensor_from_slice(ctx.client(), &data, shape.to_vec()).unwrap()
+        };
+        let run = |left: &[usize], right: &[usize], params| {
+            feat::stereo_match(&ctx, &tensor(left), &tensor(right), &params)
+        };
+        let plain = block_matching(0, 8, 3);
+        assert_eq!(run(&[0, 5], &[0, 5], plain).unwrap().shape()[..], [0, 5]);
+        assert!(run(&[5, 5], &[5, 6], plain).is_err());
+        assert!(run(&[2, 5, 5], &[2, 5, 5], plain).is_err());
+        let semi_global = StereoMatchParams {
+            method: StereoMatchMethod::SemiGlobalMatching,
+            ..plain
+        };
+        let refused = run(&[5, 5], &[5, 5], semi_global);
+        assert!(matches!(refused, Err(cv_hal::Error::NotSupported(_))));
+    }
+}
+
 /// A launch cut into short slices gives the results of a whole one.
 #[test]
 fn slices_change_nothing() {
@@ -1451,6 +1565,9 @@ fn slices_change_nothing() {
                 feat::orb_orientations(&ctx, &img, &points, 31).unwrap(),
                 words,
                 [
+                    read(
+                        feat::stereo_match(&ctx, &img, &noisy, &block_matching(0, 32, 9)).unwrap(),
+                    ),
                     read(feat::canny(&ctx, &img, 50.0, 700.0, false).unwrap()),
                     read(
                         feat::match_template(
@@ -1855,5 +1972,42 @@ fn timings_match_template() {
             contenders.push(("WGSL".into(), Box::new(run)));
             race(16, &mut contenders);
         }
+    }
+}
+
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_stereo_match() {
+    let wgsl = pollster::block_on(GpuContext::init_global()).unwrap();
+    println!("WGSL on {}", wgsl.device.adapter_info().name);
+    let runtimes = runtimes();
+    let (data, h, w) = frame(16);
+    let right: Vec<f32> = (0..h * w)
+        .map(|at| data[at - at % w + (at % w + 20).min(w - 1)])
+        .collect();
+    let on_wgsl = [&data, &right].map(|v| cpu_tensor(v.clone(), h, w).to_gpu_ctx(wgsl).unwrap());
+    let sets: Vec<_> = runtimes
+        .iter()
+        .map(|(_, ctx)| [&data, &right].map(|v| image(ctx, v, h, w)))
+        .collect();
+    for (disparities, block) in [(64, 5), (64, 9), (64, 15), (128, 21)] {
+        println!("1920x1080 stereo_match, {disparities} disparities, block {block}");
+        let params = block_matching(0, disparities, block);
+        let mut contenders: Vec<(String, Box<dyn FnMut() + '_>)> = Vec::new();
+        for ((rt, ctx), [left, right]) in runtimes.iter().zip(&sets) {
+            let run = move || {
+                black_box(feat::stereo_match(ctx, left, right, &params).unwrap());
+                wait(ctx);
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        let run = || {
+            let [left, right] = &on_wgsl;
+            let out: cv_hal::GpuTensor<f32> = wgsl.stereo_match(left, right, &params).unwrap();
+            black_box(out);
+            wait_wgsl(wgsl);
+        };
+        contenders.push(("WGSL".into(), Box::new(run)));
+        race(10, &mut contenders);
     }
 }
