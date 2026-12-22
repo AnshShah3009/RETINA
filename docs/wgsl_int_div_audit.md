@@ -77,12 +77,12 @@ remaining B source, `spatial.rs`, is not reachable through `dispatch`.
 
 ## Summary
 
-81 integer divisions or modulos, spread over 32 of the 115 sources that naga
-accepts (65 table rows):
+80 integer divisions or modulos, spread over 31 of the 115 sources that naga
+accepts (64 table rows):
 
 | class | sites | rows | before this audit |
 | --- | ---: | ---: | --- |
-| A, nonzero constant | 44 | 30 | 55 |
+| A, nonzero constant | 43 | 29 | 55 |
 | B, host-guaranteed | 2 | 2 | 4 (`feature_collection_f32.wgsl` moved to S) |
 | S, shader-proven | 35 | 33 | 8 |
 | C, needs a guard | 0 | 0 | 20 |
@@ -162,7 +162,6 @@ Each guard is in the shader, so it also covers the raw-uniform `dispatch` path.
 | `crates/hal/shaders/remap.wgsl` | `%` | `2 * n` | 1 | S | Reflect branch, `n >= 1` (guard added), even |
 | `crates/hal/shaders/remap.wgsl` | `%` | `i32(len)` | 1 | S | Wrap branch, `n >= 1` (guard added) |
 | `crates/hal/shaders/resize.wgsl` | `/` | `4u` | 1 | A | literal |
-| `crates/hal/shaders/sift_descriptor.wgsl` | `%` | `8` | 2 | A | literal (signed, not -1) |
 | `crates/hal/shaders/sift_extrema.wgsl` | `/` | `4u` | 1 | A | literal |
 | `crates/hal/shaders/sift_orientation.wgsl` | `%` | `36u` | 3 | A | literal |
 | `crates/hal/shaders/sobel.wgsl` | `%` | `4u` | 1 | A | literal |

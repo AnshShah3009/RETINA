@@ -521,8 +521,13 @@ pub trait ComputeContext: Send + Sync {
         edge_threshold: T,
     ) -> Result<Tensor<u8, cv_core::storage::CpuStorage<u8>>>;
 
-    /// SIFT Descriptor Computation
-    /// Returns a descriptor tensor (num_kps x 128)
+    /// SIFT descriptors of keypoints in `image`, one layer of a scale space:
+    /// 128 bytes each, in OpenCV's order, up to the rounding of angles.
+    ///
+    /// Positions are pixels of `image`, `KeyPoint::size` is the blur of the
+    /// keypoint in those pixels (half of OpenCV's size) and `KeyPoint::angle`
+    /// is in degrees, from x towards y. A keypoint whose window holds no pixel
+    /// has a descriptor of zeros.
     fn compute_sift_descriptors<
         T: Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,

@@ -4547,72 +4547,9 @@ impl ComputeContext for CpuBackend {
                 .keypoints
                 .par_iter()
                 .map(|kp| {
-                    let cx = kp.x.to_f32();
-                    let cy = kp.y.to_f32();
-                    let size = kp.size.to_f32();
-                    let angle_rad = kp.angle.to_f32() * std::f32::consts::PI / 180.0;
-
-                    let cos_a = angle_rad.cos();
-                    let sin_a = angle_rad.sin();
-
-                    let mut hist = [0.0f32; 128];
-                    let bin_width = size * 3.0;
-                    let radius = (bin_width * 2.0) as i32;
-
-                    for dy in -radius..=radius {
-                        for dx in -radius..=radius {
-                            let rx = (dx as f32 * cos_a + dy as f32 * sin_a) / bin_width;
-                            let ry = (-dx as f32 * sin_a + dy as f32 * cos_a) / bin_width;
-
-                            let r_bin_x = rx + 1.5;
-                            let r_bin_y = ry + 1.5;
-
-                            if r_bin_x > -1.0 && r_bin_x < 4.0 && r_bin_y > -1.0 && r_bin_y < 4.0 {
-                                let x = (cx + dx as f32) as i32;
-                                let y = (cy + dy as f32) as i32;
-
-                                let g_x = utils::get_val_cpu(src_f32, w, h, x + 1, y)
-                                    - utils::get_val_cpu(src_f32, w, h, x - 1, y);
-                                let g_y = utils::get_val_cpu(src_f32, w, h, x, y + 1)
-                                    - utils::get_val_cpu(src_f32, w, h, x, y - 1);
-                                let mag = (g_x * g_x + g_y * g_y).sqrt();
-                                let mut ori = g_y.atan2(g_x) - angle_rad;
-                                while ori < 0.0 {
-                                    ori += 2.0 * std::f32::consts::PI;
-                                }
-                                let o_bin = ori * 8.0 / (2.0 * std::f32::consts::PI);
-
-                                let ix = r_bin_x.floor() as i32;
-                                let iy = r_bin_y.floor() as i32;
-                                let io = o_bin.floor() as i32;
-
-                                if (0..4).contains(&ix) && (0..4).contains(&iy) {
-                                    let bin_idx = (iy * 4 + ix) * 8 + (io % 8);
-                                    hist[bin_idx as usize] += mag;
-                                }
-                            }
-                        }
-                    }
-
-                    let mut norm_sq = 0.0;
-                    for v in &hist {
-                        norm_sq += v * v;
-                    }
-                    let norm_inv = 1.0 / (norm_sq.sqrt() + 1e-7);
-
-                    // Lowe / OpenCV: clamp each normalised bin at 0.2, then
-                    // *renormalise*, scale by 512 and round. Skipping the
-                    // second normalisation left clamped descriptors shorter
-                    // than unit length - and different from the GPU path,
-                    // which does renormalise - shifting every distance.
-                    let clamped: Vec<f32> = hist.iter().map(|&v| (v * norm_inv).min(0.2)).collect();
-                    let norm2 = clamped.iter().map(|v| v * v).sum::<f32>().sqrt();
-                    let scale = 512.0 / norm2.max(f32::EPSILON);
-                    let data: Vec<u8> = clamped
-                        .iter()
-                        .map(|&v| (v * scale).round().clamp(0.0, 255.0) as u8)
-                        .collect();
-
+                    let at = (kp.x as f32, kp.y as f32);
+                    let (sigma, angle) = (kp.size as f32, kp.angle as f32);
+                    let data = sift_descriptor::describe(src_f32, (w, h), at, sigma, angle);
                     cv_core::Descriptor::new(data, *kp)
                 })
                 .collect();

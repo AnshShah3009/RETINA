@@ -1940,8 +1940,18 @@ impl ComputeContext for GpuContext {
                     ],
                 });
 
-                    self.run_kernel(&pipeline, &[&bind_group], crate::gpu_kernels::dispatch_1d(kp_data.len() as u32, 64), 1);
-                
+                let (h, w) = image.shape.hw();
+                let radius = kp_data
+                    .iter()
+                    .map(|kp| crate::cpu::sift_descriptor::window_radius(kp[2], w, h))
+                    .max();
+                let side = 2 * radius.unwrap_or(0).max(0) as u64 + 1;
+                self.run_kernel(
+                    &pipeline,
+                    &[&bind_group],
+                    crate::gpu_kernels::dispatch_1d(kp_data.len() as u32, 64),
+                    side * side,
+                );
 
                 // 3. Read back and convert to Descriptor objects
                 let raw_descs: Vec<f32> =
@@ -1958,7 +1968,7 @@ impl ComputeContext for GpuContext {
                     let start = i * 128;
                     let data: Vec<u8> = raw_descs[start..start + 128]
                         .iter()
-                        .map(|&v| (v * 512.0).round().clamp(0.0, 255.0) as u8)
+                        .map(|&v| (v * 512.0).round_ties_even() as u8)
                         .collect();
                     descs.push(cv_core::Descriptor::new(data, keypoints.keypoints[i]));
                 }

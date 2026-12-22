@@ -1,3 +1,6 @@
+// SIFT descriptors, after `calcSIFTDescriptor` in OpenCV's `sift.simd.hpp`
+// (Apache-2.0). `src/cpu/sift_descriptor.rs` is the same.
+
 struct Params {
     width: u32,
     height: u32,
@@ -11,12 +14,6 @@ struct Params {
 
 const PI: f32 = 3.1415926535;
 
-fn get_val(x: i32, y: i32) -> f32 {
-    let cl_x = clamp(x, 0, i32(params.width) - 1);
-    let cl_y = clamp(y, 0, i32(params.height) - 1);
-    return image_data[u32(cl_y) * params.width + u32(cl_x)];
-}
-
 @compute @workgroup_size(64)
 fn main(
     @builtin(global_invocation_id) global_id: vec3<u32>,
@@ -29,80 +26,63 @@ fn main(
     if (kp_idx >= params.num_kps) { return; }
 
     let kp = keypoints[kp_idx];
-    let cx = kp.x;
-    let cy = kp.y;
-    let size = kp.z;
-    let angle_rad = kp.w * PI / 180.0;
+    let w = i32(params.width);
+    let h = i32(params.height);
+    let col = i32(round(kp.x));
+    let row = i32(round(kp.y));
+    // OpenCV measures angles from x towards -y. Following it keeps the order of
+    // the 128 values.
+    let direction = -kp.w * PI / 180.0;
+    let cell = 3.0 * kp.z;
+    let cos_t = cos(direction) / cell;
+    let sin_t = sin(direction) / cell;
+    // The diagonal of the turned grid of cells, at most that of the image.
+    let diagonal = sqrt(f32(w) * f32(w) + f32(h) * f32(h));
+    let radius = i32(min(round(cell * 1.4142135 * 2.5), diagonal));
 
-    let cos_a = cos(angle_rad);
-    let sin_a = sin(angle_rad);
-
-    // 4x4 subregions, each with 8 bins -> 128 dimensions
+    // 4x4 cells of 8 orientation bins
     var hist = array<f32, 128>();
     for (var i = 0u; i < 128u; i++) { hist[i] = 0.0; }
 
-    let d = 4.0; // descriptor width (4x4 subregions)
-    let bin_width = size * 3.0; // Typical SIFT param
-    let radius = i32(bin_width * 2.0);
-    let gauss_denom = d * 0.5; // d/2
+    // Only pixels with all four neighbours have a gradient.
+    for (var y = max(row - radius, 1); y <= min(row + radius, h - 2); y++) {
+        for (var x = max(col - radius, 1); x <= min(col + radius, w - 2); x++) {
+            let i = f32(y - row);
+            let j = f32(x - col);
+            let c_rot = j * cos_t - i * sin_t;
+            let r_rot = j * sin_t + i * cos_t;
+            let rbin = r_rot + 1.5;
+            let cbin = c_rot + 1.5;
+            if (!(rbin > -1.0 && rbin < 4.0 && cbin > -1.0 && cbin < 4.0)) { continue; }
 
-    for (var dy = -radius; dy <= radius; dy++) {
-        for (var dx = -radius; dx <= radius; dx++) {
-            // Rotate coordinate system
-            let rx = (f32(dx) * cos_a + f32(dy) * sin_a) / bin_width;
-            let ry = (-f32(dx) * sin_a + f32(dy) * cos_a) / bin_width;
+            let at = y * w + x;
+            let gx = image_data[at + 1] - image_data[at - 1];
+            let gy = image_data[at - w] - image_data[at + w];
+            // atan2(0, 0) is undefined.
+            if (gx == 0.0 && gy == 0.0) { continue; }
+            let weight = exp(-0.125 * (c_rot * c_rot + r_rot * r_rot));
+            let magnitude = sqrt(gx * gx + gy * gy) * weight;
+            let obin = (atan2(gy, gx) - direction) * 4.0 / PI;
 
-            // Region index (-2.0 to 2.0 -> 0 to 4)
-            let r_bin_x = rx + 1.5;
-            let r_bin_y = ry + 1.5;
-
-            if (r_bin_x > -1.0 && r_bin_x < 4.0 && r_bin_y > -1.0 && r_bin_y < 4.0) {
-                let x = i32(cx) + dx;
-                let y = i32(cy) + dy;
-
-                let g_x = get_val(x + 1, y) - get_val(x - 1, y);
-                let g_y = get_val(x, y + 1) - get_val(x, y - 1);
-                let mag = sqrt(g_x * g_x + g_y * g_y);
-                var ori = atan2(g_y, g_x) - angle_rad;
-                while (ori < 0.0) { ori += 2.0 * PI; }
-                while (ori >= 2.0 * PI) { ori -= 2.0 * PI; }
-                let o_bin = ori * 8.0 / (2.0 * PI);
-
-                // Gaussian spatial weight (Bug 4 fix)
-                let gauss_w = exp(-0.5 * (rx * rx + ry * ry) / (gauss_denom * gauss_denom));
-                let weighted_mag = mag * gauss_w;
-
-                // Trilinear interpolation (Bug 5 fix)
-                let x_bin_f = r_bin_x - 0.5;
-                let y_bin_f = r_bin_y - 0.5;
-                let o_bin_f = o_bin - 0.5;
-
-                let ix0 = i32(floor(x_bin_f));
-                let iy0 = i32(floor(y_bin_f));
-                let io0 = i32(floor(o_bin_f));
-
-                let fx = x_bin_f - f32(ix0);
-                let fy = y_bin_f - f32(iy0);
-                let fo = o_bin_f - f32(io0);
-
-                for (var xi = 0; xi < 2; xi++) {
-                    let bx = ix0 + xi;
-                    if (bx < 0 || bx >= 4) { continue; }
-                    var wx: f32;
-                    if (xi == 0) { wx = 1.0 - fx; } else { wx = fx; }
-                    for (var yi = 0; yi < 2; yi++) {
-                        let by = iy0 + yi;
-                        if (by < 0 || by >= 4) { continue; }
-                        var wy: f32;
-                        if (yi == 0) { wy = 1.0 - fy; } else { wy = fy; }
-                        for (var oi = 0; oi < 2; oi++) {
-                            let bo = ((io0 + oi) % 8 + 8) % 8;
-                            var wo: f32;
-                            if (oi == 0) { wo = 1.0 - fo; } else { wo = fo; }
-                            let bin_idx = u32((by * 4 + bx) * 8 + bo);
-                            hist[bin_idx] += weighted_mag * wx * wy * wo;
-                        }
-                    }
+            // Shared between the eight nearest bins.
+            let r0 = i32(floor(rbin));
+            let c0 = i32(floor(cbin));
+            let o0 = i32(floor(obin));
+            let fr = rbin - floor(rbin);
+            let fc = cbin - floor(cbin);
+            let fo = obin - floor(obin);
+            for (var dr = 0; dr < 2; dr++) {
+                let r = r0 + dr;
+                if (r < 0 || r >= 4) { continue; }
+                let wr = select(1.0 - fr, fr, dr == 1);
+                for (var dc = 0; dc < 2; dc++) {
+                    let c = c0 + dc;
+                    if (c < 0 || c >= 4) { continue; }
+                    let share = magnitude * wr * select(1.0 - fc, fc, dc == 1);
+                    let base = (r * 4 + c) * 8;
+                    // `& 7` wraps a negative bin as well.
+                    hist[base + (o0 & 7)] += share * (1.0 - fo);
+                    hist[base + ((o0 + 1) & 7)] += share * fo;
                 }
             }
         }

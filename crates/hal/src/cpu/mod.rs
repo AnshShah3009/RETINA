@@ -14,6 +14,7 @@ pub mod canny_opencv;
 pub mod hough_standard;
 pub mod morph_rect;
 mod separable;
+pub(crate) mod sift_descriptor;
 pub mod simd;
 pub mod stereo_sad;
 pub mod template_match;
