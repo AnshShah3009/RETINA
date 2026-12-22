@@ -5,8 +5,8 @@
 //! Jacobian computation for optimization tasks.
 
 use crate::Result;
-use cv_core::{CameraIntrinsics, Distortion, Pose};
-use nalgebra::{DMatrix, Matrix3, Point2, Point3, Vector3};
+use cv_core::{CameraIntrinsics, LensModel, Pose};
+use nalgebra::{DMatrix, Matrix2x3, Matrix3, Point2, Point3, Vector3};
 use rayon::prelude::*;
 
 /// Options for projection with optional Jacobian computation
@@ -32,7 +32,8 @@ pub struct ProjectPointsResult {
     /// Jacobian w.r.t. intrinsics [fx, fy, cx, cy] - shape: 2N × 4
     pub jacobian_intrinsics: Option<DMatrix<f64>>,
 
-    /// Jacobian w.r.t. distortion [k1, k2, p1, p2, k3] - shape: 2N × 5
+    /// Jacobian w.r.t. distortion, one column per coefficient in the order of
+    /// `LensModel::coefficients` - shape: 2N × 5 for [k1, k2, p1, p2, k3]
     pub jacobian_distortion: Option<DMatrix<f64>>,
 }
 
@@ -77,25 +78,39 @@ pub fn project_points(
 
 /// Project 3D points to 2D with distortion
 ///
-/// This projection applies lens distortion (radial and tangential) after normalization.
+/// This projection applies lens distortion after normalization.
 /// More realistic for real camera models.
+///
+/// ```
+/// use cv_calib3d::project_points_with_distortion;
+/// use cv_core::{CameraIntrinsics, FisheyeDistortion, Pose};
+/// use nalgebra::Point3;
+///
+/// let k = CameraIntrinsics::new(300.0, 300.0, 320.0, 240.0, 640, 480);
+/// let lens = FisheyeDistortion::none();
+/// // 45 degrees off the axis, which an ideal fisheye puts at f * pi / 4.
+/// let points = [Point3::new(2.0, 0.0, 2.0)];
+/// let pixels = project_points_with_distortion(&points, &k, &Pose::identity(), &lens).unwrap();
+/// assert!((pixels[0].x - (320.0 + 300.0 * std::f64::consts::FRAC_PI_4)).abs() < 1e-9);
+/// ```
 ///
 /// # Arguments
 /// * `object_points` - 3D points in world coordinates
 /// * `intrinsics` - Camera intrinsic matrix
 /// * `extrinsics` - Camera extrinsic matrix
-/// * `distortion` - Distortion coefficients
+/// * `distortion` - Any [`LensModel`]: [`cv_core::Distortion`],
+///   [`cv_core::ExtendedDistortion`] or [`cv_core::FisheyeDistortion`]
 ///
 /// # Returns
 /// Vector of projected 2D points in pixel coordinates with distortion applied
 ///
 /// # Errors
 /// Returns error if any point has non-finite coordinates or is behind the camera
-pub fn project_points_with_distortion(
+pub fn project_points_with_distortion<L: LensModel>(
     object_points: &[Point3<f64>],
     intrinsics: &CameraIntrinsics,
     extrinsics: &Pose,
-    distortion: &Distortion,
+    distortion: &L,
 ) -> Result<Vec<Point2<f64>>> {
     object_points
         .par_iter()
@@ -109,7 +124,7 @@ pub fn project_points_with_distortion(
             }
             let x = pc[0] / pc[2];
             let y = pc[1] / pc[2];
-            let (xd, yd) = distortion.apply(x, y);
+            let (xd, yd) = distortion.distort(x, y);
             Ok(Point2::new(
                 intrinsics.fx * xd + intrinsics.cx,
                 intrinsics.fy * yd + intrinsics.cy,
@@ -127,7 +142,8 @@ pub fn project_points_with_distortion(
 /// * `object_points` - 3D points in world coordinates
 /// * `intrinsics` - Camera intrinsic matrix
 /// * `extrinsics` - Camera extrinsic matrix
-/// * `distortion` - Distortion coefficients
+/// * `distortion` - Any [`LensModel`]: [`cv_core::Distortion`],
+///   [`cv_core::ExtendedDistortion`] or [`cv_core::FisheyeDistortion`]
 /// * `options` - Options including whether to compute Jacobians
 ///
 /// # Returns
@@ -135,11 +151,11 @@ pub fn project_points_with_distortion(
 ///
 /// # Errors
 /// Returns error if any point has non-finite coordinates or is behind the camera
-pub fn project_points_with_jacobian(
+pub fn project_points_with_jacobian<L: LensModel>(
     object_points: &[Point3<f64>],
     intrinsics: &CameraIntrinsics,
     extrinsics: &Pose,
-    distortion: &Distortion,
+    distortion: &L,
     options: ProjectPointsOptions,
 ) -> Result<ProjectPointsResult> {
     let n = object_points.len();
@@ -162,7 +178,8 @@ pub fn project_points_with_jacobian(
         None
     };
     let mut jac_dist = if options.compute_jacobians {
-        Some(DMatrix::zeros(2 * n, 5))
+        let coefficients = distortion.coefficients().as_ref().len();
+        Some(DMatrix::zeros(2 * n, coefficients))
     } else {
         None
     };
@@ -189,7 +206,7 @@ pub fn project_points_with_jacobian(
         let y = p_cam[1] / p_cam[2];
 
         // Apply distortion
-        let (xd, yd) = distortion.apply(x, y);
+        let (xd, yd) = distortion.distort(x, y);
 
         // Project to pixel coordinates
         let u = intrinsics.fx * xd + intrinsics.cx;
@@ -233,111 +250,81 @@ fn rotation_matrix_to_rodrigues(r: &Matrix3<f64>) -> Vector3<f64> {
     nalgebra::UnitQuaternion::from_rotation_matrix(&rotation).scaled_axis()
 }
 
-/// Convert Rodrigues axis-angle to rotation matrix
-fn rodrigues_to_rotation_matrix(rvec: &Vector3<f64>) -> Matrix3<f64> {
-    let theta = rvec.norm();
-
-    if theta < 1e-6 {
-        // Small angle: R ≈ I + [r]×
-        let rx = rvec[0];
-        let ry = rvec[1];
-        let rz = rvec[2];
-        Matrix3::new(1.0, -rz, ry, rz, 1.0, -rx, -ry, rx, 1.0)
-    } else {
-        // Rodrigues formula: R = I + sin(θ)/θ [r]× + (1-cos(θ))/θ² [r]×²
-        let r = rvec / theta;
-        let c = theta.cos();
-        let s = theta.sin();
-        let t = 1.0 - c;
-
-        let rx = r[0];
-        let ry = r[1];
-        let rz = r[2];
-
-        Matrix3::new(
-            t * rx * rx + c,
-            t * rx * ry - s * rz,
-            t * rx * rz + s * ry,
-            t * rx * ry + s * rz,
-            t * ry * ry + c,
-            t * ry * rz - s * rx,
-            t * rx * rz - s * ry,
-            t * ry * rz + s * rx,
-            t * rz * rz + c,
+/// The left Jacobian `J` of the rotation group at `rvec`.
+///
+/// The derivative of `exp(rvec) p` by `rvec` is `-[exp(rvec) p]x J`.
+pub(crate) fn rotation_vector_jacobian(rvec: &Vector3<f64>) -> Matrix3<f64> {
+    let theta2 = rvec.norm_squared();
+    let theta = theta2.sqrt();
+    // (1 - cos t) / t^2 and (t - sin t) / t^3, by series where they cancel.
+    let (a, b) = if theta < 1e-2 {
+        (
+            0.5 - theta2 / 24.0 + theta2 * theta2 / 720.0,
+            1.0 / 6.0 - theta2 / 120.0 + theta2 * theta2 / 5040.0,
         )
-    }
+    } else {
+        (
+            (1.0 - theta.cos()) / theta2,
+            (theta - theta.sin()) / (theta2 * theta),
+        )
+    };
+    let r = rvec.cross_matrix();
+    Matrix3::identity() + r * a + r * r * b
+}
+
+/// Derivative of the pixel by the camera-frame point `pc`, whose normalised
+/// coordinates are `(x, y)`.
+#[inline]
+pub(crate) fn camera_point_jacobian<L: LensModel>(
+    intrinsics: &CameraIntrinsics,
+    lens: &L,
+    pc: &Vector3<f64>,
+    x: f64,
+    y: f64,
+) -> Matrix2x3<f64> {
+    let [[xx, xy], [yx, yy]] = lens.point_jacobian(x, y);
+    let (fx, fy) = (intrinsics.fx / pc.z, intrinsics.fy / pc.z);
+    Matrix2x3::new(
+        fx * xx,
+        fx * xy,
+        -fx * (xx * x + xy * y),
+        fy * yx,
+        fy * yy,
+        -fy * (yx * x + yy * y),
+    )
 }
 
 /// Compute all projection Jacobians for a single point
 #[allow(clippy::too_many_arguments)]
-pub fn compute_projection_jacobians(
+pub fn compute_projection_jacobians<L: LensModel>(
     point_idx: usize,
     p_obj: &Point3<f64>,
-    _p_cam: &Vector3<f64>,
+    p_cam: &Vector3<f64>,
     x: f64,
     y: f64,
     xd: f64,
     yd: f64,
     intrinsics: &CameraIntrinsics,
     extrinsics: &Pose,
-    distortion: &Distortion,
+    distortion: &L,
     rvec: &Vector3<f64>,
     jac_rot: &mut DMatrix<f64>,
     jac_trans: &mut DMatrix<f64>,
     jac_intr: &mut DMatrix<f64>,
     jac_dist: &mut DMatrix<f64>,
 ) -> cv_core::Result<()> {
-    // Numerical differentiation. Rotation columns are central differences
-    // with *both* sides rebuilt from `rvec`, so the derivative is of one
-    // consistent parametrisation; the forward difference used to compare
-    // `rodrigues(rvec + eps)` against `extrinsics.rotation` directly, which is
-    // only the same rotation when `rvec` reproduces it exactly.
-    let eps = 1e-7;
     let row = 2 * point_idx;
-
-    let project_with = |rotation: &Matrix3<f64>| {
-        let p_cam = rotation * p_obj.coords + extrinsics.translation;
-        let (xd, yd) = distortion.apply(p_cam[0] / p_cam[2], p_cam[1] / p_cam[2]);
-        (
-            intrinsics.fx * xd + intrinsics.cx,
-            intrinsics.fy * yd + intrinsics.cy,
-        )
-    };
-    let h = 1e-6;
-    for k in 0..3 {
-        let mut plus = *rvec;
-        let mut minus = *rvec;
-        plus[k] += h;
-        minus[k] -= h;
-        let (up, vp) = project_with(&rodrigues_to_rotation_matrix(&plus));
-        let (um, vm) = project_with(&rodrigues_to_rotation_matrix(&minus));
-        jac_rot[(row, k)] = (up - um) / (2.0 * h);
-        jac_rot[(row + 1, k)] = (vp - vm) / (2.0 * h);
-    }
-
-    // Jacobian w.r.t. translation (3 parameters)
-    for k in 0..3 {
-        let mut trans_pert = extrinsics.translation;
-        trans_pert[k] += eps;
-
-        let p_cam_pert = extrinsics.rotation * p_obj.coords + trans_pert;
-        let x_pert = p_cam_pert[0] / p_cam_pert[2];
-        let y_pert = p_cam_pert[1] / p_cam_pert[2];
-        let (xd_pert, yd_pert) = distortion.apply(x_pert, y_pert);
-        let u_pert = intrinsics.fx * xd_pert + intrinsics.cx;
-        let v_pert = intrinsics.fy * yd_pert + intrinsics.cy;
-
-        let u = intrinsics.fx * xd + intrinsics.cx;
-        let v = intrinsics.fy * yd + intrinsics.cy;
-
-        jac_trans[(row, k)] = (u_pert - u) / eps;
-        jac_trans[(row + 1, k)] = (v_pert - v) / eps;
+    let by_point = camera_point_jacobian(intrinsics, distortion, p_cam, x, y);
+    let rotated = extrinsics.rotation * p_obj.coords;
+    let by_rotation = by_point * -rotated.cross_matrix() * rotation_vector_jacobian(rvec);
+    for i in 0..2 {
+        for k in 0..3 {
+            jac_rot[(row + i, k)] = by_rotation[(i, k)];
+            jac_trans[(row + i, k)] = by_point[(i, k)];
+        }
     }
 
     // Jacobian w.r.t. intrinsics [fx, fy, cx, cy]
-    let u_base = intrinsics.fx * xd + intrinsics.cx;
-    let v_base = intrinsics.fy * yd + intrinsics.cy;
-
     jac_intr[(row, 0)] = xd; // ∂u/∂fx
     jac_intr[(row, 1)] = 0.0; // ∂u/∂fy
     jac_intr[(row, 2)] = 1.0; // ∂u/∂cx
@@ -348,28 +335,12 @@ pub fn compute_projection_jacobians(
     jac_intr[(row + 1, 2)] = 0.0; // ∂v/∂cx
     jac_intr[(row + 1, 3)] = 1.0; // ∂v/∂cy
 
-    // Jacobian w.r.t. distortion [k1, k2, p1, p2, k3]
-    for k in 0..5 {
-        let mut dist_pert = *distortion;
-        match k {
-            0 => dist_pert.k1 += eps,
-            1 => dist_pert.k2 += eps,
-            2 => dist_pert.p1 += eps,
-            3 => dist_pert.p2 += eps,
-            4 => dist_pert.k3 += eps,
-            _ => {
-                return Err(cv_core::Error::AlgorithmError(
-                    "Invalid distortion index".to_string(),
-                ));
-            }
-        }
-
-        let (xd_pert, yd_pert) = dist_pert.apply(x, y);
-        let u_pert = intrinsics.fx * xd_pert + intrinsics.cx;
-        let v_pert = intrinsics.fy * yd_pert + intrinsics.cy;
-
-        jac_dist[(row, k)] = (u_pert - u_base) / eps;
-        jac_dist[(row + 1, k)] = (v_pert - v_base) / eps;
+    // Jacobian w.r.t. distortion, one column per coefficient
+    let mut by_lens = vec![[0.0; 2]; jac_dist.ncols()];
+    distortion.coefficient_jacobian(x, y, &mut by_lens);
+    for (k, [dx, dy]) in by_lens.iter().enumerate() {
+        jac_dist[(row, k)] = intrinsics.fx * dx;
+        jac_dist[(row + 1, k)] = intrinsics.fy * dy;
     }
     Ok(())
 }

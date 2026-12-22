@@ -3,17 +3,21 @@
 //! This module provides functions to correct lens distortion in images and points.
 
 use crate::Result;
-use cv_core::{CameraIntrinsics, Distortion, FisheyeDistortion};
+use cv_core::{CameraIntrinsics, Distortion, FisheyeDistortion, LensModel};
 use cv_imgproc::{BorderMode, Interpolation, remap};
 use image::GrayImage;
 use nalgebra::{Matrix3, Vector3};
 use rayon::prelude::*;
 
 /// Undistort a set of 2D points using camera intrinsics and distortion model.
-pub fn undistort_points(
+///
+/// This and the other functions here without `fisheye` in their name take any
+/// [`LensModel`], [`cv_core::ExtendedDistortion`] with its 14 coefficients
+/// included.
+pub fn undistort_points<L: LensModel>(
     distorted_points: &[nalgebra::Point2<f64>],
     intrinsics: &CameraIntrinsics,
-    distortion: &Distortion,
+    distortion: &L,
 ) -> Result<Vec<nalgebra::Point2<f64>>> {
     if intrinsics.fx.abs() <= 1e-12 || intrinsics.fy.abs() <= 1e-12 {
         return Err(cv_core::Error::AlgorithmError(
@@ -36,7 +40,7 @@ pub fn undistort_points(
         let yd = (p.y - intrinsics.cy) / intrinsics.fy;
         // `remove` hands back its input when it cannot invert the model, which
         // here would return the *distorted* pixel as if it were corrected.
-        let (xu, yu) = distortion.remove_checked(xd, yd).ok_or_else(|| {
+        let (xu, yu) = distortion.undistort(xd, yd).ok_or_else(|| {
             cv_core::Error::AlgorithmError(format!(
                 "undistort_points: the distortion model has no inverse at ({}, {})",
                 p.x, p.y
@@ -70,10 +74,10 @@ pub fn fisheye_undistort_points(
 }
 
 /// Create remap matrices for undistortion with optional rectification.
-pub fn init_undistort_rectify_map(
+pub fn init_undistort_rectify_map<L: LensModel>(
     image_size: (u32, u32),
     intrinsics: &CameraIntrinsics,
-    distortion: &Distortion,
+    distortion: &L,
     rectification: &Matrix3<f64>,
     new_intrinsics: &CameraIntrinsics,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -132,7 +136,7 @@ pub fn init_undistort_rectify_map(
                 }
                 let xn = original_norm[0] / original_norm[2];
                 let yn = original_norm[1] / original_norm[2];
-                let (xd, yd) = distortion.apply(xn, yn);
+                let (xd, yd) = distortion.distort(xn, yn);
                 let src_x = intrinsics.fx * xd + intrinsics.cx;
                 let src_y = intrinsics.fy * yd + intrinsics.cy;
 
@@ -206,10 +210,10 @@ pub fn fisheye_init_undistort_rectify_map(
 }
 
 /// Undistort a grayscale image using camera intrinsics and distortion model.
-pub fn undistort_image_ex(
+pub fn undistort_image_ex<L: LensModel>(
     src: &GrayImage,
     intrinsics: &CameraIntrinsics,
-    distortion: &Distortion,
+    distortion: &L,
     rectification: &Matrix3<f64>,
     new_intrinsics: &CameraIntrinsics,
     interpolation: cv_imgproc::Interpolation,
@@ -235,18 +239,20 @@ pub fn undistort_image_ex(
     )
 }
 
-pub fn undistort_image_ex_ctx(
+pub fn undistort_image_ex_ctx<L: LensModel>(
     src: &GrayImage,
     intrinsics: &CameraIntrinsics,
-    distortion: &Distortion,
+    distortion: &L,
     rectification: &Matrix3<f64>,
     new_intrinsics: &CameraIntrinsics,
     interpolation: cv_imgproc::Interpolation,
     border: cv_imgproc::BorderMode,
     group: &cv_runtime::orchestrator::RuntimeRunner,
 ) -> Result<GrayImage> {
-    // 1. Try direct fused GPU undistort (fastest)
-    if let Ok(cv_hal::compute::ComputeDevice::Gpu(gpu)) = group.device()
+    // 1. Try direct fused GPU undistort (fastest). The kernel has only the
+    // five-coefficient model.
+    if let Some(distortion) = &distortion.as_brown_conrady()
+        && let Ok(cv_hal::compute::ComputeDevice::Gpu(gpu)) = group.device()
         && let Ok(result) = undistort_gpu(
             gpu,
             src,
@@ -349,10 +355,10 @@ fn undistort_gpu(
         .ok_or_else(|| cv_hal::Error::MemoryError("Failed to create image from tensor".into()))
 }
 
-pub fn undistort_image(
+pub fn undistort_image<L: LensModel>(
     src: &GrayImage,
     intrinsics: &CameraIntrinsics,
-    distortion: &Distortion,
+    distortion: &L,
     new_intrinsics: Option<&CameraIntrinsics>,
 ) -> Result<GrayImage> {
     let k_new = new_intrinsics.unwrap_or(intrinsics);

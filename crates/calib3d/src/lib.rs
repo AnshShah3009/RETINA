@@ -40,7 +40,10 @@ pub mod usac;
 pub use usac::*;
 
 pub mod pnp;
-pub use pnp::{solve_pnp_dlt, solve_pnp_ransac, solve_pnp_refine};
+pub use pnp::{
+    solve_pnp_dlt, solve_pnp_lens, solve_pnp_ransac, solve_pnp_ransac_lens, solve_pnp_refine,
+    solve_pnp_refine_lens,
+};
 
 pub mod essential_fundamental;
 pub use essential_fundamental::{
