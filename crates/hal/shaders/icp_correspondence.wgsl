@@ -3,16 +3,23 @@
 // All invocations of a workgroup scan the same targets, so each stages four of
 // them in shared memory and the workgroup scans the 256 staged points. The four
 // distances of a block are computed and tested together.
+//
+// The targets are visited in several passes, because one invocation cannot be
+// interrupted: over a million of them it would hold the GPU for a noticeable
+// time (see gpu_kernels::run_in_passes). The best so far is kept in
+// `correspondences`.
 
 struct Params {
     // Rows of the affine transform applied to the source points.
     transform: array<vec4<f32>, 3>,
     num_src: u32,
-    num_tgt: u32,
     // Squared distances below this count. Not a fixed starting value: the search
     // used to begin at 1e10, so a target further than 1e5 was never found.
     limit: f32,
-    _pad: u32,
+    // Targets `first..end` are visited in this pass; `first` is a multiple of
+    // TILE_POINTS.
+    first: u32,
+    end: u32,
 }
 
 @group(0) @binding(0) var<storage, read> src_points: array<vec4<f32>>;
@@ -51,12 +58,17 @@ fn main(
 
     var best = params.limit;
     var best_idx = NONE;
+    if (live && params.first > 0u) {
+        let found = correspondences[src_idx];
+        best_idx = found.x;
+        best = bitcast<f32>(found.y);
+    }
 
-    for (var first = 0u; first < params.num_tgt; first += TILE_POINTS) {
+    for (var first = params.first; first < params.end; first += TILE_POINTS) {
         let own = first + lid * 4u;
         // A slot past the last target repeats it, which a strict comparison
         // never prefers.
-        let last = params.num_tgt - 1u;
+        let last = params.end - 1u;
         let a = tgt_points[min(own, last)];
         let b = tgt_points[min(own + 1u, last)];
         let c = tgt_points[min(own + 2u, last)];

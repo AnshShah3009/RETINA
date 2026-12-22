@@ -10,9 +10,9 @@ use wgpu::util::DeviceExt;
 struct SearchParams {
     transform: [[f32; 4]; 3],
     num_src: u32,
-    num_tgt: u32,
     limit: f32,
-    _pad: u32, // pad to 16 bytes for WGSL uniform alignment
+    first: u32,
+    end: u32,
 }
 
 /// Points in a cloud. Each is packed as four floats `(x, y, z, 1)` in a
@@ -21,42 +21,13 @@ fn point_count(cloud: &Tensor<f32, GpuStorage<f32>>) -> u32 {
     (cloud.shape.len() / 4) as u32
 }
 
-/// Encode one compute pass of `shader` over `buffers`, bound in order.
-fn encode_pass(
-    ctx: &GpuContext,
-    encoder: &mut wgpu::CommandEncoder,
-    shader: &str,
-    buffers: &[&wgpu::Buffer],
-    (x, y, z): (u32, u32, u32),
-) {
-    let pipeline = ctx.create_compute_pipeline(shader, "main");
-    let entries: Vec<wgpu::BindGroupEntry> = buffers
-        .iter()
-        .zip(0..)
-        .map(|(buffer, binding)| wgpu::BindGroupEntry {
-            binding,
-            resource: buffer.as_entire_binding(),
-        })
-        .collect();
-    let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("ICP Bind Group"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &entries,
-    });
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-    pass.set_pipeline(&pipeline);
-    pass.set_bind_group(0, &bind_group, &[]);
-    pass.dispatch_workgroups(x, y, z);
-}
-
-/// Encode the nearest-target search for every point of `src` moved by
+/// Start the nearest-target search for every point of `src` moved by
 /// `transform`. The result holds `[target index, bits of the squared distance]`
 /// per source point, with an index of `u32::MAX` where no target is in range.
 ///
 /// Both clouds must hold a point.
-fn encode_search(
+fn search(
     ctx: &GpuContext,
-    encoder: &mut wgpu::CommandEncoder,
     src: &Tensor<f32, GpuStorage<f32>>,
     tgt: &Tensor<f32, GpuStorage<f32>>,
     transform: &nalgebra::Matrix4<f32>,
@@ -77,21 +48,23 @@ fn encode_search(
     } else {
         max_dist_sq.next_up().min(f32::MAX)
     };
-    let params = SearchParams {
-        transform: [row(0), row(1), row(2)],
-        num_src,
-        num_tgt,
-        limit,
-        _pad: 0,
-    };
-    let params = create_buffer(&ctx.device, &[params], wgpu::BufferUsages::UNIFORM);
-    encode_pass(
-        ctx,
-        encoder,
+    let kernel = ctx.create_compute_pipeline(
         include_str!("../../shaders/icp_correspondence.wgsl"),
-        &[src.storage.buffer(), tgt.storage.buffer(), &output, &params],
-        super::dispatch_1d(num_src, 64),
+        "main",
     );
+    let groups = super::dispatch_1d(num_src, 64);
+    super::run_in_passes(ctx, &kernel, groups, num_tgt, |targets| {
+        let params = SearchParams {
+            transform: [row(0), row(1), row(2)],
+            num_src,
+            limit,
+            first: targets.start,
+            end: targets.end,
+        };
+        let params = create_buffer(&ctx.device, &[params], wgpu::BufferUsages::UNIFORM);
+        let buffers = [src.storage.buffer(), tgt.storage.buffer(), &output, &params];
+        vec![super::bind_buffers(ctx, &kernel, 0, &buffers)]
+    });
     output
 }
 
@@ -111,12 +84,8 @@ pub fn icp_correspondences(
         return Ok(Vec::new());
     }
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     let identity = nalgebra::Matrix4::identity();
-    let output = encode_search(ctx, &mut encoder, src, tgt, &identity, max_dist);
-    ctx.submit(encoder);
+    let output = search(ctx, src, tgt, &identity, max_dist);
 
     let nearest: Vec<[u32; 2]> = pollster::block_on(read_buffer(
         ctx.device.clone(),
@@ -230,12 +199,11 @@ struct AccumulateParams {
     _pad: [u32; 3],
 }
 
-/// Reduce the normal equations over the `num_pairs` entries of `pairs`, submit
-/// `encoder` and read the partial sums back. No cloud leaves the device.
+/// Reduce the normal equations over the `num_pairs` entries of `pairs` and read
+/// the partial sums back. No cloud leaves the device.
 #[allow(clippy::too_many_arguments)]
 fn reduce(
     ctx: &GpuContext,
-    mut encoder: wgpu::CommandEncoder,
     source: &Tensor<f32, GpuStorage<f32>>,
     target: &Tensor<f32, GpuStorage<f32>>,
     target_normals: &Tensor<f32, GpuStorage<f32>>,
@@ -255,6 +223,9 @@ fn reduce(
     let source_bytes = num_source as u64 * 16;
     let target_bytes = num_target as u64 * 16;
     let points = ctx.get_buffer(source_bytes + target_bytes, points_usage);
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     encoder.copy_buffer_to_buffer(source.storage.buffer(), 0, &points, 0, source_bytes);
     encoder.copy_buffer_to_buffer(
         target.storage.buffer(),
@@ -263,6 +234,7 @@ fn reduce(
         source_bytes,
         target_bytes,
     );
+    ctx.submit(encoder);
 
     let groups = num_pairs.div_ceil(64).min(MAX_REDUCE_GROUPS);
     let partials_bytes = groups as usize * PARTIAL_LEN * 4;
@@ -280,10 +252,12 @@ fn reduce(
         _pad: [0; 3],
     };
     let params = create_buffer(&ctx.device, &[params], Usage::UNIFORM);
-    encode_pass(
+    let kernel =
+        ctx.create_compute_pipeline(include_str!("../../shaders/icp_accumulate.wgsl"), "main");
+    let bind_group = super::bind_buffers(
         ctx,
-        &mut encoder,
-        include_str!("../../shaders/icp_accumulate.wgsl"),
+        &kernel,
+        0,
         &[
             &points,
             target_normals.storage.buffer(),
@@ -291,9 +265,14 @@ fn reduce(
             &partials,
             &params,
         ],
-        (groups, 1, 1),
     );
-    ctx.submit(encoder);
+    let pairs_per_invocation = num_pairs.div_ceil(groups * 64);
+    ctx.run_kernel(
+        &kernel,
+        &[&bind_group],
+        (groups, 1, 1),
+        pairs_per_invocation.into(),
+    );
 
     let sums: Vec<f32> = pollster::block_on(read_buffer(
         ctx.device.clone(),
@@ -336,12 +315,8 @@ pub fn icp_accumulate(
 
     let pairs: Vec<[u32; 2]> = correspondences.iter().map(|&(s, t)| [s, t]).collect();
     let pairs = create_buffer(&ctx.device, &pairs, wgpu::BufferUsages::STORAGE);
-    let encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     let system = reduce(
         ctx,
-        encoder,
         source,
         target,
         target_normals,
@@ -420,13 +395,9 @@ pub fn icp_normal_equations(
         });
     }
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    let nearest = encode_search(ctx, &mut encoder, source, target, transform, max_dist);
+    let nearest = search(ctx, source, target, transform, max_dist);
     reduce(
         ctx,
-        encoder,
         source,
         target,
         target_normals,
@@ -553,18 +524,12 @@ pub fn dense_step(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ICP Dense Compute"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups((w as u32).div_ceil(16), (h as u32).div_ceil(16), 1);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        ((w as u32).div_ceil(16), (h as u32).div_ceil(16), 1),
+        1,
+    );
 
     // Reduction
     let reduce_shader = include_str!("../../shaders/icp_reduce.wgsl");
@@ -612,17 +577,12 @@ pub fn dense_step(
             ],
         });
 
-        let mut red_enc = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = red_enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&reduce_pipeline);
-            pass.set_bind_group(0, &reduce_bg, &[]);
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(workgroups);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
-        ctx.submit(red_enc);
+        ctx.run_kernel(
+            &reduce_pipeline,
+            &[&reduce_bg],
+            crate::gpu_kernels::dispatch_groups_1d(workgroups),
+            1,
+        );
 
         current_input = out_buffer;
         current_elements = workgroups;

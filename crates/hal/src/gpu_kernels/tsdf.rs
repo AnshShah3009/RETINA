@@ -169,19 +169,12 @@ pub fn integrate(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("TSDF Integrate"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&compute_pipeline);
-        pass.set_bind_group(0, &bind_group_0, &[]);
-        pass.set_bind_group(1, &bind_group_1, &[]);
-        pass.dispatch_workgroups(vx.div_ceil(8), vy.div_ceil(8), vz.div_ceil(4));
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &compute_pipeline,
+        &[&bind_group_0, &bind_group_1],
+        (vx.div_ceil(8), vy.div_ceil(8), vz.div_ceil(4)),
+        1,
+    );
 
     Ok(())
 }
@@ -329,18 +322,12 @@ pub fn raycast(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Raycast Dispatch"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        (w.div_ceil(16), h.div_ceil(16), 1),
+        1,
+    );
 
     use cv_core::DataType;
     use std::marker::PhantomData;

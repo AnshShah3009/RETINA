@@ -11,3 +11,13 @@ test-threads = "num-cpus"
 [[profile.default.overrides]]
 filter = 'test(perf_test_adaptive_mode_overhead) | test(perf_test_orchestrator_throughput)'
 retries = 3
+
+# Each test is a process of its own with its own GPU device, and the slice budget
+# (see docs/ARCHITECTURE.md, "Sharing the GPU") holds per device. Too many at
+# once would crowd out the desktop on a machine with one GPU.
+[test-groups]
+gpu = { max-threads = 4 }
+
+[[profile.default.overrides]]
+filter = 'package(cv-hal) | binary(/gpu/) | test(/gpu/)'
+test-group = "gpu"

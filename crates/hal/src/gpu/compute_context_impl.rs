@@ -152,19 +152,8 @@ impl ComputeContext for GpuContext {
             })
         };
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, Some(&bind_group), &[]);
-            pass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
-        }
-        self.submit(encoder);
+            self.run_kernel(&pipeline, &[&bind_group], (workgroups.0, workgroups.1, workgroups.2), 1);
+        
 
         Ok(())
     }
@@ -1942,21 +1931,8 @@ impl ComputeContext for GpuContext {
                     ],
                 });
 
-                let mut encoder = self
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: None,
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&pipeline);
-                    pass.set_bind_group(0, &bind_group, &[]);
-                    let (wg_x, wg_y, wg_z) =
-                        crate::gpu_kernels::dispatch_1d(kp_data.len() as u32, 64);
-                    pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-                }
-                self.submit(encoder);
+                    self.run_kernel(&pipeline, &[&bind_group], crate::gpu_kernels::dispatch_1d(kp_data.len() as u32, 64), 1);
+                
 
                 // 3. Read back and convert to Descriptor objects
                 let raw_descs: Vec<f32> =

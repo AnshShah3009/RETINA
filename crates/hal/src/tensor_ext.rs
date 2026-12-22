@@ -183,20 +183,12 @@ impl TensorCast for Tensor<u8, GpuStorage<u8>> {
             ],
         });
 
-        let mut encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(size as u32, 256);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
-        ctx.submit(encoder);
+        ctx.run_kernel(
+            &pipeline,
+            &[&bind_group],
+            crate::gpu_kernels::dispatch_1d(size as u32, 256),
+            1,
+        );
 
         Ok(Tensor {
             storage: GpuStorage::from_buffer(Arc::new(output_buffer), size),
@@ -245,23 +237,14 @@ impl TensorCast for Tensor<f32, GpuStorage<f32>> {
             ],
         });
 
-        let mut encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            // One invocation per packed word of four pixels. `size / 4` dropped the
-            // trailing partial word whenever it fell exactly past a workgroup edge.
-            let (wg_x, wg_y, wg_z) =
-                crate::gpu_kernels::dispatch_1d((size as u32).div_ceil(4).max(1), 256);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
-        ctx.submit(encoder);
+        // One invocation per packed word of four pixels. `size / 4` dropped the
+        // trailing partial word whenever it fell exactly past a workgroup edge.
+        ctx.run_kernel(
+            &pipeline,
+            &[&bind_group],
+            crate::gpu_kernels::dispatch_1d((size as u32).div_ceil(4).max(1), 256),
+            1,
+        );
 
         Ok(Tensor {
             storage: GpuStorage::from_buffer(Arc::new(output_buffer), size),
