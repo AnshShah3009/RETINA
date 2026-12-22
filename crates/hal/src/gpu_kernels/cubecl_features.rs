@@ -10,6 +10,7 @@ use cubecl::std::tensor::TensorHandle;
 use cv_core::{Descriptor, Descriptors, FeatureMatch, KeyPoint, KeyPointF32, Matches};
 use rayon::prelude::*;
 
+use crate::cpu::canny_opencv::{CANNY_TG_SHIFT, canny_tg22, canny_thresholds};
 use crate::gpu_kernels::ITEMS_PER_PASS;
 use crate::gpu_kernels::cubecl_advanced::AdvancedContext;
 use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
@@ -1573,4 +1574,349 @@ pub fn nms_boxes(
         }
     }
     Ok(kept)
+}
+
+// ============================================================================
+// Canny edges
+// ============================================================================
+
+/// Output edge of one cube of [`edges::states_kernel`].
+const CANNY_TILE: usize = 32;
+
+/// Label of a pixel that is no edge candidate.
+const NO_LABEL: u32 = u32::MAX;
+
+mod edges {
+    use super::*;
+
+    /// Gradient `(dx, dy)` of a pixel, `dx` in the low 16 bits.
+    #[cube]
+    fn unpack(gradient: u32) -> (i32, i32) {
+        let both = i32::reinterpret(gradient);
+        ((both << 16) >> 16, both >> 16)
+    }
+
+    #[cube]
+    fn magnitude(gradient: u32, #[comptime] l2: bool) -> i32 {
+        let (dx, dy) = unpack(gradient);
+        if comptime!(l2) {
+            dx * dx + dy * dy
+        } else {
+            dx.abs() + dy.abs()
+        }
+    }
+
+    /// The root of the tree `id` is in. `labels` holds the parent of node `n`
+    /// at `n - 1`; node 0 is a root and has no entry.
+    #[cube]
+    fn root(labels: &[Atomic<u32>], id: u32) -> u32 {
+        let mut node = id;
+        let mut parent = id;
+        if node != 0u32 {
+            parent = labels[node as usize - 1].load();
+        }
+        while parent != node {
+            node = parent;
+            if node != 0u32 {
+                parent = labels[node as usize - 1].load();
+            }
+        }
+        node
+    }
+
+    /// Join the trees of two nodes while other units do the same.
+    ///
+    /// A parent is always smaller than its child, so there are no cycles, and
+    /// a unit that finds its root taken goes on from a smaller node, so it ends
+    /// whatever the other units do.
+    #[cube]
+    fn join(labels: &[Atomic<u32>], one: u32, other: u32) {
+        let mut a = root(labels, one);
+        let mut b = root(labels, other);
+        while a != b {
+            let high = max(a, b);
+            let low = min(a, b);
+            let before = labels[high as usize - 1].fetch_min(low);
+            if before == high {
+                a = low;
+                b = low;
+            } else {
+                a = root(labels, before);
+                b = root(labels, low);
+            }
+        }
+    }
+
+    /// Edge candidates of a tile and which of them are connected within it.
+    ///
+    /// The cube stages its pixels as 8-bit values, then their gradients, then
+    /// the labels. Node `i + 1` of the label trees is pixel `i`; node 0 stands
+    /// for all pixels above the `high` threshold, and a pixel is an edge if its
+    /// tree has that root.
+    #[cube(launch_unchecked)]
+    pub fn states_kernel(
+        grid: Grid,
+        input: &Tensor<f32>,
+        labels: &mut Tensor<u32>,
+        width: i32,
+        height: i32,
+        low: i32,
+        high: i32,
+        #[comptime] l2: bool,
+    ) {
+        let edge = comptime!(CANNY_TILE + 4);
+        let inner = comptime!(CANNY_TILE + 2);
+        let ox = (grid.cube_x() * comptime!(CANNY_TILE as u32)) as i32;
+        let oy = (grid.cube_y() * comptime!(CANNY_TILE as u32)) as i32;
+
+        let mut pixels = Shared::<[i32]>::new_slice(comptime!(edge * edge));
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(edge * edge) {
+            let sx = pixels::replicate(ox - 2 + (i % edge) as i32, width);
+            let sy = pixels::replicate(oy - 2 + (i / edge) as i32, height);
+            pixels[i] = pixels::quantize_u8(input[(sy * width + sx) as usize]);
+            i += TILE_UNITS;
+        }
+        sync_cube();
+
+        // 3x3 Sobel. Outside the image the magnitude counts as 0.
+        let mut gradients = Shared::<[u32]>::new_slice(comptime!(inner * inner));
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(inner * inner) {
+            let x = ox - 1 + (i % inner) as i32;
+            let y = oy - 1 + (i / inner) as i32;
+            let mut packed = 0u32;
+            if x >= 0 && x < width && y >= 0 && y < height {
+                let a = (i / inner) * edge + i % inner;
+                let b = a + edge;
+                let c = b + edge;
+                let dx = (pixels[a + 2] - pixels[a])
+                    + 2 * (pixels[b + 2] - pixels[b])
+                    + (pixels[c + 2] - pixels[c]);
+                let dy = (pixels[c] + 2 * pixels[c + 1] + pixels[c + 2])
+                    - (pixels[a] + 2 * pixels[a + 1] + pixels[a + 2]);
+                packed = (u32::reinterpret(dx) & 0xffffu32) | (u32::reinterpret(dy) << 16u32);
+            }
+            gradients[i] = packed;
+            i += TILE_UNITS;
+        }
+        sync_cube();
+
+        let own = Shared::<[Atomic<u32>]>::new_slice(comptime!(CANNY_TILE * CANNY_TILE));
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(CANNY_TILE * CANNY_TILE) {
+            let at = (i / CANNY_TILE + 1) * inner + i % CANNY_TILE + 1;
+            let m = magnitude(gradients[at], l2);
+            let mut label = NO_LABEL.runtime();
+            if m > low {
+                let (dx, dy) = unpack(gradients[at]);
+                let ax = dx.abs();
+                let ay = dy.abs() << comptime!(CANNY_TG_SHIFT as i32);
+                let tg22x = ax * comptime!(canny_tg22() as i32);
+                let tg67x = tg22x + (ax << comptime!(CANNY_TG_SHIFT as i32 + 1));
+                // The neighbour before and the one after along the gradient.
+                let mut before = at - inner;
+                let mut after = at + inner;
+                let mut diagonal = false;
+                if ay < tg22x {
+                    before = at - 1;
+                    after = at + 1;
+                } else if ay <= tg67x {
+                    diagonal = true;
+                    if (dx ^ dy) < 0 {
+                        before = at - inner + 1;
+                        after = at + inner - 1;
+                    } else {
+                        before = at - inner - 1;
+                        after = at + inner + 1;
+                    }
+                }
+                let next = magnitude(gradients[after], l2);
+                if m > magnitude(gradients[before], l2) && (m > next || (m == next && !diagonal)) {
+                    label = select(m > high, 0u32, i as u32 + 1);
+                }
+            }
+            own[i].store(label);
+            i += TILE_UNITS;
+        }
+        sync_cube();
+
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(CANNY_TILE * CANNY_TILE) {
+            let x = i % CANNY_TILE;
+            let y = i / CANNY_TILE;
+            if own[i].load() != NO_LABEL {
+                if x > 0 {
+                    join_pixels(&own, i, i - 1);
+                }
+                if y > 0 {
+                    let above = i - CANNY_TILE;
+                    join_pixels(&own, i, above);
+                    if x > 0 {
+                        join_pixels(&own, i, above - 1);
+                    }
+                    if x < comptime!(CANNY_TILE - 1) {
+                        join_pixels(&own, i, above + 1);
+                    }
+                }
+            }
+            i += TILE_UNITS;
+        }
+        sync_cube();
+
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(CANNY_TILE * CANNY_TILE) {
+            let x = ox + (i % CANNY_TILE) as i32;
+            let y = oy + (i / CANNY_TILE) as i32;
+            if x < width && y < height {
+                let mut label = own[i].load();
+                if label != NO_LABEL {
+                    label = root(&own, label);
+                    if label != 0u32 {
+                        let at = label as i32 - 1;
+                        let rx = ox + at % comptime!(CANNY_TILE as i32);
+                        let ry = oy + at / comptime!(CANNY_TILE as i32);
+                        label = (ry * width + rx) as u32 + 1;
+                    }
+                }
+                labels[(y * width + x) as usize] = label;
+            }
+            i += TILE_UNITS;
+        }
+    }
+
+    /// [`join`] for two pixels, if `other` is a candidate too.
+    #[cube]
+    fn join_pixels(labels: &[Atomic<u32>], one: usize, other: usize) {
+        if labels[other].load() != NO_LABEL {
+            join(labels, one as u32 + 1, other as u32 + 1);
+        }
+    }
+
+    /// Connect the candidates across the left and the top edge of every tile,
+    /// with one unit per pixel of the two.
+    #[cube(launch_unchecked)]
+    pub fn seams_kernel(grid: Grid, labels: &Tensor<Atomic<u32>>, width: i32, height: i32) {
+        let tile = comptime!(CANNY_TILE as i32);
+        let along = UNIT_POS as i32 % tile;
+        let top = UNIT_POS as i32 >= tile;
+        let x = grid.cube_x() as i32 * tile + select(top, along, 0);
+        let y = grid.cube_y() as i32 * tile + select(top, 0, along);
+        if x < width && y < height {
+            let at = y * width + x;
+            if labels[at as usize].load() != NO_LABEL {
+                #[unroll]
+                for k in -1..2i32 {
+                    // Up from the top row, left from the left column.
+                    let nx = select(top, x + k, x - 1);
+                    let ny = select(top, y - 1, y + k);
+                    if nx >= 0 && nx < width && ny >= 0 && ny < height {
+                        join_pixels(labels, at as usize, (ny * width + nx) as usize);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 255 where a pixel's tree has the root 0, and 0 elsewhere.
+    #[cube(launch_unchecked)]
+    pub fn mask_kernel(
+        grid: Grid,
+        labels: &Tensor<Atomic<u32>>,
+        output: &mut Tensor<f32>,
+        num_pixels: usize,
+    ) {
+        let at = grid.unit();
+        if at < num_pixels {
+            let mut value = 0.0f32;
+            let label = labels[at].load();
+            if label != NO_LABEL && root(labels, label) == 0u32 {
+                value = 255.0f32;
+            }
+            output[at] = value;
+        }
+    }
+}
+
+/// `cv2.Canny(image, low, high, L2gradient = l2_gradient)` with an aperture
+/// of 3: a mask of 0 and 255.
+///
+/// * `input`: `[height, width]`, rounded and saturated to 8 bits first
+///
+/// The hysteresis runs on the GPU as well. It joins connected candidates into
+/// trees, first within a tile and then across the tiles, which takes three
+/// launches however long an edge is, and no pass to look whether it is done.
+pub fn canny(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    low: f64,
+    high: f64,
+    l2_gradient: bool,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let (h, w) = expect_gray(input, "canny input")?;
+    let output = proto::empty(client, input.shape().clone(), f32_storage());
+    if h * w == 0 {
+        return Ok(output);
+    }
+    let input = proto::packed(client, input);
+    let labels = proto::empty(client, vec![h, w], u32_storage());
+    let (low, high) = canny_thresholds(low, high, l2_gradient);
+    let [low, high] = [low, high].map(|t| t.clamp(i32::MIN.into(), i32::MAX.into()) as i32);
+    launch::run(
+        client,
+        Kernel::new("edges::states_kernel").variant(l2_gradient.into()),
+        1,
+        image_cubes(h, w, CANNY_TILE),
+        |cubes, grid| unsafe {
+            edges::states_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(TILE_UNITS as u32),
+                grid,
+                input.clone().into_arg(),
+                labels.clone().into_arg(),
+                w as i32,
+                h as i32,
+                low,
+                high,
+                l2_gradient,
+            )
+        },
+    );
+    launch::run(
+        client,
+        Kernel::new("edges::seams_kernel"),
+        1,
+        image_cubes(h, w, CANNY_TILE),
+        |cubes, grid| unsafe {
+            edges::seams_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(2 * CANNY_TILE as u32),
+                grid,
+                labels.clone().into_arg(),
+                w as i32,
+                h as i32,
+            )
+        },
+    );
+    launch::run(
+        client,
+        Kernel::new("edges::mask_kernel"),
+        1,
+        cubes_for(h * w),
+        |cubes, grid| unsafe {
+            edges::mask_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                labels.clone().into_arg(),
+                output.clone().into_arg(),
+                h * w,
+            )
+        },
+    );
+    Ok(output)
 }

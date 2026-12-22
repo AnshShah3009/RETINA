@@ -1,6 +1,6 @@
 //! The CubeCL feature kernels against OpenCV and the CPU backend.
 //!
-//! The OpenCV values are from 4.13, for the inputs [`noise`] and the helpers
+//! The OpenCV values are those of 4.13 and 5.1, for the inputs [`noise`] and the helpers
 //! built on it generate. The CPU comparison then covers sizes and arguments
 //! that are awkward for the kernels.
 //!
@@ -22,7 +22,7 @@ use cubecl::std::tensor::TensorHandle;
 use cubecl_wgpu::WgpuDevice;
 use cv_core::{CpuTensor, Descriptor, FeatureMatch, KeyPoint, Storage, Tensor, TensorShape};
 use cv_hal::context::ComputeContext;
-use cv_hal::cpu::CpuBackend;
+use cv_hal::cpu::{CpuBackend, canny_opencv};
 use cv_hal::gpu::GpuContext;
 use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
 use cv_hal::gpu_kernels::cubecl_features as feat;
@@ -934,6 +934,131 @@ fn nms_takes_empty_input_and_rejects_bad_input() {
     }
 }
 
+// ============================================================================
+// Canny
+// ============================================================================
+
+include!("fixtures/cubecl_features/canny_cv2.rs");
+
+fn canny(ctx: &AdvancedContext, img: &TensorHandle, low: f64, high: f64, l2: bool) -> Vec<f32> {
+    let out = feat::canny(ctx, img, low, high, l2).unwrap();
+    assert_eq!(out.shape(), img.shape());
+    proto::tensor_to_slice(ctx.client(), &out).unwrap()
+}
+
+/// The mask of the CPU backend's algorithm, which is that of OpenCV, for an
+/// image that is rounded to 8 bits first.
+fn cpu_canny(img: &[f32], w: usize, low: f64, high: f64, l2: bool) -> Vec<f32> {
+    let bytes: Vec<u8> = img.iter().map(|&v| canny_opencv::quantize_u8(v)).collect();
+    canny_opencv::canny_u8(&bytes, w, img.len() / w, low, high, l2)
+        .into_iter()
+        .map(f32::from)
+        .collect()
+}
+
+#[test]
+fn canny_gives_the_mask_of_opencv() {
+    let (h, w) = (67, 101);
+    let img: Vec<f32> = blocks(9, h, w, 9)
+        .iter()
+        .zip(noise(3, h * w))
+        .map(|(&v, n)| (v / 2.0).floor() + (n / 8) as f32)
+        .collect();
+    for (rt, ctx) in runtimes() {
+        let on_device = image(&ctx, &img, h, w);
+        for &(low, high, l2, rows) in CANNY_CV2 {
+            let want: Vec<f32> = rows
+                .iter()
+                .flat_map(|row| (0..w).map(move |x| (row >> x & 1) as f32 * 255.0))
+                .collect();
+            let got = canny(&ctx, &on_device, low, high, l2);
+            assert_same(&got, &want, w, &format!("{rt}: {low} to {high}, L2 {l2}"));
+        }
+    }
+}
+
+#[test]
+fn canny_agrees_with_the_cpu() {
+    for (rt, ctx) in runtimes() {
+        for (i, (h, w)) in SIZES.into_iter().enumerate() {
+            let mut img: Vec<f32> = blocks(40 + i as u32, h, w, 3)
+                .iter()
+                .zip(noise(70 + i as u32, h * w))
+                .map(|(&v, n)| v + n as f32 / 8.0 - 16.0)
+                .collect();
+            if i % 2 == 1 {
+                img[h * w / 2] = f32::NAN;
+                img[h * w / 3] = f32::INFINITY;
+                img[h * w / 5] = f32::NEG_INFINITY;
+            }
+            let on_device = image(&ctx, &img, h, w);
+            for (low, high) in [
+                (100.0, 900.0),
+                (300.0, 301.0),
+                (-1.0, 1400.0),
+                (0.0, f64::INFINITY),
+                (f64::NAN, 200.0),
+            ] {
+                for l2 in [false, true] {
+                    let label = format!("{rt}: {h}x{w}, {low} to {high}, L2 {l2}");
+                    let got = canny(&ctx, &on_device, low, high, l2);
+                    assert_same(&got, &cpu_canny(&img, w, low, high, l2), w, &label);
+                }
+            }
+        }
+    }
+}
+
+/// A weak edge along a spiral through the whole image, of which only the inner
+/// end is strong, is followed to its outer end.
+#[test]
+fn canny_follows_a_weak_edge_to_its_end() {
+    const N: usize = 300;
+    let mut img = vec![0.0f32; N * N];
+    let (mut x, mut y) = (4usize, 4usize);
+    let (mut dx, mut dy) = (1isize, 0isize);
+    let (mut run, mut turns) = (N - 9, 0);
+    while run > 12 {
+        for _ in 0..run {
+            img[y * N + x] = 20.0;
+            x = x.wrapping_add_signed(dx);
+            y = y.wrapping_add_signed(dy);
+        }
+        (dx, dy) = (-dy, dx);
+        turns += 1;
+        if turns % 2 == 1 && turns > 1 {
+            run -= 6;
+        }
+    }
+    let end = (y.wrapping_add_signed(dx)) * N + x.wrapping_add_signed(-dy);
+    let without = img.clone();
+    img[end] = 255.0;
+    for (rt, ctx) in runtimes() {
+        let none = canny(&ctx, &image(&ctx, &without, N, N), 30.0, 200.0, false);
+        assert!(none.iter().all(|&v| v == 0.0), "{rt}");
+        let got = canny(&ctx, &image(&ctx, &img, N, N), 30.0, 200.0, false);
+        assert_same(&got, &cpu_canny(&img, N, 30.0, 200.0, false), N, rt);
+        let edges = got.iter().filter(|&&v| v == 255.0).count();
+        assert!(edges > 10_000, "{rt}: {edges} edge pixels");
+    }
+}
+
+#[test]
+fn canny_takes_empty_input_and_rejects_bad_input() {
+    for (_, ctx) in runtimes() {
+        let tensor = |shape: Vec<usize>| {
+            let data = vec![0.0; shape.iter().product()];
+            proto::tensor_from_slice(ctx.client(), &data, shape).unwrap()
+        };
+        for shape in [vec![0, 5], vec![5, 0], vec![1, 0, 0]] {
+            assert!(canny(&ctx, &tensor(shape), 1.0, 2.0, false).is_empty());
+        }
+        for shape in [vec![5], vec![2, 4, 4]] {
+            assert!(feat::canny(&ctx, &tensor(shape), 1.0, 2.0, false).is_err());
+        }
+    }
+}
+
 /// A launch cut into short slices gives the results of a whole one.
 #[test]
 fn slices_change_nothing() {
@@ -967,6 +1092,7 @@ fn slices_change_nothing() {
                 format!("{corners:?}"),
                 feat::orb_orientations(&ctx, &img, &points, 31).unwrap(),
                 words,
+                read(feat::canny(&ctx, &img, 50.0, 700.0, false).unwrap()),
                 read(feat::nms(&ctx, &noisy, 10.0, 5).unwrap()),
                 read(feat::nms(&ctx, &noisy, 10.0, 301).unwrap()),
                 feat::nms_boxes(&ctx, &box_set(&ctx, &boxes), 0.5).unwrap(),
@@ -1205,6 +1331,44 @@ fn timings_nms() {
             };
             contenders.push(("CPU".into(), Box::new(run)));
         }
+        race(20, &mut contenders);
+    }
+}
+
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_canny() {
+    let wgsl = pollster::block_on(GpuContext::init_global()).unwrap();
+    println!("WGSL on {}", wgsl.device.adapter_info().name);
+    let runtimes = runtimes();
+    let (data, h, w) = frame(16);
+    let on_cpu = cpu_tensor(data.clone(), h, w);
+    let on_wgsl = on_cpu.to_gpu_ctx(wgsl).unwrap();
+    let images: Vec<_> = runtimes
+        .iter()
+        .map(|(_, ctx)| image(ctx, &data, h, w))
+        .collect();
+    for (low, high) in [(60.0f32, 180.0f32), (20.0, 700.0)] {
+        println!("1920x1080 canny, {low} to {high}");
+        let mut contenders: Vec<(String, Box<dyn FnMut() + '_>)> = Vec::new();
+        for ((rt, ctx), img) in runtimes.iter().zip(&images) {
+            let run = move || {
+                black_box(feat::canny(ctx, img, low.into(), high.into(), false).unwrap());
+                wait(ctx);
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        let run = || {
+            black_box(wgsl.canny(&on_wgsl, low, high).unwrap());
+            wait_wgsl(wgsl);
+        };
+        contenders.push(("WGSL".into(), Box::new(run)));
+        let cpu = CpuBackend::new().unwrap();
+        let on_cpu = &on_cpu;
+        let run = move || {
+            black_box(cpu.canny(on_cpu, low, high).unwrap());
+        };
+        contenders.push(("CPU".into(), Box::new(run)));
         race(20, &mut contenders);
     }
 }
