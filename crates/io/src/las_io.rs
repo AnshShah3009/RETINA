@@ -11,9 +11,13 @@
 //! println!("{} points, bounds: {:?}", data.points.len(), data.bounds);
 //! write_las("output.las", &data)?;
 //! ```
+//!
+//! Survey files hold map coordinates, which are too large for `f32`. Read those
+//! with [`read_las_with_offset`] and write them with [`write_las_with_offset`].
 
+use crate::georef::Frame;
 use cv_core::PointCloud;
-use nalgebra::Point3;
+use nalgebra::{Point3, Vector3};
 use std::path::Path;
 
 /// LAS point cloud data with metadata.
@@ -40,10 +44,48 @@ pub struct LasData {
 }
 
 /// Read a LAS or LAZ file.
+///
+/// Points are stored as `f32` in the coordinates of the file. For map
+/// coordinates (UTM, state plane) that rounds a northing to about half a metre;
+/// use [`read_las_with_offset`] for those.
 pub fn read_las<P: AsRef<Path>>(path: P) -> cv_core::Result<LasData> {
+    read_las_in_frame(path.as_ref(), &mut Frame::World)
+}
+
+/// Read a LAS or LAZ file whose coordinates are too large for `f32`.
+///
+/// Returns the points relative to an offset, and that offset: `offset + point`,
+/// computed in `f64`, is the coordinate in the file. The offset is the first
+/// point rounded to whole units, or zero for an empty file. [`LasData::bounds`]
+/// is relative to the offset as well.
+///
+/// ```
+/// use cv_io::{LasData, read_las_with_offset, write_las_with_offset};
+/// use nalgebra::{Point3, Vector3};
+///
+/// # fn main() -> cv_core::Result<()> {
+/// let path = std::env::temp_dir().join(format!("utm_doc_{}.las", std::process::id()));
+/// let cloud = cv_core::PointCloud::new(vec![Point3::new(0.0, 0.0, 0.0), Point3::new(0.01, 0.02, 0.0)]);
+/// let utm = Vector3::new(500_000.0, 5_000_000.0, 420.0);
+/// write_las_with_offset(&path, &cv_io::point_cloud_to_las(&cloud), &utm)?;
+///
+/// let (local, offset) = read_las_with_offset(&path)?;
+/// let northing = offset.y + local.points[1].y as f64;
+/// assert!((northing - 5_000_000.02).abs() < 1e-6);
+/// # std::fs::remove_file(&path).ok();
+/// # Ok(())
+/// # }
+/// ```
+pub fn read_las_with_offset<P: AsRef<Path>>(path: P) -> cv_core::Result<(LasData, Vector3<f64>)> {
+    let mut frame = Frame::Local(None);
+    let data = read_las_in_frame(path.as_ref(), &mut frame)?;
+    Ok((data, frame.offset()))
+}
+
+fn read_las_in_frame(path: &Path, frame: &mut Frame) -> cv_core::Result<LasData> {
     use las::{PointDataBuilder, Reader};
 
-    let mut reader = Reader::from_path(path.as_ref())
+    let mut reader = Reader::from_path(path)
         .map_err(|e| cv_core::Error::IoError(format!("Failed to open LAS file: {}", e)))?;
 
     let header = reader.header();
@@ -104,7 +146,19 @@ pub fn read_las<P: AsRef<Path>>(path: P) -> cv_core::Result<LasData> {
             let point = point_result
                 .map_err(|e| cv_core::Error::IoError(format!("Failed to read LAS point: {}", e)))?;
 
-            points.push(Point3::new(point.x as f32, point.y as f32, point.z as f32));
+            let p = frame.point(point.x, point.y, point.z);
+            // Raw coordinates are integers, so this means the header's scale or
+            // offset is not a usable number.
+            if !p.coords.iter().all(|c| c.is_finite()) {
+                return Err(cv_core::Error::ParseError(format!(
+                    "Non-finite coordinate in LAS record {}: ({}, {}, {})",
+                    points.len(),
+                    point.x,
+                    point.y,
+                    point.z
+                )));
+            }
+            points.push(p);
 
             if has_intensity {
                 intensities_vec.push(point.intensity as f32 / 65535.0);
@@ -292,11 +346,82 @@ fn compute_bounds(points: &[Point3<f32>]) -> (f64, f64, f64, f64, f64, f64) {
     (min.x, min.y, min.z, max.x, max.y, max.z)
 }
 
+/// Choose how coordinates are stored as 32-bit integers: `scale * i + offset`.
+///
+/// The step is a power of ten no larger than a millionth of the cloud's extent
+/// and at most 1 mm, so that a small object scanned in metres keeps its detail.
+/// It grows past 1 mm only when the extent would otherwise not fit. The offset
+/// stays zero while the coordinates fit without one.
+fn choose_transforms(min: Vector3<f64>, max: Vector3<f64>) -> las::Vector<las::Transform> {
+    const LIMIT: f64 = i32::MAX as f64;
+    let extent = (max - min).max();
+    let mut exponent = if extent > 0.0 {
+        ((extent * 1e-6).log10().floor() as i32).clamp(-300, -3)
+    } else {
+        -3
+    };
+    // Parsed rather than computed: `powi` is an ulp off for some exponents.
+    let step = |exponent: i32| format!("1e{exponent}").parse().unwrap_or(1e-3);
+    let mut scale: f64 = step(exponent);
+    while extent / 2.0 / scale + 1.0 > LIMIT {
+        exponent += 1;
+        scale = step(exponent);
+    }
+    let axis = |i: usize| {
+        let offset = if extent == 0.0 {
+            min[i]
+        } else if min[i].abs().max(max[i].abs()) / scale <= LIMIT {
+            0.0
+        } else {
+            // A whole number unless the step is coarser than that.
+            ((min[i] + max[i]) / 2.0).round()
+        };
+        las::Transform { scale, offset }
+    };
+    las::Vector {
+        x: axis(0),
+        y: axis(1),
+        z: axis(2),
+    }
+}
+
 /// Write a LAS file (uncompressed).
+///
+/// The integer grid is chosen from the extent of the cloud, so map coordinates
+/// and small objects are both stored without extra loss. Non-finite coordinates
+/// are an error, because LAS cannot represent them.
 pub fn write_las<P: AsRef<Path>>(path: P, data: &LasData) -> cv_core::Result<()> {
+    write_las_with_offset(path, data, &Vector3::zeros())
+}
+
+/// Write a LAS file whose points are relative to `offset`.
+///
+/// The file holds `offset + point`. This is the counterpart of
+/// [`read_las_with_offset`]; see there for an example.
+pub fn write_las_with_offset<P: AsRef<Path>>(
+    path: P,
+    data: &LasData,
+    offset: &Vector3<f64>,
+) -> cv_core::Result<()> {
     use las::{Builder, Point, Writer};
 
+    let mut min = Vector3::repeat(f64::INFINITY);
+    let mut max = Vector3::repeat(f64::NEG_INFINITY);
+    for (i, p) in data.points.iter().enumerate() {
+        let world = p.coords.cast::<f64>() + offset;
+        if !world.iter().all(|c| c.is_finite()) {
+            return Err(cv_core::Error::InvalidInput(format!(
+                "LAS cannot store the non-finite coordinate of point {i}: {p}"
+            )));
+        }
+        min = min.inf(&world);
+        max = max.sup(&world);
+    }
+
     let mut builder = Builder::from((1, 4)); // LAS 1.4
+    if !data.points.is_empty() {
+        builder.transforms = choose_transforms(min, max);
+    }
     // Pick a point format that actually carries the fields we write. Formats 0
     // and 2 have no GPS time slot, so writing `gps_times` with them silently
     // dropped it; formats 1 and 3 include GPS time.
@@ -318,24 +443,24 @@ pub fn write_las<P: AsRef<Path>>(path: P, data: &LasData) -> cv_core::Result<()>
 
     for (i, pt) in data.points.iter().enumerate() {
         let mut point = Point {
-            x: pt.x as f64,
-            y: pt.y as f64,
-            z: pt.z as f64,
+            x: pt.x as f64 + offset.x,
+            y: pt.y as f64 + offset.y,
+            z: pt.z as f64 + offset.z,
             ..Default::default()
         };
 
         if let Some(ref intensities) = data.intensities {
             if i < intensities.len() {
-                point.intensity = (intensities[i] * 65535.0).clamp(0.0, 65535.0) as u16;
+                point.intensity = to_u16(intensities[i]);
             }
         }
 
         if let Some(ref colors) = data.colors {
             if i < colors.len() {
                 point.color = Some(las::Color {
-                    red: (colors[i].x * 65535.0).clamp(0.0, 65535.0) as u16,
-                    green: (colors[i].y * 65535.0).clamp(0.0, 65535.0) as u16,
-                    blue: (colors[i].z * 65535.0).clamp(0.0, 65535.0) as u16,
+                    red: to_u16(colors[i].x),
+                    green: to_u16(colors[i].y),
+                    blue: to_u16(colors[i].z),
                 });
             }
         }
@@ -375,6 +500,11 @@ pub fn write_las<P: AsRef<Path>>(path: P, data: &LasData) -> cv_core::Result<()>
         .map_err(|e| cv_core::Error::IoError(format!("Failed to close LAS writer: {}", e)))?;
 
     Ok(())
+}
+
+/// A 0-1 value as a 16-bit integer, rounded to nearest rather than truncated.
+fn to_u16(v: f32) -> u16 {
+    (v * 65535.0).round().clamp(0.0, 65535.0) as u16
 }
 
 /// Convert LAS data to a RETINA PointCloud.

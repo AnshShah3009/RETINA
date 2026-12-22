@@ -8,6 +8,7 @@
 //! - PCD (Point Cloud Data - PCL format)
 
 pub mod datasets;
+mod georef;
 pub mod mesh;
 pub mod obj;
 pub mod pcd;
@@ -24,10 +25,13 @@ pub use gltf_io::{GltfMesh, gltf_to_triangle_mesh, read_gltf, write_glb};
 #[cfg(feature = "las")]
 pub use las_io::{
     LasData, filter_by_classification, filter_by_mask, las_to_point_cloud, point_cloud_to_las,
-    read_las, write_las,
+    read_las, read_las_with_offset, write_las, write_las_with_offset,
 };
 pub use obj::{ObjMesh, read_obj, write_obj};
-pub use pcd::{PcdData, read_pcd, write_pcd, write_pcd_binary, write_pcd_binary_compressed};
+pub use pcd::{
+    PcdData, read_pcd, read_pcd_with_offset, write_pcd, write_pcd_binary,
+    write_pcd_binary_compressed,
+};
 pub use ply::{read_ply, write_ply};
 pub use stl::{read_stl, write_stl, write_stl_ascii, write_stl_binary};
 // TriangleMesh is now the authoritative definition from cv-3d, re-exported here for convenience
