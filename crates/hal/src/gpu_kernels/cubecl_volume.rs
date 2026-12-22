@@ -10,6 +10,7 @@ use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 
 use crate::gpu_kernels::cubecl_advanced::AdvancedContext;
+use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
 use crate::gpu_kernels::cubecl_proto as proto;
 use crate::gpu_kernels::marching_cubes::Vertex;
 use crate::gpu_kernels::marching_cubes_tables as tables;
@@ -67,7 +68,7 @@ fn zeros(client: &Client, shape: Vec<usize>) -> crate::Result<TensorHandle> {
     proto::tensor_from_slice(client, &vec![0.0; len], shape)
 }
 
-/// Cubes for `n` launches of a kernel indexed by `CUBE_POS`; the surplus ones
+/// Cubes for `n` launches of a kernel indexed by [`Grid::cube`]; the surplus ones
 /// of the last row have a position of `n` or more.
 fn cube_grid(n: usize) -> CubeCount {
     let per_row = proto::MAX_CUBES_PER_DIM as usize;
@@ -128,6 +129,7 @@ mod tsdf {
     /// valid depth; the bounds of that part are linear in z.
     #[cube(launch_unchecked)]
     pub fn integrate_kernel(
+        grid: Grid,
         depth: &Tensor<f32>,
         voxels: &mut Tensor<Voxel>,
         pose: Rigid,
@@ -140,8 +142,8 @@ mod tsdf {
         voxel_size: f32,
         truncation: f32,
     ) {
-        let x = ABSOLUTE_POS_X;
-        let y = ABSOLUTE_POS_Y;
+        let x = grid.unit_x();
+        let y = grid.unit_y();
         if x >= vol_x || y >= vol_y {
             terminate!();
         }
@@ -318,6 +320,7 @@ mod tsdf {
     /// taken; they are the same ones the whole march would take there.
     #[cube(launch_unchecked)]
     pub fn raycast_kernel(
+        grid: Grid,
         voxels: &Tensor<Voxel>,
         output: &mut Tensor<f32>,
         pose: Rigid,
@@ -331,8 +334,8 @@ mod tsdf {
         near: f32,
         far: f32,
     ) {
-        let u = ABSOLUTE_POS_X;
-        let v = ABSOLUTE_POS_Y;
+        let u = grid.unit_x();
+        let v = grid.unit_y();
         if u >= width || v >= height {
             terminate!();
         }
@@ -490,24 +493,32 @@ pub fn tsdf_integrate(
     }
 
     *volume = proto::packed(client, volume);
-    unsafe {
-        tsdf::integrate_kernel::launch_unchecked(
-            client,
-            CubeCount::new_2d(vx.div_ceil(8) as u32, vy.div_ceil(8) as u32),
-            CubeDim::new_2d(8, 8),
-            proto::packed(client, depth).into_arg(),
-            volume.clone().into_arg(),
-            rigid_arg(camera_pose),
-            pinhole_arg(*intrinsics),
-            w as u32,
-            h as u32,
-            vx as u32,
-            vy as u32,
-            vz as u32,
-            voxel_size,
-            truncation,
-        )
-    };
+    let depth = proto::packed(client, depth);
+    launch::run(
+        client,
+        Kernel::new("tsdf::integrate_kernel"),
+        vz,
+        CubeCount::new_2d(vx.div_ceil(8) as u32, vy.div_ceil(8) as u32),
+        |cubes, grid| unsafe {
+            tsdf::integrate_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_2d(8, 8),
+                grid,
+                depth.clone().into_arg(),
+                volume.clone().into_arg(),
+                rigid_arg(camera_pose),
+                pinhole_arg(*intrinsics),
+                w as u32,
+                h as u32,
+                vx as u32,
+                vy as u32,
+                vz as u32,
+                voxel_size,
+                truncation,
+            )
+        },
+    );
     Ok(())
 }
 
@@ -562,25 +573,33 @@ pub fn tsdf_raycast(
     for row in &mut pose[..3] {
         row[3] = row[3] / voxel_size - 0.5;
     }
-    unsafe {
-        tsdf::raycast_kernel::launch_unchecked(
-            client,
-            CubeCount::new_2d(w.div_ceil(8), h.div_ceil(8)),
-            CubeDim::new_2d(8, 8),
-            proto::packed(client, volume).into_arg(),
-            output.clone().into_arg(),
-            rigid_arg(&pose),
-            pinhole_arg(*intrinsics),
-            w,
-            h,
-            vx as u32,
-            vy as u32,
-            vz as u32,
-            voxel_size,
-            near,
-            far,
-        )
-    };
+    let volume = proto::packed(client, volume);
+    launch::run(
+        client,
+        Kernel::new("tsdf::raycast_kernel"),
+        vx + vy + vz,
+        CubeCount::new_2d(w.div_ceil(8), h.div_ceil(8)),
+        |cubes, grid| unsafe {
+            tsdf::raycast_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_2d(8, 8),
+                grid,
+                volume.clone().into_arg(),
+                output.clone().into_arg(),
+                rigid_arg(&pose),
+                pinhole_arg(*intrinsics),
+                w,
+                h,
+                vx as u32,
+                vy as u32,
+                vz as u32,
+                voxel_size,
+                near,
+                far,
+            )
+        },
+    );
     Ok(output)
 }
 
@@ -677,6 +696,7 @@ mod mesh {
     /// Triangles in each block of cells.
     #[cube(launch_unchecked)]
     pub fn count_kernel(
+        grid: Grid,
         voxels: &Tensor<Voxel>,
         table: &Tensor<u32>,
         counts: &mut Tensor<u32>,
@@ -690,8 +710,8 @@ mod mesh {
         if UNIT_POS == 0u32 {
             sum.store(0u32);
         }
-        let row = (CUBE_POS_Z as usize * vol_y + CUBE_POS_Y as usize) * vol_x;
-        let first = CUBE_POS_X as usize * MC_BLOCK;
+        let row = (grid.cube_z() as usize * vol_y + grid.cube_y() as usize) * vol_x;
+        let first = grid.cube_x() as usize * MC_BLOCK;
         let case = load_cases(voxels, &mut columns, row, first, vol_x, vol_x * vol_y, iso);
         let triangles = triangles_of(table, case);
         if triangles > 0u32 {
@@ -699,8 +719,9 @@ mod mesh {
         }
         sync_cube();
         if UNIT_POS == 0u32 {
-            let block = (CUBE_POS_Z as usize * (vol_y - 1) + CUBE_POS_Y as usize) * blocks_per_row
-                + CUBE_POS_X as usize;
+            let block = (grid.cube_z() as usize * (vol_y - 1) + grid.cube_y() as usize)
+                * blocks_per_row
+                + grid.cube_x() as usize;
             counts[block] = sum.load();
         }
     }
@@ -715,6 +736,7 @@ mod mesh {
     /// triangles before it.
     #[cube(launch_unchecked)]
     pub fn emit_kernel(
+        grid: Grid,
         voxels: &Tensor<Voxel>,
         table: &Tensor<u32>,
         blocks: &Tensor<u32>,
@@ -727,9 +749,10 @@ mod mesh {
         voxel_size: f32,
         iso: f32,
     ) {
-        let live = CUBE_POS < num_blocks;
+        let cube = grid.cube();
+        let live = cube < num_blocks;
         // Surplus cubes repeat the first block without writing it.
-        let entry = select(live, CUBE_POS, 0usize);
+        let entry = select(live, cube, 0usize);
         let block = blocks[2 * entry] as usize;
         let first = block % blocks_per_row * MC_BLOCK;
         let y = block / blocks_per_row % (vol_y - 1);
@@ -861,20 +884,27 @@ pub fn tsdf_extract_mesh(
 
     let table = tensor_u32(client, &packed_triangle_table());
     let counts = proto::empty(client, vec![grid.iter().product::<usize>()], u32_storage());
-    unsafe {
-        mesh::count_kernel::launch_unchecked(
-            client,
-            CubeCount::new_3d(grid[0] as u32, grid[1] as u32, grid[2] as u32),
-            CubeDim::new_1d(MC_BLOCK as u32),
-            volume.clone().into_arg(),
-            table.clone().into_arg(),
-            counts.clone().into_arg(),
-            vx,
-            vy,
-            blocks_per_row,
-            iso_level,
-        )
-    };
+    launch::run(
+        client,
+        Kernel::new("mesh::count_kernel"),
+        1,
+        CubeCount::new_3d(grid[0] as u32, grid[1] as u32, grid[2] as u32),
+        |cubes, grid| unsafe {
+            mesh::count_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(MC_BLOCK as u32),
+                grid,
+                volume.clone().into_arg(),
+                table.clone().into_arg(),
+                counts.clone().into_arg(),
+                vx,
+                vy,
+                blocks_per_row,
+                iso_level,
+            )
+        },
+    );
 
     let mut blocks = Vec::new();
     let mut total = 0u64;
@@ -901,24 +931,32 @@ pub fn tsdf_extract_mesh(
 
     let num_blocks = blocks.len() / 2;
     let vertices = proto::empty(client, vec![total * 3, 8], f32_storage());
-    unsafe {
-        mesh::emit_kernel::launch_unchecked(
-            client,
-            cube_grid(num_blocks),
-            CubeDim::new_1d(MC_BLOCK as u32),
-            volume.into_arg(),
-            table.into_arg(),
-            tensor_u32(client, &blocks).into_arg(),
-            vertices.clone().into_arg(),
-            num_blocks,
-            total as u32,
-            vx,
-            vy,
-            blocks_per_row,
-            voxel_size,
-            iso_level,
-        )
-    };
+    let blocks = tensor_u32(client, &blocks);
+    launch::run(
+        client,
+        Kernel::new("mesh::emit_kernel"),
+        1,
+        cube_grid(num_blocks),
+        |cubes, grid| unsafe {
+            mesh::emit_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(MC_BLOCK as u32),
+                grid,
+                volume.clone().into_arg(),
+                table.clone().into_arg(),
+                blocks.clone().into_arg(),
+                vertices.clone().into_arg(),
+                num_blocks,
+                total as u32,
+                vx,
+                vy,
+                blocks_per_row,
+                voxel_size,
+                iso_level,
+            )
+        },
+    );
     // Not `tensor_to_slice`, whose `Vec<f32>` would have to be copied again.
     let bytes = client
         .read_one(vertices.handle)
