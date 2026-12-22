@@ -13,6 +13,7 @@ cv-core = { workspace = true }
 cv-runtime = { workspace = true }
 cv-imgproc = { workspace = true }
 image = { workspace = true }
+rayon = { workspace = true }
 tract-onnx = { workspace = true }
 
 [features]

@@ -28,6 +28,11 @@
 //! ```
 
 pub mod blob;
+mod preprocess;
+mod tensor;
+
+pub use preprocess::{BlobParams, Placement, PlaneOrder, ResizeMode, blob_from_images};
+pub use tensor::{Element, ElementType, NamedTensor, TensorData};
 
 use cv_core::Tensor;
 use cv_runtime::orchestrator::ResourceGroup;
