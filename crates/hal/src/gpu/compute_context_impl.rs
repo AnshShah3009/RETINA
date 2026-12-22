@@ -828,13 +828,7 @@ impl ComputeContext for GpuContext {
                     return Ok(Vec::new());
                 }
 
-                let mut boxes: Vec<(usize, f32)> = (0..rows)
-                    .map(|i| {
-                        (i, raw_data[i * 6 + 5]) // (index, score)
-                    })
-                    .collect();
-
-                boxes.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                let boxes = crate::cpu::utils::nms_order((0..rows).map(|i| raw_data[i * 6 + 5]));
 
                 let mut kept = Vec::new();
                 let mut suppressed = vec![false; rows];
@@ -904,13 +898,12 @@ impl ComputeContext for GpuContext {
             ));
         }
 
-        let mut items: Vec<(usize, T)> = (0..n).map(|i| (i, scores[i])).collect();
-        items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let items = crate::cpu::utils::nms_order(scores.iter().copied());
 
         let mut kept = Vec::new();
         let mut suppressed = vec![false; n];
 
-        for i in 0..n {
+        for i in 0..items.len() {
             let (idx1, _) = items[i];
             if suppressed[idx1] {
                 continue;
@@ -919,7 +912,7 @@ impl ComputeContext for GpuContext {
             kept.push(idx1);
             let p1 = &polygons[idx1];
 
-            for j in (i + 1)..n {
+            for j in (i + 1)..items.len() {
                 let (idx2, _) = items[j];
                 if suppressed[idx2] {
                     continue;

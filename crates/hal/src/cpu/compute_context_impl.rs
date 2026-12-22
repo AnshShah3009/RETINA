@@ -2100,6 +2100,7 @@ impl ComputeContext for CpuBackend {
         if points.shape.len() == 0 {
             return zeros_tensor(points.shape, points.dtype);
         }
+        crate::context::check_homogeneous_points(&points.shape)?;
         let num_points = points.shape.height;
         let mut output_storage =
             S::new(num_points * 4, T::ZERO).map_err(crate::Error::MemoryError)?;
@@ -3861,24 +3862,21 @@ impl ComputeContext for CpuBackend {
             .as_mut_slice()
             .ok_or_else(|| crate::Error::MemoryError("Output not on CPU".into()))?;
 
+        // OpenCV returns a copy for a sigma that is not positive. NaN is
+        // treated the same way.
+        if !(sigma_color > T::ZERO && sigma_space > T::ZERO) {
+            dst.copy_from_slice(&src[..h * w]);
+            return Ok(Tensor {
+                storage: output_storage,
+                shape: input.shape,
+                dtype: input.dtype,
+                _phantom: std::marker::PhantomData,
+            });
+        }
+
         let radius = crate::context::bilateral_radius(d, sigma_space.to_f32());
-        // Guard degenerate sigmas: sigma == 0 yields -inf coefficients and
-        // NaN weights (0 * -inf) whenever a neighbor equals the center.
-        // OpenCV derives sigma from the kernel size when sigma <= 0; use
-        // unit sigma here.
-        let one = T::ONE;
-        let sigma_color_eff = if sigma_color > T::ZERO {
-            sigma_color
-        } else {
-            one
-        };
-        let sigma_space_eff = if sigma_space > T::ZERO {
-            sigma_space
-        } else {
-            one
-        };
-        let color_coeff = T::from_f32(-0.5) / (sigma_color_eff * sigma_color_eff);
-        let space_coeff = T::from_f32(-0.5) / (sigma_space_eff * sigma_space_eff);
+        let color_coeff = T::from_f32(-0.5) / (sigma_color * sigma_color);
+        let space_coeff = T::from_f32(-0.5) / (sigma_space * sigma_space);
         // The disc of offsets, in OpenCV's raster order, each with its spatial
         // factor. Rows and columns are offset by `radius` so they index the
         // border tables below. Integer intensity
@@ -4322,6 +4320,12 @@ impl ComputeContext for CpuBackend {
         let q_len = query.shape.height;
         let t_len = train.shape.height;
         let d_size = query.shape.width; // Desc size in bytes
+        if train.shape.width != d_size {
+            return Err(crate::Error::InvalidInput(format!(
+                "query descriptors have {d_size} bytes and train descriptors {}",
+                train.shape.width
+            )));
+        }
 
         let matches: Vec<cv_core::FeatureMatch> = (0..q_len)
             .into_par_iter()

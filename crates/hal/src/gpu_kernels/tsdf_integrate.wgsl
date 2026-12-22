@@ -75,7 +75,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let pixel_idx = v * params.image_width + u;
     let depth = depth_image[pixel_idx];
     
-    if (depth <= 0.0 || depth > 10.0) {
+    // Written so that a NaN depth, a missing measurement, fails it and is
+    // skipped too. A WGSL compiler may assume there are no NaNs, so NaN and
+    // infinity are also tested by their bits.
+    let finite = (bitcast<u32>(depth) & 0x7f800000u) != 0x7f800000u;
+    if (!(finite && depth > 0.0 && depth <= 10.0)) {
         return;
     }
     
@@ -91,8 +95,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let old_v = voxels[idx];
     
     let weight = 1.0;
-    let new_weight = min(old_v.weight + weight, 50.0);
-    let new_tsdf = (old_v.tsdf * old_v.weight + tsdf_sample * weight) / new_weight;
+    // The mean is over the weight summed here; only the stored weight is
+    // capped. Dividing by the capped one added `tsdf_sample / 50` on every
+    // frame once the voxel was full.
+    let sum_weight = old_v.weight + weight;
+    let new_tsdf = (old_v.tsdf * old_v.weight + tsdf_sample * weight) / sum_weight;
     
-    voxels[idx] = Voxel(new_tsdf, new_weight);
+    voxels[idx] = Voxel(new_tsdf, min(sum_weight, 50.0));
 }

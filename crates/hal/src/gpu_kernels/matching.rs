@@ -32,6 +32,13 @@ pub fn match_descriptors(
         });
     }
 
+    if train.shape.width != d_size {
+        return Err(crate::Error::InvalidInput(format!(
+            "query descriptors have {d_size} bytes and train descriptors {}",
+            train.shape.width
+        )));
+    }
+
     // Output buffer: one vec4<f32> per query point
     let byte_size = (q_len * 16) as u64;
     let output_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {

@@ -34,16 +34,12 @@ pub fn convolve_row_1d(src: &[f32], dst: &mut [f32], kernel: &[f32], radius: usi
     let k_len = kernel.len();
     assert_eq!(k_len, 2 * radius + 1);
 
-    // Process 8 pixels at a time. `step` is deliberately 1, not 8: the vectorised
-    // lane for output x needs src[x..x+8] for *every* tap, so lanes x and x+8
-    // both need different inputs. Stepping by 8 would recompute nothing and
-    // leave lane 8 (and every lane after a partial tail) to the scalar
-    // fallback, which is why short rows used to come back unwritten.
-    let chunk_size = 1;
+    // Eight pixels per step; the rest of the row, or a whole row narrower than
+    // eight, is scalar.
     let lanes = 8usize;
-    let width_simd = if width >= lanes { width - lanes + 1 } else { 0 };
+    let width_simd = width - width % lanes;
 
-    for x in (0..width_simd).step_by(chunk_size) {
+    for x in (0..width_simd).step_by(lanes) {
         let mut sum_v = f32x8::ZERO;
 
         for k in 0..k_len {
@@ -61,13 +57,7 @@ pub fn convolve_row_1d(src: &[f32], dst: &mut [f32], kernel: &[f32], radius: usi
         dst[x..x + lanes].copy_from_slice(&res);
     }
 
-    // Scalar fallback for remaining pixels (or entire row when width < 8)
-    let scalar_start = if width_simd > 0 {
-        width_simd - 1 + chunk_size
-    } else {
-        0
-    };
-    for x in scalar_start..width {
+    for x in width_simd..width {
         let mut sum = 0.0f32;
         for k in 0..k_len {
             let offset = x + k;
