@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 pub mod approx;
+pub mod bayer;
 pub mod bilateral;
 pub mod color;
+pub mod color_space;
 pub mod connected_components;
 pub mod contours;
 pub mod convolve;
@@ -24,9 +26,12 @@ pub mod simd;
 pub mod stitching;
 pub mod template_matching;
 pub mod threshold;
+pub mod yuv;
 
+pub use bayer::*;
 pub use bilateral::*;
 pub use color::*;
+pub use color_space::*;
 pub use connected_components::*;
 pub use contours::*;
 pub use convolve::*;
@@ -42,6 +47,7 @@ pub use morphology_advanced::*;
 pub use resize::*;
 pub use template_matching::*;
 pub use threshold::*;
+pub use yuv::*;
 
 pub type ImgprocError = cv_core::Error;
 pub type Result<T> = cv_core::Result<T>;
