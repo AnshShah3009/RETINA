@@ -5,6 +5,7 @@ use super::{QrCode, read_symbol, symbol};
 use cv_calib3d::solve_dlt_homography;
 use cv_core::{CpuTensor, Error, Result};
 use nalgebra::{Matrix3, Vector3};
+use rayon::prelude::*;
 
 /// A QR code found in an image.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +34,7 @@ pub struct QrDetection {
 /// assert!((x - 19.5).abs() < 0.1 && (y - 19.5).abs() < 0.1);
 /// ```
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct QrDetector {}
 
 impl QrDetector {
@@ -80,13 +82,23 @@ fn search<T>(image: &CpuTensor<u8>, accept: impl Fn(Gray, &Grid) -> Option<T>) -
     Ok(Vec::new())
 }
 
+/// Triples of finder patterns examined per image. A sheet of a hundred codes
+/// needs two hundred; this bounds the time an image full of patterns that
+/// belong to no code can take.
+const MOST_TRIALS: usize = 10_000;
+
 fn search_with<T>(gray: Gray, radius: usize, accept: &impl Fn(Gray, &Grid) -> Option<T>) -> Vec<T> {
     let finders = find(gray, radius);
     let mut used = vec![false; finders.len()];
     let mut found = Vec::new();
+    let mut trials = 0;
     for t in triples(&finders) {
         if t.corners.iter().any(|&(i, _)| used[i]) {
             continue;
+        }
+        trials += 1;
+        if trials > MOST_TRIALS {
+            break;
         }
         let Some(grid) = Grid::locate(gray, &finders, &t) else {
             continue;
@@ -105,7 +117,7 @@ struct Triple {
     corners: [(usize, usize); 3],
     /// Modules between the pattern centres, estimated from the module sizes.
     span: f64,
-    /// How far from a square, 0 for a perfect one.
+    /// How unlikely: far from a square, and large.
     misfit: f64,
 }
 
@@ -122,8 +134,15 @@ struct View {
     slope: f64,
 }
 
-/// How the pattern `f` sees `target`.
-fn view(f: &Finder, target: Point) -> Option<View> {
+/// Pixels to modules from the centre of `f`, along its first two edges, with
+/// the perspective of its outline.
+fn own_axes(f: &Finder) -> Option<Matrix3<f64>> {
+    let square = [[-3.5, -3.5], [3.5, -3.5], [3.5, 3.5], [-3.5, 3.5]];
+    solve_dlt_homography(&f.corners, &square)
+}
+
+/// How the pattern `f` with the axes `own_axes(f)` sees `target`.
+fn view(f: &Finder, axes: Option<&Matrix3<f64>>, target: Point) -> Option<View> {
     // In modules from the pattern's centre, along its first two edges.
     let turns = |[u, v]: Point| {
         let (turn, along, across) = if u.abs() >= v.abs() {
@@ -148,8 +167,7 @@ fn view(f: &Finder, target: Point) -> Option<View> {
     let flat = turns([cross(d, y) / det, cross(x, d) / det]);
     // The pattern's own perspective, extrapolated: better on tilted symbols,
     // worse on small ones.
-    let square = [[-3.5, -3.5], [3.5, -3.5], [3.5, 3.5], [-3.5, 3.5]];
-    let tilted = solve_dlt_homography(&f.corners, &square).and_then(|h| {
+    let tilted = axes.and_then(|h| {
         let here = h * Vector3::new(f.center[0], f.center[1], 1.0);
         let there = h * Vector3::new(target[0], target[1], 1.0);
         // Not beyond the horizon.
@@ -165,8 +183,12 @@ fn view(f: &Finder, target: Point) -> Option<View> {
 /// a flat symbol.
 const MOST_SLOPE: f64 = 0.6;
 
+/// Patterns considered in each direction from one.
+const MOST_NEIGHBOURS: usize = 12;
+
 /// The likely triples, best first.
 fn triples(finders: &[Finder]) -> Vec<Triple> {
+    let axes: Vec<_> = finders.iter().map(own_axes).collect();
     let mut out = Vec::new();
     for (a, corner_a) in finders.iter().enumerate() {
         // Patterns to the right of (index 0) and below (1) each of the four
@@ -178,9 +200,10 @@ fn triples(finders: &[Finder]) -> Vec<Triple> {
             if a == b || !(0.3..3.3).contains(&sizes) {
                 continue;
             }
-            let (Some(there), Some(back)) =
-                (view(corner_a, other.center), view(other, corner_a.center))
-            else {
+            let (Some(there), Some(back)) = (
+                view(corner_a, axes[a].as_ref(), other.center),
+                view(other, axes[b].as_ref(), corner_a.center),
+            ) else {
                 continue;
             };
             let (turn, slope) = (there.turn, there.slope.max(back.slope));
@@ -195,6 +218,13 @@ fn triples(finders: &[Finder]) -> Vec<Triple> {
             // turn counter-clockwise of `d`.
             sides[(turn + 3) % 4][1].push((b, (other_turn + 3) % 4, modules, slope));
         }
+        // The nearest and straightest: a sheet of a thousand codes would
+        // otherwise give a hundred million triples.
+        for near in sides.iter_mut().flatten() {
+            let far = |p: &(usize, usize, f64, f64)| p.2 * (1.0 + p.3);
+            near.sort_by(|p, q| far(p).total_cmp(&far(q)));
+            near.truncate(MOST_NEIGHBOURS);
+        }
         for (turn, [right, below]) in sides.iter().enumerate() {
             for &(b, turn_b, nb, slope_b) in right {
                 for &(c, turn_c, nc, slope_c) in below {
@@ -202,10 +232,13 @@ fn triples(finders: &[Finder]) -> Vec<Triple> {
                     if b == c || stretch > 0.6 {
                         continue;
                     }
+                    let span = (nb + nc) / 2.0;
                     out.push(Triple {
                         corners: [(a, turn), (b, turn_b), (c, turn_c)],
-                        span: (nb + nc) / 2.0,
-                        misfit: stretch + slope_b + slope_c,
+                        span,
+                        // Between the patterns of several codes there are
+                        // squares too: the smallest first.
+                        misfit: stretch + slope_b + slope_c + span.ln() / 2.0,
                     });
                 }
             }
@@ -336,8 +369,8 @@ impl Grid {
         })
     }
 
-    /// Refits the grid with the alignment patterns that can be found, the
-    /// bottom-right one first.
+    /// Refits the grid with the alignment patterns that can be found: the
+    /// bottom-right one, then the others.
     fn align(&mut self, gray: Gray, finders: [(&Finder, usize); 3]) {
         let version = (self.side - 17) / 4;
         let mut centers = symbol::alignment_centers(version);
@@ -346,22 +379,22 @@ impl Grid {
         };
         let contrast = finders.map(|(f, _)| f.contrast).iter().sum::<f64>() / 3.0;
         let (mut modules, mut pixels) = finder_corners(self.side, finders);
-        let mut add = |grid: &mut Self, center: (usize, usize), reach: f64| {
-            let Some(p) = grid.find_alignment(gray, center, reach, contrast) else {
-                return;
-            };
-            modules.push([center.0 as f64 + 0.5, center.1 as f64 + 0.5]);
-            pixels.push(p);
-            if let Some(h) = solve_dlt_homography(&modules, &pixels) {
-                grid.to_image = h;
-            }
-        };
         // The finder patterns fix the far corner to a few modules only.
-        add(self, last, 1.0 + self.side as f64 / 25.0);
-        // Nearest to the known ones first.
-        centers.sort_by_key(|&(x, y)| std::cmp::Reverse(x.abs_diff(y)));
-        for center in centers {
-            add(self, center, 1.5);
+        for (centers, reach) in [(vec![last], 1.0 + self.side as f64 / 25.0), (centers, 1.5)] {
+            let found: Vec<_> = centers
+                .into_par_iter()
+                .filter_map(|c| Some((c, self.find_alignment(gray, c, reach, contrast)?)))
+                .collect();
+            if found.is_empty() {
+                continue;
+            }
+            for (c, p) in found {
+                modules.push([c.0 as f64 + 0.5, c.1 as f64 + 0.5]);
+                pixels.push(p);
+            }
+            if let Some(h) = solve_dlt_homography(&modules, &pixels) {
+                self.to_image = h;
+            }
         }
     }
 
@@ -455,6 +488,8 @@ impl Grid {
     fn sample(&self, gray: Gray) -> Vec<f32> {
         let n = self.side;
         (0..n * n)
+            .into_par_iter()
+            .with_min_len(1000)
             .map(|i| {
                 let (x, y) = ((i % n) as f64 + 0.5, (i / n) as f64 + 0.5);
                 [(0.0, 0.0), (-0.2, 0.0), (0.2, 0.0), (0.0, -0.2), (0.0, 0.2)]

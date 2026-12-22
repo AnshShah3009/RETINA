@@ -52,6 +52,8 @@ pub(super) struct Finder {
 /// Dark pixels: more than [`DARKER_BY`] below the mean of the surrounding
 /// `2 radius + 1` square. Returns 1 for dark.
 fn dark_pixels(gray: Gray, radius: usize) -> Vec<u8> {
+    // Larger windows would overflow the 32-bit sums.
+    let radius = radius.min(1500);
     let (w, h) = (gray.width, gray.height);
     let mut dark = vec![0u8; w * h];
     let band = h.div_ceil(4 * rayon::current_num_threads()).max(16);
@@ -62,6 +64,7 @@ fn dark_pixels(gray: Gray, radius: usize) -> Vec<u8> {
             let first = b * band;
             // Sums of the window's rows for each column.
             let mut columns = vec![0u32; w];
+            let mut sums = vec![0u32; w];
             for y in first.saturating_sub(radius)..(first + radius).min(h) {
                 for (c, &v) in columns.iter_mut().zip(row(y)) {
                     *c += u32::from(v);
@@ -81,16 +84,34 @@ fn dark_pixels(gray: Gray, radius: usize) -> Vec<u8> {
                 }
                 let rows = (y + radius).min(h - 1) + 1 - y.saturating_sub(radius);
                 let mut sum: u32 = columns[..radius.min(w)].iter().sum();
-                for (x, (out, &v)) in out.iter_mut().zip(row(y)).enumerate() {
+                for (x, out) in sums.iter_mut().enumerate() {
                     if x + radius < w {
                         sum += columns[x + radius];
                     }
                     if x > radius {
                         sum -= columns[x - radius - 1];
                     }
+                    *out = sum;
+                }
+                let area = |x: usize| {
                     let columns = (x + radius).min(w - 1) + 1 - x.saturating_sub(radius);
-                    let area = (rows * columns) as u32;
-                    *out = u8::from((u32::from(v) + DARKER_BY) * area < sum);
+                    (rows * columns) as u32
+                };
+                let is_dark =
+                    |v: u8, area: u32, sum: u32| u8::from((u32::from(v) + DARKER_BY) * area < sum);
+                // The windows of the middle columns are whole.
+                let middle = radius.min(w)..w.saturating_sub(radius).max(radius.min(w));
+                let source = row(y);
+                for x in (0..middle.start).chain(middle.end..w) {
+                    out[x] = is_dark(source[x], area(x), sums[x]);
+                }
+                let whole = (rows * (2 * radius + 1)) as u32;
+                for ((out, &v), &sum) in out[middle.clone()]
+                    .iter_mut()
+                    .zip(&source[middle.clone()])
+                    .zip(&sums[middle])
+                {
+                    *out = is_dark(v, whole, sum);
                 }
             }
         });
@@ -227,6 +248,16 @@ pub(super) fn find(gray: Gray, radius: usize) -> Vec<Finder> {
         if row > 4.0 * column || column > 4.0 * row {
             continue;
         }
+        // The same rhythm on the diagonals, which rules out most else; not on
+        // patterns so small that a diagonal has too few pixels.
+        let middle = (x as f64 + dx).round() as usize;
+        let diagonal = |direction| {
+            runs_through(&dark, (w, h), (middle, y), direction, 1.5 * width)
+                .is_some_and(|(runs, _)| is_finder_ratio(runs, 0.75))
+        };
+        if width > 17.0 && !(diagonal((1, 1)) && diagonal((1, -1))) {
+            continue;
+        }
         let center = [x as f64 + dx, y as f64];
         if let Some(finder) = outline(gray, center, row.max(column) / 7.0)
             && !found
@@ -251,16 +282,38 @@ const RAYS: usize = 64;
 /// point of the outline, to a fraction of a pixel. Four lines through those
 /// points give the corners. `module` is the module size to about 50 %.
 fn outline(gray: Gray, center: Point, module: f64) -> Option<Finder> {
+    // A few rays show most false patterns for what they are.
+    cast_rays(gray, center, module, RAYS / 8)?;
+    let (dark, light, points) = cast_rays(gray, center, module, RAYS)?;
+    let corners = fit_quad(&points, center)?;
+    Some(Finder {
+        center: intersection((corners[0], corners[2]), (corners[1], corners[3]))?,
+        corners,
+        module: (quad_area(&corners) / 49.0).sqrt(),
+        level: f64::from((light + dark) / 2.0),
+        contrast: f64::from(light - dark),
+    })
+}
+
+/// The dark and light grey levels around `center`, and the points where
+/// `rays` rays leave the pattern; `None` when fewer than three quarters of
+/// them cross a pattern's rings.
+fn cast_rays(
+    gray: Gray,
+    center: Point,
+    module: f64,
+    rays: usize,
+) -> Option<(f32, f32, Vec<Point>)> {
     let step = (module / 6.0).max(0.25);
     // Half the diagonal of a pattern whose modules are half as large again.
     let samples = (3.5 * 1.5 * std::f64::consts::SQRT_2 * module / step).ceil() as usize + 1;
-    let directions: Vec<Point> = (0..RAYS)
+    let directions: Vec<Point> = (0..rays)
         .map(|i| {
-            let (s, c) = (std::f64::consts::TAU * i as f64 / RAYS as f64).sin_cos();
+            let (s, c) = (std::f64::consts::TAU * i as f64 / rays as f64).sin_cos();
             [c, s]
         })
         .collect();
-    let mut profiles = vec![0f32; RAYS * samples];
+    let mut profiles = vec![0f32; rays * samples];
     for (profile, d) in profiles.chunks_mut(samples).zip(&directions) {
         for (i, v) in profile.iter_mut().enumerate() {
             let r = i as f64 * step;
@@ -272,20 +325,20 @@ fn outline(gray: Gray, center: Point, module: f64) -> Option<Finder> {
     let dark = {
         let inner = ((module / step) as usize).clamp(1, samples);
         let sum: f32 = profiles.chunks(samples).flat_map(|p| &p[..inner]).sum();
-        sum / (RAYS * inner) as f32
+        sum / (rays * inner) as f32
     };
     let mut brightest: Vec<f32> = profiles
         .chunks(samples)
         .map(|p| p.iter().copied().fold(0.0, f32::max))
         .collect();
     brightest.sort_by(f32::total_cmp);
-    let light = brightest[RAYS / 2];
+    let light = brightest[rays / 2];
     if light - dark < 10.0 {
         return None;
     }
     let level = (light + dark) / 2.0;
 
-    let mut points = Vec::with_capacity(RAYS);
+    let mut points = Vec::with_capacity(rays);
     for (profile, d) in profiles.chunks(samples).zip(&directions) {
         let mut crossings = [0.0; 3];
         let mut n = 0;
@@ -315,19 +368,10 @@ fn outline(gray: Gray, center: Point, module: f64) -> Option<Finder> {
             points.push([center[0] + outer * d[0], center[1] + outer * d[1]]);
         }
     }
-    if points.len() < RAYS * 3 / 4 {
+    if points.len() < rays * 3 / 4 {
         return None;
     }
-    let corners = fit_quad(&points, center)?;
-    let area = quad_area(&corners);
-    let module = (area / 49.0).sqrt();
-    Some(Finder {
-        center: intersection((corners[0], corners[2]), (corners[1], corners[3]))?,
-        corners,
-        module,
-        level: f64::from(level),
-        contrast: f64::from(light - dark),
-    })
+    Some((dark, light, points))
 }
 
 fn quad_area(q: &[Point; 4]) -> f64 {

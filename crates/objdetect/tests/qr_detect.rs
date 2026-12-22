@@ -263,6 +263,27 @@ fn reads_all_codes_of_an_image() {
     assert_eq!(QrDetector::new().detect(&image).unwrap().len(), 6);
 }
 
+/// A sheet of 48 codes: among the patterns of neighbours there are many other
+/// squares.
+#[test]
+fn reads_a_sheet_of_codes() {
+    let mut canvas = Canvas::new(1000, 750);
+    let mut want = Vec::new();
+    for i in 0..48 {
+        let data = format!("label {i:02}").into_bytes();
+        let symbol = encoder(1).encode(&data).unwrap();
+        let center = (65.0 + 124.0 * (i % 8) as f64, 65.0 + 124.0 * (i / 8) as f64);
+        canvas.draw(&symbol, 4.0, center, 0.0, 0.0, false);
+        want.push(data);
+    }
+    let found = QrDetector::new()
+        .detect_and_decode(&canvas.image(6.0))
+        .unwrap();
+    let mut got: Vec<Vec<u8>> = found.iter().map(|d| d.code.bytes()).collect();
+    got.sort();
+    assert_eq!(got, want);
+}
+
 /// Uneven light, low contrast, a blot over the data.
 #[test]
 fn reads_codes_in_poor_images() {
