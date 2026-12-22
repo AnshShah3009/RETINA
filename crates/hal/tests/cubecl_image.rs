@@ -16,16 +16,27 @@
 //!
 //! Every check runs on the wgpu runtime, and on CUDA as well when the build
 //! links it (`--features cubecl,cubecl/cuda`) and the machine has a device.
+//!
+//! The ignored `timings` test prints how these kernels compare with the
+//! hand-written WGSL ones:
+//!
+//!   cargo test -p cv-hal --features cubecl,cubecl/cuda --test cubecl_image \
+//!     -- --ignored --nocapture
 
 #![cfg(feature = "cubecl")]
+
+use std::hint::black_box;
+use std::time::Instant;
 
 use cubecl::std::tensor::TensorHandle;
 use cubecl_wgpu::WgpuDevice;
 use cv_core::{CpuTensor, Tensor, TensorShape};
 use cv_hal::context::ComputeContext;
 use cv_hal::cpu::CpuBackend;
+use cv_hal::gpu::GpuContext;
 use cv_hal::gpu_kernels::cubecl_advanced as adv;
 use cv_hal::gpu_kernels::cubecl_proto as proto;
+use cv_hal::tensor_ext::TensorToGpu;
 
 /// Size of the image the OpenCV values were taken from.
 const W: usize = 37;
@@ -468,4 +479,144 @@ fn row_padding_does_not_reach_the_kernels() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Median times in microseconds: one call then a wait for the device, and
+/// eight calls then one wait, divided by eight, also at the 10th percentile.
+/// The contenders take turns, so a neighbour's load on the machine falls on all
+/// of them.
+fn race(rounds: usize, contenders: &mut [(String, Box<dyn FnMut(usize) + '_>)]) {
+    const BATCH: usize = 8;
+    let mut times = vec![[Vec::new(), Vec::new()]; contenders.len()];
+    for (_, run) in contenders.iter_mut() {
+        // Compiles the kernels and fills the allocators.
+        run(BATCH);
+        run(1);
+    }
+    for _ in 0..rounds {
+        for ((_, run), times) in contenders.iter_mut().zip(&mut times) {
+            for (calls, times) in [1, BATCH].into_iter().zip(times) {
+                let start = Instant::now();
+                run(calls);
+                times.push(start.elapsed().as_secs_f64() * 1e6 / calls as f64);
+            }
+        }
+    }
+    for ((name, _), [single, batched]) in contenders.iter().zip(&mut times) {
+        single.sort_by(f64::total_cmp);
+        batched.sort_by(f64::total_cmp);
+        println!(
+            "  {name:<12} {:>9.1} {:>9.1} {:>9.1}",
+            single[rounds / 2],
+            batched[rounds / 2],
+            batched[rounds / 10]
+        );
+    }
+}
+
+/// CubeCL against the hand-written WGSL kernels and the CPU backend.
+///
+/// Up to 1080p, because the CPU bilateral needs seconds beyond it. At a
+/// diameter of 61 and at 71 taps CubeCL loops over the taps as the WGSL kernels
+/// do, with neither tiles nor unrolling.
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings() {
+    let cpu = CpuBackend::new().unwrap();
+    let wgsl = pollster::block_on(GpuContext::init_global()).unwrap();
+    println!("WGSL on {}", wgsl.device.adapter_info().name);
+    let runtimes = runtimes();
+
+    #[derive(Clone, Copy)]
+    enum Op {
+        Bilateral(i32),
+        Blur(usize),
+        Sobel,
+    }
+    let mut ops = Vec::from([5, 9, 15, 31, 61].map(Op::Bilateral));
+    ops.extend([5, 7, 15, 31, 71].map(Op::Blur));
+    ops.push(Op::Sobel);
+    let sigma = |k: usize| k as f32 / 6.0;
+
+    for (h, w) in [(480, 640), (1080, 1920)] {
+        let data = texture(h * w);
+        let cpu_img = cpu_tensor(&data, 1, h, w);
+        let wgsl_img = cpu_img.to_gpu_ctx(wgsl).unwrap();
+        let images: Vec<_> = runtimes
+            .iter()
+            .map(|(_, ctx)| adv::image_from_slice(ctx, &data, h, w).unwrap())
+            .collect();
+        for &op in &ops {
+            // Eight of these at once took an integrated Radeon past the
+            // driver's time limit: it reset the GPU.
+            if matches!(op, Op::Bilateral(61)) && h > 480 {
+                continue;
+            }
+            let title = match op {
+                Op::Bilateral(d) => format!("bilateral d {d}"),
+                Op::Blur(k) => format!("blur k {k}"),
+                Op::Sobel => "sobel 3".into(),
+            };
+            println!("{w}x{h} {title}: us, synced each call / every eighth / 10th percentile");
+            let mut contenders: Vec<(String, Box<dyn FnMut(usize) + '_>)> = Vec::new();
+            for ((rt, ctx), img) in runtimes.iter().zip(&images) {
+                let run = move |calls: usize| {
+                    for _ in 0..calls {
+                        match op {
+                            Op::Bilateral(d) => {
+                                let out = adv::bilateral_filter_opencv(ctx, img, d, 30.0, 3.0);
+                                black_box(out.unwrap());
+                            }
+                            Op::Blur(k) => {
+                                let out = adv::gaussian_blur_sigma(ctx, img, sigma(k), k);
+                                black_box(out.unwrap());
+                            }
+                            Op::Sobel => {
+                                black_box(adv::sobel(ctx, img, 1, 1, 3).unwrap());
+                            }
+                        }
+                    }
+                    pollster::block_on(ctx.client().sync()).unwrap();
+                };
+                contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+            }
+            let run = |calls: usize| {
+                for _ in 0..calls {
+                    match op {
+                        Op::Bilateral(d) => {
+                            black_box(wgsl.bilateral_filter(&wgsl_img, d, 30.0, 3.0).unwrap());
+                        }
+                        Op::Blur(k) => {
+                            black_box(wgsl.gaussian_blur(&wgsl_img, sigma(k), k).unwrap());
+                        }
+                        Op::Sobel => {
+                            black_box(wgsl.sobel(&wgsl_img, 1, 1, 3).unwrap());
+                        }
+                    }
+                }
+                let wait = wgpu::PollType::wait_indefinitely();
+                wgsl.device.poll(wait).unwrap();
+            };
+            contenders.push(("WGSL".into(), Box::new(run)));
+            race(60, &mut contenders);
+
+            let start = Instant::now();
+            match op {
+                Op::Bilateral(d) => {
+                    black_box(cpu.bilateral_filter(&cpu_img, d, 30.0, 3.0).unwrap());
+                }
+                Op::Blur(k) => {
+                    black_box(cpu.gaussian_blur(&cpu_img, sigma(k), k).unwrap());
+                }
+                Op::Sobel => {
+                    black_box(cpu.sobel(&cpu_img, 1, 1, 3).unwrap());
+                }
+            }
+            println!(
+                "  {:<12} {:>9.1}",
+                "CPU, once",
+                start.elapsed().as_secs_f64() * 1e6
+            );
+        }
+    }
 }
