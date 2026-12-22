@@ -1465,8 +1465,8 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 
 Now and then a program that used an NVIDIA GPU dies with a segmentation fault
 after it has finished: a test prints `ok` and the process then ends with signal 11.
-Two full test runs in about seven thousand tests showed it, and 25 repeats of the
-test that failed last did not.
+Three test processes and one timing program did so in one evening of heavy use,
+and 25 repeats of the test that failed last did not.
 
 The core dumps (driver 620.85.02) place it in the driver. The main thread is in
 `exit()`, running the driver's own shutdown function, while one of the driver's
