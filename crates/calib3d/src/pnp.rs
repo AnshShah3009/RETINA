@@ -775,15 +775,25 @@ impl PnpSolver {
             rays[i] = pt_cam.coords / norm;
         }
 
-        let pa = object_points[0];
-        let pb = object_points[1];
-        let pc = object_points[2];
+        // Work in units of the side `BC`. The quartic coefficients below are
+        // sixth powers of a length and are compared with absolute thresholds,
+        // so in raw object units a triangle of a few millimetres expressed in
+        // metres (or metres in kilometres) fell under them and had no pose.
+        let unit = (object_points[1] - object_points[2]).norm();
+        if !(unit >= 1e-12) {
+            return Err(cv_core::Error::InvalidInput(
+                "P3P requires non-degenerate (non-collinear, distinct) points".into(),
+            ));
+        }
+        let pa = object_points[0] / unit;
+        let pb = object_points[1] / unit;
+        let pc = object_points[2] / unit;
 
         // Side lengths, each opposite the apex angle between its rays.
         let sa = (pb - pc).norm(); // opposite angle(rB, rC)
         let sb = (pa - pc).norm(); // opposite angle(rA, rC)
         let sc = (pa - pb).norm(); // opposite angle(rA, rB)
-        if sa < 1e-12 || sb < 1e-12 || sc < 1e-12 {
+        if sb < 1e-12 || sc < 1e-12 {
             return Err(cv_core::Error::InvalidInput(
                 "P3P requires non-degenerate (non-collinear, distinct) points".into(),
             ));
@@ -963,7 +973,7 @@ impl PnpSolver {
                 continue;
             }
 
-            results.push(Pose::new(r_rot, t_vec));
+            results.push(Pose::new(r_rot, t_vec * unit));
         }
 
         Ok(results)
