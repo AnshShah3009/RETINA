@@ -29,6 +29,7 @@ use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
 use cv_hal::gpu_kernels::cubecl_proto as proto;
 use cv_hal::gpu_kernels::cubecl_volume as vol;
 use cv_hal::gpu_kernels::marching_cubes::{Vertex, extract_mesh_v2};
+use cv_hal::gpu_kernels::radix_sort::radix_sort_key_value_u32;
 use cv_hal::tensor_ext::TensorToGpu;
 
 /// Every runtime this build and machine offer: wgpu always, a missing wgpu
@@ -638,6 +639,78 @@ fn a_volume_without_a_cell_has_no_mesh() {
     assert!(mesh(&[8, 4], 0.0).is_err());
 }
 
+// ============================================================================
+// Radix sort
+// ============================================================================
+
+fn upload_u32(ctx: &AdvancedContext, data: &[u32], shape: &[usize]) -> TensorHandle {
+    let handle = ctx.client().create_from_slice(bytemuck::cast_slice(data));
+    TensorHandle::new_contiguous(shape.to_vec(), handle, proto::u32_storage())
+}
+
+fn download_u32(ctx: &AdvancedContext, tensor: &TensorHandle) -> Vec<u32> {
+    proto::tensor_to_slice_u32(ctx.client(), tensor).unwrap()
+}
+
+fn random_u32(n: usize) -> Vec<u32> {
+    let mut state = 0x9e37_79b9u32;
+    let next = |_| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    (0..n).map(next).collect()
+}
+
+/// Against the standard library's stable sort, at sizes around a unit, a word
+/// of a mask, a block and a scan of one and two levels.
+#[test]
+fn radix_sort_is_a_stable_sort() {
+    for (rt, ctx) in runtimes() {
+        for n in [0, 1, 2, 5, 31, 33, 1023, 1024, 1025, 4097, 70_001, 300_000] {
+            let random = random_u32(n);
+            let few: Vec<u32> = random.iter().map(|v| (v % 3) << 30 | v % 2).collect();
+            let falling: Vec<u32> = (0..n as u32).map(|i| u32::MAX - i).collect();
+            for (name, keys) in [("random", random), ("few", few), ("falling", falling)] {
+                let label = format!("{rt} {name} {n}");
+                let mut pairs: Vec<(u32, u32)> = keys.iter().copied().zip(0..).collect();
+                pairs.sort_by_key(|p| p.0);
+                let (want_keys, want_values): (Vec<u32>, Vec<u32>) = pairs.into_iter().unzip();
+
+                let k = upload_u32(&ctx, &keys, &[n]);
+                let v = upload_u32(&ctx, &(0..n as u32).collect::<Vec<_>>(), &[n]);
+                let (got_keys, got_values) = vol::radix_sort_key_value_u32(&ctx, &k, &v).unwrap();
+                assert!(download_u32(&ctx, &got_keys) == want_keys, "{label}: keys");
+                assert!(
+                    download_u32(&ctx, &got_values) == want_values,
+                    "{label}: values"
+                );
+                let alone = vol::radix_sort_u32(&ctx, &k).unwrap();
+                assert!(
+                    download_u32(&ctx, &alone) == want_keys,
+                    "{label}: keys alone"
+                );
+                assert!(download_u32(&ctx, &k) == keys, "{label}: input changed");
+            }
+        }
+    }
+}
+
+#[test]
+fn radix_sort_keeps_shapes_and_checks_its_arguments() {
+    let (_, ctx) = runtimes().remove(0);
+    let keys = upload_u32(&ctx, &[5, 3, 9, 1, 0, 7], &[2, 3]);
+    let values = upload_u32(&ctx, &[0, 1, 2, 3, 4, 5], &[6]);
+    let (k, v) = vol::radix_sort_key_value_u32(&ctx, &keys, &values).unwrap();
+    assert_eq!((&k.shape()[..], &v.shape()[..]), (&[2, 3][..], &[6][..]));
+    assert_eq!(download_u32(&ctx, &k), [0, 1, 3, 5, 7, 9]);
+    assert_eq!(download_u32(&ctx, &v), [4, 3, 1, 0, 5, 2]);
+    let five = upload_u32(&ctx, &[0; 5], &[5]);
+    assert!(vol::radix_sort_key_value_u32(&ctx, &keys, &five).is_err());
+    assert!(vol::radix_sort_u32(&ctx, &upload(&ctx, &[1.0], &[1])).is_err());
+}
+
 /// A 256^3 volume and a VGA camera, the setting of KinectFusion.
 #[test]
 #[ignore = "prints timings, asserts nothing"]
@@ -766,4 +839,42 @@ fn timings_mesh() {
             / 3
     );
     race("tsdf_extract_mesh of 256^3", 20, &mut contenders);
+}
+
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_sort() {
+    let wgsl = wgsl_context();
+    let runtimes = runtimes();
+    for n in [100_000, 1_000_000] {
+        let keys = random_u32(n);
+        let values: Vec<u32> = (0..n as u32).collect();
+        let wgsl_tensor = |data: &[u32]| {
+            let shape = TensorShape::new(1, n, 1);
+            let cpu: CpuTensor<u32> = Tensor::from_vec(data.to_vec(), shape).unwrap();
+            cpu.to_gpu_ctx(wgsl).unwrap()
+        };
+        let (wgsl_keys, wgsl_values) = (wgsl_tensor(&keys), wgsl_tensor(&values));
+        let mut contenders: Vec<Contender> = Vec::new();
+        for (rt, ctx) in &runtimes {
+            let (k, v) = (upload_u32(ctx, &keys, &[n]), upload_u32(ctx, &values, &[n]));
+            let run = move |calls| {
+                for _ in 0..calls {
+                    black_box(vol::radix_sort_key_value_u32(ctx, &k, &v).unwrap());
+                }
+                wait(ctx);
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        contenders.push((
+            "WGSL".into(),
+            Box::new(|calls| {
+                for _ in 0..calls {
+                    black_box(radix_sort_key_value_u32(wgsl, &wgsl_keys, &wgsl_values).unwrap());
+                }
+                wait_wgsl(wgsl);
+            }),
+        ));
+        race(&format!("radix sort of {n} pairs"), 30, &mut contenders);
+    }
 }

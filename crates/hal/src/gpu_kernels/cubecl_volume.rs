@@ -963,3 +963,398 @@ pub fn tsdf_extract_mesh(
         .map_err(|e| crate::Error::RuntimeError(format!("cubecl readback failed: {e:?}")))?;
     Ok(bytemuck::pod_collect_to_vec(&bytes))
 }
+
+// ============================================================================
+// Prefix sum and radix sort
+// ============================================================================
+
+/// Units of the cubes that scan and sort.
+const SORT_CUBE: usize = 256;
+
+/// Elements one unit handles.
+const SORT_PER_UNIT: usize = 4;
+
+/// Elements one cube handles.
+const SORT_BLOCK: usize = SORT_CUBE * SORT_PER_UNIT;
+
+/// Words of a bit mask over a block.
+const SORT_WORDS: usize = SORT_BLOCK / 32;
+
+mod sort {
+    use super::*;
+
+    /// Sum of each block of `values`.
+    #[cube(launch_unchecked)]
+    pub fn block_sum_kernel(
+        grid: Grid,
+        values: &Tensor<u32>,
+        sums: &mut Tensor<u32>,
+        num_values: usize,
+        num_blocks: usize,
+    ) {
+        let block = grid.cube();
+        if block >= num_blocks {
+            terminate!();
+        }
+        let total = Shared::<Atomic<u32>>::new();
+        if UNIT_POS == 0u32 {
+            total.store(0u32);
+        }
+        sync_cube();
+        let first = block * SORT_BLOCK + UNIT_POS as usize * SORT_PER_UNIT;
+        let mut sum = 0u32;
+        #[unroll]
+        for i in 0usize..SORT_PER_UNIT {
+            if first + i < num_values {
+                sum += values[first + i];
+            }
+        }
+        total.fetch_add(sum);
+        sync_cube();
+        if UNIT_POS == 0u32 {
+            sums[block] = total.load();
+        }
+    }
+
+    /// Replace every value by the sum of those before it in its block, plus
+    /// `before[block]` if `carry`.
+    #[cube(launch_unchecked)]
+    pub fn block_scan_kernel(
+        grid: Grid,
+        values: &mut Tensor<u32>,
+        before: &Tensor<u32>,
+        num_values: usize,
+        num_blocks: usize,
+        #[comptime] carry: bool,
+    ) {
+        let block = grid.cube();
+        if block >= num_blocks {
+            terminate!();
+        }
+        let unit = UNIT_POS as usize;
+        let first = block * SORT_BLOCK + unit * SORT_PER_UNIT;
+        let mut own = Array::<u32>::new(SORT_PER_UNIT);
+        let mut sum = 0u32;
+        #[unroll]
+        for i in 0usize..SORT_PER_UNIT {
+            let mut value = 0u32;
+            if first + i < num_values {
+                value = values[first + i];
+            }
+            own[i] = value;
+            sum += value;
+        }
+        // The units form 16 rows of 16: sum up to and including each unit of a
+        // row, then over the rows before it.
+        let mut sums = Shared::<[u32]>::new_slice(SORT_CUBE);
+        let mut upto = Shared::<[u32]>::new_slice(SORT_CUBE);
+        sums[unit] = sum;
+        sync_cube();
+        let row = unit / 16;
+        let mut inclusive = 0u32;
+        for u in row * 16..unit + 1 {
+            inclusive += sums[u];
+        }
+        upto[unit] = inclusive;
+        sync_cube();
+        let mut at = inclusive - sum;
+        for r in 0..row {
+            at += upto[r * 16 + 15];
+        }
+        if comptime!(carry) {
+            at += before[block];
+        }
+        #[unroll]
+        for i in 0usize..SORT_PER_UNIT {
+            if first + i < num_values {
+                values[first + i] = at;
+                at += own[i];
+            }
+        }
+    }
+
+    #[cube]
+    fn digit_of(key: u32, shift: u32) -> usize {
+        ((key >> shift) & 255u32) as usize
+    }
+
+    /// `counts[digit * num_blocks + block]`: how often each digit occurs in
+    /// each block of `keys`.
+    #[cube(launch_unchecked)]
+    pub fn count_digits_kernel(
+        grid: Grid,
+        keys: &Tensor<u32>,
+        counts: &mut Tensor<u32>,
+        num_keys: usize,
+        num_blocks: usize,
+        shift: u32,
+    ) {
+        let block = grid.cube();
+        if block >= num_blocks {
+            terminate!();
+        }
+        let unit = UNIT_POS as usize;
+        let bins = Shared::<[Atomic<u32>]>::new_slice(SORT_CUBE);
+        bins[unit].store(0u32);
+        sync_cube();
+        let first = block * SORT_BLOCK + unit * SORT_PER_UNIT;
+        #[unroll]
+        for i in 0usize..SORT_PER_UNIT {
+            if first + i < num_keys {
+                bins[digit_of(keys[first + i], shift)].fetch_add(1u32);
+            }
+        }
+        sync_cube();
+        counts[unit * num_blocks + block] = bins[unit].load();
+    }
+
+    /// Move every key to its place in the order of the digit at `shift`, given
+    /// `starts`, the exclusive sum over [`count_digits_kernel`]'s counts.
+    ///
+    /// The sort is only right if each pass is stable, so a key goes after the
+    /// equal digits before it in its block. Their number comes from bit masks:
+    /// one per value of the high half of the digit, one per value of the low
+    /// half, over the elements of the block. The intersection of two of them
+    /// marks the elements with one digit.
+    #[cube(launch_unchecked)]
+    pub fn scatter_kernel(
+        grid: Grid,
+        keys: &Tensor<u32>,
+        values: &Tensor<u32>,
+        starts: &Tensor<u32>,
+        out_keys: &mut Tensor<u32>,
+        out_values: &mut Tensor<u32>,
+        num_keys: usize,
+        num_blocks: usize,
+        shift: u32,
+        #[comptime] with_values: bool,
+    ) {
+        let block = grid.cube();
+        if block >= num_blocks {
+            terminate!();
+        }
+        let unit = UNIT_POS as usize;
+        let high = Shared::<[Atomic<u32>]>::new_slice(16 * SORT_WORDS);
+        let low = Shared::<[Atomic<u32>]>::new_slice(16 * SORT_WORDS);
+        #[unroll]
+        for i in 0usize..16 * SORT_WORDS / SORT_CUBE {
+            high[i * SORT_CUBE + unit].store(0u32);
+            low[i * SORT_CUBE + unit].store(0u32);
+        }
+        sync_cube();
+
+        let place = unit * SORT_PER_UNIT;
+        let first = block * SORT_BLOCK + place;
+        // The elements of a unit are in the same word.
+        let word = place / 32;
+        let bit = place as u32 % 32u32;
+        let mut own = Array::<u32>::new(SORT_PER_UNIT);
+        #[unroll]
+        for i in 0usize..SORT_PER_UNIT {
+            if first + i < num_keys {
+                let key = keys[first + i];
+                own[i] = key;
+                let digit = digit_of(key, shift);
+                let mask = 1u32 << (bit + i as u32);
+                high[(digit / 16) * SORT_WORDS + word].fetch_or(mask);
+                low[(digit % 16) * SORT_WORDS + word].fetch_or(mask);
+            }
+        }
+        sync_cube();
+
+        #[unroll]
+        for i in 0usize..SORT_PER_UNIT {
+            if first + i < num_keys {
+                let key = own[i];
+                let digit = digit_of(key, shift);
+                let h = (digit / 16) * SORT_WORDS;
+                let l = (digit % 16) * SORT_WORDS;
+                let before = (1u32 << (bit + i as u32)) - 1u32;
+                let mut to = starts[digit * num_blocks + block]
+                    + (high[h + word].load() & low[l + word].load() & before).count_ones();
+                for w in 0..word {
+                    to += (high[h + w].load() & low[l + w].load()).count_ones();
+                }
+                out_keys[to as usize] = key;
+                if comptime!(with_values) {
+                    out_values[to as usize] = values[first + i];
+                }
+            }
+        }
+    }
+}
+
+/// Replace each of the `len` values by the sum of the ones before it, modulo
+/// 2^32. `values` has to be packed.
+fn exclusive_scan(client: &Client, values: &TensorHandle, len: usize) {
+    let num_blocks = len.div_ceil(SORT_BLOCK);
+    let carry = num_blocks > 1;
+    let sums = proto::empty(client, vec![num_blocks.max(1)], u32_storage());
+    if carry {
+        launch::run(
+            client,
+            Kernel::new("sort::block_sum_kernel"),
+            1,
+            cube_grid(num_blocks),
+            |cubes, grid| unsafe {
+                sort::block_sum_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(SORT_CUBE as u32),
+                    grid,
+                    values.clone().into_arg(),
+                    sums.clone().into_arg(),
+                    len,
+                    num_blocks,
+                )
+            },
+        );
+        exclusive_scan(client, &sums, num_blocks);
+    }
+    launch::run(
+        client,
+        Kernel::new("sort::block_scan_kernel").variant(carry as u64),
+        1,
+        cube_grid(num_blocks),
+        |cubes, grid| unsafe {
+            sort::block_scan_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(SORT_CUBE as u32),
+                grid,
+                values.clone().into_arg(),
+                sums.clone().into_arg(),
+                len,
+                num_blocks,
+                carry,
+            )
+        },
+    );
+}
+
+/// Sort packed keys by their lowest `bits` bits, and the values with them. The
+/// order of equal keys is kept. The inputs are left alone.
+fn sort_by_low_bits(
+    client: &Client,
+    keys: &TensorHandle,
+    values: Option<&TensorHandle>,
+    bits: u32,
+) -> (TensorHandle, Option<TensorHandle>) {
+    let shape = keys.shape().clone();
+    let n = shape.iter().product::<usize>();
+    let mut keys = keys.clone();
+    let mut values = values.cloned();
+    if n < 2 {
+        return (keys, values);
+    }
+    let num_blocks = n.div_ceil(SORT_BLOCK);
+    let mut spare: Option<(TensorHandle, TensorHandle)> = None;
+    for pass in 0..bits.div_ceil(8) {
+        let counts = proto::empty(client, vec![256 * num_blocks], u32_storage());
+        launch::run(
+            client,
+            Kernel::new("sort::count_digits_kernel"),
+            1,
+            cube_grid(num_blocks),
+            |cubes, grid| unsafe {
+                sort::count_digits_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(SORT_CUBE as u32),
+                    grid,
+                    keys.clone().into_arg(),
+                    counts.clone().into_arg(),
+                    n,
+                    num_blocks,
+                    8 * pass,
+                )
+            },
+        );
+        exclusive_scan(client, &counts, 256 * num_blocks);
+
+        // Two buffers take turns once the inputs are out of the way.
+        let (out_keys, out_values) = spare.take().unwrap_or_else(|| {
+            let out = |n| proto::empty(client, vec![n], u32_storage());
+            (out(n), out(if values.is_some() { n } else { 1 }))
+        });
+        let in_values = values.as_ref().unwrap_or(&counts);
+        launch::run(
+            client,
+            Kernel::new("sort::scatter_kernel").variant(values.is_some() as u64),
+            1,
+            cube_grid(num_blocks),
+            |cubes, grid| unsafe {
+                sort::scatter_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(SORT_CUBE as u32),
+                    grid,
+                    keys.clone().into_arg(),
+                    in_values.clone().into_arg(),
+                    counts.clone().into_arg(),
+                    out_keys.clone().into_arg(),
+                    out_values.clone().into_arg(),
+                    n,
+                    num_blocks,
+                    8 * pass,
+                    values.is_some(),
+                )
+            },
+        );
+        let old_keys = std::mem::replace(&mut keys, out_keys);
+        let old_values = values.replace(out_values.clone());
+        if old_values.is_none() {
+            values = None;
+        }
+        if pass > 0 {
+            spare = Some((old_keys, old_values.unwrap_or(out_values)));
+        }
+    }
+    let with_shape =
+        |t: TensorHandle| TensorHandle::new_contiguous(shape.clone(), t.handle, t.dtype);
+    (with_shape(keys), values.map(with_shape))
+}
+
+fn expect_u32(tensor: &TensorHandle, what: &str) -> crate::Result<usize> {
+    if tensor.dtype != u32_storage().into() {
+        return invalid(format!("{what} must be u32, got {:?}", tensor.dtype));
+    }
+    let n = tensor.shape().iter().product::<usize>();
+    if n > i32::MAX as usize {
+        return invalid(format!("{what} holds too many elements: {n}"));
+    }
+    Ok(n)
+}
+
+/// Sort `u32` keys in ascending order. The shape of the result is that of the
+/// input, which is left alone.
+pub fn radix_sort_u32(ctx: &AdvancedContext, keys: &TensorHandle) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    expect_u32(keys, "radix_sort_u32 keys")?;
+    let keys = proto::packed(client, keys);
+    Ok(sort_by_low_bits(client, &keys, None, 32).0)
+}
+
+/// Sort `u32` keys in ascending order and move each value with its key. Values
+/// of equal keys stay in their order. The inputs are left alone.
+pub fn radix_sort_key_value_u32(
+    ctx: &AdvancedContext,
+    keys: &TensorHandle,
+    values: &TensorHandle,
+) -> crate::Result<(TensorHandle, TensorHandle)> {
+    let client = ctx.client();
+    let n = expect_u32(keys, "radix_sort_key_value_u32 keys")?;
+    if expect_u32(values, "radix_sort_key_value_u32 values")? != n {
+        return invalid(format!(
+            "radix_sort_key_value_u32 needs one value per key, got {:?} and {:?}",
+            keys.shape(),
+            values.shape()
+        ));
+    }
+    let keys = proto::packed(client, keys);
+    let packed = proto::packed(client, values);
+    let (keys, sorted) = sort_by_low_bits(client, &keys, Some(&packed), 32);
+    let sorted = sorted.expect("values went in");
+    let sorted = TensorHandle::new_contiguous(values.shape().clone(), sorted.handle, sorted.dtype);
+    Ok((keys, sorted))
+}
