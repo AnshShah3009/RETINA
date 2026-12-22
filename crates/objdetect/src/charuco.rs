@@ -878,6 +878,7 @@ pub(crate) fn estimate_planar_pose(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aruco::PayloadCells;
     use cv_core::TensorShape;
     use nalgebra::Rotation3;
 
@@ -1426,6 +1427,7 @@ mod tests {
                 }
             }
         }
+        let payload = PayloadCells::from_code(payload, side);
         assert_eq!(payload_distance_to_id(dict, payload, 7, 1), Some(0));
         assert_ne!(payload_distance_to_id(dict, payload, 7, 0), Some(0));
         assert_ne!(payload_distance_to_id(dict, payload, 7, 3), Some(0));

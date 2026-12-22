@@ -127,6 +127,87 @@ fn every_dictionary_marker_matches_opencv() {
     }
 }
 
+/// `maxCorrectionBits` of OpenCV 5.1. Up to 4.13 the AprilTag families had 0.
+#[test]
+fn correction_capacities_match_opencv() {
+    for (dict, _, _, max_correction_bits, _) in DICTIONARIES {
+        assert_eq!(dict.max_correction_bits(), max_correction_bits, "{dict:?}");
+    }
+}
+
+/// The damaged marker of `generate_5x.py`: `id` at 10 px per cell in a 20 px
+/// white frame, with the payload cells `(7 k + 3) mod n`, `k < flips`,
+/// inverted.
+fn damaged_marker(dict: ArucoDictionary, id: usize, flips: usize) -> GrayImage {
+    let side = dict.marker_size();
+    let size = 10 * (side + 2);
+    let marker = cv_objdetect::aruco::draw_marker(dict, id, size).unwrap();
+    let marker = marker.as_slice().unwrap();
+    let mut img = GrayImage::from_pixel(size as u32 + 40, size as u32 + 40, Luma([255]));
+    for (i, &v) in marker.iter().enumerate() {
+        img.put_pixel((i % size) as u32 + 20, (i / size) as u32 + 20, Luma([v]));
+    }
+    for k in 0..flips {
+        let cell = (7 * k + 3) % (side * side);
+        let (x0, y0) = ((cell % side + 3) * 10, (cell / side + 3) * 10);
+        for y in y0..y0 + 10 {
+            for x in x0..x0 + 10 {
+                img.get_pixel_mut(x as u32, y as u32).0[0] ^= 255;
+            }
+        }
+    }
+    img
+}
+
+/// Markers with 0 to `maxCorrectionBits + 2` flipped payload cells: OpenCV
+/// 5.1 and this detector read the same ids, for three markers of each
+/// dictionary. An AprilTag 36h11 marker is read with up to 3 flipped cells,
+/// a 25h9 or 36h10 one with 2, a 16h5 one with 1.
+#[test]
+fn reads_damaged_markers_like_opencv() {
+    let rows = include_str!("fixtures/markers/flipped_cells.txt");
+    let mut wrong = Vec::new();
+    for row in rows.lines() {
+        let f: Vec<&str> = row.split(' ').collect();
+        let (dict, ..) = DICTIONARIES
+            .into_iter()
+            .find(|(d, ..)| format!("{d:?}") == f[0])
+            .unwrap();
+        let (id, flips) = (f[1].parse().unwrap(), f[2].parse().unwrap());
+        let img = damaged_marker(dict, id, flips);
+        let found: Vec<u16> = detect_aruco_markers(&img, dict)
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        let want: Vec<u16> = f[3].parse().into_iter().collect();
+        if found != want {
+            wrong.push(format!("{row}: found {found:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} rows: {wrong:#?}", wrong.len());
+}
+
+/// `hamming` counts the wrong cells of an AprilTag.
+#[test]
+fn apriltag_hamming_counts_the_damaged_cells() {
+    for (family, id, most) in [
+        (AprilTagFamily::Tag16h5, 21, 1),
+        (AprilTagFamily::Tag25h9, 8, 2),
+        (AprilTagFamily::Tag36h10, 2000, 2),
+        (AprilTagFamily::Tag36h11, 400, 3),
+    ] {
+        for flips in 0..=most {
+            let img = damaged_marker(family.dictionary(), id, flips);
+            let tags = detect_apriltags(&img, family).unwrap();
+            let read: Vec<(u16, u8)> = tags.iter().map(|t| (t.id, t.hamming)).collect();
+            assert_eq!(read, [(id as u16, flips as u8)], "{family:?}");
+        }
+        let img = damaged_marker(family.dictionary(), id, most + 1);
+        assert!(detect_apriltags(&img, family).unwrap().is_empty());
+    }
+}
+
 /// Markers drawn by `generateImageMarker`, turned and seen in perspective:
 /// the same ids and corners as OpenCV's `detectMarkers`.
 #[test]
