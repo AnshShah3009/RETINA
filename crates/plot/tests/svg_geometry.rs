@@ -398,17 +398,18 @@ fn save_writes_exactly_the_rendered_bytes_and_reports_io_errors() {
         "saving into a missing directory reported success"
     );
 
-    // PNG export is documented as unsupported; it must not create a file.
+    // PNG export follows the same rules, and leaves no file for a bad figure.
     let png = dir.path().join("p.png");
+    cv_plot::save_png(&fig, png.to_str().unwrap()).unwrap();
     assert!(
-        matches!(
-            cv_plot::save_png(&fig, png.to_str().unwrap()),
-            Err(PlotError::Export(_))
-        ),
-        "save_png must report Export(..), not success or another variant"
+        std::fs::read(&png)
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n")
     );
+    let empty = dir.path().join("empty.png");
+    assert!(cv_plot::save_png(&Figure::new("empty"), empty.to_str().unwrap()).is_err());
     assert!(
-        !png.exists(),
+        !empty.exists(),
         "save_png created a file while reporting failure"
     );
 }
