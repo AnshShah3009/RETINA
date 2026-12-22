@@ -747,6 +747,186 @@ fn detectors_take_empty_input_and_reject_bad_input() {
     }
 }
 
+// ============================================================================
+// Non-maximum suppression
+// ============================================================================
+
+include!("fixtures/cubecl_features/nms_cv2.rs");
+
+#[test]
+fn nms_finds_the_peaks_of_opencv() {
+    let (h, w) = (37, 41);
+    let data: Vec<f32> = noise(21, h * w)
+        .iter()
+        .zip(noise(22, h * w))
+        .map(|(&a, b)| a as f32 * 256.0 + b as f32)
+        .collect();
+    for (rt, ctx) in runtimes() {
+        let img = image(&ctx, &data, h, w);
+        for (size, peaks) in [(3, PEAKS_CV2_3), (5, PEAKS_CV2_5), (9, PEAKS_CV2_9)] {
+            // An even window has the radius of the next odd one.
+            for size in [size - 1, size] {
+                let out = feat::nms(&ctx, &img, 40000.0, size).unwrap();
+                let mut want = vec![0.0; h * w];
+                for &(x, y) in peaks {
+                    want[y * w + x] = data[y * w + x];
+                }
+                let got = proto::tensor_to_slice(ctx.client(), &out).unwrap();
+                assert_same(&got, &want, w, &format!("{rt}: window {size}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn nms_agrees_with_the_cpu() {
+    for (rt, ctx) in runtimes() {
+        for (i, (h, w)) in SIZES.into_iter().enumerate() {
+            // Few levels, so that equal values share a window.
+            let mut data: Vec<f32> = noise(50 + i as u32, h * w)
+                .iter()
+                .map(|v| (v / 16) as f32 - 4.0)
+                .collect();
+            if i % 2 == 1 {
+                data[h * w / 2] = f32::NAN;
+                data[h * w / 3] = f32::INFINITY;
+                data[h * w / 5] = f32::NEG_INFINITY;
+            }
+            let img = image(&ctx, &data, h, w);
+            for size in [0, 1, 3, 6, 11, 500, usize::MAX] {
+                for threshold in [f32::NEG_INFINITY, 0.0, 9.0, f32::NAN] {
+                    // The CPU walks the whole window, inside the image or not.
+                    let window = size.min(301);
+                    let want = CpuBackend::new()
+                        .unwrap()
+                        .nms(&cpu_tensor(data.clone(), h, w), threshold, window)
+                        .unwrap();
+                    let out = feat::nms(&ctx, &img, threshold, size).unwrap();
+                    let got = proto::tensor_to_slice(ctx.client(), &out).unwrap();
+                    let label = format!("{rt}: {h}x{w}, window {size}, threshold {threshold}");
+                    assert_same(&got, want.storage.as_slice().unwrap(), w, &label);
+                }
+            }
+        }
+    }
+}
+
+fn box_set(ctx: &AdvancedContext, data: &[f32]) -> TensorHandle {
+    proto::tensor_from_slice(ctx.client(), data, vec![data.len() / 5, 5]).unwrap()
+}
+
+fn cpu_nms_boxes(data: &[f32], threshold: f32) -> Vec<usize> {
+    CpuBackend::new()
+        .unwrap()
+        .nms_boxes(&cpu_tensor(data.to_vec(), data.len() / 5, 5), threshold)
+        .unwrap()
+}
+
+#[test]
+fn nms_boxes_keeps_the_boxes_of_opencv() {
+    let data: Vec<f32> = noise(31, 5 * 120)
+        .chunks_exact(5)
+        .enumerate()
+        .flat_map(|(i, b)| {
+            let (x, y) = (b[0] as f32 * 0.5, b[1] as f32 * 0.5);
+            let (w, h) = (20.0 + b[2] as f32 / 8.0, 20.0 + b[3] as f32 / 8.0);
+            [x, y, x + w, y + h, (b[4] as f32 * 256.0 + i as f32) / 65536.0]
+        })
+        .collect();
+    for (rt, ctx) in runtimes() {
+        let boxes = box_set(&ctx, &data);
+        for (threshold, want) in [(0.1, BOXES_CV2_1), (0.3, BOXES_CV2_3), (0.6, BOXES_CV2_6)] {
+            let got = feat::nms_boxes(&ctx, &boxes, threshold).unwrap();
+            assert_eq!(got, want, "{rt}: threshold {threshold}");
+        }
+    }
+}
+
+/// Boxes on a coarse grid with few distinct scores: equal scores, overlaps
+/// that hit a threshold of a simple fraction exactly, and copies.
+fn coarse_boxes(seed: u32, n: usize) -> Vec<f32> {
+    noise(seed, 5 * n)
+        .chunks_exact(5)
+        .flat_map(|b| {
+            let [x, y, w, h, s] = [b[0] % 64, b[1] % 32, b[2] % 9, b[3] % 9, b[4] % 32];
+            [x, y, x + w, y + h, s].map(f32::from)
+        })
+        .collect()
+}
+
+#[test]
+fn nms_boxes_agrees_with_the_cpu() {
+    let mut odd = coarse_boxes(63, 300);
+    // Boxes turned inside out, not finite, tiny and huge, and a NaN score.
+    let strange: [[f32; 5]; 12] = [
+        [5.0, 5.0, 1.0, 1.0, 40.0],
+        [5.0, 1.0, 1.0, 5.0, 39.0],
+        [1.0, 1.0, 5.0, 5.0, 38.0],
+        [0.0, 0.0, f32::INFINITY, 4.0, 37.0],
+        [f32::NAN, 0.0, 4.0, 4.0, 36.0],
+        [0.0, 0.0, 1e-22, 1e-22, 35.0],
+        [0.0, 0.0, 1e-22, 1e-22, 34.0],
+        [-1e20, -1e20, 1e20, 1e20, 33.0],
+        [-1e20, -1e20, 1e20, 0.9e20, 32.0],
+        [0.0, 0.0, 1.0, 1.0, f32::NAN],
+        [0.0, 0.0, 1.0, 1.0, f32::INFINITY],
+        [0.0, 0.0, 1.0, 1.0, f32::NEG_INFINITY],
+    ];
+    for (i, b) in strange.iter().enumerate() {
+        odd[i * 60..i * 60 + 5].copy_from_slice(b);
+    }
+    for (rt, ctx) in runtimes() {
+        // Up to 256 the host does the work.
+        for n in [1, 2, 33, 256, 257, 288, 289, 700] {
+            let data = coarse_boxes(60 + n as u32, n);
+            for threshold in [0.0, 0.2, 0.25, 1.0 / 3.0, 0.5, 0.9, 1.0] {
+                let got = feat::nms_boxes(&ctx, &box_set(&ctx, &data), threshold).unwrap();
+                let want = cpu_nms_boxes(&data, threshold);
+                assert_eq!(got, want, "{rt}: {n} boxes, threshold {threshold}");
+            }
+        }
+        for threshold in [-0.5, 0.0, 0.3, 0.5, 2.0, f32::NAN, f32::INFINITY] {
+            let got = feat::nms_boxes(&ctx, &box_set(&ctx, &odd), threshold).unwrap();
+            let want = cpu_nms_boxes(&odd, threshold);
+            assert_eq!(got, want, "{rt}: strange boxes, threshold {threshold}");
+        }
+        // More boxes than one launch compares.
+        let data = coarse_boxes(77, 6000);
+        for threshold in [0.5, 1.0] {
+            let got = feat::nms_boxes(&ctx, &box_set(&ctx, &data), threshold).unwrap();
+            assert_eq!(got, cpu_nms_boxes(&data, threshold), "{rt}: 6000 boxes");
+        }
+    }
+}
+
+#[test]
+fn nms_takes_empty_input_and_rejects_bad_input() {
+    for (_, ctx) in runtimes() {
+        let client = ctx.client();
+        let tensor = |shape: Vec<usize>| {
+            let data = vec![0.0; shape.iter().product()];
+            proto::tensor_from_slice(client, &data, shape).unwrap()
+        };
+        let words = feat::binary_descriptors(&ctx, &noise(1, 40), 2).unwrap();
+        for shape in [vec![0, 5], vec![5, 0]] {
+            let out = feat::nms(&ctx, &tensor(shape.clone()), 0.0, 3).unwrap();
+            assert_eq!(out.shape()[..], shape);
+        }
+        assert!(feat::nms(&ctx, &tensor(vec![3, 4, 4]), 0.0, 3).is_err());
+        assert!(feat::nms(&ctx, &words, 0.0, 3).is_err());
+
+        assert!(
+            feat::nms_boxes(&ctx, &tensor(vec![0, 5]), 0.5)
+                .unwrap()
+                .is_empty()
+        );
+        for shape in [vec![0, 4], vec![4, 4], vec![5], vec![1, 2, 5]] {
+            assert!(feat::nms_boxes(&ctx, &tensor(shape), 0.5).is_err());
+        }
+        assert!(feat::nms_boxes(&ctx, &words, 0.5).is_err());
+    }
+}
+
 /// Wait for a CubeCL device, or for the WGSL one.
 fn wait(ctx: &AdvancedContext) {
     pollster::block_on(ctx.client().sync()).unwrap();
@@ -885,5 +1065,91 @@ fn timings_fast_and_orb() {
             }),
         ));
         race(40, &mut contenders);
+    }
+}
+
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings_nms() {
+    use cv_hal::gpu_kernels::nms;
+
+    let wgsl = pollster::block_on(GpuContext::init_global()).unwrap();
+    println!("WGSL on {}", wgsl.device.adapter_info().name);
+    let runtimes = runtimes();
+    let (data, h, w) = frame(3);
+    let on_wgsl = cpu_tensor(data.clone(), h, w).to_gpu_ctx(wgsl).unwrap();
+    let images: Vec<_> = runtimes
+        .iter()
+        .map(|(_, ctx)| image(ctx, &data, h, w))
+        .collect();
+    for (size, threshold) in [(3, 200.0), (3, 0.0), (7, 0.0), (15, 0.0)] {
+        println!("1920x1080 nms, window {size}, threshold {threshold}, eight calls");
+        let mut contenders: Vec<(String, Box<dyn FnMut() + '_>)> = Vec::new();
+        for ((rt, ctx), img) in runtimes.iter().zip(&images) {
+            let run = move || {
+                for _ in 0..8 {
+                    black_box(feat::nms(ctx, img, threshold, size).unwrap());
+                }
+                wait(ctx);
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        let run = || {
+            for _ in 0..8 {
+                black_box(nms::nms_pixel(wgsl, &on_wgsl, threshold, size).unwrap());
+            }
+            wait_wgsl(wgsl);
+        };
+        contenders.push(("WGSL".into(), Box::new(run)));
+        race(40, &mut contenders);
+    }
+
+    // Boxes of 16 to 80 pixels in a 1080p image.
+    let boxes = |n: usize| -> Vec<f32> {
+        noise(3, n * 7)
+            .chunks_exact(7)
+            .flat_map(|b| {
+                let x = (b[0] as f32 * 256.0 + b[1] as f32) * 1840.0 / 65536.0;
+                let y = (b[2] as f32 * 256.0 + b[3] as f32) * 1000.0 / 65536.0;
+                let (bw, bh) = (16.0 + b[4] as f32 / 4.0, 16.0 + b[5] as f32 / 4.0);
+                [x, y, x + bw, y + bh, b[6] as f32]
+            })
+            .collect()
+    };
+    for n in [100, 1000, 4000, 100_000] {
+        let data = boxes(n);
+        println!("nms_boxes, {n} boxes, {} kept", {
+            let (_, ctx) = &runtimes[0];
+            let kept = feat::nms_boxes(ctx, &box_set(ctx, &data), 0.5).unwrap();
+            kept.len()
+        });
+        let on_wgsl = cpu_tensor(data.clone(), n, 5).to_gpu_ctx(wgsl).unwrap();
+        let sets: Vec<_> = runtimes
+            .iter()
+            .map(|(_, ctx)| box_set(ctx, &data))
+            .collect();
+        let mut contenders: Vec<(String, Box<dyn FnMut() + '_>)> = Vec::new();
+        for ((rt, ctx), set) in runtimes.iter().zip(&sets) {
+            let run = move || {
+                black_box(feat::nms_boxes(ctx, set, 0.5).unwrap());
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        // The WGSL version takes 4096 boxes at most.
+        if n <= 4096 {
+            let run = || {
+                black_box(nms::nms_boxes(wgsl, &on_wgsl, 0.5).unwrap());
+            };
+            contenders.push(("WGSL".into(), Box::new(run)));
+        }
+        let cpu = CpuBackend::new().unwrap();
+        let on_cpu = cpu_tensor(data.clone(), n, 5);
+        if n <= 4096 {
+            let run = move || {
+                black_box(cpu.nms_boxes(&on_cpu, 0.5).unwrap());
+            };
+            contenders.push(("CPU".into(), Box::new(run)));
+        }
+        race(20, &mut contenders);
     }
 }

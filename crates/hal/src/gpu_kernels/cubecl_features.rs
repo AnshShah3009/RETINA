@@ -1183,3 +1183,276 @@ pub fn orb_descriptors(
 fn cube_per_item(n: usize) -> CubeCount {
     cubes_for(n * CUBE_DIM as usize)
 }
+
+// ============================================================================
+// Non-maximum suppression
+// ============================================================================
+
+/// `f32`s that describe a box in [`suppression::overlap_kernel`]: the top left
+/// corner, the width and the height.
+const BOX_FIELDS: usize = 4;
+
+/// Most boxes whose overlaps are found in one launch, and the most words of 32
+/// overlaps it may write: 8 MiB to read back.
+const BOX_ROWS: usize = 4096;
+const BOX_WORDS: usize = 1 << 21;
+
+/// Up to this many boxes the host compares every pair in less time than a
+/// launch and a read take.
+const BOXES_ON_HOST: usize = 256;
+
+mod suppression {
+    use super::*;
+
+    /// Keep a pixel that is no less than `threshold` and the largest of its
+    /// window, the first in row-major order among equals. `radius_x` and
+    /// `radius_y` reach no further than the image.
+    #[cube(launch_unchecked)]
+    pub fn nms_kernel(
+        input: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        threshold: f32,
+        radius_x: i32,
+        radius_y: i32,
+    ) {
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x >= width || y >= height {
+            terminate!();
+        }
+        let at = y * width + x;
+        let v = input[at as usize];
+        // A NaN is not less than the threshold and nothing beats it.
+        let mut beaten = v < threshold;
+        let first_x = max(x - radius_x, 0);
+        let last_x = min(x + radius_x, width - 1);
+        let last_y = min(y + radius_y, height - 1);
+        let mut ny = max(y - radius_y, 0);
+        while ny <= last_y && !beaten {
+            let row = ny * width;
+            let mut nx = first_x;
+            while nx <= last_x && !beaten {
+                let other = input[(row + nx) as usize];
+                beaten = other > v || (other == v && row + nx < at);
+                nx += 1;
+            }
+            ny += 1;
+        }
+        output[at as usize] = select(beaten, 0.0f32, v);
+    }
+
+    /// Which of 32 consecutive boxes may overlap the box of a row by more than
+    /// `threshold`, one bit each, one unit per word of the `[rows, words]`
+    /// output. Bits of the box itself and of those before it stay 0.
+    ///
+    /// The host looks at every bit that is set and decides, so a bit has to be
+    /// set whenever rounding could matter: the quotient within `margin` of the
+    /// threshold, a product so small that it may have been flushed to 0 or so
+    /// large that it overflowed, a NaN, and a box turned inside out, whose
+    /// area is negative.
+    #[cube(launch_unchecked)]
+    pub fn overlap_kernel(
+        boxes: &Tensor<f32>,
+        rows: &Tensor<u32>,
+        output: &mut Tensor<u32>,
+        num_boxes: u32,
+        num_rows: u32,
+        words: u32,
+        threshold: f32,
+        margin: f32,
+    ) {
+        let word = ABSOLUTE_POS as u32 % words;
+        let row = ABSOLUTE_POS as u32 / words;
+        if row >= num_rows {
+            terminate!();
+        }
+        let own = rows[row as usize];
+        let mut bits = 0u32;
+        if word * 32 + 31 > own {
+            let a = own as usize * BOX_FIELDS;
+            let (ax, ay, aw, ah) = (boxes[a], boxes[a + 1], boxes[a + 2], boxes[a + 3]);
+            for k in 0..32u32 {
+                let other = word * 32 + k;
+                if other > own && other < num_boxes {
+                    let b = other as usize * BOX_FIELDS;
+                    let (bx, by, bw, bh) = (boxes[b], boxes[b + 1], boxes[b + 2], boxes[b + 3]);
+                    let w = max(min(ax + aw, bx + bw) - max(ax, bx), 0.0f32);
+                    let h = max(min(ay + ah, by + bh) - max(ay, by), 0.0f32);
+                    let inter = w * h;
+                    let union = aw * ah + bw * bh - inter;
+                    let sound = aw >= 0.0f32
+                        && ah >= 0.0f32
+                        && bw >= 0.0f32
+                        && bh >= 0.0f32
+                        && union < 1e38f32;
+                    // The boxes do not touch, or their overlap is a safe
+                    // distance below the threshold.
+                    let apart = (w == 0.0f32 || h == 0.0f32) && threshold >= 0.0f32;
+                    let below = inter > 1e-30f32 && inter / union < threshold - margin;
+                    if !(sound && (apart || below)) {
+                        bits |= 1u32 << k;
+                    }
+                }
+            }
+        }
+        output[ABSOLUTE_POS] = bits;
+    }
+}
+
+/// Keep the pixels of a response map that are the largest of their window, and
+/// set the others and those below `threshold` to 0.
+///
+/// * `input`: `[height, width]`
+/// * `window_size`: edge of the window; an even one counts as the next odd one
+///
+/// Of equal values in a window the first in row-major order stays.
+pub fn nms(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    threshold: f32,
+    window_size: usize,
+) -> crate::Result<TensorHandle> {
+    let (h, w) = expect_gray(input, "nms input")?;
+    let client = ctx.client();
+    let output = proto::empty(client, input.shape().clone(), f32_storage());
+    if h * w == 0 {
+        return Ok(output);
+    }
+    let radius = window_size / 2;
+    let input = proto::packed(client, input);
+    unsafe {
+        suppression::nms_kernel::launch_unchecked(
+            client,
+            image_cubes(h, w, PIXEL_EDGE),
+            CubeDim::new_2d(PIXEL_EDGE as u32, PIXEL_EDGE as u32),
+            input.into_arg(),
+            output.clone().into_arg(),
+            w as i32,
+            h as i32,
+            threshold,
+            radius.min(w) as i32,
+            radius.min(h) as i32,
+        )
+    };
+    Ok(output)
+}
+
+/// The output of [`suppression::overlap_kernel`] for all `n` boxes if every
+/// pair overlapped.
+fn later_boxes(n: usize, words: usize) -> Vec<u32> {
+    let mut bits = vec![0; n * words];
+    for row in 0..n {
+        for other in row + 1..n {
+            bits[row * words + other / 32] |= 1 << (other % 32);
+        }
+    }
+    bits
+}
+
+/// Greedy non-maximum suppression of boxes.
+///
+/// * `boxes`: `[count, 5]`, a row being `(x1, y1, x2, y2, score)`
+///
+/// Returns the rows that are kept, best score first and the lower row first
+/// among equals. A box goes if its intersection over union with a better one
+/// that stays is above `iou_threshold`. Boxes with a NaN score are left out.
+///
+/// The kernel narrows the pairs down and the host decides the ones it leaves,
+/// so the result is that of the CPU backend to the last tie. Any number of
+/// boxes is accepted; the overlaps are found for a few thousand boxes at a
+/// time, the best that are not suppressed yet.
+pub fn nms_boxes(
+    ctx: &AdvancedContext,
+    boxes: &TensorHandle,
+    iou_threshold: f32,
+) -> crate::Result<Vec<usize>> {
+    expect_elem(boxes, f32_storage(), "nms_boxes input")?;
+    let &[_, 5] = &boxes.shape()[..] else {
+        return Err(crate::Error::InvalidInput(format!(
+            "nms_boxes expects [count, 5] boxes, got {:?}",
+            boxes.shape()
+        )));
+    };
+    let client = ctx.client();
+    let data = proto::tensor_to_slice(client, boxes)?;
+    let order = crate::cpu::utils::nms_order(data.chunks_exact(5).map(|b| b[4]));
+    // Nothing is above a NaN.
+    if order.len() < 2 || iou_threshold.is_nan() {
+        return Ok(order.into_iter().map(|(i, _)| i).collect());
+    }
+
+    let rects: Vec<cv_core::Rect> = order
+        .iter()
+        .map(|&(i, _)| {
+            let b = &data[i * 5..i * 5 + 4];
+            cv_core::Rect::new(b[0], b[1], b[2] - b[0], b[3] - b[1])
+        })
+        .collect();
+    let n = rects.len();
+    let on_device = if n > BOXES_ON_HOST {
+        let flat: Vec<f32> = rects.iter().flat_map(|r| [r.x, r.y, r.w, r.h]).collect();
+        let sorted = proto::tensor_from_slice(client, &flat, vec![n, BOX_FIELDS])?;
+        Some(sorted)
+    } else {
+        None
+    };
+    let words = n.div_ceil(32);
+    let batch = BOX_ROWS.min(BOX_WORDS / words).max(1);
+
+    let mut kept = Vec::new();
+    let mut suppressed = vec![0u32; words];
+    let alive = |suppressed: &[u32], i: usize| suppressed[i / 32] >> (i % 32) & 1 == 0;
+    let mut next = 0;
+    while next < n {
+        let rows: Vec<u32> = (next..n)
+            .filter(|&i| alive(&suppressed, i))
+            .take(batch)
+            .map(|i| i as u32)
+            .collect();
+        let Some(&last) = rows.last() else { break };
+        next = last as usize + 1;
+
+        let overlaps = if let Some(sorted) = &on_device {
+            let count = rows.len();
+            let overlaps = proto::empty(client, vec![count, words], u32_storage());
+            unsafe {
+                suppression::overlap_kernel::launch_unchecked(
+                    client,
+                    cubes_for(count * words),
+                    CubeDim::new_1d(CUBE_DIM),
+                    sorted.clone().into_arg(),
+                    u32_tensor(client, rows.clone(), vec![count]).into_arg(),
+                    overlaps.clone().into_arg(),
+                    n as u32,
+                    count as u32,
+                    words as u32,
+                    iou_threshold,
+                    1e-5 * iou_threshold.abs().max(1.0),
+                )
+            };
+            proto::tensor_to_slice_u32(client, &overlaps)?
+        } else {
+            later_boxes(n, words)
+        };
+        for (&row, overlaps) in rows.iter().zip(overlaps.chunks_exact(words)) {
+            let row = row as usize;
+            if !alive(&suppressed, row) {
+                continue;
+            }
+            kept.push(order[row].0);
+            for (w, &bits) in overlaps.iter().enumerate().skip(row / 32) {
+                let mut bits = bits & !suppressed[w];
+                while bits != 0 {
+                    let k = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    if rects[row].iou(&rects[w * 32 + k as usize]) > iou_threshold {
+                        suppressed[w] |= 1 << k;
+                    }
+                }
+            }
+        }
+    }
+    Ok(kept)
+}
