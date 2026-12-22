@@ -37,7 +37,7 @@ impl Distortion {
 
     /// Jacobian of [`Distortion::apply`] at `(x, y)` as `(∂xd/∂x, ∂xd/∂y,
     /// ∂yd/∂y)`; the map's Jacobian is symmetric, so `∂yd/∂x = ∂xd/∂y`.
-    fn jacobian(&self, x: f64, y: f64) -> (f64, f64, f64) {
+    pub(super) fn jacobian(&self, x: f64, y: f64) -> (f64, f64, f64) {
         let r2 = x * x + y * y;
         let radial = 1.0 + self.k1 * r2 + self.k2 * r2 * r2 + self.k3 * r2 * r2 * r2;
         // d(radial)/dx = g * x, d(radial)/dy = g * y
@@ -93,110 +93,21 @@ impl Distortion {
             return Some((x, y));
         }
 
-        let r = (x * x + y * y).sqrt();
-        if r == 0.0 {
-            return Some((0.0, 0.0));
-        }
-        let cos_t = x / r;
-        let sin_t = y / r;
-
         // The forward radial map.
         let radial = |r: f64| {
             let r2 = r * r;
             r * (1.0 + self.k1 * r2 + self.k2 * r2 * r2 + self.k3 * r2 * r2 * r2)
         };
-
-        // The distorted radius is at least the undistorted one when the
-        // polynomial is positive there, but a barrel distortion can make it
-        // smaller. Bracket both ways rather than assuming.
-        let mut lo = 0.0f64;
-        let mut hi = r.max(1e-12);
-        // Grow the upper bound until it brackets, bounded so a pathological
-        // coefficient cannot spin here.
-        let mut grew = 0;
-        while radial(hi) < r && grew < 200 {
-            hi *= 1.5;
-            grew += 1;
-        }
-        if !radial(hi).is_finite() || radial(hi) < r {
-            return None;
-        }
-        // The map need not be monotone if the polynomial turns over; verify the
-        // bracket actually contains the root before bisecting.
-        if !(radial(lo) <= r && r <= radial(hi)) {
-            return None;
-        }
-
-        let mut r_undistorted = 0.5 * (lo + hi);
-        for _ in 0..80 {
-            let mid = 0.5 * (lo + hi);
-            if mid == lo || mid == hi {
-                break; // converged to f64 precision
-            }
-            r_undistorted = mid;
-            if radial(mid) < r {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-
-        // Refine on the full 2-D map with damped Newton steps, starting from
-        // the solved radius on the distorted point's ray. The tangential terms
-        // move the angle as well as the radius, so the radial solution is only
-        // a starting point.
-        //
-        // This used to be the fixed-point step `u += x - apply(u)`, which
-        // contracts only while the map's Jacobian stays within (0, 2) of the
-        // identity. With strong radial terms it does not: k1 = .5, k2 = .2,
-        // k3 = .05 plus p1 = 1e-3 diverged at r = 0.8, `remove_checked`
-        // returned `None`, and `remove` handed back the *distorted* point -
-        // 166.6 px off at fx = 500 where `cv2.undistortPointsIter` is exact.
-        let (mut ux, mut uy) = (r_undistorted * cos_t, r_undistorted * sin_t);
-        let tol2 = (1e-15 * r.max(1.0)).powi(2);
-        for _ in 0..50 {
-            let (ax, ay) = self.apply(ux, uy);
-            let (fx, fy) = (ax - x, ay - y);
-            let f2 = fx * fx + fy * fy;
-            if f2 <= tol2 {
-                break;
-            }
-            let (j11, j12, j22) = self.jacobian(ux, uy);
-            let det = j11 * j22 - j12 * j12;
-            if !det.is_finite() || det.abs() < 1e-300 {
-                return None;
-            }
-            let sx = (j22 * fx - j12 * fy) / det;
-            let sy = (j11 * fy - j12 * fx) / det;
-            // Halve the step until the residual drops, so a step that
-            // overshoots near a fold of the map cannot run away.
-            let mut t = 1.0;
-            loop {
-                let (nx, ny) = (ux - t * sx, uy - t * sy);
-                let (bx, by) = self.apply(nx, ny);
-                let n2 = (bx - x).powi(2) + (by - y).powi(2);
-                if n2 < f2 || t < 1e-6 {
-                    ux = nx;
-                    uy = ny;
-                    break;
-                }
-                t *= 0.5;
-            }
-            if !ux.is_finite() || !uy.is_finite() {
-                return None;
-            }
-        }
-
-        // Verify the answer actually undoes the distortion. Without this the
-        // caller cannot tell a converged result from a plausible-looking one,
-        // which is the failure mode being fixed here.
-        let (ax, ay) = self.apply(ux, uy);
-        let residual = (ax - x).hypot(y - ay);
-        let scale = r.max(1.0);
-        if residual > 1e-12 * scale {
-            return None;
-        }
-        Some((ux, uy))
+        invert_distortion(
+            x,
+            y,
+            radial,
+            |x, y| self.apply(x, y),
+            |x, y| {
+                let (j11, j12, j22) = self.jacobian(x, y);
+                [[j11, j12], [j12, j22]]
+            },
+        )
     }
 
     /// Remove distortion, falling back to the input when it cannot be inverted.
@@ -207,6 +118,120 @@ impl Distortion {
     pub fn remove(&self, x: f64, y: f64) -> (f64, f64) {
         self.remove_checked(x, y).unwrap_or((x, y))
     }
+}
+
+/// The point that `apply` maps to `(x, y)`, or `None` when there is none.
+///
+/// `radial` is the radial part of `apply` on the radius alone. It gives the
+/// starting point; see [`Distortion::remove_checked`] for the method.
+pub(super) fn invert_distortion(
+    x: f64,
+    y: f64,
+    radial: impl Fn(f64) -> f64,
+    apply: impl Fn(f64, f64) -> (f64, f64),
+    jacobian: impl Fn(f64, f64) -> [[f64; 2]; 2],
+) -> Option<(f64, f64)> {
+    let r = (x * x + y * y).sqrt();
+    if !r.is_finite() {
+        return None;
+    }
+    if r == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    let cos_t = x / r;
+    let sin_t = y / r;
+
+    // The distorted radius is at least the undistorted one when the
+    // polynomial is positive there, but a barrel distortion can make it
+    // smaller. Bracket both ways rather than assuming.
+    let mut lo = 0.0f64;
+    let mut hi = r.max(1e-12);
+    // Grow the upper bound until it brackets, bounded so a pathological
+    // coefficient cannot spin here.
+    let mut grew = 0;
+    while radial(hi) < r && grew < 200 {
+        hi *= 1.5;
+        grew += 1;
+    }
+    if !radial(hi).is_finite() || radial(hi) < r {
+        return None;
+    }
+    // The map need not be monotone if the polynomial turns over; verify the
+    // bracket actually contains the root before bisecting.
+    if !(radial(lo) <= r && r <= radial(hi)) {
+        return None;
+    }
+
+    let mut r_undistorted = 0.5 * (lo + hi);
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if mid == lo || mid == hi {
+            break; // converged to f64 precision
+        }
+        r_undistorted = mid;
+        if radial(mid) < r {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    // Refine on the full 2-D map with damped Newton steps, starting from
+    // the solved radius on the distorted point's ray. The tangential terms
+    // move the angle as well as the radius, so the radial solution is only
+    // a starting point.
+    //
+    // This used to be the fixed-point step `u += x - apply(u)`, which
+    // contracts only while the map's Jacobian stays within (0, 2) of the
+    // identity. With strong radial terms it does not: k1 = .5, k2 = .2,
+    // k3 = .05 plus p1 = 1e-3 diverged at r = 0.8, `remove_checked`
+    // returned `None`, and `remove` handed back the *distorted* point -
+    // 166.6 px off at fx = 500 where `cv2.undistortPointsIter` is exact.
+    let (mut ux, mut uy) = (r_undistorted * cos_t, r_undistorted * sin_t);
+    let tol2 = (1e-15 * r.max(1.0)).powi(2);
+    for _ in 0..50 {
+        let (ax, ay) = apply(ux, uy);
+        let (fx, fy) = (ax - x, ay - y);
+        let f2 = fx * fx + fy * fy;
+        if f2 <= tol2 {
+            break;
+        }
+        let [[j11, j12], [j21, j22]] = jacobian(ux, uy);
+        let det = j11 * j22 - j12 * j21;
+        if !det.is_finite() || det.abs() < 1e-300 {
+            return None;
+        }
+        let sx = (j22 * fx - j12 * fy) / det;
+        let sy = (j11 * fy - j21 * fx) / det;
+        // Halve the step until the residual drops, so a step that
+        // overshoots near a fold of the map cannot run away.
+        let mut t = 1.0;
+        loop {
+            let (nx, ny) = (ux - t * sx, uy - t * sy);
+            let (bx, by) = apply(nx, ny);
+            let n2 = (bx - x).powi(2) + (by - y).powi(2);
+            if n2 < f2 || t < 1e-6 {
+                ux = nx;
+                uy = ny;
+                break;
+            }
+            t *= 0.5;
+        }
+        if !ux.is_finite() || !uy.is_finite() {
+            return None;
+        }
+    }
+
+    // Verify the answer actually undoes the distortion. Without this the
+    // caller cannot tell a converged result from a plausible-looking one,
+    // which is the failure mode being fixed here.
+    let (ax, ay) = apply(ux, uy);
+    let residual = (ax - x).hypot(y - ay);
+    let scale = r.max(1.0);
+    if residual > 1e-12 * scale {
+        return None;
+    }
+    Some((ux, uy))
 }
 
 impl Default for Distortion {

@@ -1,16 +1,19 @@
 use crate::{Result, VideoCapture, VideoError};
-use image::{AnimationDecoder, GrayImage};
+use image::{AnimationDecoder, DynamicImage, GrayImage, RgbImage};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::time::Duration;
 
 pub struct GifCapture {
     frames: Vec<image::Frame>,
+    /// Time at which each frame appears, and at the end that of the whole GIF.
+    times: Vec<Duration>,
     /// Index of the next frame [`VideoCapture::grab`] will decode.
     next_idx: usize,
-    /// Frame produced by the last successful grab. `retrieve` returns it and
-    /// does not advance.
-    grabbed: Option<GrayImage>,
+    /// Index of the frame of the last successful grab. `retrieve` returns it
+    /// and does not advance.
+    grabbed: Option<usize>,
 }
 
 impl std::fmt::Debug for GifCapture {
@@ -39,15 +42,26 @@ impl GifCapture {
             return Err(VideoError::Backend("GIF contains no frames".to_string()));
         }
 
+        let mut times = vec![Duration::ZERO];
+        for frame in &frames {
+            let shown = Duration::from(frame.delay());
+            times.push(times[times.len() - 1].saturating_add(shown));
+        }
+
         Ok(Self {
             frames,
+            times,
             next_idx: 0,
             grabbed: None,
         })
     }
 
-    fn frame_gray(frame: &image::Frame) -> GrayImage {
-        image::DynamicImage::ImageRgba8(frame.buffer().clone()).into_luma8()
+    /// The grabbed frame. GIF transparency is ignored.
+    fn grabbed(&self) -> Result<DynamicImage> {
+        self.grabbed
+            .and_then(|i| self.frames.get(i))
+            .map(|frame| DynamicImage::ImageRgba8(frame.buffer().clone()))
+            .ok_or_else(|| VideoError::CaptureFailed("No frame grabbed".to_string()))
     }
 }
 
@@ -63,16 +77,52 @@ impl VideoCapture for GifCapture {
         if self.next_idx >= self.frames.len() {
             return Err(VideoError::CaptureFailed("End of stream".to_string()));
         }
-        let img = Self::frame_gray(&self.frames[self.next_idx]);
+        self.grabbed = Some(self.next_idx);
         self.next_idx += 1;
-        self.grabbed = Some(img);
         Ok(())
     }
 
     /// Return the frame from the last successful `grab`. Does not advance.
     fn retrieve(&mut self) -> Result<GrayImage> {
-        self.grabbed
-            .clone()
-            .ok_or_else(|| VideoError::CaptureFailed("No frame grabbed".to_string()))
+        Ok(self.grabbed()?.into_luma8())
+    }
+
+    fn retrieve_color(&mut self) -> Result<RgbImage> {
+        Ok(self.grabbed()?.into_rgb8())
+    }
+
+    fn frame_size(&self) -> Option<(u32, u32)> {
+        self.frames.first().map(|f| f.buffer().dimensions())
+    }
+
+    /// The average over the whole GIF, `None` when no frame states a delay.
+    fn frame_rate(&self) -> Option<f64> {
+        let total = self.times.last()?.as_secs_f64();
+        (total > 0.0).then(|| self.frames.len() as f64 / total)
+    }
+
+    fn frame_count(&self) -> Option<u64> {
+        Some(self.frames.len() as u64)
+    }
+
+    fn position(&self) -> Option<u64> {
+        Some(self.next_idx as u64)
+    }
+
+    fn timestamp(&self) -> Option<Duration> {
+        self.grabbed.map(|i| self.times[i])
+    }
+
+    fn seek_frame(&mut self, index: u64) -> Result<()> {
+        self.next_idx = super::checked_position(index, self.frames.len())?;
+        self.grabbed = None;
+        Ok(())
+    }
+
+    fn seek_time(&mut self, time: Duration) -> Result<()> {
+        let starts = &self.times[..self.frames.len()];
+        self.next_idx = starts.partition_point(|&t| t < time);
+        self.grabbed = None;
+        Ok(())
     }
 }

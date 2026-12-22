@@ -16,7 +16,7 @@
 //! The bundle adjustment module provides:
 //! - Levenberg-Marquardt optimization
 //! - Robust kernel support
-//! - Sparse Jacobian computation for efficiency
+//! - The Schur complement solver of `cv-optimize`
 //! - Configurable convergence criteria
 //!
 //! ## Example

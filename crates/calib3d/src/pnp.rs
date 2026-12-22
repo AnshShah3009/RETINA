@@ -3,7 +3,8 @@
 /// This module provides functions to estimate camera pose (rotation and translation)
 /// given a set of 3D object points and their 2D image projections.
 use crate::Result;
-use cv_core::{CameraIntrinsics, CameraModel, Pose};
+use crate::project::{camera_point_jacobian, rotation_vector_jacobian};
+use cv_core::{CameraIntrinsics, CameraModel, Distortion, LensModel, Pose};
 use cv_hal;
 use cv_runtime::RuntimeRunner;
 use nalgebra::{DMatrix, Matrix3, Matrix3x4, Matrix4, Point2, Point3, Rotation3, Vector3};
@@ -378,11 +379,54 @@ fn hartley_2d(pts: &[(f64, f64)]) -> Result<([f64; 9], Vec<(f64, f64)>)> {
 }
 
 /// Solves the PnP problem using RANSAC
+///
+/// See [`solve_pnp_ransac_lens`] for the other lens models.
 pub fn solve_pnp_ransac(
     object_points: &[Point3<f64>],
     image_points: &[Point2<f64>],
     intrinsics: &CameraIntrinsics,
-    distortion: Option<&cv_core::Distortion>,
+    distortion: Option<&Distortion>,
+    reprojection_threshold_px: f64,
+    max_iters: usize,
+) -> Result<(Pose, Vec<bool>)> {
+    solve_pnp_ransac_lens(
+        object_points,
+        image_points,
+        intrinsics,
+        distortion.unwrap_or(&Distortion::none()),
+        reprojection_threshold_px,
+        max_iters,
+    )
+}
+
+/// [`solve_pnp_ransac`] for any [`LensModel`], a fisheye lens included.
+///
+/// Errors are measured in the distorted image, in pixels. OpenCV's
+/// `fisheye::solvePnPRansac` measures them after undistortion, where a pixel
+/// near the edge of a wide lens is many times larger.
+///
+/// ```
+/// use cv_calib3d::{project_points_with_distortion, solve_pnp_ransac_lens};
+/// use cv_core::{CameraIntrinsics, FisheyeDistortion, Pose};
+/// use nalgebra::{Matrix3, Point3, Vector3};
+///
+/// let k = CameraIntrinsics::new(300.0, 300.0, 320.0, 240.0, 640, 480);
+/// let lens = FisheyeDistortion::new(0.05, -0.01, 0.0, 0.0);
+/// let pose = Pose::new(Matrix3::identity(), Vector3::new(0.1, -0.2, 1.5));
+/// let points: Vec<_> = (0..12)
+///     .map(|i| Point3::new((i % 4) as f64 - 1.5, (i / 4) as f64 - 1.0, (i % 3) as f64 * 0.4))
+///     .collect();
+/// let mut pixels = project_points_with_distortion(&points, &k, &pose, &lens).unwrap();
+/// pixels[5].x += 40.0;
+/// let (found, inliers) = solve_pnp_ransac_lens(&points, &pixels, &k, &lens, 1.0, 100).unwrap();
+/// assert!((found.translation - pose.translation).norm() < 1e-6);
+/// assert_eq!(inliers.iter().filter(|&&i| i).count(), 11);
+/// ```
+pub fn solve_pnp_ransac_lens<L: LensModel>(
+    object_points: &[Point3<f64>],
+    image_points: &[Point2<f64>],
+    intrinsics: &CameraIntrinsics,
+    distortion: &L,
     reprojection_threshold_px: f64,
     max_iters: usize,
 ) -> Result<(Pose, Vec<bool>)> {
@@ -401,12 +445,7 @@ pub fn solve_pnp_ransac(
     let mut best_count = 0usize;
     let mut best_error = f64::INFINITY;
 
-    let model = cv_core::PinholeModel::new(
-        *intrinsics,
-        distortion
-            .cloned()
-            .unwrap_or_else(cv_core::Distortion::none),
-    );
+    let model = cv_core::PinholeModel::new(*intrinsics, *distortion);
     let mut inliers = vec![false; n];
     for i in 0..iters {
         let idx = sample_unique_indices(n, sample_k, i as u64 + 11);
@@ -490,7 +529,7 @@ pub fn solve_pnp_ransac(
             / inlier_obj.len().max(1) as f64
     };
     let refined_pose = if inlier_obj.len() >= 4 {
-        match solve_pnp_refine(
+        match solve_pnp_refine_lens(
             &best_pose,
             &inlier_obj,
             &inlier_img,
@@ -508,10 +547,10 @@ pub fn solve_pnp_ransac(
     Ok((refined_pose, best_inliers))
 }
 
-fn reprojection_error_px_dist(
+fn reprojection_error_px_dist<L: LensModel>(
     extrinsics: &Pose,
     intrinsics: &CameraIntrinsics,
-    distortion: Option<&cv_core::Distortion>,
+    distortion: &L,
     object_point: &Point3<f64>,
     image_point: &Point2<f64>,
 ) -> f64 {
@@ -527,27 +566,103 @@ fn reprojection_error_px_dist(
     ((pred.x - image_point.x).powi(2) + (pred.y - image_point.y).powi(2)).sqrt()
 }
 
+/// Refines a pose on its reprojection error with Levenberg-Marquardt.
+///
+/// See [`solve_pnp_refine_lens`] for the other lens models.
 pub fn solve_pnp_refine(
     initial: &Pose,
     object_points: &[Point3<f64>],
     image_points: &[Point2<f64>],
     intrinsics: &CameraIntrinsics,
-    distortion: Option<&cv_core::Distortion>,
+    distortion: Option<&Distortion>,
+    max_iters: usize,
+) -> Result<Pose> {
+    solve_pnp_refine_lens(
+        initial,
+        object_points,
+        image_points,
+        intrinsics,
+        distortion.unwrap_or(&Distortion::none()),
+        max_iters,
+    )
+}
+
+/// [`solve_pnp_refine`] for any [`LensModel`].
+pub fn solve_pnp_refine_lens<L: LensModel>(
+    initial: &Pose,
+    object_points: &[Point3<f64>],
+    image_points: &[Point2<f64>],
+    intrinsics: &CameraIntrinsics,
+    lens: &L,
     max_iters: usize,
 ) -> Result<Pose> {
     let runner = cv_runtime::default_runner().unwrap_or_else(|_| {
         // Fallback to CPU registry on error
         cv_runtime::orchestrator::RuntimeRunner::Sync(cv_hal::DeviceId(0))
     });
-    solve_pnp_refine_ctx(
+    refine_pose(
         initial,
         object_points,
         image_points,
         intrinsics,
-        distortion,
+        lens,
         max_iters,
         &runner,
     )
+}
+
+/// The pose of a camera with any [`LensModel`], from at least four points:
+/// EPnP on the viewing rays, or P3P where EPnP has no unique answer, then
+/// [`solve_pnp_refine_lens`].
+///
+/// All points must be good matches; see [`solve_pnp_ransac_lens`] otherwise.
+/// OpenCV's `fisheye::solvePnP` minimises the error after undistortion
+/// instead, so on noisy points its pose fits the image less well.
+///
+/// # Errors
+/// Fewer than four points, points that are not finite, or pixels that the lens
+/// model cannot undistort.
+///
+/// ```
+/// use cv_calib3d::{project_points_with_distortion, solve_pnp_lens};
+/// use cv_core::{CameraIntrinsics, ExtendedDistortion, Pose};
+/// use nalgebra::{Matrix3, Point3, Vector3};
+///
+/// let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+/// let lens = ExtendedDistortion::from_slice(&[0.9, 0.3, 0.0, 0.0, 0.02, 1.2, 0.5, 0.08]).unwrap();
+/// let pose = Pose::new(Matrix3::identity(), Vector3::new(0.1, -0.2, 4.0));
+/// let points: Vec<_> = (0..9)
+///     .map(|i| Point3::new((i % 3) as f64, (i / 3) as f64, 0.0))
+///     .collect();
+/// let pixels = project_points_with_distortion(&points, &k, &pose, &lens).unwrap();
+/// let found = solve_pnp_lens(&points, &pixels, &k, &lens).unwrap();
+/// assert!((found.translation - pose.translation).norm() < 1e-8);
+/// ```
+pub fn solve_pnp_lens<L: LensModel>(
+    object_points: &[Point3<f64>],
+    image_points: &[Point2<f64>],
+    intrinsics: &CameraIntrinsics,
+    lens: &L,
+) -> Result<Pose> {
+    if object_points.len() != image_points.len() || object_points.len() < 4 {
+        return Err(cv_core::Error::InvalidInput(
+            "solve_pnp_lens needs >=4 paired points".to_string(),
+        ));
+    }
+    let objects: Vec<Vector3<f64>> = object_points.iter().map(|p| p.coords).collect();
+    let pixels: Vec<[f64; 2]> = image_points.iter().map(|p| [p.x, p.y]).collect();
+    let model = cv_core::PinholeModel::new(*intrinsics, *lens);
+    for pixel in image_points {
+        model.try_unproject(pixel, 1.0)?;
+    }
+    let Ok(initial) = PnpSolver::estimate_epnp(&objects, &pixels, &model) else {
+        // EPnP has no unique answer for a plane with a point beside it. The
+        // pose of three points that fits all of them best does.
+        let all = f64::INFINITY;
+        return solve_pnp_ransac_lens(object_points, image_points, intrinsics, lens, all, 64)
+            .map(|(pose, _)| pose);
+    };
+    solve_pnp_refine_lens(&initial, object_points, image_points, intrinsics, lens, 20)
 }
 
 /// Points per unit of work in [`solve_pnp_refine_ctx`].
@@ -559,7 +674,27 @@ pub fn solve_pnp_refine_ctx(
     object_points: &[Point3<f64>],
     image_points: &[Point2<f64>],
     intrinsics: &CameraIntrinsics,
-    distortion: Option<&cv_core::Distortion>,
+    distortion: Option<&Distortion>,
+    max_iters: usize,
+    group: &RuntimeRunner,
+) -> Result<Pose> {
+    refine_pose(
+        initial,
+        object_points,
+        image_points,
+        intrinsics,
+        distortion.unwrap_or(&Distortion::none()),
+        max_iters,
+        group,
+    )
+}
+
+fn refine_pose<L: LensModel>(
+    initial: &Pose,
+    object_points: &[Point3<f64>],
+    image_points: &[Point2<f64>],
+    intrinsics: &CameraIntrinsics,
+    distortion: &L,
     max_iters: usize,
     group: &RuntimeRunner,
 ) -> Result<Pose> {
@@ -601,29 +736,29 @@ pub fn solve_pnp_refine_ctx(
         parts.iter().sum()
     };
 
-    // `J^T J` and `J^T r` by forward differences. The perturbed poses are the
-    // same for every point, so they are built once; building them per point
-    // evaluated a sine and cosine six times for each.
+    // `J^T J` and `J^T r`. The derivative of the rotation vector is shared by
+    // all points.
     let normal_equations = |params: &[f64; 6]| {
-        let eps = 1e-7;
         let base = params_to_extrinsics(params);
-        let perturbed: [Pose; 6] = std::array::from_fn(|k| {
-            let mut p = *params;
-            p[k] += eps;
-            params_to_extrinsics(&p)
-        });
+        let by_vector = rotation_vector_jacobian(&Vector3::new(params[0], params[1], params[2]));
         let chunk = |(o, i): (&[Point3<f64>], &[Point2<f64>])| {
             let mut ata = nalgebra::Matrix6::<f64>::zeros();
             let mut atb = nalgebra::Vector6::<f64>::zeros();
             for (p3, p2) in o.iter().zip(i) {
-                let pred0 = project_point_dist(intrinsics, distortion, &base, p3);
-                let mut j = nalgebra::Matrix2x6::<f64>::zeros();
-                for (k, pose) in perturbed.iter().enumerate() {
-                    let pred1 = project_point_dist(intrinsics, distortion, pose, p3);
-                    j[(0, k)] = (pred1.x - pred0.x) / eps;
-                    j[(1, k)] = (pred1.y - pred0.y) / eps;
+                let rotated = base.rotation * p3.coords;
+                let pc = rotated + base.translation;
+                // Such a point has the same residual at every pose nearby.
+                if pc.z.abs() <= 1e-12 {
+                    continue;
                 }
-                let r = nalgebra::Vector2::new(pred0.x - p2.x, pred0.y - p2.y);
+                let pred = project_camera_point(intrinsics, distortion, &pc);
+                let by_point =
+                    camera_point_jacobian(intrinsics, distortion, &pc, pc.x / pc.z, pc.y / pc.z);
+                let mut j = nalgebra::Matrix2x6::<f64>::zeros();
+                j.fixed_view_mut::<2, 3>(0, 0)
+                    .copy_from(&(by_point * -rotated.cross_matrix() * by_vector));
+                j.fixed_view_mut::<2, 3>(0, 3).copy_from(&by_point);
+                let r = nalgebra::Vector2::new(pred.x - p2.x, pred.y - p2.y);
                 ata += j.transpose() * j;
                 atb += j.transpose() * r;
             }
@@ -712,9 +847,9 @@ fn params_to_extrinsics(params: &[f64; 6]) -> Pose {
     Pose::new(rot, t)
 }
 
-fn project_point_dist(
+fn project_point_dist<L: LensModel>(
     intrinsics: &CameraIntrinsics,
-    distortion: Option<&cv_core::Distortion>,
+    distortion: &L,
     ext: &Pose,
     p: &Point3<f64>,
 ) -> Point2<f64> {
@@ -722,9 +857,9 @@ fn project_point_dist(
     project_camera_point(intrinsics, distortion, &pc)
 }
 
-fn project_camera_point(
+fn project_camera_point<L: LensModel>(
     intrinsics: &CameraIntrinsics,
-    distortion: Option<&cv_core::Distortion>,
+    distortion: &L,
     pc: &Vector3<f64>,
 ) -> Point2<f64> {
     if pc[2].abs() <= 1e-12 {
@@ -732,11 +867,7 @@ fn project_camera_point(
     }
     let x = pc[0] / pc[2];
     let y = pc[1] / pc[2];
-    let (xd, yd) = if let Some(dist) = distortion {
-        dist.apply(x, y)
-    } else {
-        (x, y)
-    };
+    let (xd, yd) = distortion.distort(x, y);
     Point2::new(
         intrinsics.fx * xd + intrinsics.cx,
         intrinsics.fy * yd + intrinsics.cy,
@@ -771,10 +902,10 @@ impl PnpSolver {
     /// their ray-scaled camera points is recovered by Kabsch/Umeyama.
     /// Returns up to 4 candidate poses; callers must disambiguate by
     /// cheirality or reprojection.
-    pub fn estimate_p3p(
+    pub fn estimate_p3p<L: LensModel>(
         object_points: &[nalgebra::Vector3<f64>; 3],
         image_points: &[[f64; 2]; 3],
-        model: &cv_core::PinholeModel,
+        model: &cv_core::PinholeModel<L>,
     ) -> crate::Result<Vec<Pose>> {
         // Unit rays through each image point.
         let mut rays = [Vector3::zeros(); 3];
@@ -782,9 +913,10 @@ impl PnpSolver {
             let pt_img = Point2::new(image_points[i][0], image_points[i][1]);
             let pt_cam = model.unproject(&pt_img, 1.0);
             let norm = pt_cam.coords.norm();
-            if norm < 1e-12 {
+            // A pixel without an inverse in the lens model unprojects to NaN.
+            if !(norm >= 1e-12) {
                 return Err(cv_core::Error::InvalidInput(
-                    "degenerate image point at principal point".into(),
+                    "image point without a viewing ray".into(),
                 ));
             }
             rays[i] = pt_cam.coords / norm;
@@ -1006,10 +1138,10 @@ impl PnpSolver {
     /// Coplanar points are solved through their homography, like
     /// [`solve_pnp_dlt`].
     #[allow(clippy::needless_range_loop)]
-    pub fn estimate_epnp(
+    pub fn estimate_epnp<L: LensModel>(
         object_points: &[Vector3<f64>],
         image_points: &[[f64; 2]],
-        model: &cv_core::PinholeModel,
+        model: &cv_core::PinholeModel<L>,
     ) -> crate::Result<Pose> {
         let n = object_points.len();
         if n < 4 {

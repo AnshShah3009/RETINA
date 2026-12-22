@@ -1,4 +1,5 @@
 use super::distortion::{Distortion, DistortionF32};
+use super::lens::LensModel;
 use nalgebra::{Matrix3, Point2, Point3};
 
 /// Trait defining a camera model for projecting 3D points to 2D pixels and vice versa.
@@ -16,16 +17,16 @@ pub trait CameraModel<T: nalgebra::Scalar> {
     fn height(&self) -> u32;
 }
 
-/// A standard Pinhole Camera Model with radial and tangential distortion.
-/// Uses `f64` precision.
+/// A standard Pinhole Camera Model with radial and tangential distortion, or
+/// with any other [`LensModel`]. Uses `f64` precision.
 #[derive(Debug, Clone, Copy)]
-pub struct PinholeModel {
+pub struct PinholeModel<L = Distortion> {
     pub intrinsics: CameraIntrinsics,
-    pub distortion: Distortion,
+    pub distortion: L,
 }
 
-impl PinholeModel {
-    pub fn new(intrinsics: CameraIntrinsics, distortion: Distortion) -> Self {
+impl<L: LensModel> PinholeModel<L> {
+    pub fn new(intrinsics: CameraIntrinsics, distortion: L) -> Self {
         Self {
             intrinsics,
             distortion,
@@ -46,7 +47,7 @@ impl PinholeModel {
         }
         let x = point.x / z;
         let y = point.y / z;
-        let (xd, yd) = self.distortion.apply(x, y);
+        let (xd, yd) = self.distortion.distort(x, y);
         Ok(Point2::new(
             xd * self.intrinsics.fx + self.intrinsics.cx,
             yd * self.intrinsics.fy + self.intrinsics.cy,
@@ -81,7 +82,7 @@ impl PinholeModel {
         }
         let x = (pixel.x - self.intrinsics.cx) / fx;
         let y = (pixel.y - self.intrinsics.cy) / fy;
-        let (xu, yu) = self.distortion.remove_checked(x, y).ok_or_else(|| {
+        let (xu, yu) = self.distortion.undistort(x, y).ok_or_else(|| {
             crate::Error::InvalidInput(format!(
                 "cannot unproject pixel ({}, {}): the distortion model has no inverse at \
                  normalised ({x}, {y})",
@@ -92,7 +93,7 @@ impl PinholeModel {
     }
 }
 
-impl CameraModel<f64> for PinholeModel {
+impl<L: LensModel> CameraModel<f64> for PinholeModel<L> {
     fn project(&self, point: &Point3<f64>) -> Point2<f64> {
         // `CameraModel::project` returns a point, so a rejected depth is a
         // non-finite pixel rather than the principal point.

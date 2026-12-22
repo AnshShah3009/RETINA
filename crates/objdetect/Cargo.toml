@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
-description = "Object and marker detection: ArUco, ChArUco, AprilTag, HOG and Haar cascades"
+description = "Object and marker detection: ArUco, ChArUco, AprilTag, QR codes, HOG and Haar cascades"
 
 [dependencies]
 cv-core = { workspace = true }

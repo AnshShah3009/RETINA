@@ -3,15 +3,7 @@ use nalgebra::{Point3, Vector3};
 use rayon::prelude::*;
 use rstar::{AABB, RTree, RTreeObject};
 
-/// Whether a point has a position at all.
-///
-/// A non-finite coordinate is not a position: it cannot be a neighbour of
-/// anything and (measured) `rstar`'s `nearest_neighbor_iter` panics with
-/// `Option::unwrap()` on `None` when it is queried with one, so every k-NN loop
-/// in this module keeps such points out of the tree.
-fn has_position(p: &Point3<f32>) -> bool {
-    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
-}
+pub use crate::orientation::{orient_normals, orient_normals_to_viewpoint};
 
 /// Downsample a point cloud with a voxel grid.
 /// Returns a new point cloud with one point per voxel (the centroid).
@@ -109,90 +101,6 @@ pub fn estimate_normals(pc: &mut PointCloud, k: usize) {
     let points: Vec<Point3<f64>> = pc.points.iter().map(|p| p.cast::<f64>()).collect();
     let normals = crate::normals::estimate_normals_knn(&points, k);
     pc.normals = Some(normals.iter().map(|n| n.cast::<f32>()).collect());
-}
-
-/// Orient normals consistently using simple neighbor voting.
-/// Fast O(n*k) algorithm - much faster than Open3D's MST approach.
-///
-/// Points with a non-finite coordinate cannot be reached: they are left out of
-/// the search tree (querying it with one panics inside `rstar`) and keep the
-/// normal they came in with.
-pub fn orient_normals(pc: &mut PointCloud, k: usize) {
-    let n = pc.len();
-    if n < 3 {
-        return;
-    }
-
-    let mut normals = match pc.normals.take() {
-        Some(n) => n,
-        None => return,
-    };
-
-    // Build RTree
-    let wrappers: Vec<PointWrapper> = pc
-        .points
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| has_position(p))
-        .map(|(i, p)| PointWrapper(i, *p))
-        .collect();
-    let tree = RTree::bulk_load(wrappers);
-
-    // Simple propagation: start from the first point that has a position, orient
-    // all neighbors.
-    let mut visited = vec![false; n];
-    let mut queue = Vec::new();
-    if let Some(seed) = pc.points.iter().position(has_position) {
-        visited[seed] = true;
-        queue.push(seed);
-    }
-
-    while let Some(i) = queue.pop() {
-        let q = [pc.points[i].x, pc.points[i].y, pc.points[i].z];
-        let neighbors: Vec<_> = tree.nearest_neighbor_iter(q).skip(1).take(k).collect();
-
-        for nb in neighbors {
-            let j = nb.0;
-            if visited[j] {
-                continue;
-            }
-
-            // Flip if pointing opposite to current
-            if normals[j].dot(&normals[i]) < 0.0 {
-                normals[j] = -normals[j];
-            }
-            visited[j] = true;
-            queue.push(j);
-        }
-    }
-
-    // Handle unvisited (disconnected components) — run a new BFS from each
-    // unvisited seed so the entire component gets consistently oriented.
-    for i in 0..n {
-        if visited[i] || !has_position(&pc.points[i]) {
-            visited[i] = true;
-            continue;
-        }
-        visited[i] = true;
-        let mut comp_queue = vec![i];
-        while let Some(ci) = comp_queue.pop() {
-            let q = [pc.points[ci].x, pc.points[ci].y, pc.points[ci].z];
-            let neighbors: Vec<_> = tree.nearest_neighbor_iter(q).skip(1).take(k).collect();
-            for nb in neighbors {
-                let j = nb.0;
-                if visited[j] {
-                    continue;
-                }
-                if normals[j].dot(&normals[ci]) < 0.0 {
-                    normals[j] = -normals[j];
-                }
-                visited[j] = true;
-                comp_queue.push(j);
-            }
-        }
-    }
-
-    pc.normals = Some(normals);
 }
 
 /// Compute surface normals from a depth image using the cross-product method.

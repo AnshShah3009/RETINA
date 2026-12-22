@@ -3,6 +3,7 @@
 //!
 //! This crate provides comprehensive video processing capabilities:
 //! - **Optical Flow**: Motion estimation (Lucas-Kanade, dense methods)
+//! - **Alignment**: One global transform between two images (ECC)
 //! - **Background Subtraction**: Foreground/background segmentation (MOG2)
 //! - **Tracking**: Single and multi-object tracking
 //! - **Kalman Filtering**: State estimation and prediction
@@ -26,6 +27,8 @@
 
 use image::GrayImage;
 
+/// Image alignment by the enhanced correlation coefficient
+pub mod ecc;
 mod gaussian_mixture;
 /// Kalman filter implementations
 pub mod kalman;
@@ -37,6 +40,7 @@ pub mod optical_flow;
 pub mod tracking;
 
 pub use cv_core::{Error, Result};
+pub use ecc::*;
 pub use kalman::{DynamicKalmanFilter, ExtendedKalmanFilter, KalmanFilter, KalmanFilterState};
 pub use optical_flow::*;
 pub use tracking::*;

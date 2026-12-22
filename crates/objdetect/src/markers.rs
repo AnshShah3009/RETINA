@@ -76,8 +76,9 @@ pub struct AprilTagDetection {
     /// Quarter turns clockwise that bring the tag upright, as
     /// [`ArucoDetection::rotation_cw`].
     pub rotation_cw: u8,
-    /// Hamming distance to the tag's code. Always 0: OpenCV's AprilTag
-    /// dictionaries allow no bit correction, so only exact codes are read.
+    /// Payload cells that differ from the tag's code: at most 1 for 16h5, 2
+    /// for 25h9 and 36h10, 3 for 36h11, OpenCV 5.1's correction with its
+    /// default parameters. (Up to 4.13 OpenCV read exact codes only.)
     pub hamming: u8,
     /// Image-space corners of the tag, in the tag's own orientation, as
     /// [`ArucoDetection::corners`].
@@ -463,19 +464,25 @@ pub fn draw_apriltag(family: AprilTagFamily, id: u16, cell_size: u32) -> Result<
 /// Detect all AprilTags of the given family in an image.
 ///
 /// Runs [`ArucoDetector`] with the family's `DICT_APRILTAG_*` dictionary, as
-/// OpenCV's `detectMarkers` does: only exact codes are accepted.
+/// OpenCV's `detectMarkers` does. Tags with a few wrong cells are read too;
+/// [`AprilTagDetection::hamming`] tells how many. For the highest certainty
+/// keep the ones with 0.
 pub fn detect_apriltags(
     image: &GrayImage,
     family: AprilTagFamily,
 ) -> Result<Vec<AprilTagDetection>> {
-    Ok(detect(image, family.dictionary())?
-        .into_iter()
-        .map(|m| {
-            let (id, rotation_cw, corners, center) = detection_fields(&m);
+    let (w, h) = image_size(image)?;
+    let (tags, identities, _) =
+        ArucoDetector::new(family.dictionary()).detect_gray_identified(image.as_raw(), w, h)?;
+    Ok(tags
+        .iter()
+        .zip(identities)
+        .map(|(m, identity)| {
+            let (id, rotation_cw, corners, center) = detection_fields(m);
             AprilTagDetection {
                 id,
                 rotation_cw,
-                hamming: 0,
+                hamming: identity.errors as u8,
                 corners,
                 center,
             }
@@ -494,11 +501,17 @@ fn draw_marker_image(dictionary: ArucoDictionary, id: u16, cell_size: u32) -> Re
         .ok_or_else(|| Error::AlgorithmError("marker image size".to_string()))
 }
 
-fn detect(image: &GrayImage, dictionary: ArucoDictionary) -> Result<Vec<DetectedMarker>> {
+/// `(width, height)` of an image that must not be empty.
+fn image_size(image: &GrayImage) -> Result<(usize, usize)> {
     let (w, h) = (image.width() as usize, image.height() as usize);
     if w == 0 || h == 0 {
         return Err(Error::AlgorithmError("empty image".to_string()));
     }
+    Ok((w, h))
+}
+
+fn detect(image: &GrayImage, dictionary: ArucoDictionary) -> Result<Vec<DetectedMarker>> {
+    let (w, h) = image_size(image)?;
     let tensor = CpuTensor::from_vec(image.as_raw().clone(), TensorShape::new(1, h, w))?;
     ArucoDetector::new(dictionary).detect_u8(&tensor)
 }

@@ -412,7 +412,7 @@ pub fn draw_text(img: &mut RgbImage, text: &str, origin: (i32, i32), scale: u32,
         for row in 0..8u32 {
             let byte = glyph[row as usize];
             for col in 0..8u32 {
-                if byte & (0x80 >> col) != 0 {
+                if byte & (1 << col) != 0 {
                     for sy in 0..scale {
                         for sx in 0..scale {
                             put_pixel_safe(
@@ -446,7 +446,7 @@ pub fn draw_text_gray(img: &mut GrayImage, text: &str, origin: (i32, i32), scale
         for row in 0..8u32 {
             let byte = glyph[row as usize];
             for col in 0..8u32 {
-                if byte & (0x80 >> col) != 0 {
+                if byte & (1 << col) != 0 {
                     for sy in 0..scale {
                         for sx in 0..scale {
                             put_pixel_gray_safe(
@@ -587,6 +587,38 @@ mod tests {
             }
         }
         assert!(found_white, "Text should produce visible pixels");
+    }
+
+    /// Asymmetric glyphs, as they read on paper.
+    #[test]
+    fn text_is_not_mirrored() {
+        let want = [
+            "#######...####..",
+            ".##...#..##..##.",
+            ".##.#...##......",
+            ".####...##......",
+            ".##.#...##..###.",
+            ".##......##..##.",
+            "####......#####.",
+            "................",
+        ];
+        let row = |y: u32, scale: u32, lit: &dyn Fn(u32, u32) -> bool| -> String {
+            (0..16)
+                .map(|x| if lit(x * scale, y * scale) { '#' } else { '.' })
+                .collect()
+        };
+        for scale in [1, 3] {
+            let mut color = RgbImage::new(16 * scale, 8 * scale);
+            draw_text(&mut color, "FG", (0, 0), scale, WHITE);
+            let mut gray = GrayImage::new(16 * scale, 8 * scale);
+            draw_text_gray(&mut gray, "FG", (0, 0), scale, 255);
+            for (y, want) in (0..).zip(want) {
+                let got = row(y, scale, &|x, y| color.get_pixel(x, y) == &Rgb(WHITE));
+                assert_eq!(got, want, "colour, scale {scale}, row {y}");
+                let got = row(y, scale, &|x, y| gray.get_pixel(x, y)[0] == 255);
+                assert_eq!(got, want, "gray, scale {scale}, row {y}");
+            }
+        }
     }
 
     #[test]

@@ -86,13 +86,12 @@ fn bundle_adjust_holds_the_first_camera() {
         let (mut state, _) = scene();
         let before = state.cameras[0];
         let e0 = state.total_reprojection_error();
-        bundle_adjust(&mut state, &config);
+        bundle_adjust(&mut state, &config).unwrap();
         let e1 = state.total_reprojection_error();
         let after = state.cameras[0];
         let dt = (after.translation - before.translation).norm();
         let dr = after.rotation.angle_to(&before.rotation);
         assert!(
-            // The pose round-trips through axis-angle parameters: ~1e-15.
             dt < 1e-12 && dr < 1e-12,
             "robust={}: camera 0 moved by {dt:.3e} (translation), {dr:.3e} rad",
             config.robust_kernel

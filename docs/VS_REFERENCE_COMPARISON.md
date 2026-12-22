@@ -160,6 +160,12 @@ area-by-area, not a verdict on either project.
 
 ## 9. Bundle adjustment
 
+> **Out of date since December 2026:** `cv-sfm` and `cv-slam` now adjust with
+> `cv_optimize::BundleProblem`, which has analytic derivatives, a Schur complement
+> over the points, a sparse block Cholesky factorisation and a choice of robust
+> kernels, and the mapper has a local window. Of the rows below, marginalisation
+> and the GPU solver are still missing.
+
 | Capability | Verdict | Workspace pointer | visloc-rs pointer | Notes |
 |---|---|---|---|---|
 | BA problem representation (cameras + landmarks + observations) | PRESENT and comparable | WS: `crates/sfm/src/bundle_adjustment.rs:9` `Landmark`, `:30` `SfMState`, `add_landmark` `:51`, `to_parameters` `:105` / `from_parameters` `:131` | REF: `pipelines/slam/src/bundle.rs:1266` `BundleAdjustment`; `pipelines/slam/src/colmap_incremental/bundle_adjustment.rs:151` `BundleAdjustmentConfig`, `:286` `BundleAdjustmentOptions` | |
@@ -425,7 +431,7 @@ IMU measurement, cannot run a loop closure through the driver, cannot reset a se
 and has no metric-scale backend. The reference can do all four. Everything else in this
 document is a feature gap; this is an architectural one.
 
-**2. Bundle adjustment numerics.** The workspace solves the normal equations with
+**2. Bundle adjustment numerics.** (Closed in December 2026 except for the GPU path, see section 9.) The workspace solves the normal equations with
 conjugate gradients over a finite-difference Jacobian
 (`crates/sfm/src/bundle_adjustment.rs:211`, `:594`). The reference eliminates landmarks
 analytically via the Schur complement, Cholesky-solves the camera block

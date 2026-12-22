@@ -1,0 +1,434 @@
+//! The robust estimator behind the `*_usac` functions and the affine and
+//! similarity fits: hypotheses from minimal samples, a choice of scores, and
+//! refits of every new best model.
+
+use crate::Result;
+use crate::usac::{LocalOptimMethod, ScoreMethod, UsacResult, UsacSampling, compute_neighbors};
+use cv_core::Error;
+use nalgebra::Point2;
+
+/// How the robust estimators search: [`crate::find_homography_usac`],
+/// [`crate::find_fundamental_mat_usac`], [`crate::find_essential_mat_usac`],
+/// [`crate::solve_pnp_usac`], [`crate::estimate_affine_2d`],
+/// [`crate::estimate_affine_partial_2d`], [`crate::estimate_affine_3d`] and
+/// [`crate::estimate_similarity_3d`].
+///
+/// The default counts what `cv::USAC_DEFAULT` counts: uniform samples, the MSAC
+/// score and local optimisation.
+///
+/// ```
+/// use cv_calib3d::{ScoreMethod, UsacOptions};
+///
+/// let options = UsacOptions { scoring: ScoreMethod::Magsac, ..UsacOptions::new(2.0) };
+/// assert_eq!(options.threshold, 2.0);
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct UsacOptions {
+    /// Largest error of an inlier, in the units of the target points: pixels
+    /// for images. [`ScoreMethod::Lmeds`] ignores it.
+    pub threshold: f64,
+    /// Probability of having drawn a sample without outliers.
+    pub confidence: f64,
+    /// Bound on the number of samples.
+    pub max_iterations: usize,
+    /// What makes a model better than another.
+    ///
+    /// - `Ransac`: more inliers, then smaller errors.
+    /// - `Msac`: the squared errors, each limited to the squared threshold.
+    /// - `Magsac`: the MSAC score averaged over all thresholds up to
+    ///   `threshold`, which matters less when that is too large.
+    /// - `Lmeds`: the median error. Needs no threshold, and at most half of the
+    ///   points may be outliers.
+    pub scoring: ScoreMethod,
+    /// How samples are drawn. `Napsac` takes neighbouring points, which helps
+    /// when the inliers form clusters in the source points.
+    /// `ProgressiveNapsac` takes them in every second sample.
+    pub sampling: UsacSampling,
+    /// Refits of every new best model to its inliers. `InnerAndIterLo` also
+    /// tries random subsets of them. The final model is always a refit.
+    pub local_optim: LocalOptimMethod,
+    /// The same seed gives the same result.
+    pub seed: u64,
+}
+
+impl UsacOptions {
+    /// The defaults with this inlier threshold.
+    pub fn new(threshold: f64) -> Self {
+        Self {
+            threshold,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for UsacOptions {
+    fn default() -> Self {
+        Self {
+            threshold: 3.0,
+            confidence: 0.999,
+            max_iterations: 5000,
+            scoring: ScoreMethod::Msac,
+            sampling: UsacSampling::Uniform,
+            local_optim: LocalOptimMethod::InnerLo,
+            seed: 0,
+        }
+    }
+}
+
+/// Points per call of [`Problem::squared_errors`].
+pub(crate) const BLOCK: usize = 64;
+
+/// A model to fit to point correspondences.
+pub(crate) trait Problem {
+    type Model: Clone;
+    /// Size of a minimal sample.
+    const SAMPLE: usize;
+
+    fn len(&self) -> usize;
+
+    /// The models that fit a minimal sample exactly.
+    fn solve(&self, sample: &[usize], models: &mut Vec<Self::Model>);
+
+    /// The least-squares model of `inliers`, near `start`.
+    fn refit(&self, inliers: &[usize], start: &Self::Model) -> Option<Self::Model>;
+
+    /// Squared errors of at most [`BLOCK`] points. `NaN` counts as an outlier.
+    fn squared_errors(
+        &self,
+        model: &Self::Model,
+        points: impl Iterator<Item = usize>,
+        out: &mut [f64],
+    );
+
+    /// Where the points are, for [`UsacSampling::Napsac`].
+    fn positions(&self) -> Vec<Point2<f64>>;
+}
+
+/// Deterministic sampler of distinct indices.
+pub(crate) struct Sampler(pub u64);
+
+impl Sampler {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % n
+    }
+
+    /// `out.len()` distinct indices below `n`.
+    fn draw(&mut self, n: usize, out: &mut [usize]) {
+        for i in 0..out.len() {
+            loop {
+                let index = self.below(n);
+                if !out[..i].contains(&index) {
+                    out[i] = index;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct Search<'a, P: Problem> {
+    problem: &'a P,
+    options: &'a UsacOptions,
+    /// Squared inlier threshold.
+    limit: f64,
+    /// Errors, for the median.
+    errors: Vec<f64>,
+    /// Points for [`Search::is_hopeless`], or none.
+    probe: Vec<usize>,
+}
+
+impl<P: Problem> Search<'_, P> {
+    /// The cost of points with these squared errors, at most one per point.
+    fn limited(&self, errors: &[f64]) -> f64 {
+        let per_limit = 1.0 / self.limit;
+        // `min` returns the other operand for a NaN.
+        let relative = errors.iter().map(|e| (e * per_limit).min(1.0));
+        match self.options.scoring {
+            // An inlier costs less than one point in total, so that the count
+            // decides and the errors break ties.
+            ScoreMethod::Ransac => {
+                let per_point = 1.0 / self.problem.len() as f64;
+                relative
+                    .map(|u| if u < 1.0 { u * per_point } else { 1.0 })
+                    .sum()
+            }
+            // The integral of min(e^2 / t^2, 1) over t from 0 to the threshold,
+            // for u = (e / threshold)^2.
+            ScoreMethod::Magsac => relative.map(|u| 2.0 * u.sqrt() - u).sum(),
+            ScoreMethod::Msac | ScoreMethod::Lmeds => relative.sum(),
+        }
+    }
+
+    /// Whether a few random points say that a model is worse than `best`. They
+    /// cost three standard deviations more than they would if it were as good.
+    fn is_hopeless(&self, model: &P::Model, best: f64) -> bool {
+        if self.probe.is_empty() || !best.is_finite() {
+            return false;
+        }
+        let mut errors = [0.0; BLOCK];
+        self.problem
+            .squared_errors(model, self.probe.iter().copied(), &mut errors);
+        let mean = best / self.problem.len() as f64;
+        let expected = mean * BLOCK as f64;
+        self.limited(&errors) > expected + 3.0 * (expected * (1.0 - mean)).max(0.0).sqrt()
+    }
+
+    /// The cost of a model, or infinity once it passes `best`.
+    fn cost(&mut self, model: &P::Model, best: f64) -> f64 {
+        let n = self.problem.len();
+        let median = self.options.scoring == ScoreMethod::Lmeds;
+        self.errors.clear();
+        let mut cost = 0.0;
+        let mut block = [0.0; BLOCK];
+        let mut start = 0;
+        while start < n {
+            let end = n.min(start + BLOCK);
+            let errors = &mut block[..end - start];
+            self.problem.squared_errors(model, start..end, errors);
+            if median {
+                let known = |e: &f64| if e.is_nan() { f64::INFINITY } else { *e };
+                self.errors.extend(errors.iter().map(known));
+            } else {
+                cost += self.limited(errors);
+            }
+            if cost >= best {
+                return f64::INFINITY;
+            }
+            start = end;
+        }
+        if median {
+            let middle = n / 2;
+            let (below, upper, _) = self.errors.select_nth_unstable_by(middle, f64::total_cmp);
+            let upper = *upper;
+            cost = if n % 2 == 1 {
+                upper
+            } else {
+                0.5 * (upper + below.iter().copied().fold(0.0, f64::max))
+            };
+        }
+        cost
+    }
+
+    /// The largest squared error of an inlier for a model of this cost.
+    fn band(&self, cost: f64) -> f64 {
+        if self.options.scoring != ScoreMethod::Lmeds {
+            return self.limit;
+        }
+        // The robust standard deviation of Rousseeuw and Leroy, times 2.5.
+        let spare = (self.problem.len() - P::SAMPLE).max(1) as f64;
+        let sigma = 2.5 * 1.4826 * (1.0 + 5.0 / spare) * cost.sqrt();
+        sigma.powi(2).max(1e-24)
+    }
+
+    fn inliers(&self, model: &P::Model, limit: f64) -> Vec<usize> {
+        let n = self.problem.len();
+        let mut block = [0.0; BLOCK];
+        let mut found = Vec::new();
+        for start in (0..n).step_by(BLOCK) {
+            let end = n.min(start + BLOCK);
+            let errors = &mut block[..end - start];
+            self.problem.squared_errors(model, start..end, errors);
+            found.extend(
+                (start..end)
+                    .zip(&*errors)
+                    .filter(|(_, e)| **e <= limit)
+                    .map(|(i, _)| i),
+            );
+        }
+        found
+    }
+
+    /// Refits `best` to its inliers while that lowers the cost.
+    fn optimize(&mut self, best: &mut (P::Model, f64), method: LocalOptimMethod, seed: u64) {
+        let attempt = |search: &mut Self, best: &mut (P::Model, f64), chosen: &[usize]| {
+            if chosen.len() < P::SAMPLE {
+                return false;
+            }
+            let Some(model) = search.problem.refit(chosen, &best.0) else {
+                return false;
+            };
+            let cost = search.cost(&model, best.1);
+            let better = cost < best.1;
+            if better {
+                *best = (model, cost);
+            }
+            better
+        };
+        if method == LocalOptimMethod::InnerAndIterLo {
+            let mut sampler = Sampler(seed);
+            let inliers = self.inliers(&best.0, self.band(best.1));
+            let size = (inliers.len() / 2).min(2 * P::SAMPLE + 4);
+            if size > P::SAMPLE {
+                let mut picks = vec![0; size];
+                for _ in 0..10 {
+                    sampler.draw(inliers.len(), &mut picks);
+                    let subset: Vec<usize> = picks.iter().map(|&i| inliers[i]).collect();
+                    attempt(self, best, &subset);
+                }
+            }
+        }
+        // A sample of close points extrapolates badly. A wider band first
+        // recovers the inliers that its model misses.
+        let wide = self.inliers(&best.0, 4.0 * self.band(best.1));
+        attempt(self, best, &wide);
+        for _ in 0..10 {
+            let before = best.1;
+            let inliers = self.inliers(&best.0, self.band(before));
+            // The search only ranks models, and its winner is refitted to the end.
+            if !attempt(self, best, &inliers) || best.1 > 0.99 * before {
+                break;
+            }
+        }
+    }
+}
+
+/// Samples needed to draw one free of outliers with the given confidence.
+fn samples_needed(inliers: usize, n: usize, sample: usize, confidence: f64) -> f64 {
+    let clean = (inliers as f64 / n as f64).powi(sample as i32);
+    if clean >= 1.0 {
+        return 1.0;
+    }
+    ((1.0 - confidence.clamp(0.0, 1.0 - 1e-12)).ln() / (1.0 - clean).ln()).max(1.0)
+}
+
+/// Finds the model that `problem`'s points agree on best.
+pub(crate) fn search<P: Problem>(
+    problem: &P,
+    options: &UsacOptions,
+) -> Result<UsacResult<P::Model>> {
+    let n = problem.len();
+    if n < P::SAMPLE {
+        return Err(Error::InvalidInput(format!(
+            "at least {} correspondences are needed, got {n}",
+            P::SAMPLE
+        )));
+    }
+    if !(options.threshold > 0.0 && options.threshold.is_finite()) {
+        return Err(Error::InvalidInput(format!(
+            "the inlier threshold must be positive, got {}",
+            options.threshold
+        )));
+    }
+    if !(0.0..=1.0).contains(&options.confidence) {
+        return Err(Error::InvalidInput(format!(
+            "the confidence must be between 0 and 1, got {}",
+            options.confidence
+        )));
+    }
+    let neighbors = if options.sampling == UsacSampling::Uniform {
+        Vec::new()
+    } else {
+        compute_neighbors(&problem.positions(), 3 * P::SAMPLE)
+    };
+    // In progressive sampling only every second sample counts.
+    let draws = if options.sampling == UsacSampling::ProgressiveNapsac {
+        2.0
+    } else {
+        1.0
+    };
+
+    let mut search = Search {
+        problem,
+        options,
+        limit: options.threshold * options.threshold,
+        errors: Vec::new(),
+        probe: Vec::new(),
+    };
+    let mut sampler = Sampler(options.seed ^ 0x9e37_79b9_7f4a_7c15);
+    if n >= 4 * BLOCK && options.scoring != ScoreMethod::Lmeds {
+        search.probe = vec![0; BLOCK];
+        sampler.draw(n, &mut search.probe);
+    }
+    let mut sample = vec![0; P::SAMPLE];
+    let mut models = Vec::new();
+    let mut best: Option<(P::Model, f64)> = None;
+    let mut needed = options.max_iterations as f64;
+    let mut iterations = 0;
+    while (iterations as f64) < needed {
+        iterations += 1;
+        let near = match options.sampling {
+            UsacSampling::Uniform => None,
+            UsacSampling::ProgressiveNapsac if iterations % 2 == 0 => None,
+            _ => {
+                let center = sampler.below(n);
+                Some((center, &neighbors[center])).filter(|(_, near)| near.len() >= P::SAMPLE)
+            }
+        };
+        match near {
+            Some((center, near)) => {
+                sampler.draw(near.len(), &mut sample[1..]);
+                sample[0] = center;
+                for index in &mut sample[1..] {
+                    *index = near[*index];
+                }
+            }
+            None => sampler.draw(n, &mut sample),
+        }
+        models.clear();
+        problem.solve(&sample, &mut models);
+        let mut improved = false;
+        for model in models.drain(..) {
+            let limit = best.as_ref().map_or(f64::INFINITY, |b| b.1);
+            if search.is_hopeless(&model, limit) {
+                continue;
+            }
+            let cost = search.cost(&model, limit);
+            if cost < limit {
+                best = Some((model, cost));
+                improved = true;
+            }
+        }
+        let Some(best) = best.as_mut().filter(|_| improved) else {
+            continue;
+        };
+        if options.local_optim != LocalOptimMethod::Null {
+            search.optimize(best, options.local_optim, sampler.0);
+        }
+        let inliers = search.inliers(&best.0, search.band(best.1)).len();
+        needed = needed.min(draws * samples_needed(inliers, n, P::SAMPLE, options.confidence));
+    }
+    let Some(mut best) = best else {
+        return Err(Error::AlgorithmError(
+            "no sample of the points gives a model".into(),
+        ));
+    };
+    search.optimize(&mut best, LocalOptimMethod::InnerLo, 0);
+    // The scores of MAGSAC and LMedS have their minimum elsewhere. End with the
+    // least-squares model of the inliers for them too, unless it loses some.
+    let (mut model, mut score) = best;
+    let band = search.band(score);
+    let mut inliers = search.inliers(&model, band);
+    for _ in 0..10 {
+        let Some(refit) = problem.refit(&inliers, &model) else {
+            break;
+        };
+        let found = search.inliers(&refit, band);
+        if found.len() < inliers.len() {
+            break;
+        }
+        score = search.cost(&refit, f64::INFINITY);
+        model = refit;
+        if found == inliers {
+            break;
+        }
+        inliers = found;
+    }
+    if inliers.len() < P::SAMPLE {
+        return Err(Error::AlgorithmError("no model has enough inliers".into()));
+    }
+    let mut mask = vec![false; n];
+    for &i in &inliers {
+        mask[i] = true;
+    }
+    Ok(UsacResult {
+        model,
+        inliers: inliers.len(),
+        score,
+        mask,
+        iterations,
+    })
+}

@@ -83,8 +83,48 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   OpenCV's MOG2.
 - `cv-hal`: `gaussian_blur_with_border` and `sobel_with_border` on every backend.
 
+- `cv-objdetect`: QR codes. `QrDetector` finds and reads every version at any angle,
+  tilted or mirrored, several per image; `QrEncoder` writes them.
+- `cv-objdetect`: the remaining ArUco dictionaries of OpenCV 5.1 (1000-marker sets,
+  7x7, `ARUCO_ORIGINAL`, `ARUCO_MIP_36h12`); `ArucoDetector::detect_with_confidence`.
+- `cv-core`, `cv-calib3d`: `LensModel` with OpenCV's 14-coefficient lens and the
+  fisheye lens, for projection, undistortion, PnP and calibration
+  (`calibrate_camera_extended`, `calibrate_camera_fisheye`);
+  `get_optimal_new_camera_matrix` and its fisheye counterpart.
+- `cv-calib3d`: `UsacOptions` with RANSAC, MSAC, MAGSAC and LMedS scoring for
+  homography, fundamental, essential and PnP; robust affine and similarity fits in
+  2-D and 3-D.
+- `cv-pointcloud`: `segment_shapes` (several planes, spheres or cylinders),
+  `region_growing`, `farthest_point_sampling`, `bounding_sphere`, `median_spacing`,
+  `orient_normals_to_viewpoint`.
+- `cv-3d`: `DepthRegistration` lines a depth image up with a colour camera,
+  `warp_frame` moves one to another place; `ball_pivoting_radii`.
+- `cv-rendering`: `render_mesh`, `draw_mesh` and `render_mesh_depth` on the CPU.
+- `cv-videoio`: colour frames, frame times and exact seeking; `create_video` writes
+  H.264, H.265, VP9, AV1, MPEG-4, Motion JPEG and lossless FFV1. Both use the
+  installed `ffmpeg` program, nothing is linked. `list_cameras` lists Linux cameras
+  without opening them.
+- `cv-io`: `read_splat` and `write_splat`.
+- `cv-imgproc`: `ColorModel::Oklab`; `alpha_composite` with the 13 Porter-Duff
+  operators; `phase_correlate`. `cv-video`: `find_transform_ecc` aligns two images.
+
 ### Changed
 
+- **Breaking:** the Python package `cv_native` is rebuilt around NumPy arrays, with
+  one submodule per domain, type stubs, and Python 3.10 or later. The `Py*` classes
+  are gone. See [docs/PYTHON.md](docs/PYTHON.md).
+- **Breaking:** `ArucoDictionary` and `ColorModel` have new variants, and
+  `DetectorParameters` a new field, `valid_bit_id_threshold`.
+- `warp_affine` with nearest interpolation rounds exact halves to even, and
+  `corner_subpix` gives the bits of OpenCV 5.1; both followed 4.13.
+- Camera calibration has analytic derivatives and runs until it converges.
+- `BlockMatcher` with its default options runs on the CPU: the GPU kernel has no
+  uniqueness test and used to ignore the option.
+- **Breaking:** `cv-sfm`: `bundle_adjust` uses `cv_optimize`'s `BundleProblem`
+  and returns its report or an error. `BundleAdjustmentConfig` loses `lambda` and
+  `use_sparsity`, `MapperConfig` loses `ba_use_sparsity`, and
+  `convergence_threshold` is now relative to the cost. `bundle_adjust_ctx` and the
+  parameter, residual and Jacobian methods of `SfMState` are gone.
 - `cv-plot`: `Plot::save` picks the format from the file extension; it wrote SVG
   into `.png` files.
 - **Breaking:** `GpuContext::create_compute_pipeline` returns a `ComputeKernel`
@@ -160,6 +200,18 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- AprilTags with a few wrong cells are read, with OpenCV 5.1's limits, and
+  `AprilTagDetection::hamming` counts them.
+- `draw_text` no longer mirrors its characters.
+- `orient_normals` spreads the sign along a minimum spanning tree, as Open3D does. It
+  left up to 1604 of 2500 normals of a cube on the wrong side.
+- `BlockMatcher` on a GPU honours the metric, the full disparity range and even
+  block sizes, or leaves the work to the CPU.
+- `estimate_two_view_geometry` refines its motion to the minimum of the Sampson
+  distance.
+- `cv_3d::is_gpu_available` and `gpu_info` no longer create a GPU device per call.
+- The linked FFmpeg backend honours the colour matrix and rotation of a video.
+- The V4L2 test uses a camera only when `CV_VIDEOIO_V4L2_DEVICE` names one.
 - `cv-dnn`: colour models got grey images from `DnnNet::preprocess`.
 - `cv-imgproc`: Gaussian blur, Sobel and morphology honour the border on a GPU; they
   replicated the edge. `remap` handles infinite and NaN coordinates.
@@ -381,6 +433,12 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Performance
 
+- `cv-imgproc` uses AVX2 when the CPU has it: at opt-level 3 and on one thread, warps
+  are 5 to 10 times faster, 5x5 box filters about 16 and grey conversion 11.
+- ArUco, AprilTag and ChArUco detection is 3.7 times faster at 640x480.
+- The linked FFmpeg backend decodes with several threads, 5.7 times faster at 1080p.
+- `cv-sfm`: bundle adjustment of 100 cameras and 10,000 points takes 0.1 s
+  instead of 6.6 s, and mapping rendered scenes about half the time.
 - GPU brute-force k-NN is 1.3 to 3.4 times faster up to k = 32, and 7 to 36 times at
   k = 128 (RTX 5070 Ti).
 - `PoseGraph` is sparse: 400 nodes take 23 ms instead of 36 s.

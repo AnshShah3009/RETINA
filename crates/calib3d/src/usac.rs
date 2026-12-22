@@ -32,13 +32,11 @@ pub enum LocalOptimMethod {
 
 /// Scoring method — the family a scorer implements.
 ///
+/// [`UsacOptions`](crate::UsacOptions) selects one by name.
+///
 /// Not consumed by [`estimate_usac`]: which family a scorer belongs to is the
-/// caller's choice, expressed by which closure they pass. The variant list is
-/// kept because it names the four score measures the crate's scorers implement
-/// ([`scorers::score_ransac`], `score_msac`, [`scorers::score_magsac`] and LMedS,
-/// which has no scorer here) and a caller selecting one by name needs the set to
-/// be closed and documented. It was previously stored in a `UsacParams::score`
-/// field that nothing read.
+/// caller's choice, expressed by which closure they pass. It was previously
+/// stored in a `UsacParams::score` field that nothing read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ScoreMethod {
     /// Classic RANSAC: count inliers with hard threshold
@@ -240,7 +238,7 @@ where
 }
 
 /// Compute k-nearest neighbors for NAPSAC sampling
-fn compute_neighbors(points: &[Point2<f64>], k: usize) -> Vec<Vec<usize>> {
+pub(crate) fn compute_neighbors(points: &[Point2<f64>], k: usize) -> Vec<Vec<usize>> {
     let n = points.len();
     if n <= 1 {
         return vec![Vec::new(); n];

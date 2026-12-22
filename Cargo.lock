@@ -1946,11 +1946,13 @@ dependencies = [
  "cv-core",
  "cv-hal",
  "cv-runtime",
+ "fearless_simd",
  "image",
  "nalgebra",
  "pollster",
  "rand 0.10.5",
  "rayon",
+ "rustfft",
  "tracing",
  "wide",
 ]
@@ -2048,6 +2050,7 @@ dependencies = [
  "cv-math",
  "hashbrown 0.17.2",
  "nalgebra",
+ "rand 0.10.5",
  "rayon",
  "rstar",
 ]
@@ -2061,10 +2064,13 @@ dependencies = [
  "cv-dnn",
  "cv-features",
  "cv-geometry2d",
+ "cv-hal",
  "cv-imgproc",
  "cv-math",
  "cv-optimize",
  "cv-photo",
+ "cv-pointcloud",
+ "cv-registration",
  "cv-runtime",
  "cv-signal",
  "cv-slam",
@@ -2073,7 +2079,7 @@ dependencies = [
  "nalgebra",
  "numpy",
  "pyo3",
- "rustfft",
+ "rayon",
 ]
 
 [[package]]
@@ -2175,6 +2181,7 @@ version = "0.2.0"
 dependencies = [
  "cv-core",
  "cv-hal",
+ "fearless_simd",
  "image",
  "nalgebra",
  "pollster",

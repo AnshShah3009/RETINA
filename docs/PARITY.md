@@ -810,3 +810,25 @@ Worth stating plainly: the agent that wrote this harness stopped at its turn lim
 with it **not running at all**, and the failure surfaced as a `ValueError` rather
 than a comparison. A parity script that raises is worse than no script, because it
 looks like progress.
+
+## Where results differ from OpenCV 5.1 on purpose
+
+Values that agree are held by the `*_opencv*` tests of each crate. These do not:
+
+* **QR codes** (`cv_objdetect::qr`) are not a port. Corners are the outer edges of
+  the symbol, which OpenCV misses by 0.7 to 2.1 px on the stored views. OpenCV's table
+  puts the last alignment pattern of version 21 at 92; the standard says 94.
+* **`DepthRegistration`** rounds in f64. OpenCV's `registerDepth` with lens distortion
+  differs in 3 of 30,000 pixels.
+* **`warp_frame`** takes `u16` as millimetres and motions in metres, and accepts 65535.
+* **`region_growing`** leaves out a region above `max_size`, where OpenCV stops.
+* **`render_mesh`** cuts triangles at the near plane; OpenCV does not.
+* **`bounding_sphere`** is the exact smallest one; OpenCV's is up to 1.4 % larger.
+* **`orient_normals`** turns each unconnected part outward from its highest point.
+* **`phase_correlate`** centres odd sizes as the 5.x branch does; release 5.1.0 is
+  half a pixel off there.
+* **`find_transform_ecc`** honours the sample mask and keeps the pyramid in f32.
+* **`get_optimal_new_camera_matrix`** undistorts until it converges, where OpenCV stops
+  after five steps.
+* **Colour video** is RGB, and H.264 with an odd size is an error, where OpenCV
+  cuts the last row or column.

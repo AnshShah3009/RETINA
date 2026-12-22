@@ -81,13 +81,24 @@ capped, deterministic tie-break) was chosen from a sweep on the 150-view
 300 and 600 are faster but cost real accuracy, so 800 keeps the uncapped
 rotation error while still cutting the run.
 
+The timings above were taken with the former solver, conjugate gradients on the
+whole of `J^T J`. `bundle_adjust` now eliminates the points with a Schur
+complement (`cv_optimize::BundleProblem`). Synthetic scenes, points seen by up to
+six neighbouring cameras, noise of half a pixel, at most 30 iterations, release
+build, machine shared with other work:
+
+| cameras / points | wrong points | before | now |
+| ---: | ---: | ---: | ---: |
+| 10 / 1,000 | 0 | 747 ms | 6 ms |
+| 30 / 3,000 | 0 | 2.3 s | 24 ms |
+| 100 / 10,000 | 0 | 6.6 s | 107 ms |
+| 100 / 10,000 | 10 %, dropped | 14.2 s | 443 ms |
+
 ## What is still serial
 
 * The 8 ORB pyramid levels are still processed one after another; parallelising
   them would nest inside rayon's own pool and needs a decision about
   oversubscription, not a `par_iter`.
-* Local BA reuses the global solver for a small window — correct, but the next
-  real speedup is a genuinely local solve.
 * `cv-localization` and `cv-sfm` use no GPU at all. The 38 kernels in
   `crates/hal/src/gpu_kernels` are exercised by the HAL tests (and by the
   two-GPU parity test), not by these pipelines. PnP RANSAC and descriptor

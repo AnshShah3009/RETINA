@@ -19,6 +19,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Ball Pivoting Algorithm
 ///
+/// [`ball_pivoting_radii`] with a single ball. A radius that is not positive
+/// gives a mesh without faces.
+///
 /// Uses the cloud's normals to decide which side of the surface the ball
 /// rolls on (as Open3D's `create_from_point_cloud_ball_pivoting` requires).
 /// A cloud without normals gets them from
@@ -26,6 +29,66 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// half-space - adequate for a height field, not for a closed object, so pass
 /// oriented normals for those.
 pub fn ball_pivoting(cloud: &PointCloud, ball_radius: f32) -> TriangleMesh {
+    if ball_radius > 0.0 && ball_radius.is_finite() {
+        reconstruct(cloud, &[ball_radius])
+    } else {
+        reconstruct(cloud, &[])
+    }
+}
+
+/// Ball pivoting with several balls, for clouds of uneven density.
+///
+/// The balls roll one after the other, the smallest first, as in Open3D's
+/// `create_from_point_cloud_ball_pivoting` and OpenCV 5.1's `createMeshBPA`. A
+/// small ball follows the detail but falls through where the points are sparse;
+/// the next one starts from the edges it left open and from the points it did
+/// not reach. An edge is taken up again only if the larger ball rests on its
+/// triangle without touching another point.
+///
+/// Good radii are about 1, 2 and 4 times the spacing of the points
+/// ([`cv_pointcloud::median_spacing`]). Normals are used as in
+/// [`ball_pivoting`]. Fewer than three points give a mesh without faces.
+///
+/// # Errors
+///
+/// [`cv_core::Error::InvalidInput`] if there are no radii or one of them is not
+/// a positive number.
+///
+/// # Example
+///
+/// ```
+/// use cv_3d::mesh::reconstruction::ball_pivoting_radii;
+/// use cv_core::PointCloud;
+/// use nalgebra::{Point3, Vector3};
+///
+/// // Points at a spacing of 1, then of 3.
+/// let columns = [0.0, 1.0, 2.0, 3.0, 6.0, 9.0];
+/// let mut points = Vec::new();
+/// for x in columns {
+///     for y in 0..4 {
+///         points.push(Point3::new(x, y as f32, 0.0));
+///     }
+/// }
+/// let up = vec![Vector3::z(); points.len()];
+/// let cloud = PointCloud::new(points).with_normals(up)?;
+/// assert_eq!(ball_pivoting_radii(&cloud, &[0.8])?.faces.len(), 18);
+/// assert_eq!(ball_pivoting_radii(&cloud, &[0.8, 2.0])?.faces.len(), 30);
+/// # Ok::<(), cv_core::Error>(())
+/// ```
+pub fn ball_pivoting_radii(cloud: &PointCloud, radii: &[f32]) -> cv_core::Result<TriangleMesh> {
+    if radii.is_empty() || !radii.iter().all(|r| *r > 0.0 && r.is_finite()) {
+        return Err(cv_core::Error::InvalidInput(format!(
+            "ball radii {radii:?} are not all positive numbers"
+        )));
+    }
+    let mut radii = radii.to_vec();
+    radii.sort_by(f32::total_cmp);
+    radii.dedup();
+    Ok(reconstruct(cloud, &radii))
+}
+
+/// Ball pivoting with valid radii in ascending order.
+fn reconstruct(cloud: &PointCloud, radii: &[f32]) -> TriangleMesh {
     let mut mesh = TriangleMesh::new();
 
     if cloud.points.len() < 3 {
@@ -33,9 +96,9 @@ pub fn ball_pivoting(cloud: &PointCloud, ball_radius: f32) -> TriangleMesh {
     }
 
     mesh.vertices = cloud.points.clone();
-    if !(ball_radius > 0.0) || !ball_radius.is_finite() {
+    let Some(&smallest) = radii.first() else {
         return mesh;
-    }
+    };
 
     let normals: Vec<Vector3<f64>> = match &cloud.normals {
         Some(n) if n.len() == cloud.points.len() => n.iter().map(|v| v.cast::<f64>()).collect(),
@@ -49,12 +112,13 @@ pub fn ball_pivoting(cloud: &PointCloud, ball_radius: f32) -> TriangleMesh {
     let mut bpa = Bpa {
         points: &points,
         normals: &normals,
-        radius: ball_radius as f64,
-        index: SpatialIndex::new(cloud, ball_radius * 2.0),
+        radius: smallest as f64,
+        index: SpatialIndex::new(cloud, smallest * 2.0),
         edge_count: HashMap::new(),
         directed: HashSet::new(),
         used: vec![false; points.len()],
         faces: Vec::new(),
+        open: Vec::new(),
     };
 
     // The previous version accepted any triangle whose circumradius fitted the
@@ -62,13 +126,20 @@ pub fn ball_pivoting(cloud: &PointCloud, ball_radius: f32) -> TriangleMesh {
     // whichever side the vertex order happened to give: on a jittered 10x10
     // planar grid at radius 0.2 it produced 845 triangles covering 19.27 m^2
     // of a 0.86 m^2 patch, half of them facing down.
-    for i in 0..points.len() {
-        if bpa.used[i] || !is_finite(&points[i]) {
-            continue;
+    for &radius in radii {
+        if radius > smallest {
+            bpa.radius = radius as f64;
+            bpa.index = SpatialIndex::new(cloud, radius * 2.0);
+            bpa.reopen();
         }
-        if let Some((seed, center)) = bpa.find_seed(i) {
-            bpa.add_face(seed);
-            bpa.expand(seed, center);
+        for i in 0..points.len() {
+            if bpa.used[i] || !is_finite(&points[i]) {
+                continue;
+            }
+            if let Some((seed, center)) = bpa.find_seed(i) {
+                bpa.add_face(seed);
+                bpa.expand(front_of(seed, center));
+            }
         }
     }
 
@@ -111,17 +182,22 @@ impl SpatialIndex {
         )
     }
 
-    /// Every indexed point in the cells within `radius` of `point` (a
-    /// superset of the points within `radius`; callers filter by distance).
+    /// Every indexed point in the cells that the box of half side `radius`
+    /// around `point` touches (a superset of the points within `radius`;
+    /// callers filter by distance).
     pub(crate) fn find_neighbors(&self, point: &Point3<f32>, radius: f32) -> Vec<usize> {
-        let mut neighbors = Vec::new();
-        let r = (radius / self.cell_size).ceil() as i32;
-        let (cx, cy, cz) = Self::cell(point, self.cell_size);
+        let range = |x: f32| {
+            let (x, r) = (x / self.cell_size, radius / self.cell_size);
+            // Room for the rounding of both divisions, here and in `cell`.
+            let r = r + 1e-3 + 4.0 * f32::EPSILON * x.abs();
+            (x - r).floor() as i32..=(x + r).floor() as i32
+        };
 
-        for dx in -r..=r {
-            for dy in -r..=r {
-                for dz in -r..=r {
-                    if let Some(indices) = self.grid.get(&(cx + dx, cy + dy, cz + dz)) {
+        let mut neighbors = Vec::new();
+        for x in range(point.x) {
+            for y in range(point.y) {
+                for z in range(point.z) {
+                    if let Some(indices) = self.grid.get(&(x, y, z)) {
                         neighbors.extend(indices);
                     }
                 }
@@ -193,6 +269,18 @@ struct FrontEdge {
     ball_center: Point3<f64>,
 }
 
+/// The edges of a first triangle.
+fn front_of(seed: [usize; 3], center: Point3<f64>) -> VecDeque<FrontEdge> {
+    (0..3)
+        .map(|e| FrontEdge {
+            a: seed[e],
+            b: seed[(e + 1) % 3],
+            opposite: seed[(e + 2) % 3],
+            ball_center: center,
+        })
+        .collect()
+}
+
 struct Bpa<'a> {
     points: &'a [Point3<f64>],
     normals: &'a [Vector3<f64>],
@@ -204,6 +292,8 @@ struct Bpa<'a> {
     directed: HashSet<(usize, usize)>,
     used: Vec<bool>,
     faces: Vec<[usize; 3]>,
+    /// Edges the ball could not be rolled over, for the next larger one.
+    open: Vec<FrontEdge>,
 }
 
 impl Bpa<'_> {
@@ -233,19 +323,25 @@ impl Bpa<'_> {
         tri.iter().all(|&v| n.dot(&self.normals[v]) > 0.0)
     }
 
-    /// The ball resting on `tri` when it is a valid BPA triangle: compatible
-    /// with the normals, ball on the normal side, ball empty.
-    fn valid_ball(&self, tri: [usize; 3]) -> Option<Point3<f64>> {
+    /// The ball resting on `tri`, on the side of the normals, if they agree
+    /// with the triangle.
+    fn resting_ball(&self, tri: [usize; 3]) -> Option<Point3<f64>> {
         if !self.compatible(tri) {
             return None;
         }
-        let center = ball_center(
+        ball_center(
             &self.points[tri[0]],
             &self.points[tri[1]],
             &self.points[tri[2]],
             self.radius,
-        )?;
-        self.ball_is_empty(&center, tri).then_some(center)
+        )
+    }
+
+    /// The ball resting on `tri` when it is a valid BPA triangle: compatible
+    /// with the normals, ball on the normal side, ball empty.
+    fn valid_ball(&self, tri: [usize; 3]) -> Option<Point3<f64>> {
+        self.resting_ball(tri)
+            .filter(|center| self.ball_is_empty(center, tri))
     }
 
     fn find_seed(&self, i: usize) -> Option<([usize; 3], Point3<f64>)> {
@@ -320,7 +416,7 @@ impl Bpa<'_> {
             }
             // The new triangle crosses the shared edge as b -> a.
             let tri = [edge.b, edge.a, c];
-            let Some(center) = self.valid_ball(tri) else {
+            let Some(center) = self.resting_ball(tri) else {
                 continue;
             };
             let v = project(&center);
@@ -331,32 +427,45 @@ impl Bpa<'_> {
                 angle += std::f64::consts::TAU;
             }
             let angle = angle.max(0.0);
-            if best.as_ref().is_none_or(|b| angle < b.0) {
+            // The emptiness test is the slow part, so only for a nearer ball.
+            if best.as_ref().is_none_or(|b| angle < b.0) && self.ball_is_empty(&center, tri) {
                 best = Some((angle, c, center));
             }
         }
         best.map(|(_, c, center)| (c, center))
     }
 
-    fn expand(&mut self, seed: [usize; 3], center: Point3<f64>) {
-        let mut front: VecDeque<FrontEdge> = (0..3)
-            .map(|e| FrontEdge {
-                a: seed[e],
-                b: seed[(e + 1) % 3],
-                opposite: seed[(e + 2) % 3],
-                ball_center: center,
-            })
-            .collect();
+    /// Puts the current ball on the triangles at the open edges and goes on
+    /// from there.
+    fn reopen(&mut self) {
+        let mut front = VecDeque::new();
+        for mut edge in std::mem::take(&mut self.open) {
+            if self.edge_count[&edge_key(edge.a, edge.b)] >= 2 {
+                continue;
+            }
+            match self.valid_ball([edge.a, edge.b, edge.opposite]) {
+                Some(center) => {
+                    edge.ball_center = center;
+                    front.push_back(edge);
+                }
+                None => self.open.push(edge),
+            }
+        }
+        self.expand(front);
+    }
 
+    fn expand(&mut self, mut front: VecDeque<FrontEdge>) {
         while let Some(edge) = front.pop_front() {
             if *self.edge_count.get(&edge_key(edge.a, edge.b)).unwrap_or(&0) >= 2 {
                 continue;
             }
             let Some((c, new_center)) = self.pivot(&edge) else {
-                continue; // a boundary edge
+                self.open.push(edge);
+                continue;
             };
             let tri = [edge.b, edge.a, c];
             if !self.can_add(tri) {
+                self.open.push(edge);
                 continue;
             }
             self.add_face(tri);

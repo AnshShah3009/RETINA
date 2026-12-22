@@ -1,14 +1,11 @@
 //! `INTER_NEAREST` tie rounding in `remap`, `warp_perspective_ex` and
-//! `warp_affine_ex`, against cv2 4.13.
+//! `warp_affine_ex`, against cv2 5.1 without IPP.
 //!
 //! A nearest-neighbour sample exactly half-way between two pixels is common:
-//! every odd output column of an integer 2x upscale lands on one. OpenCV
-//! resolves it two ways: `warpAffine` rounds halves up (`floor(x + 0.5)`,
-//! from its fixed-point `>> AB_BITS`), `warpPerspective` and `remap` round
-//! halves to even (`saturate_cast<int>`). The Rust samplers used
-//! `f32::round` for all three, so `remap` and `warpPerspective` picked the
-//! odd neighbour on every `2.5`, `4.5`, ... and `warpAffine` sent `-0.5` to
-//! the border instead of pixel 0.
+//! every odd output column of an integer 2x upscale lands on one. OpenCV 5.1
+//! rounds them to even in all three functions (`v_round` in
+//! `warp_kernels.simd.hpp`). cv2 4.13 rounded up in `warpAffine`, as the IPP
+//! build of 5.1 still does.
 //!
 //! Input: 8x3, `a[y][x] = 10 * (x + 1) + y`. Border constant 7. Tables are
 //! cv2 output.
@@ -106,10 +103,9 @@ fn warp_perspective_half_pixel_shift_rounds_half_to_even() {
 }
 
 #[test]
-fn warp_affine_rounds_half_up() {
+fn warp_affine_rounds_half_to_even() {
     // cv2.warpAffine(a, [[1,0,.5],[0,1,.5]], (8, 3), INTER_NEAREST, ..., 7):
-    // the source of output (0, 0) is (-0.5, -0.5), which cv2 reads as pixel
-    // (0, 0); half-away-from-zero rounding sent it to the border (7).
+    // the source of output (0, 0) is (-0.5, -0.5), which is pixel (0, 0).
     let out = warp_affine_ex(
         &input(),
         [[1.0, 0.0, 0.5], [0.0, 1.0, 0.5]],
@@ -121,9 +117,9 @@ fn warp_affine_rounds_half_up() {
     assert_eq!(
         rows(&out),
         vec![
-            vec![10, 20, 30, 40, 50, 60, 70, 80],
-            vec![11, 21, 31, 41, 51, 61, 71, 81],
-            vec![12, 22, 32, 42, 52, 62, 72, 82],
+            vec![10, 10, 30, 30, 50, 50, 70, 70],
+            vec![10, 10, 30, 30, 50, 50, 70, 70],
+            vec![12, 12, 32, 32, 52, 52, 72, 72],
         ]
     );
     // cv2.warpAffine(a, [[2,0,0],[0,2,0]], (16, 6), INTER_NEAREST, ..., 7)
@@ -136,18 +132,18 @@ fn warp_affine_rounds_half_up() {
         BorderMode::Constant(7),
     );
     let r0: Vec<u8> = vec![
-        10, 20, 20, 30, 30, 40, 40, 50, 50, 60, 60, 70, 70, 80, 80, 7,
+        10, 10, 20, 30, 30, 30, 40, 50, 50, 50, 60, 70, 70, 70, 80, 7,
     ];
     let shift = |d: u8| r0.iter().map(|&v| if v == 7 { 7 } else { v + d }).collect();
     assert_eq!(
         rows(&up),
         vec![
             r0.clone(),
-            shift(1),
+            r0.clone(),
             shift(1),
             shift(2),
             shift(2),
-            vec![7; 16]
+            shift(2)
         ]
     );
 }

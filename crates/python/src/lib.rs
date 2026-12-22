@@ -1,27 +1,64 @@
+//! `cv_native._native`: the compiled half of the `cv_native` Python package.
+//!
+//! One Rust module per Python submodule. `docs/PYTHON.md` has the conventions and
+//! the steps for adding a binding.
 #![forbid(unsafe_code)]
-pub mod core;
+
 mod dnn;
+pub mod errors;
 mod features;
-mod helpers;
+mod geometry;
+pub mod helpers;
 mod imgproc;
 mod optimize;
+mod photo;
 mod runtime;
-mod scientific;
-mod three_d;
+mod signal;
+mod slam;
 mod video;
 
 use pyo3::prelude::*;
 
+/// Add `#[pyfunction]`s to a module, one per line.
+macro_rules! functions {
+    ($m:expr, $($f:path),+ $(,)?) => {
+        $( $m.add_function(pyo3::wrap_pyfunction!($f, $m)?)?; )+
+    };
+}
+pub(crate) use functions;
+
 #[pymodule]
-fn cv_native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    runtime::register(m)?;
-    core::register(m)?;
-    features::register(m)?;
-    video::register(m)?;
-    dnn::register(m)?;
-    optimize::register(m)?;
-    three_d::register(m)?;
-    imgproc::register(m)?;
-    scientific::register(m)?;
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    submodule(m, "imgproc", imgproc::register)?;
+    submodule(m, "features", features::register)?;
+    submodule(m, "geometry", geometry::register)?;
+    submodule(m, "slam", slam::register)?;
+    submodule(m, "optimize", optimize::register)?;
+    submodule(m, "signal", signal::register)?;
+    submodule(m, "photo", photo::register)?;
+    submodule(m, "video", video::register)?;
+    submodule(m, "dnn", dnn::register)?;
+    submodule(m, "runtime", runtime::register)?;
     Ok(())
+}
+
+/// Add `cv_native._native.<name>`.
+///
+/// The module object is called `cv_native.<name>`, after the package module that
+/// re-exports it, so functions report the public path in `__module__`, in
+/// tracebacks and to doctest. `from ._native.<name> import *` needs the entry in
+/// `sys.modules`, which CPython does not make for a submodule of an extension.
+fn submodule(
+    parent: &Bound<'_, PyModule>,
+    name: &str,
+    register: fn(&Bound<'_, PyModule>) -> PyResult<()>,
+) -> PyResult<()> {
+    let py = parent.py();
+    let module = PyModule::new(py, &format!("cv_native.{name}"))?;
+    register(&module)?;
+    parent.add(name, &module)?;
+    py.import("sys")?
+        .getattr("modules")?
+        .set_item(format!("cv_native._native.{name}"), module)
 }

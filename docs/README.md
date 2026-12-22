@@ -32,6 +32,7 @@
 
 | Document | Contents |
 | --- | --- |
+| [PYTHON.md](PYTHON.md) | The Python package `cv_native`: installing, conventions, modules |
 | [localization.md](localization.md) | The visual localization pipeline and its proven bounds |
 | [VIEWER.md](VIEWER.md) | The 3-D viewer: what works, what does not |
 | [MIGRATION_FLOAT_GENERICS.md](MIGRATION_FLOAT_GENERICS.md) | Migrating to the float-generic APIs and `half-precision` |

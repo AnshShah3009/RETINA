@@ -255,7 +255,7 @@ GPU code lives in `crates/hal`: WGSL shaders in `crates/hal/shaders/`, host code
   (Google's Rust style guide, 100 columns). Always run `cargo fmt --all`.
 - **Edition 2024**, stable Rust. No nightly features.
 - **Errors:** return `Result` with the crate's error type
-  (`cv_core::Error` variants such as `InvalidInput`, `NotSupported`). Reserve
+  (`cv_core::Error` variants such as `InvalidInput`, `RuntimeError`). Reserve
   `panic!`/`unwrap()` for internal invariants and tests.
 - **Images and tensors:** multichannel tensors are **planar CHW**
   (`TensorShape::new(channels, height, width)`; element `c*H*W + y*W + x`).

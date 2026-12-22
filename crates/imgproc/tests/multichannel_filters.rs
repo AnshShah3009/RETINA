@@ -10,7 +10,7 @@ use cv_hal::gpu::GpuContext;
 use cv_imgproc::*;
 use cv_runtime::orchestrator::RuntimeRunner;
 use image::{GrayImage, ImageBuffer, Luma, LumaA, Pixel, Rgb, Rgba};
-use nalgebra::Matrix3;
+use nalgebra::{Matrix3, Vector3};
 
 type Image<P> = ImageBuffer<P, Vec<u8>>;
 
@@ -377,6 +377,14 @@ fn time_filters() {
         let (border, black) = (BorderMode::Reflect101, BorderMode::Constant(0));
         let affine = [[0.9, 0.2, 10.0], [-0.2, 0.9, 200.0]];
         let m = Matrix3::new(0.9, 0.2, 10.0, -0.2, 0.9, 200.0, 1e-4, 2e-5, 1.0);
+        // `m` as a map, of its inverse.
+        let inverse = m.try_inverse().unwrap();
+        let (map_x, map_y): (Vec<f32>, Vec<f32>) = (0..1920 * 1080)
+            .map(|i| {
+                let p = inverse * Vector3::new((i % 1920) as f32, (i / 1920) as f32, 1.0);
+                (p.x / p.z, p.y / p.z)
+            })
+            .unzip();
         let mut ms = |name: &str, f: &mut dyn FnMut(&mut Image<P>)| {
             let mut times: Vec<f64> = (0..11)
                 .map(|_| {
@@ -387,9 +395,10 @@ fn time_filters() {
                 .collect();
             times.sort_by(f64::total_cmp);
             println!(
-                "{threads}T {}ch {name}: {:.2} ms",
+                "{threads}T {}ch {name}: {:.2} ms, best {:.2}",
                 P::CHANNEL_COUNT,
-                times[5]
+                times[5],
+                times[0]
             );
         };
         ms("gaussian_blur sigma 2", &mut |o| {
@@ -416,10 +425,13 @@ fn time_filters() {
             ms(&format!("warp_affine {i:?}"), &mut |o| {
                 *o = warp_affine_ex_ctx(&img, affine, 1920, 1080, i, black, &run)
             });
+            ms(&format!("warp_perspective {i:?}"), &mut |o| {
+                *o = warp_perspective_ex_ctx(&img, &m, 1920, 1080, i, black, &run)
+            });
+            ms(&format!("remap {i:?}"), &mut |o| {
+                *o = remap(&img, &map_x, &map_y, 1920, 1080, i, black)
+            });
         }
-        ms("warp_perspective Linear", &mut |o| {
-            *o = warp_perspective_ex_ctx(&img, &m, 1920, 1080, Interpolation::Linear, black, &run)
-        });
     }
     for threads in [1, 8] {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();

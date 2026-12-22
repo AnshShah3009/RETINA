@@ -1,5 +1,5 @@
 use crate::Result;
-use cv_core::{CameraIntrinsics, CameraModel, Pose};
+use cv_core::{CameraIntrinsics, CameraModel, LensModel, Pose};
 use nalgebra::{Matrix3, Matrix3x4, Matrix4, Point2, Point3, Vector3};
 
 /// Linear triangulation from two views.
@@ -471,11 +471,11 @@ impl Triangulator {
     ///
     /// The pose is perturbed as `R' = exp(w) R`, `t' = t + dt`; see
     /// [`Self::pnp_point_jacobian`] for the Jacobian of one residual.
-    pub fn refine_pnp(
+    pub fn refine_pnp<L: LensModel>(
         initial_pose: &Pose,
         object_points: &[Vector3<f64>],
         image_points: &[[f64; 2]],
-        model: &cv_core::PinholeModel,
+        model: &cv_core::PinholeModel<L>,
         max_iters: usize,
     ) -> Pose {
         let mut current_pose = *initial_pose;
@@ -561,32 +561,22 @@ impl Triangulator {
     /// which is the derivative of a different perturbation (one that also
     /// rotates `t`) and is wrong whenever `t != 0`: from 37 px RMS with the
     /// camera 6 units away, four iterations reached 1.1e-2 px instead of
-    /// converging. `J_proj` is a central difference of `model.project`, so
-    /// distortion is included.
-    fn pnp_point_jacobian(
-        model: &cv_core::PinholeModel,
+    /// converging. `J_proj` includes the distortion.
+    fn pnp_point_jacobian<L: LensModel>(
+        model: &cv_core::PinholeModel<L>,
         rot: &nalgebra::UnitQuaternion<f64>,
         t: &Vector3<f64>,
         p_w: &Vector3<f64>,
     ) -> nalgebra::Matrix2x6<f64> {
-        let eps = 1e-6;
         let rotated = rot * p_w;
         let p_c = rotated + t;
-
-        // Numerical Jacobian of projection d(u,v)/d(p_c)
-        let mut j_proj = nalgebra::Matrix2x3::zeros();
-        for axis in 0..3 {
-            let mut plus = p_c;
-            let mut minus = p_c;
-            plus[axis] += eps;
-            minus[axis] -= eps;
-            let a = model.project(&Point3::from(plus));
-            let b = model.project(&Point3::from(minus));
-            j_proj.set_column(
-                axis,
-                &nalgebra::Vector2::new((a.x - b.x) / (2.0 * eps), (a.y - b.y) / (2.0 * eps)),
-            );
-        }
+        let j_proj = crate::project::camera_point_jacobian(
+            &model.intrinsics,
+            &model.distortion,
+            &p_c,
+            p_c.x / p_c.z,
+            p_c.y / p_c.z,
+        );
 
         // d(p_c)/dw = -[R X]x, d(p_c)/dt = I.
         let neg_skew = nalgebra::Matrix3::new(

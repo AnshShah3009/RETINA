@@ -1,0 +1,27 @@
+"""Computer vision in Rust with NumPy arrays.
+
+One submodule per domain. Images are ``(H, W)`` or ``(H, W, C)`` arrays, points are
+``(N, 3)``, and no function converts a dtype behind your back: a wrong dtype raises
+``TypeError``, a wrong shape ``ValueError``.
+
+>>> import cv_native
+>>> cv_native.runtime.get_device()
+'auto'
+"""
+
+from . import dnn, features, geometry, imgproc, optimize, photo, runtime, signal, slam, video
+from ._native import __version__
+
+__all__ = [
+    "__version__",
+    "dnn",
+    "features",
+    "geometry",
+    "imgproc",
+    "optimize",
+    "photo",
+    "runtime",
+    "signal",
+    "slam",
+    "video",
+]

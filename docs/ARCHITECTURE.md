@@ -28,7 +28,7 @@ layer 1  cv-hal        ->  core                       CPU / GPU / MLX / CubeCL b
          cv-math       ->  core                       math primitives, special functions, k-d tree
          cv-eval       ->  core                       trajectory, reconstruction, retrieval metrics
          cv-rendering  ->  core                       Gaussian splatting, mesh rendering
-         cv-videoio    ->  core                       video capture (FFmpeg, V4L2)
+         cv-videoio    ->  core                       video in and out (FFmpeg, V4L2)
          cv-viewer     ->  core                       egui/wgpu 3-D viewer
 
 layer 2  cv-optimize   ->  core, hal, math            factor graphs, sparse solvers, ISAM2, LM
@@ -48,7 +48,7 @@ layer 5  cv-calib3d    ->  core, hal, imgproc, math, runtime      calibration, P
          cv-dnn        ->  core, imgproc, runtime                 DNN pre/post-processing
          cv-photo      ->  core, imgproc                          computational photography
 
-layer 6  cv-objdetect  ->  calib3d, core, hal, imgproc            ArUco, ChArUco, AprilTag, HOG, cascades
+layer 6  cv-objdetect  ->  calib3d, core, hal, imgproc            ArUco, ChArUco, AprilTag, QR, HOG, cascades
          cv-cli        ->  core, eval, io                         cv-bench evaluation CLI
 
 layer 7  cv-sfm        ->  calib3d, core, features, hal, optimize, runtime   structure from motion
@@ -131,7 +131,7 @@ which GPU to use (`DeviceSelector`).
 | `cv-hal` | `mlx` | Apple MLX backend (macOS) |
 | `cv-hal` | `cpu`, `simd` | Backend selection in CI builds |
 | `cv-io` | `las`, `gltf` | LAS/LAZ point clouds, glTF meshes |
-| `cv-videoio` | `ffmpeg`, `v4l2`, `native` | Video capture backends |
+| `cv-videoio` | `ffmpeg`, `v4l2`, `native` | FFmpeg linked into the process, cameras. Without them videos go through the installed `ffmpeg` program |
 | `cv-features`, `cv-calib3d`, `cv-objdetect` | `gpu` | GPU-accelerated paths |
 | `cv-localization` | `synthetic` | The synthetic-scene example |
 
