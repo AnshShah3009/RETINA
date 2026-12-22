@@ -128,6 +128,66 @@ fn unregistered_cpu_output_is_an_error() {
     assert!(p.build().unwrap().execute(&cpu_runner()).is_err());
 }
 
+/// A buffer that is written twice: the reader added between the two writes sees
+/// the first value, the reader added after them sees the second.
+///
+/// The second producer has no inputs, so with read-after-write edges alone it
+/// was free to run before the first reader, which then read the wrong data.
+#[test]
+fn a_reused_buffer_is_read_and_written_in_the_order_added() {
+    let (frame, first, second) = (BufferId(1), BufferId(2), BufferId(3));
+    let captured: Captured = Arc::default();
+    let cap = captured.clone();
+    let mut p = Pipeline::new()
+        .add_cpu_op(&[], &[frame], |_| vec![vec![1]])
+        .add_cpu_op(&[frame], &[first], |ins| vec![ins[0].to_vec()])
+        .add_cpu_op(&[], &[frame], |_| vec![vec![2]])
+        .add_cpu_op(&[frame], &[second], |ins| vec![ins[0].to_vec()])
+        .add_cpu_op(&[first, second], &[], move |ins| {
+            *cap.lock().unwrap() = Some(ins.iter().map(|s| s.to_vec()).collect());
+            vec![]
+        });
+    for id in [frame, first, second] {
+        p.register_buffer(id, 1);
+    }
+    p.build().unwrap().execute(&cpu_runner()).unwrap();
+    assert_eq!(
+        captured.lock().unwrap().clone(),
+        Some(vec![vec![1], vec![2]])
+    );
+}
+
+/// Nodes on either side of a barrier stay on their side of it, even when they
+/// share no buffer.
+#[test]
+fn a_barrier_separates_the_nodes_around_it() {
+    let (a, b) = (BufferId(1), BufferId(2));
+    let log: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let note = |name: &'static str| {
+        let log = log.clone();
+        move || log.lock().unwrap().push(name)
+    };
+    let (produce, consume, after) = (note("produce"), note("consume"), note("after"));
+    let mut p = Pipeline::new()
+        .add_cpu_op(&[], &[a], move |_| {
+            produce();
+            vec![vec![1]]
+        })
+        .add_cpu_op(&[a], &[b], move |ins| {
+            consume();
+            vec![ins[0].to_vec()]
+        })
+        .add_barrier()
+        .add_cpu_op(&[], &[], move |_| {
+            after();
+            vec![]
+        });
+    p.register_buffer(a, 1);
+    p.register_buffer(b, 1);
+    p.build().unwrap().execute(&cpu_runner()).unwrap();
+    assert_eq!(*log.lock().unwrap(), ["produce", "consume", "after"]);
+}
+
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
     bytemuck::cast_slice(v).to_vec()
 }
