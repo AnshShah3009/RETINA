@@ -11,7 +11,7 @@
 //!
 //! All factor graph types come from [`crate::factor_graph`].
 
-use crate::factor_graph::{Factor, Key, NoiseModel, Values, Variable, numerical_jacobians};
+use crate::factor_graph::{Factor, Key, NoiseModel, Values, Variable, numerical_jacobians_in};
 use nalgebra::{DMatrix, DVector, Isometry3, Point3};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::AddAssign;
@@ -342,6 +342,8 @@ impl Isam2Solver {
     ) -> (DMatrix<f64>, DVector<f64>) {
         let mut h = DMatrix::zeros(total_dim, total_dim);
         let mut b = DVector::zeros(total_dim);
+        // Copied only once a factor has no analytic Jacobians.
+        let mut scratch: Option<Values> = None;
 
         for &fi in factor_indices {
             let factor = &self.factors[fi];
@@ -352,9 +354,10 @@ impl Isam2Solver {
             }
             let err = factor.error(&self.theta);
             let sqrt_info = factor.noise_model().sqrt_information();
-            let raw_jacs = factor
-                .jacobians(&self.theta)
-                .unwrap_or_else(|| numerical_jacobians(factor.as_ref(), &self.theta));
+            let raw_jacs = factor.jacobians(&self.theta).unwrap_or_else(|| {
+                let scratch = scratch.get_or_insert_with(|| self.theta.clone());
+                numerical_jacobians_in(factor.as_ref(), scratch)
+            });
             let jacs: Vec<DMatrix<f64>> = raw_jacs.iter().map(|j| &sqrt_info * j).collect();
             let wr = &sqrt_info * &err;
             let keys = factor.keys();
