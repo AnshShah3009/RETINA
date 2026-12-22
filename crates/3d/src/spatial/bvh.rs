@@ -114,17 +114,34 @@ impl Aabb {
         if self.is_empty {
             return false;
         }
-        let t1 = (self.min.x - origin.x) * inv_dir.x;
-        let t2 = (self.max.x - origin.x) * inv_dir.x;
-        let t3 = (self.min.y - origin.y) * inv_dir.y;
-        let t4 = (self.max.y - origin.y) * inv_dir.y;
-        let t5 = (self.min.z - origin.z) * inv_dir.z;
-        let t6 = (self.max.z - origin.z) * inv_dir.z;
+        // The slab interval of one axis. A ray parallel to the axis has
+        // `inv = +/-inf`; with the origin exactly on a slab plane the product is
+        // `0 * inf = NaN`, and that ray is inside the slab for every `t`.
+        // `f32::min` / `max` drop a NaN operand, which left `[inf, inf]` or
+        // `[-inf, -inf]` and called it a miss: straight-down rays onto a mesh
+        // with vertices on round coordinates lost 193 of 289 hits.
+        let slab = |min: f32, max: f32, o: f32, inv: f32| -> (f32, f32) {
+            let a = (min - o) * inv;
+            let b = (max - o) * inv;
+            if a.is_nan() || b.is_nan() {
+                (f32::NEG_INFINITY, f32::INFINITY)
+            } else {
+                (a.min(b), a.max(b))
+            }
+        };
+        let (nx, fx) = slab(self.min.x, self.max.x, origin.x, inv_dir.x);
+        let (ny, fy) = slab(self.min.y, self.max.y, origin.y, inv_dir.y);
+        let (nz, fz) = slab(self.min.z, self.max.z, origin.z, inv_dir.z);
 
-        let tmin = t1.min(t2).max(t3.min(t4)).max(t5.min(t6));
-        let tmax = t1.max(t2).min(t3.max(t4)).min(t5.max(t6));
+        let tmin = nx.max(ny).max(nz);
+        let tmax = fx.min(fy).min(fz);
 
-        tmax >= tmin.max(0.0)
+        // Each bound carries up to three roundings, so an oblique ray through
+        // an edge of the box could come out with `tmax` an ulp below `tmin`.
+        // Widening the far bound by `2 * gamma(3)` (Ize, "Robust BVH Ray
+        // Traversal", 2013) makes the test conservative; the triangle test
+        // still decides the hit.
+        tmax * (1.0 + 4.0 * f32::EPSILON) >= tmin.max(0.0)
     }
 
     /// Distance from `p` to the nearest point of the box. Zero when `p` is inside.
