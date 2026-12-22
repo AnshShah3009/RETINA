@@ -102,6 +102,60 @@ pub(crate) fn zeros_tensor<T: bytemuck::Pod + std::fmt::Debug + 'static>(
     }
 }
 
+/// Most items that one invocation visits in a pass of [`run_in_passes`]. A
+/// multiple of the 256-item tiles that some kernels stage.
+const ITEMS_PER_PASS: u32 = 1 << 14;
+
+/// Launch a kernel in which every invocation loops over all of `items`, such as
+/// the targets of a brute-force search, a stretch of the items at a time.
+///
+/// A dispatch can be split between workgroups but not within one, and over a
+/// million items a single workgroup already takes more than 100 ms, in which the
+/// GPU does nothing else. `bind` makes the bind groups for the pass over a range
+/// of items; the shader keeps its state between passes in its output buffer.
+pub(crate) fn run_in_passes(
+    ctx: &crate::gpu::GpuContext,
+    kernel: &crate::gpu::ComputeKernel,
+    groups: (u32, u32, u32),
+    items: u32,
+    mut bind: impl FnMut(std::ops::Range<u32>) -> Vec<wgpu::BindGroup>,
+) {
+    let mut batch = ctx.kernel_batch();
+    let mut first = 0u32;
+    loop {
+        let end = items.min(first.saturating_add(ITEMS_PER_PASS));
+        let bind_groups = bind(first..end);
+        let bind_groups: Vec<_> = bind_groups.iter().collect();
+        batch.run(kernel, &bind_groups, groups, (end - first).into());
+        first = end;
+        if first >= items {
+            break;
+        }
+    }
+}
+
+/// Bind `buffers` at `0..n` of bind group `group` of `kernel`.
+pub(crate) fn bind_buffers(
+    ctx: &crate::gpu::GpuContext,
+    kernel: &crate::gpu::ComputeKernel,
+    group: u32,
+    buffers: &[&wgpu::Buffer],
+) -> wgpu::BindGroup {
+    let entries: Vec<_> = buffers
+        .iter()
+        .zip(0..)
+        .map(|(buffer, binding)| wgpu::BindGroupEntry {
+            binding,
+            resource: buffer.as_entire_binding(),
+        })
+        .collect();
+    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &kernel.get_bind_group_layout(group),
+        entries: &entries,
+    })
+}
+
 /// Encode 3D coordinates to Morton code
 pub fn morton_encode(x: u32, y: u32, z: u32) -> u32 {
     let mut mx = x & 0x000003ffu32;
@@ -254,19 +308,13 @@ pub fn mog2_update(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(params.width.div_ceil(16), params.height.div_ceil(16), 1);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        (params.width.div_ceil(16), params.height.div_ceil(16), 1),
+        1,
+    );
+
     Ok(())
 }
 
@@ -496,19 +544,45 @@ pub mod buffer_utils {
             })
         }
 
+        /// Most bytes kept for reuse per device. An integrated GPU takes them
+        /// from the memory of the whole system.
+        pub const MAX_IDLE_BYTES: u64 = 512 * 1024 * 1024;
+
+        /// Bytes of `device` held in the pool, waiting to be reused.
+        pub fn idle_bytes(&self, device: &Arc<Device>) -> u64 {
+            let mut devices = match self.devices.lock() {
+                Ok(d) => d,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            Self::sum_of_sizes(Self::device_pool(&mut devices, device))
+        }
+
+        fn sum_of_sizes(by_usage: &HashMap<BufferUsages, HashMap<u64, Vec<Buffer>>>) -> u64 {
+            by_usage
+                .values()
+                .flatten()
+                .map(|(size, buffers)| size * buffers.len() as u64)
+                .sum()
+        }
+
         /// Return a buffer created by `device` with `usage`. At most 8 buffers
-        /// are kept per device, usage and size; extra ones are dropped.
+        /// are kept per device, usage and size; extra ones are dropped. When
+        /// the device's buffers would pass [`Self::MAX_IDLE_BYTES`], the older
+        /// ones are dropped, as their sizes may never be asked for again.
         pub fn return_buffer(&self, device: &Arc<Device>, buffer: Buffer, usage: BufferUsages) {
             let size = buffer.size();
             let mut devices = match self.devices.lock() {
                 Ok(d) => d,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let pool = Self::device_pool(&mut devices, device)
-                .entry(usage)
-                .or_default()
-                .entry(size)
-                .or_default();
+            let by_usage = Self::device_pool(&mut devices, device);
+            if Self::sum_of_sizes(by_usage) + size > Self::MAX_IDLE_BYTES {
+                by_usage.clear();
+                if size > Self::MAX_IDLE_BYTES {
+                    return;
+                }
+            }
+            let pool = by_usage.entry(usage).or_default().entry(size).or_default();
             if pool.len() < 8 {
                 pool.push(buffer);
             }
@@ -855,20 +929,12 @@ pub mod pointcloud_gpu {
         });
 
         // 4. Dispatch
-        let mut encoder =
-            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: None,
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_points, WORKGROUP_SIZE_1D);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
-
-        ctx.submit(encoder);
+        ctx.run_kernel(
+            &pipeline,
+            &[&bind_group],
+            crate::gpu_kernels::dispatch_1d(num_points, WORKGROUP_SIZE_1D),
+            1,
+        );
 
         // 5. Read back
         let result_data: Vec<[f32; 4]> = pollster::block_on(read_buffer(
@@ -1104,15 +1170,7 @@ pub mod tsdf_gpu {
         // Dispatch compute shader
         let (workgroup_x, workgroup_y) = (width.div_ceil(16), height.div_ceil(16));
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut compute_pass =
-                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            compute_pass.set_pipeline(&pipeline);
-            compute_pass.set_bind_group(0, &bind_group, &[]);
-            compute_pass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
-        }
-        queue.submit(Some(encoder.finish()));
+        gpu.run_kernel(&pipeline, &[&bind_group], (workgroup_x, workgroup_y, 1), 1);
 
         // Read back results
         let output_data: Vec<[f32; 4]> = pollster::block_on(read_buffer(
@@ -1242,15 +1300,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         // The shader indexes with global_id.x/y/z and bounds-checks each axis,
         // so dispatch over the full 3D volume (64 threads per x workgroup).
         let workgroups_x = vol_x.div_ceil(64);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut compute_pass =
-                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            compute_pass.set_pipeline(&pipeline);
-            compute_pass.set_bind_group(0, &bind_group, &[]);
-            compute_pass.dispatch_workgroups(workgroups_x, vol_y, vol_z);
-        }
-        queue.submit(Some(encoder.finish()));
+        gpu.run_kernel(&pipeline, &[&bind_group], (workgroups_x, vol_y, vol_z), 1);
 
         // Read back
         let output_data: Vec<[f32; 4]> = pollster::block_on(read_buffer(
@@ -1416,10 +1466,10 @@ pub mod spatial_gpu {
         #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
         #[repr(C)]
         struct KnnParams {
-            num_points: u32,
+            first: u32,
+            end: u32,
             k: u32,
             num_queries: u32,
-            _pad: u32,
         }
 
         let q_data: Vec<[f32; 4]> = queries.iter().map(|q| [q.x, q.y, q.z, 0.0]).collect();
@@ -1430,49 +1480,27 @@ pub mod spatial_gpu {
             out_len * std::mem::size_of::<f32>(),
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
-        let params = KnnParams {
-            num_points: kdtree.num_points,
-            k,
-            num_queries: queries.len() as u32,
-            _pad: 0,
-        };
-        let params_buf = create_buffer(&gpu.device, &[params], BufferUsages::UNIFORM);
-
         let pipeline = gpu.create_compute_pipeline(include_str!("knn_bruteforce.wgsl"), "main");
-        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("knn_bind_group"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: kdtree.points_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: q_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: out_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: params_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(queries.len() as u32, 64);
-            pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
-        gpu.queue.submit(std::iter::once(encoder.finish()));
+        let num_queries = queries.len() as u32;
+        crate::gpu_kernels::run_in_passes(
+            gpu,
+            &pipeline,
+            crate::gpu_kernels::dispatch_1d(num_queries, 64),
+            kdtree.num_points,
+            |points| {
+                let params = KnnParams {
+                    first: points.start,
+                    end: points.end,
+                    k,
+                    num_queries,
+                };
+                let params = create_buffer(&gpu.device, &[params], BufferUsages::UNIFORM);
+                let buffers = [&kdtree.points_buffer, &q_buf, &out_buf, &params];
+                vec![crate::gpu_kernels::bind_buffers(
+                    gpu, &pipeline, 0, &buffers,
+                )]
+            },
+        );
 
         let out: Vec<f32> = pollster::block_on(read_buffer(
             kdtree.device.clone(),
@@ -1767,47 +1795,22 @@ pub mod mesh_gpu {
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
 
-        let params_buf = create_buffer(&device, &[num_vertices, num_faces], BufferUsages::UNIFORM);
-
-        // Create compute pipeline
         let shader_source = include_str!("mesh_vertex_normals.wgsl");
         let pipeline = gpu.create_compute_pipeline(shader_source, "main");
-
-        // Create bind group
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Vertex Normals Bind Group"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: vertices_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: faces_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: normals_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: params_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        // Dispatch compute shader
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_vertices, 256);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut compute_pass =
-                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            compute_pass.set_pipeline(&pipeline);
-            compute_pass.set_bind_group(0, &bind_group, &[]);
-            compute_pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
-        queue.submit(Some(encoder.finish()));
+        crate::gpu_kernels::run_in_passes(
+            gpu,
+            &pipeline,
+            crate::gpu_kernels::dispatch_1d(num_vertices, 256),
+            num_faces,
+            |faces| {
+                let params = [num_vertices, num_faces, faces.start, faces.end];
+                let params = create_buffer(&device, &params, BufferUsages::UNIFORM);
+                let buffers = [&vertices_buf, &faces_buf, &normals_buf, &params];
+                vec![crate::gpu_kernels::bind_buffers(
+                    gpu, &pipeline, 0, &buffers,
+                )]
+            },
+        );
 
         // Read back results
         let normals: Vec<[f32; 4]> = pollster::block_on(read_buffer(
@@ -2000,64 +2003,11 @@ pub mod mesh_gpu {
             return Err(crate::Error::InvalidInput("Empty vertex list".into()));
         }
 
-        let device = gpu.device.clone();
-        let queue = &gpu.queue;
-        let num_vertices = vertices.len() as u32;
-
-        // Create buffers
-        let vertices_data: Vec<[f32; 4]> = vertices.iter().map(|p| [p.x, p.y, p.z, 0.0]).collect();
-
-        let vertices_buf = create_buffer(&device, &vertices_data, BufferUsages::STORAGE);
-
-        // Output: min and max (2 vec4)
-        let bounds_buf =
-            create_buffer_uninit(&device, 32, BufferUsages::STORAGE | BufferUsages::COPY_SRC);
-
-        let num_buf = create_buffer(&device, &[num_vertices], BufferUsages::UNIFORM);
-
-        // Create compute pipeline
-        let shader_source = include_str!("mesh_bounds.wgsl");
-        let pipeline = gpu.create_compute_pipeline(shader_source, "main");
-
-        // Create bind group
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Mesh Bounds Bind Group"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: vertices_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: bounds_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: num_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        // Shader is serial (@workgroup_size(1)) and reduces all vertices in one invocation.
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut compute_pass =
-                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            compute_pass.set_pipeline(&pipeline);
-            compute_pass.set_bind_group(0, &bind_group, &[]);
-            compute_pass.dispatch_workgroups(1, 1, 1);
-        }
-        queue.submit(Some(encoder.finish()));
-
-        // Read back results
-        let bounds_data: Vec<f32> =
-            pollster::block_on(read_buffer(device.clone(), queue, &bounds_buf, 0, 32))?;
-
-        let min_point = Point3::new(bounds_data[0], bounds_data[1], bounds_data[2]);
-        let max_point = Point3::new(bounds_data[4], bounds_data[5], bounds_data[6]);
-
-        Ok((min_point, max_point))
+        let points: Vec<[f32; 4]> = vertices.iter().map(|p| [p.x, p.y, p.z, 0.0]).collect();
+        let points = create_buffer(&gpu.device, &points, BufferUsages::STORAGE);
+        let (min, max) =
+            crate::gpu_kernels::pointcloud::bounds(gpu, &points, vertices.len() as u32)?;
+        Ok((Point3::from(min), Point3::from(max)))
     }
 }
 
@@ -2369,15 +2319,7 @@ pub mod odometry_gpu {
         // Dispatch compute shader
         let (workgroup_x, workgroup_y) = (width.div_ceil(16), height.div_ceil(16));
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut compute_pass =
-                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            compute_pass.set_pipeline(&pipeline);
-            compute_pass.set_bind_group(0, &bind_group, &[]);
-            compute_pass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
-        }
-        queue.submit(Some(encoder.finish()));
+        gpu.run_kernel(&pipeline, &[&bind_group], (workgroup_x, workgroup_y, 1), 1);
 
         // Read back results
         let vertex_data: Vec<[f32; 4]> = pollster::block_on(read_buffer(
@@ -2469,15 +2411,7 @@ pub mod odometry_gpu {
         // Dispatch compute shader
         let (workgroup_x, workgroup_y) = (width.div_ceil(16), height.div_ceil(16));
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let mut compute_pass =
-                encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            compute_pass.set_pipeline(&pipeline);
-            compute_pass.set_bind_group(0, &bind_group, &[]);
-            compute_pass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
-        }
-        queue.submit(Some(encoder.finish()));
+        gpu.run_kernel(&pipeline, &[&bind_group], (workgroup_x, workgroup_y, 1), 1);
 
         // Read back results
         let normal_data: Vec<[f32; 4]> = pollster::block_on(read_buffer(

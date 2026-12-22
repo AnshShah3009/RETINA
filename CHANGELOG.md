@@ -41,8 +41,19 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - CI runs on `research/cubecl`, tests CubeCL and f16/bf16 kernels on the macOS
   Metal runner, triggers on shader and fixture changes, and fails on any warning.
 
+- `cv-hal`: `GpuContext::run_kernel` and `kernel_batch` launch compute kernels in
+  slices of a few milliseconds, so the desktop stays usable while the GPU works;
+  `CV_GPU_SLICE_MS` and `GpuContext::set_slice_budget` change the length. See
+  "Sharing the GPU" in `docs/ARCHITECTURE.md`.
+
 ### Changed
 
+- **Breaking:** `GpuContext::create_compute_pipeline` returns a `ComputeKernel`
+  (it dereferences to `wgpu::ComputePipeline`); launch it with `run_kernel`.
+  `cv_hal::batch::BatchExecutor`, which nothing used and which could not be
+  paced, gives way to `KernelBatch`.
+- `DeviceSelector::Default` picks a discrete GPU if there is one, not the first
+  adapter listed, which could be the one that draws the desktop.
 - **Breaking:** workspace restructure
   ([decision record](docs/superpowers/specs/2026-11-03-workspace-structure-design.md)):
   - New crate `cv-objdetect` holds ArUco, ChArUco, AprilTag (`markers`), HOG and
@@ -95,6 +106,12 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- A long GPU kernel no longer freezes the desktop. On an integrated GPU a
+  brute-force search held the graphics queue for seconds, until the driver reset
+  the GPU and took the desktop session with it. Every launch is now split, and
+  brute-force kernels also split the list of targets.
+- The GPU buffer pool keeps at most 512 MiB for reuse; it used to keep up to eight
+  buffers of every size ever used.
 - `cv-hal` `bilateral_filter` (CPU, and the f32, f16 and bf16 GPU kernels) now
   uses OpenCV's kernel: the disc within the radius instead of the square, a
   reflect-101 border instead of replicate, and `cvRound(1.5 * sigma_space)` with

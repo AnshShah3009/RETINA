@@ -29,7 +29,8 @@ rayon = { workspace = true }
 nalgebra = { workspace = true }
 wide = { workspace = true }
 thiserror = { workspace = true }
-wgpu = { workspace = true }
+# `naga-ir`: compute shaders are rewritten before use, see `gpu::slice_shader`.
+wgpu = { workspace = true, features = ["naga-ir"] }
 pollster = { workspace = true }
 futures = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
