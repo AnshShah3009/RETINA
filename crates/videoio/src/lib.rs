@@ -44,6 +44,9 @@ pub trait VideoWriter: Send + Debug {
 }
 
 pub mod backends;
+mod cameras;
+
+pub use cameras::{CameraInfo, list_cameras};
 
 /// Open a video file
 pub fn open_video(path: &str) -> Result<Box<dyn VideoCapture>> {
