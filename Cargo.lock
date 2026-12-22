@@ -1948,6 +1948,7 @@ dependencies = [
  "pollster",
  "rand 0.10.5",
  "rayon",
+ "rustfft",
  "tracing",
  "wide",
 ]
