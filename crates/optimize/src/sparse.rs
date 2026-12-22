@@ -163,24 +163,66 @@ impl SparseMatrix {
         if r.len() != self.rows {
             return (SparseMatrix::from_triplets(0, 0, &[]), DVector::zeros(0));
         }
-        let mut triplets: Vec<Triplet<usize, usize, f64>> = Vec::new();
+        // For every column of J, its nonzeros as (row, value) in row order.
+        let mut col_ptr = vec![0usize; self.cols + 1];
+        for &c in &self.col_indices {
+            col_ptr[c as usize + 1] += 1;
+        }
+        for c in 0..self.cols {
+            col_ptr[c + 1] += col_ptr[c];
+        }
+        let mut next = col_ptr.clone();
+        let mut by_col = vec![(0u32, 0.0f64); self.values.len()];
         let mut jtr = DVector::zeros(self.cols);
         for row in 0..self.rows {
-            let start = self.row_ptr[row] as usize;
-            let end = self.row_ptr[row + 1] as usize;
             let rv = r[row];
-            for a in start..end {
+            for a in self.row_ptr[row] as usize..self.row_ptr[row + 1] as usize {
                 let ca = self.col_indices[a] as usize;
                 let va = self.values[a];
                 jtr[ca] += va * rv;
-                for b in start..end {
-                    let cb = self.col_indices[b] as usize;
-                    triplets.push(Triplet::new(ca, cb, va * self.values[b]));
-                }
+                by_col[next[ca]] = (row as u32, va);
+                next[ca] += 1;
             }
         }
+
+        // Row `ca` of J^T J sums, over the rows of J where column `ca` is
+        // nonzero, that row scaled by the entry. It is gathered in a dense
+        // scratch row, so no list of all the products has to be built and
+        // sorted. The products of one entry are added in the order of the rows
+        // of J, as that stable sort did, so the sums are the same to the bit.
+        let mut row_ptr = vec![0u32; self.cols + 1];
+        let mut col_indices: Vec<u32> = Vec::new();
+        let mut values: Vec<f64> = Vec::new();
+        let mut scratch = vec![0.0f64; self.cols];
+        let mut seen_in = vec![usize::MAX; self.cols];
+        for ca in 0..self.cols {
+            let first = col_indices.len();
+            for &(row, va) in &by_col[col_ptr[ca]..col_ptr[ca + 1]] {
+                let row = row as usize;
+                for b in self.row_ptr[row] as usize..self.row_ptr[row + 1] as usize {
+                    let cb = self.col_indices[b] as usize;
+                    let product = va * self.values[b];
+                    if seen_in[cb] == ca {
+                        scratch[cb] += product;
+                    } else {
+                        seen_in[cb] = ca;
+                        scratch[cb] = product;
+                        col_indices.push(cb as u32);
+                    }
+                }
+            }
+            col_indices[first..].sort_unstable();
+            values.extend(col_indices[first..].iter().map(|&c| scratch[c as usize]));
+            row_ptr[ca + 1] = col_indices.len() as u32;
+        }
         (
-            SparseMatrix::from_triplets(self.cols, self.cols, &triplets),
+            SparseMatrix {
+                rows: self.cols,
+                cols: self.cols,
+                row_ptr,
+                col_indices,
+                values,
+            },
             jtr,
         )
     }

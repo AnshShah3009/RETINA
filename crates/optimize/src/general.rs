@@ -37,19 +37,20 @@ pub enum Method {
     LBfgsB,
 }
 
-/// Compute a numerical gradient via central differences.
+/// Compute a numerical gradient via central differences, with the step SciPy
+/// uses for its "3-point" scheme: `eps^(1/3) * max(1, |x|)`, which balances
+/// truncation against rounding.
 fn numerical_gradient(f: &impl Fn(&[f64]) -> f64, x: &[f64]) -> Vec<f64> {
     let n = x.len();
-    let eps = 1e-8;
+    let eps = f64::EPSILON.cbrt();
     let mut g = vec![0.0; n];
     let mut x_plus = x.to_vec();
     let mut x_minus = x.to_vec();
     for i in 0..n {
-        let h = if x[i].abs() > 1e-12 {
-            eps * x[i].abs()
-        } else {
-            eps
-        };
+        // max(1, |x|), not |x|: a coordinate of 1e-10 used to get a step of
+        // 1e-18, which left f unchanged. The gradient came out as 0 and the
+        // solver reported convergence at the starting point.
+        let h = eps * x[i].abs().max(1.0);
         x_plus[i] = x[i] + h;
         x_minus[i] = x[i] - h;
         g[i] = (f(&x_plus) - f(&x_minus)) / (2.0 * h);
