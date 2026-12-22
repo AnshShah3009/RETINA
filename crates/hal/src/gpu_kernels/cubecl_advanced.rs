@@ -22,7 +22,8 @@
 //! that way should not be trusted.
 
 use cubecl::prelude::*;
-use cubecl::std::tensor::TensorHandle;
+use cubecl::std::tensor::{TensorHandle, into_contiguous};
+use cubecl::zspace::Shape;
 
 use crate::gpu_kernels::cubecl_proto as proto;
 
@@ -154,16 +155,16 @@ pub fn icp_residuals(
         ));
     }
 
-    let residuals = TensorHandle::empty(client, vec![num_points], f32_storage());
+    let residuals = empty(client, vec![num_points]);
 
     unsafe {
         icp::icp_residual_kernel::launch_unchecked(
             client,
             cubes_for(num_points),
             CubeDim::new_1d(CUBE_DIM),
-            source.clone().into_arg(),
-            target.clone().into_arg(),
-            transform.clone().into_arg(),
+            packed(client, source).into_arg(),
+            packed(client, target).into_arg(),
+            packed(client, transform).into_arg(),
             residuals.clone().into_arg(),
             num_points as u32,
             num_target as u32,
@@ -171,6 +172,32 @@ pub fn icp_residuals(
     };
 
     Ok(residuals)
+}
+
+/// Allocate an uninitialised `f32` tensor with densely packed rows.
+///
+/// Not `TensorHandle::empty`, which lets the runtime choose the strides: CUDA
+/// pads the rows of rank-2 and higher tensors (a 5x7 `f32` gets 8 elements per
+/// row). Every kernel here indexes flat and row-major, so it would write one
+/// layout and the read-back would take another. wgpu never pads.
+fn empty(client: &Client, shape: impl Into<Shape>) -> TensorHandle {
+    let shape: Shape = shape.into();
+    let bytes = shape.iter().product::<usize>() * size_of::<f32>();
+    TensorHandle::new_contiguous(shape, client.empty(bytes), f32_storage())
+}
+
+/// `tensor` itself when its elements are densely packed in row-major order,
+/// otherwise a packed copy, which is what a kernel that indexes flat can read.
+fn packed(client: &Client, tensor: &TensorHandle) -> TensorHandle {
+    let mut dense = 1;
+    for (&len, &stride) in tensor.shape().iter().zip(tensor.strides().iter()).rev() {
+        // The stride of a one-element axis is never used.
+        if len != 1 && stride != dense {
+            return into_contiguous(client, tensor.clone().binding(), tensor.dtype);
+        }
+        dense *= len;
+    }
+    tensor.clone()
 }
 
 fn expect_points(tensor: &TensorHandle, what: &str) -> crate::Result<usize> {
@@ -366,7 +393,7 @@ mod optical_flow {
 /// Returns `(grad_x, grad_y)`, both `[height, width]`.
 ///
 /// The gradient is a three-point central difference, not a Sobel stencil —
-/// see [`optical_flow::gradient_kernel`].
+/// see [`optical_flow::gradient_kernel`]. [`sobel`] is the Sobel operator.
 pub fn compute_gradients(
     ctx: &AdvancedContext,
     image: &TensorHandle,
@@ -374,8 +401,8 @@ pub fn compute_gradients(
     let client = ctx.client();
     let (h, w) = expect_image(image, "compute_gradients image")?;
 
-    let grad_x = TensorHandle::empty(client, vec![h, w], f32_storage());
-    let grad_y = TensorHandle::empty(client, vec![h, w], f32_storage());
+    let grad_x = empty(client, vec![h, w]);
+    let grad_y = empty(client, vec![h, w]);
     launch_gradients_into(client, image, &grad_x, &grad_y);
     Ok((grad_x, grad_y))
 }
@@ -394,7 +421,7 @@ fn launch_gradients_into(
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            image.clone().into_arg(),
+            packed(client, image).into_arg(),
             grad_x.clone().into_arg(),
             grad_y.clone().into_arg(),
             w as u32,
@@ -434,15 +461,15 @@ pub fn lucas_kanade_flow(
 
     let (grad_x, grad_y) = compute_gradients(ctx, prev)?;
 
-    let flow = TensorHandle::empty(client, vec![2, h, w], f32_storage());
+    let flow = empty(client, vec![2, h, w]);
 
     unsafe {
         optical_flow::lk_flow_kernel::launch_unchecked(
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            prev.clone().into_arg(),
-            next.clone().into_arg(),
+            packed(client, prev).into_arg(),
+            packed(client, next).into_arg(),
             grad_x.clone().into_arg(),
             grad_y.clone().into_arg(),
             flow.clone().into_arg(),
@@ -671,14 +698,14 @@ pub fn depth_to_normals(
         )));
     }
 
-    let normals = TensorHandle::empty(client, vec![h, w, 3], f32_storage());
+    let normals = empty(client, vec![h, w, 3]);
 
     unsafe {
         normals::depth_to_normal_kernel::launch_unchecked(
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            depth.clone().into_arg(),
+            packed(client, depth).into_arg(),
             normals.clone().into_arg(),
             w as u32,
             h as u32,
@@ -813,11 +840,14 @@ mod image {
 /// * `input` — `[height, width]`
 ///
 /// Returns `[height, width]`. Borders within 2 pixels are copied through.
+///
+/// This is the smoothing step of [`GaussianPyramidPlan`], not the workspace's
+/// `gaussian_blur`: use [`gaussian_blur_sigma`] for that.
 pub fn gaussian_blur(ctx: &AdvancedContext, input: &TensorHandle) -> crate::Result<TensorHandle> {
     let client = ctx.client();
     let (h, w) = expect_image(input, "gaussian_blur input")?;
 
-    let output = TensorHandle::empty(client, vec![h, w], f32_storage());
+    let output = empty(client, vec![h, w]);
     launch_gaussian_blur_into(client, input, &output);
     Ok(output)
 }
@@ -831,7 +861,7 @@ fn launch_gaussian_blur_into(client: &Client, input: &TensorHandle, output: &Ten
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
+            packed(client, input).into_arg(),
             output.clone().into_arg(),
             w as u32,
             h as u32,
@@ -839,7 +869,11 @@ fn launch_gaussian_blur_into(client: &Client, input: &TensorHandle, output: &Ten
     };
 }
 
-/// 7x7 bilateral filter.
+/// 7x7 bilateral filter over the whole square; pixels within 3 of a border are
+/// copied through.
+///
+/// Neither OpenCV nor the CPU and WGSL backends filter this way: use
+/// [`bilateral_filter_opencv`] for their result.
 ///
 /// * `sigma_space`, `sigma_range` must be non-zero; they are divisors.
 pub fn bilateral_filter(
@@ -856,14 +890,14 @@ pub fn bilateral_filter(
         )));
     }
 
-    let output = TensorHandle::empty(client, vec![h, w], f32_storage());
+    let output = empty(client, vec![h, w]);
 
     unsafe {
         image::bilateral_filter_kernel::launch_unchecked(
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
+            packed(client, input).into_arg(),
             output.clone().into_arg(),
             w as u32,
             h as u32,
@@ -873,6 +907,558 @@ pub fn bilateral_filter(
     };
 
     Ok(output)
+}
+
+// ============================================================================
+// Image filters with OpenCV / CPU-backend semantics
+// ============================================================================
+
+/// Output edge of one cube of the 2-D image kernels: 16x16 = 256 units, the
+/// most WebGPU guarantees per workgroup. One unit owns one output pixel.
+const TILE: usize = 16;
+
+/// Largest shared-memory allocation, in `f32`s, the tiled kernels ask for:
+/// the 16 KiB of workgroup storage WebGPU and Vulkan guarantee.
+const TILE_SMEM: usize = 4096;
+
+/// Largest bilateral radius whose `TILE + 2 * radius` square fits in
+/// [`TILE_SMEM`].
+const BILATERAL_MAX_TILED_RADIUS: usize = 24;
+
+/// Largest bilateral radius whose taps are unrolled. Unrolling runs 1.5 times
+/// as fast as the loop here, but the compile time grows with the disc: 0.1 to
+/// 0.6 s at radius 7, 0.4 to 1.4 s at 10 and 2 to 6 s at 15, against about
+/// 0.1 s for the loop at any radius.
+const BILATERAL_MAX_UNROLLED_RADIUS: usize = 8;
+
+/// Largest blur kernel [`filters::blur_tile_kernel`] runs in one pass. It
+/// filters `taps - 1` extra rows per tile, so two passes overtake it as the
+/// kernel grows: they tie at 21 taps, and two are a sixth faster at 31.
+const BLUR_MAX_ONE_PASS_TAPS: usize = 19;
+
+/// Largest blur kernel whose taps are unrolled.
+const BLUR_MAX_UNROLLED_TAPS: usize = 64;
+
+const _: () = {
+    let bilateral = TILE + 2 * BILATERAL_MAX_TILED_RADIUS;
+    assert!(bilateral * bilateral <= TILE_SMEM);
+    let blur = TILE + BLUR_MAX_ONE_PASS_TAPS - 1;
+    assert!(blur * TILE <= TILE_SMEM);
+};
+
+/// Cubes of `TILE x TILE` units covering `planes` planes of `h x w` pixels.
+fn tile_cubes(planes: usize, h: usize, w: usize) -> CubeCount {
+    CubeCount::new_3d(
+        w.div_ceil(TILE) as u32,
+        h.div_ceil(TILE) as u32,
+        planes as u32,
+    )
+}
+
+/// `cv2.getDerivKernels` for `ksize` 3 and 5: the `(derivative, smoothing)`
+/// weights of tap `i`.
+fn sobel_taps(ksize: usize, i: usize) -> (f32, f32) {
+    match ksize {
+        3 => ([-1.0, 0.0, 1.0][i], [1.0, 2.0, 1.0][i]),
+        _ => ([-1.0, -2.0, 0.0, 2.0, 1.0][i], [1.0, 4.0, 6.0, 4.0, 1.0][i]),
+    }
+}
+
+/// The largest `m` with `m^2 + dy^2 <= radius^2`: `dy` rows from its centre,
+/// the disc of `radius` spans the columns `-m..=m`.
+fn disc_half_width(radius: usize, dy: usize) -> usize {
+    (radius * radius - dy * dy).isqrt()
+}
+
+mod filters {
+    use super::*;
+
+    /// BORDER_REFLECT_101, `gfedcb|abcdefgh|gfedcba`, for any distance
+    /// outside `0..n`.
+    #[cube]
+    fn reflect_101(p: i32, n: i32) -> i32 {
+        // `max` keeps the divisor at 1 or more for a one-pixel extent, whose
+        // only pixel is 0: `|p| % 1` is 0.
+        let period = max(2 * n - 2, 1);
+        // The extension is symmetric about 0, so |p| folds to the same pixel.
+        let c = p.abs() % period;
+        select(c >= n, period - c, c)
+    }
+
+    /// [`reflect_101`] for `-n < p < 2n - 1`, the coordinates a radius below
+    /// `n` reaches, without the division. Further out the result is still in
+    /// `0..n`, but is not the reflected pixel.
+    #[cube]
+    fn reflect_101_once(p: i32, n: i32) -> i32 {
+        let c = p.abs();
+        select(c >= n, max(2 * n - 2 - c, 0), c)
+    }
+
+    /// BORDER_REPLICATE.
+    #[cube]
+    fn replicate(p: i32, n: i32) -> i32 {
+        clamp(p, 0, n - 1)
+    }
+
+    /// Bilateral filter over the disc of `radius`, one 16x16 tile per cube.
+    ///
+    /// The cube copies its tile plus a `radius` halo into shared memory,
+    /// which resolves the border once per staged pixel instead of once per
+    /// tap. `radius` is a compile-time constant: up to
+    /// [`BILATERAL_MAX_UNROLLED_RADIUS`] the disc is unrolled into one
+    /// straight run of taps with constant offsets and distances.
+    ///
+    /// `reflect_once` says that `radius` is smaller than both extents.
+    #[cube(launch_unchecked)]
+    pub fn bilateral_tile_kernel(
+        input: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        color_coeff: f32,
+        space_coeff: f32,
+        #[comptime] radius: usize,
+        #[comptime] reflect_once: bool,
+    ) {
+        let edge = comptime!(TILE + 2 * radius);
+        let mut tile = Shared::<[f32]>::new_slice(comptime!(edge * edge));
+
+        let ox = CUBE_POS_X as i32 * comptime!(TILE as i32) - comptime!(radius as i32);
+        let oy = CUBE_POS_Y as i32 * comptime!(TILE as i32) - comptime!(radius as i32);
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(edge * edge) {
+            let px = ox + (i % edge) as i32;
+            let py = oy + (i / edge) as i32;
+            if comptime!(reflect_once) {
+                let sx = reflect_101_once(px, width);
+                let sy = reflect_101_once(py, height);
+                tile[i] = input[(sy * width + sx) as usize];
+            } else {
+                let sx = reflect_101(px, width);
+                let sy = reflect_101(py, height);
+                tile[i] = input[(sy * width + sx) as usize];
+            }
+            i += comptime!(TILE * TILE);
+        }
+        sync_cube();
+
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x < width && y < height {
+            let base = UNIT_POS_Y as usize * edge + UNIT_POS_X as usize;
+            let center = tile[base + comptime!(radius * edge + radius)];
+            let mut sum = 0.0f32;
+            let mut norm = 0.0f32;
+            if comptime!(radius <= BILATERAL_MAX_UNROLLED_RADIUS) {
+                #[unroll]
+                for j in 0..comptime!(2 * radius + 1) {
+                    let half = comptime!(disc_half_width(radius, j.abs_diff(radius)));
+                    let row = base + comptime!(j * edge);
+                    #[unroll]
+                    for i in comptime!(radius - half)..comptime!(radius + half + 1) {
+                        let dist_sq =
+                            comptime!(j.abs_diff(radius).pow(2) + i.abs_diff(radius).pow(2));
+                        let val = tile[row + i];
+                        let diff = val - center;
+                        let weight = (comptime!(dist_sq as f32) * space_coeff
+                            + diff * diff * color_coeff)
+                            .exp();
+                        sum += val * weight;
+                        norm += weight;
+                    }
+                }
+            } else {
+                let r = comptime!(radius as i32);
+                for dy in -r..r + 1 {
+                    // `disc_half_width`. The half keeps the root of a square
+                    // from truncating to the integer below, and is too little
+                    // to lift any other root to the integer above.
+                    let half = ((r * r - dy * dy) as f32 + 0.5f32).sqrt() as i32;
+                    let row = (base + comptime!(radius * edge + radius)) as i32
+                        + dy * comptime!((TILE + 2 * radius) as i32);
+                    for dx in -half..half + 1 {
+                        let val = tile[(row + dx) as usize];
+                        let diff = val - center;
+                        let weight = ((dx * dx + dy * dy) as f32 * space_coeff
+                            + diff * diff * color_coeff)
+                            .exp();
+                        sum += val * weight;
+                        norm += weight;
+                    }
+                }
+            }
+            output[(y * width + x) as usize] = sum / norm;
+        }
+    }
+
+    /// Bilateral filter over the disc of `radius`, reading every tap from the
+    /// image: any radius, no shared memory. The loop `bilateral_f32.wgsl`
+    /// runs.
+    #[cube(launch_unchecked)]
+    pub fn bilateral_direct_kernel(
+        input: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        radius: i32,
+        color_coeff: f32,
+        space_coeff: f32,
+    ) {
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x >= width || y >= height {
+            terminate!();
+        }
+        let center = input[(y * width + x) as usize];
+        let mut sum = 0.0f32;
+        let mut norm = 0.0f32;
+        for j in -radius..radius + 1 {
+            let row = reflect_101(y + j, height) * width;
+            for i in -radius..radius + 1 {
+                let dist_sq = i * i + j * j;
+                if dist_sq <= radius * radius {
+                    let val = input[(row + reflect_101(x + i, width)) as usize];
+                    let diff = val - center;
+                    let weight = (dist_sq as f32 * space_coeff + diff * diff * color_coeff).exp();
+                    sum += val * weight;
+                    norm += weight;
+                }
+            }
+        }
+        output[(y * width + x) as usize] = sum / norm;
+    }
+
+    /// Both passes of a separable filter in one launch, replicate border.
+    ///
+    /// The cube filters the `16 + taps - 1` rows its 16x16 tile depends on
+    /// horizontally into shared memory, then filters that vertically. Two
+    /// passes would write and re-read a whole intermediate image instead.
+    #[cube(launch_unchecked)]
+    pub fn blur_tile_kernel(
+        input: &Tensor<f32>,
+        weights: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        #[comptime] taps: usize,
+    ) {
+        let cells = comptime!((TILE + taps - 1) * TILE);
+        let mut rows = Shared::<[f32]>::new_slice(cells);
+
+        let plane = CUBE_POS_Z as i32 * width * height;
+        let ox = CUBE_POS_X as i32 * comptime!(TILE as i32) - comptime!((taps / 2) as i32);
+        let oy = CUBE_POS_Y as i32 * comptime!(TILE as i32) - comptime!((taps / 2) as i32);
+
+        let mut kernel = Array::<f32>::new(taps);
+        #[unroll]
+        for t in 0..taps {
+            kernel[t] = weights[t];
+        }
+
+        let mut i = UNIT_POS as usize;
+        while i < cells {
+            let row = plane + replicate(oy + (i / TILE) as i32, height) * width;
+            let left = ox + (i % TILE) as i32;
+            let mut sum = 0.0f32;
+            #[unroll]
+            for t in 0..taps {
+                let column = replicate(left + comptime!(t as i32), width);
+                sum += input[(row + column) as usize] * kernel[t];
+            }
+            rows[i] = sum;
+            i += comptime!(TILE * TILE);
+        }
+        sync_cube();
+
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x < width && y < height {
+            let base = UNIT_POS_Y as usize * TILE + UNIT_POS_X as usize;
+            let mut sum = 0.0f32;
+            #[unroll]
+            for t in 0..taps {
+                sum += rows[base + comptime!(t * TILE)] * kernel[t];
+            }
+            output[(plane + y * width + x) as usize] = sum;
+        }
+    }
+
+    /// One pass of a separable filter, replicate border.
+    #[cube(launch_unchecked)]
+    pub fn blur_pass_kernel(
+        input: &Tensor<f32>,
+        weights: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        #[comptime] taps: usize,
+        #[comptime] vertical: bool,
+    ) {
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x >= width || y >= height {
+            terminate!();
+        }
+        let plane = ABSOLUTE_POS_Z as i32 * width * height;
+        let half = comptime!((taps / 2) as i32);
+        let mut sum = 0.0f32;
+        #[unroll(taps <= BLUR_MAX_UNROLLED_TAPS)]
+        for t in 0..taps {
+            let index = if comptime!(vertical) {
+                replicate(y + t as i32 - half, height) * width + x
+            } else {
+                y * width + replicate(x + t as i32 - half, width)
+            };
+            sum += input[(plane + index) as usize] * weights[t];
+        }
+        output[(plane + y * width + x) as usize] = sum;
+    }
+
+    /// Both Sobel derivatives, replicate border.
+    ///
+    /// Each row of the window is smoothed and differentiated, and the two are
+    /// then combined down the column. A gradient that is not wanted is zero.
+    #[cube(launch_unchecked)]
+    pub fn sobel_kernel(
+        input: &Tensor<f32>,
+        grad_x: &mut Tensor<f32>,
+        grad_y: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        #[comptime] ksize: usize,
+        #[comptime] want_x: bool,
+        #[comptime] want_y: bool,
+    ) {
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x >= width || y >= height {
+            terminate!();
+        }
+        let plane = ABSOLUTE_POS_Z as i32 * width * height;
+        let mut gx = 0.0f32;
+        let mut gy = 0.0f32;
+        #[unroll]
+        for j in 0..ksize {
+            let row =
+                plane + replicate(y + comptime!(j as i32 - (ksize / 2) as i32), height) * width;
+            let mut deriv = 0.0f32;
+            let mut smooth = 0.0f32;
+            #[unroll]
+            for i in 0..ksize {
+                let column = replicate(x + comptime!(i as i32 - (ksize / 2) as i32), width);
+                let val = input[(row + column) as usize];
+                deriv += val * comptime!(sobel_taps(ksize, i).0);
+                smooth += val * comptime!(sobel_taps(ksize, i).1);
+            }
+            gx += deriv * comptime!(sobel_taps(ksize, j).1);
+            gy += smooth * comptime!(sobel_taps(ksize, j).0);
+        }
+        let index = (plane + y * width + x) as usize;
+        if comptime!(want_x) {
+            grad_x[index] = gx;
+        } else {
+            grad_x[index] = 0.0f32;
+        }
+        if comptime!(want_y) {
+            grad_y[index] = gy;
+        } else {
+            grad_y[index] = 0.0f32;
+        }
+    }
+}
+
+/// `(planes, height, width)` of a `[height, width]` image or a planar
+/// `[channels, height, width]` one.
+fn expect_planes(tensor: &TensorHandle, what: &str) -> crate::Result<(usize, usize, usize)> {
+    let (c, h, w) = match tensor.shape()[..] {
+        [h, w] => (1, h, w),
+        [c, h, w] => (c, h, w),
+        _ => {
+            return Err(crate::Error::InvalidInput(format!(
+                "{what} must be [height, width] or [channels, height, width], got {:?}",
+                tensor.shape()
+            )));
+        }
+    };
+    let len = c.saturating_mul(h).saturating_mul(w);
+    // The kernels index with i32 and dispatch one layer of cubes per plane.
+    if len == 0 || len > i32::MAX as usize || c > proto::MAX_CUBES_PER_DIM as usize {
+        return Err(crate::Error::InvalidInput(format!(
+            "{what} has an unsupported size: {:?}",
+            tensor.shape()
+        )));
+    }
+    Ok((c, h, w))
+}
+
+/// Bilateral filter with the kernel of `cv2.bilateralFilter` on a `CV_32FC1`
+/// image, as [`crate::context::ComputeContext::bilateral_filter`] defines it
+/// for the CPU and WGSL backends.
+///
+/// * `input`: `[height, width]`
+/// * `d`: kernel diameter; the radius is `d / 2`, or
+///   `cvRound(1.5 * sigma_space)` when `d <= 0`, and at least 1
+/// * `sigma_color` is in the image's own units; a sigma that is not positive
+///   counts as 1
+///
+/// The kernel is the disc of offsets within the radius, the border is
+/// reflect-101 and the result is not rounded. A shader is compiled per radius
+/// up to 24; wider discs share a slower one.
+pub fn bilateral_filter_opencv(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    d: i32,
+    sigma_color: f32,
+    sigma_space: f32,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    expect_image(input, "bilateral_filter_opencv input")?;
+    let (_, h, w) = expect_planes(input, "bilateral_filter_opencv input")?;
+
+    let radius = crate::context::bilateral_radius(d, sigma_space);
+    let coeff = |sigma: f32| {
+        let sigma = if sigma > 0.0 { sigma } else { 1.0 };
+        -0.5 / (sigma * sigma)
+    };
+    let output = empty(client, vec![h, w]);
+    let cube = CubeDim::new_2d(TILE as u32, TILE as u32);
+    if radius as usize <= BILATERAL_MAX_TILED_RADIUS {
+        unsafe {
+            filters::bilateral_tile_kernel::launch_unchecked(
+                client,
+                tile_cubes(1, h, w),
+                cube,
+                packed(client, input).into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                coeff(sigma_color),
+                coeff(sigma_space),
+                radius as usize,
+                (radius as usize) < h.min(w),
+            )
+        };
+    } else {
+        unsafe {
+            filters::bilateral_direct_kernel::launch_unchecked(
+                client,
+                tile_cubes(1, h, w),
+                cube,
+                packed(client, input).into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                radius,
+                coeff(sigma_color),
+                coeff(sigma_space),
+            )
+        };
+    }
+    Ok(output)
+}
+
+/// Gaussian blur with a `k_size`-tap kernel and a replicated border, as the
+/// CPU and WGSL backends' `gaussian_blur` (`cv2.GaussianBlur` with
+/// `BORDER_REPLICATE`).
+///
+/// * `input`: `[height, width]`, or planar `[channels, height, width]`
+/// * a `sigma` that is not positive counts as 1
+pub fn gaussian_blur_sigma(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    sigma: f32,
+    k_size: usize,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let (c, h, w) = expect_planes(input, "gaussian_blur_sigma input")?;
+    if k_size == 0 || k_size > u16::MAX as usize {
+        return Err(crate::Error::InvalidInput(format!(
+            "gaussian_blur_sigma k_size must be in 1..=65535, got {k_size}"
+        )));
+    }
+
+    let kernel = crate::cpu::gaussian_kernel_1d(sigma, k_size);
+    let weights = proto::tensor_from_slice(client, &kernel, vec![k_size])?;
+    let output = empty(client, input.shape().clone());
+    let cube = CubeDim::new_2d(TILE as u32, TILE as u32);
+    if k_size <= BLUR_MAX_ONE_PASS_TAPS {
+        unsafe {
+            filters::blur_tile_kernel::launch_unchecked(
+                client,
+                tile_cubes(c, h, w),
+                cube,
+                packed(client, input).into_arg(),
+                weights.into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                k_size,
+            )
+        };
+        return Ok(output);
+    }
+
+    let rows = empty(client, input.shape().clone());
+    for (src, dst, vertical) in [(input, &rows, false), (&rows, &output, true)] {
+        unsafe {
+            filters::blur_pass_kernel::launch_unchecked(
+                client,
+                tile_cubes(c, h, w),
+                cube,
+                packed(client, src).into_arg(),
+                weights.clone().into_arg(),
+                dst.clone().into_arg(),
+                w as i32,
+                h as i32,
+                k_size,
+                vertical,
+            )
+        };
+    }
+    Ok(output)
+}
+
+/// Sobel derivatives with a replicated border, as the CPU backend's `sobel`
+/// (`cv2.Sobel` with `BORDER_REPLICATE`, unscaled).
+///
+/// * `input`: `[height, width]`, or planar `[channels, height, width]`
+/// * `ksize`: 3 or 5
+///
+/// Returns `(d/dx, d/dy)`. As on the CPU backend, `dx` and `dy` only switch
+/// the two on: a gradient whose order is not positive is all zero.
+pub fn sobel(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    dx: i32,
+    dy: i32,
+    ksize: usize,
+) -> crate::Result<(TensorHandle, TensorHandle)> {
+    let client = ctx.client();
+    let (c, h, w) = expect_planes(input, "sobel input")?;
+    if ksize != 3 && ksize != 5 {
+        return Err(crate::Error::NotSupported(format!(
+            "CubeCL Sobel supports ksize 3 and 5, got {ksize}"
+        )));
+    }
+
+    let grad_x = empty(client, input.shape().clone());
+    let grad_y = empty(client, input.shape().clone());
+    unsafe {
+        filters::sobel_kernel::launch_unchecked(
+            client,
+            tile_cubes(c, h, w),
+            CubeDim::new_2d(TILE as u32, TILE as u32),
+            packed(client, input).into_arg(),
+            grad_x.clone().into_arg(),
+            grad_y.clone().into_arg(),
+            w as i32,
+            h as i32,
+            ksize,
+            dx > 0,
+            dy > 0,
+        )
+    };
+    Ok((grad_x, grad_y))
 }
 
 // ============================================================================
@@ -1037,14 +1623,14 @@ pub fn max_pool2d(
     let (h, w) = expect_image(input, "max_pool2d input")?;
     let (out_h, out_w) = pooled_shape(w, h, pool_size, stride)?;
 
-    let output = TensorHandle::empty(client, vec![out_h, out_w], f32_storage());
+    let output = empty(client, vec![out_h, out_w]);
 
     unsafe {
         pooling::max_pool2d_kernel::launch_unchecked(
             client,
             cubes_for(out_w * out_h),
             CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
+            packed(client, input).into_arg(),
             output.clone().into_arg(),
             w,
             h,
@@ -1070,7 +1656,7 @@ pub fn avg_pool2d(
     let (h, w) = expect_image(input, "avg_pool2d input")?;
     let (out_h, out_w) = pooled_shape(w, h, pool_size, stride)?;
 
-    let output = TensorHandle::empty(client, vec![out_h, out_w], f32_storage());
+    let output = empty(client, vec![out_h, out_w]);
     launch_avg_pool2d_into(client, input, &output, pool_size, stride);
     Ok(output)
 }
@@ -1092,7 +1678,7 @@ fn launch_avg_pool2d_into(
             client,
             cubes_for(out_w * out_h),
             CubeDim::new_1d(CUBE_DIM),
-            input.clone().into_arg(),
+            packed(client, input).into_arg(),
             output.clone().into_arg(),
             w,
             h,
@@ -1200,8 +1786,7 @@ impl GaussianPyramidPlan {
             let (h, w) = *shapes.last().expect("non-empty");
             shapes.push(((h - 1) / 2 + 1, (w - 1) / 2 + 1));
         }
-        let alloc =
-            |&(h, w): &(usize, usize)| TensorHandle::empty(&client, vec![h, w], f32_storage());
+        let alloc = |&(h, w): &(usize, usize)| empty(&client, vec![h, w]);
         let level_tensors = shapes.iter().map(alloc).collect();
         let blurred = shapes[..levels - 1].iter().map(alloc).collect();
         let grad_x = shapes.iter().map(alloc).collect();
@@ -1289,6 +1874,11 @@ impl GaussianPyramidPlan {
     /// outputs reflect the current input afterwards. On a backend without
     /// graph support this returns the error and the plan keeps launching
     /// eagerly.
+    ///
+    /// On CUDA nothing else may use the device meanwhile. CubeCL 0.11.4 opens
+    /// the capture in `CU_STREAM_CAPTURE_MODE_GLOBAL`, and until it closes a
+    /// read or sync on any other stream fails with
+    /// `cuEventSynchronize failed with status 900`.
     pub fn capture(&mut self) -> crate::Result<()> {
         let err = |e| crate::Error::RuntimeError(format!("pyramid capture failed: {e:?}"));
         self.graph = None;
