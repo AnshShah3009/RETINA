@@ -72,6 +72,13 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - Dependencies: wgpu 30, CubeCL 0.11, egui 0.37, nalgebra 0.35, rand 0.10,
   rstar 0.14, las 0.11, pollster 1.0, criterion 0.8.
 
+### Security
+
+- Dependencies updated for RustSec advisories: `serde_json` 1.0.157
+  (RUSTSEC-2026-0649, -0650, -0659) and `heapless` 0.9.4 (RUSTSEC-2026-0574 to
+  -0582). `geo` 0.34 and `i_overlay` 9 drop the copy of `heapless` 0.8 that had no
+  fix. Yanked `serde` 1.0.229 and `pin-project-lite` 0.2.17 are replaced.
+
 ### Fixed
 
 - `GpuBufferPool` keyed buffers by the `&Device` address, so a device handle
