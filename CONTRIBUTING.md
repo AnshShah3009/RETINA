@@ -110,13 +110,13 @@ A first full build compiles a lot (wgpu, nalgebra, the GPU stack) and the
 
 1. **Find or open an issue** for anything beyond a small fix, so the approach can
    be agreed before you invest time. Comment on the issue to say you are on it.
-2. **Fork and branch** from `master`. Name the branch after the change:
+2. **Fork and branch** from `develop`. Name the branch after the change:
    `fix/<area>-<what>`, `feat/<area>-<what>`, `perf/<area>-<what>`, `docs/<what>`.
 3. **Keep the change focused.** One bug, one feature or one optimisation per pull
    request. Unrelated clean-ups go in their own PR.
 4. **Run `scripts/check.sh`** (and `full` if you touched features, GPU code or
    benches) before pushing.
-5. **Open a pull request against `master`.** The template asks for the evidence
+5. **Open a pull request against `develop`.** The template asks for the evidence
    described below. Draft PRs are welcome for early feedback.
 
 ## What every pull request needs
@@ -132,9 +132,10 @@ A first full build compiles a lot (wgpu, nalgebra, the GPU stack) and the
 - [CHANGELOG.md](CHANGELOG.md) has a line under **Unreleased** for user-visible
   changes, and [docs/bug-log.md](docs/bug-log.md) has a row for each defect fixed.
 
-**What CI runs** ([`.github/workflows/build.yml`](.github/workflows/build.yml)),
-on every push and pull request to `master`, `develop` and `research/cubecl`
-that touches Rust code, manifests, shaders or test fixtures:
+**What CI runs** ([`.github/workflows/build.yml`](.github/workflows/build.yml)).
+It does not run on pushes or pull requests: a maintainer starts it by hand on
+`master` for a release. Run `scripts/check.sh` (or `scripts/check.sh full`)
+locally before you open a pull request.
 
 | Job | Checks |
 | --- | --- |
@@ -290,12 +291,11 @@ benchmark numbers for perf changes>
 
 | Branch | Purpose |
 | --- | --- |
-| `master` | Default branch. All pull requests target it. |
-| `develop` | Mirrors `master`; maintainers merge `master` into it after each change lands. |
-| `research/cubecl` | CubeCL experiments; kept in sync with `master` by maintainers. |
+| `master` | Default branch; holds releases, which are merged from `develop`. |
+| `develop` | Integration branch. Base feature branches or worktrees on it and target pull requests at it. |
+| `research/cubecl` | Line developed in parallel, with GPU kernels on CubeCL rather than WGSL through wgpu directly. CubeCL work is based on it and merges into it. |
 
-Contributors only need `master`; maintainers propagate merged changes to the
-other branches and CI runs on all three. Versions follow
+Contributors only need `develop`, unless the change is about CubeCL. Versions follow
 [Semantic Versioning](https://semver.org); while the version is `0.x`, minor
 releases may contain breaking changes, which [CHANGELOG.md](CHANGELOG.md) calls
 out. See [GOVERNANCE.md](GOVERNANCE.md) for how releases are cut.

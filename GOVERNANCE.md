@@ -22,7 +22,8 @@ interested.
 ## How decisions are made
 
 - **Day-to-day changes** (bug fixes, parity fixes, optimisations, docs) are
-  decided in the pull request: one maintainer approval and green CI.
+  decided in the pull request: one maintainer approval and a passing
+  `scripts/check.sh`.
 - **API changes and new crates** start as an issue describing the problem, the
   proposed API and how it will be tested. A maintainer agrees on the design before
   substantial code is written.
@@ -52,14 +53,14 @@ CI (for example GPU code tested only on Metal).
 
 ## Branches
 
-`master` is the default branch and the target for all pull requests. After a
-change merges, a maintainer merges `master` into `develop` and
-`research/cubecl` and checks CI on both. See
+Pull requests target `develop`; a release merges `develop` into `master`, the
+default branch. `research/cubecl` is developed in parallel for CubeCL work. See
 [CONTRIBUTING.md](CONTRIBUTING.md#branches-and-releases).
 
 ## Releases
 
-1. Make sure `master` is green on Linux and macOS CI.
+1. Merge `develop` into `master`, start CI on it by hand
+   (`gh workflow run build.yml --ref master`) and wait for Linux and macOS to pass.
 2. Move the **Unreleased** section of [CHANGELOG.md](CHANGELOG.md) under the new
    version and date; bump `version` in `[workspace.package]` and the internal
    entries of `[workspace.dependencies]` (all crates share one version).
