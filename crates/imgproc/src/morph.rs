@@ -60,6 +60,11 @@ pub fn create_morph_kernel(shape: MorphShape, width: u32, height: u32) -> Vec<(i
     kernel
 }
 
+/// Width plus height up to which a rectangle is dilated or eroded tap by tap.
+/// `rect_extremum` takes the same time for every larger size; at 63x63 the
+/// taps are still four times faster than it.
+const MAX_LINE_TAPS: usize = 128;
+
 /// Separable fast path for rectangular kernels: identical bytes to the
 /// per-tap loops below (min/max are exact and the border maps are per-axis;
 /// see `cv_hal::cpu::morph_rect`). Returns `false` for any other kernel.
@@ -77,6 +82,15 @@ fn rect_morph_once_into<P: Pixel<Subpixel = u8>>(
     let height = src.height() as usize;
     let kw = (x1 as i64 - x0 as i64 + 1) as usize;
     let kh = (y1 as i64 - y0 as i64 + 1) as usize;
+    if kw + kh <= MAX_LINE_TAPS {
+        // A row of taps, then a column of taps.
+        let row: Vec<_> = (x0..=x1).map(|x| (x, 0)).collect();
+        let column: Vec<_> = (y0..=y1).map(|y| (0, y)).collect();
+        let mut rows = Image8::new(src.width(), src.height());
+        morph_taps(src, &mut rows, &row, border, is_max);
+        morph_taps(&rows, output, &column, border, is_max);
+        return true;
+    }
     let axis_map = |n: usize, lo: i32, k: usize| -> Vec<Option<usize>> {
         (0..n + k - 1)
             .map(|j| map_coord(j as isize + lo as isize, n, border))
@@ -141,10 +155,20 @@ fn morph_once_into<P: Pixel<Subpixel = u8>>(
     if src.width() == 0 || src.height() == 0 {
         return;
     }
-    if rect_morph_once_into(src, output, kernel, border, is_max) {
-        return;
+    if !rect_morph_once_into(src, output, kernel, border, is_max) {
+        morph_taps(src, output, kernel, border, is_max);
     }
+}
 
+/// The extremum over the taps of any `kernel`. `output` has the size of `src`,
+/// which is not empty.
+fn morph_taps<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
+    output: &mut Image8<P>,
+    kernel: &[(i32, i32)],
+    border: BorderMode,
+    is_max: bool,
+) {
     let channels = usize::from(P::CHANNEL_COUNT);
     let width = src.width() as usize;
     let height = src.height() as usize;
