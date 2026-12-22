@@ -174,6 +174,11 @@ GPU, so all of them get 4 ms, and CUDA devices 10 ms.
 million points took up to 17 % longer with the splitting; most other kernels
 stayed within the noise.
 
+A trial on a Radeon 890M that was drawing the desktop kept it usable: over 12
+seconds of continuous bilateral filtering and normal estimation, a small job from
+another device waited 11 ms at most. The longest slice took 14 ms, so the budget
+is a target and not a limit.
+
 RETINA uses a discrete GPU if there is one, and the integrated GPU otherwise or
 when asked for it (`GpuContext::init_global_on`).
 
