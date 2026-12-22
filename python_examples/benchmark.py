@@ -2,8 +2,9 @@
 
     python benchmark.py [--threads N] [--device auto|cpu|gpu]
 
-Prints the median of several runs in milliseconds. Every library gets the same number of
-threads. Close other programs first, and build cv_native with `maturin develop --release`.
+Prints the median of several runs in milliseconds. On Linux every library gets the same N
+CPUs; elsewhere Open3D takes all of them. Close other programs first, and build cv_native
+with `maturin develop --release`.
 """
 
 import argparse
@@ -101,6 +102,9 @@ def main():
     options = parser.parse_args()
     # Read when the thread pools start, so before the imports.
     os.environ["RAYON_NUM_THREADS"] = os.environ["OMP_NUM_THREADS"] = str(options.threads)
+    if hasattr(os, "sched_setaffinity"):
+        # Open3D reads neither variable, but it counts the CPUs it may use.
+        os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[: options.threads])
 
     import numpy as np
     from cv_native import features, geometry, imgproc, runtime
