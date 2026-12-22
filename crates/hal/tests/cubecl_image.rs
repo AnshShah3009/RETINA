@@ -3,6 +3,8 @@
 //! * [`adv::bilateral_filter_opencv`] is `cv2.bilateralFilter` on `CV_32FC1`:
 //!   the disc of offsets within the radius, a reflect-101 border, radius
 //!   `d / 2` or `cvRound(1.5 * sigma_space)`, at least 1.
+//! * [`adv::gaussian_blur_sigma`] is `cv2.GaussianBlur` with
+//!   `BORDER_REPLICATE`, the border the CPU backend uses.
 //!
 //! The reference values are from OpenCV 4.13 with `cv2.ipp.setUseIPP(False)`,
 //! at the pixels [`AT`] of the image [`texture`] builds: every corner, all four
@@ -76,6 +78,39 @@ const BILATERAL: [BilateralCase; 8] = [
     (61, 100.0, 20.0, [
         97.4550, 135.6424, 168.2572, 82.0161, 168.5611, 138.6428, 122.0775, 85.8259, 167.2280, 121.4145,
         172.2527, 76.5843, 172.2324, 110.2892, 110.5333, 133.5055, 104.3684, 93.1495, 90.7781, 124.7905,
+    ]),
+];
+
+/// `(k_size, sigma, values)`: `cv2.sepFilter2D` in f64 with
+/// `cv2.getGaussianKernel(k_size, sigma)`, which `cv2.GaussianBlur` on f32
+/// follows to 7e-5.
+type BlurCase = (usize, f32, [f32; AT.len()]);
+
+#[rustfmt::skip]
+const BLUR: [BlurCase; 6] = [
+    (3, 0.8, [
+        124.6927, 149.6249, 187.3478, 40.8265, 151.6083, 135.4298, 133.9778, 98.7665, 128.4041, 96.6864,
+        137.5780, 99.3567, 138.9530, 127.2247, 142.9431, 133.5578, 78.5856, 120.1822, 102.7515, 133.9695,
+    ]),
+    (5, 1.2, [
+        130.1061, 151.4307, 166.4664, 67.0556, 141.4961, 121.3654, 137.3549, 114.7966, 106.3788, 92.7386,
+        109.7171, 101.1882, 127.4699, 123.1244, 133.6618, 130.2537, 91.8706, 122.4540, 112.7932, 124.6639,
+    ]),
+    (7, 1.5, [
+        132.6415, 150.7857, 155.9023, 78.0216, 141.4753, 118.2086, 138.9870, 119.1188, 104.1803, 96.8286,
+        106.5797, 100.0504, 126.4083, 125.9086, 130.5896, 131.1830, 101.8178, 124.0488, 116.6856, 125.9825,
+    ]),
+    (15, 2.5, [
+        129.9355, 143.6847, 148.2626, 95.6953, 139.8619, 115.3236, 136.3934, 126.1818, 110.3885, 108.1995,
+        111.2935, 108.7751, 126.2370, 128.1312, 128.7195, 129.4218, 115.2235, 128.9567, 121.1730, 128.8098,
+    ]),
+    (31, 5.0, [
+        125.9392, 132.9672, 150.3948, 103.2933, 133.2925, 110.8778, 134.5154, 135.3473, 119.4990, 118.5892,
+        119.4241, 118.4741, 119.8220, 119.7555, 119.4248, 118.8260, 121.6642, 130.2108, 123.3224, 133.4733,
+    ]),
+    (61, 12.0, [
+        122.1226, 131.2966, 154.1225, 99.9771, 124.8757, 102.8519, 128.5183, 136.3344, 126.3001, 125.8187,
+        126.1447, 125.6337, 109.7988, 108.8532, 108.6451, 107.5993, 125.9579, 133.4050, 127.7342, 142.9033,
     ]),
 ];
 
@@ -155,6 +190,21 @@ fn bilateral_matches_opencv() {
     assert!(failures.is_empty(), "bilateral vs cv2: {failures:#?}");
 }
 
+#[test]
+fn gaussian_blur_matches_opencv() {
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        let img = adv::image_from_slice(&ctx, &texture(W * H), H, W).unwrap();
+        for (k, sigma, want) in &BLUR {
+            let out = adv::gaussian_blur_sigma(&ctx, &img, *sigma, *k).unwrap();
+            let got = proto::tensor_to_slice(ctx.client(), &out).unwrap();
+            let label = format!("{rt} k {k} sigma {sigma}");
+            compare(&mut failures, label, &sampled(&got), want);
+        }
+    }
+    assert!(failures.is_empty(), "blur vs cv2: {failures:#?}");
+}
+
 /// `(height, width)` that are awkward for a 16-pixel tile or a reflected
 /// border: one pixel, one row, one column, smaller than the radius, one short
 /// of a tile, a whole number of tiles, one past, and wide enough for a dozen.
@@ -208,15 +258,50 @@ fn bilateral_matches_the_cpu_backend_at_every_pixel() {
 }
 
 #[test]
+fn gaussian_blur_matches_the_cpu_backend_at_every_pixel() {
+    let cpu = CpuBackend::new().unwrap();
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        for (h, w) in SIZES {
+            // Three planes, each of which must be filtered on its own.
+            let data = fractional(3 * h * w);
+            let img = proto::tensor_from_slice(ctx.client(), &data, vec![3, h, w]).unwrap();
+            let cpu_img = cpu_tensor(&data, 3, h, w);
+            // One tap, an even count, the last one-pass size, the first
+            // two-pass one and the first not unrolled; then a sigma that is
+            // not positive.
+            for (k, sigma) in [
+                (1, 1.0),
+                (4, 1.1),
+                (19, 3.2),
+                (20, 3.3),
+                (65, 9.0),
+                (5, 0.0),
+            ] {
+                let out = adv::gaussian_blur_sigma(&ctx, &img, sigma, k).unwrap();
+                assert_eq!(out.shape()[..], [3, h, w]);
+                let got = proto::tensor_to_slice(ctx.client(), &out).unwrap();
+                let want = cpu.gaussian_blur(&cpu_img, sigma, k).unwrap();
+                let label = format!("{rt} {h}x{w} k {k} sigma {sigma}");
+                compare(&mut failures, label, &got, want.as_slice().unwrap());
+            }
+        }
+    }
+    assert!(failures.is_empty(), "blur vs CPU: {failures:#?}");
+}
+
+#[test]
 fn malformed_input_is_rejected() {
     let (_, ctx) = runtimes().remove(0);
     let t = |shape: Vec<usize>| {
         let n = shape.iter().product();
         proto::tensor_from_slice(ctx.client(), &texture(n), shape).unwrap()
     };
-    let (row, planes) = (t(vec![12]), t(vec![2, 3, 4]));
+    let (row, img, planes) = (t(vec![12]), t(vec![3, 4]), t(vec![2, 3, 4]));
     assert!(adv::bilateral_filter_opencv(&ctx, &row, 5, 10.0, 2.0).is_err());
     assert!(adv::bilateral_filter_opencv(&ctx, &planes, 5, 10.0, 2.0).is_err());
+    assert!(adv::gaussian_blur_sigma(&ctx, &row, 1.0, 5).is_err());
+    assert!(adv::gaussian_blur_sigma(&ctx, &img, 1.0, 0).is_err());
 }
 
 /// Every function of `cubecl_advanced`, on what `input` makes of a seed and a
@@ -257,6 +342,14 @@ fn run_all(
         (
             "bilateral, untiled",
             adv::bilateral_filter_opencv(ctx, &a, 51, 40.0, 2.0).unwrap(),
+        ),
+        (
+            "gaussian_blur_sigma",
+            adv::gaussian_blur_sigma(ctx, &a, 1.0, 5).unwrap(),
+        ),
+        (
+            "blur, two passes",
+            adv::gaussian_blur_sigma(ctx, &a, 5.0, 31).unwrap(),
         ),
     ];
     let mut results: Vec<_> = outputs

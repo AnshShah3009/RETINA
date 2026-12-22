@@ -842,7 +842,7 @@ mod image {
 /// Returns `[height, width]`. Borders within 2 pixels are copied through.
 ///
 /// This is the smoothing step of [`GaussianPyramidPlan`], not the workspace's
-/// `gaussian_blur`.
+/// `gaussian_blur`: use [`gaussian_blur_sigma`] for that.
 pub fn gaussian_blur(ctx: &AdvancedContext, input: &TensorHandle) -> crate::Result<TensorHandle> {
     let client = ctx.client();
     let (h, w) = expect_image(input, "gaussian_blur input")?;
@@ -931,9 +931,19 @@ const BILATERAL_MAX_TILED_RADIUS: usize = 24;
 /// 0.1 s for the loop at any radius.
 const BILATERAL_MAX_UNROLLED_RADIUS: usize = 8;
 
+/// Largest blur kernel [`filters::blur_tile_kernel`] runs in one pass. It
+/// filters `taps - 1` extra rows per tile, so two passes overtake it as the
+/// kernel grows: they tie at 21 taps, and two are a sixth faster at 31.
+const BLUR_MAX_ONE_PASS_TAPS: usize = 19;
+
+/// Largest blur kernel whose taps are unrolled.
+const BLUR_MAX_UNROLLED_TAPS: usize = 64;
+
 const _: () = {
     let bilateral = TILE + 2 * BILATERAL_MAX_TILED_RADIUS;
     assert!(bilateral * bilateral <= TILE_SMEM);
+    let blur = TILE + BLUR_MAX_ONE_PASS_TAPS - 1;
+    assert!(blur * TILE <= TILE_SMEM);
 };
 
 /// Cubes of `TILE x TILE` units covering `planes` planes of `h x w` pixels.
@@ -973,6 +983,12 @@ mod filters {
     fn reflect_101_once(p: i32, n: i32) -> i32 {
         let c = p.abs();
         select(c >= n, max(2 * n - 2 - c, 0), c)
+    }
+
+    /// BORDER_REPLICATE.
+    #[cube]
+    fn replicate(p: i32, n: i32) -> i32 {
+        clamp(p, 0, n - 1)
     }
 
     /// Bilateral filter over the disc of `radius`, one 16x16 tile per cube.
@@ -1102,6 +1118,92 @@ mod filters {
         }
         output[(y * width + x) as usize] = sum / norm;
     }
+
+    /// Both passes of a separable filter in one launch, replicate border.
+    ///
+    /// The cube filters the `16 + taps - 1` rows its 16x16 tile depends on
+    /// horizontally into shared memory, then filters that vertically. Two
+    /// passes would write and re-read a whole intermediate image instead.
+    #[cube(launch_unchecked)]
+    pub fn blur_tile_kernel(
+        input: &Tensor<f32>,
+        weights: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        #[comptime] taps: usize,
+    ) {
+        let cells = comptime!((TILE + taps - 1) * TILE);
+        let mut rows = Shared::<[f32]>::new_slice(cells);
+
+        let plane = CUBE_POS_Z as i32 * width * height;
+        let ox = CUBE_POS_X as i32 * comptime!(TILE as i32) - comptime!((taps / 2) as i32);
+        let oy = CUBE_POS_Y as i32 * comptime!(TILE as i32) - comptime!((taps / 2) as i32);
+
+        let mut kernel = Array::<f32>::new(taps);
+        #[unroll]
+        for t in 0..taps {
+            kernel[t] = weights[t];
+        }
+
+        let mut i = UNIT_POS as usize;
+        while i < cells {
+            let row = plane + replicate(oy + (i / TILE) as i32, height) * width;
+            let left = ox + (i % TILE) as i32;
+            let mut sum = 0.0f32;
+            #[unroll]
+            for t in 0..taps {
+                let column = replicate(left + comptime!(t as i32), width);
+                sum += input[(row + column) as usize] * kernel[t];
+            }
+            rows[i] = sum;
+            i += comptime!(TILE * TILE);
+        }
+        sync_cube();
+
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x < width && y < height {
+            let base = UNIT_POS_Y as usize * TILE + UNIT_POS_X as usize;
+            let mut sum = 0.0f32;
+            #[unroll]
+            for t in 0..taps {
+                sum += rows[base + comptime!(t * TILE)] * kernel[t];
+            }
+            output[(plane + y * width + x) as usize] = sum;
+        }
+    }
+
+    /// One pass of a separable filter, replicate border.
+    #[cube(launch_unchecked)]
+    pub fn blur_pass_kernel(
+        input: &Tensor<f32>,
+        weights: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        #[comptime] taps: usize,
+        #[comptime] vertical: bool,
+    ) {
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x >= width || y >= height {
+            terminate!();
+        }
+        let plane = ABSOLUTE_POS_Z as i32 * width * height;
+        let half = comptime!((taps / 2) as i32);
+        let mut sum = 0.0f32;
+        #[unroll(taps <= BLUR_MAX_UNROLLED_TAPS)]
+        for t in 0..taps {
+            let index = if comptime!(vertical) {
+                replicate(y + t as i32 - half, height) * width + x
+            } else {
+                y * width + replicate(x + t as i32 - half, width)
+            };
+            sum += input[(plane + index) as usize] * weights[t];
+        }
+        output[(plane + y * width + x) as usize] = sum;
+    }
 }
 
 /// `(planes, height, width)` of a `[height, width]` image or a planar
@@ -1188,6 +1290,67 @@ pub fn bilateral_filter_opencv(
                 radius,
                 coeff(sigma_color),
                 coeff(sigma_space),
+            )
+        };
+    }
+    Ok(output)
+}
+
+/// Gaussian blur with a `k_size`-tap kernel and a replicated border, as the
+/// CPU and WGSL backends' `gaussian_blur` (`cv2.GaussianBlur` with
+/// `BORDER_REPLICATE`).
+///
+/// * `input`: `[height, width]`, or planar `[channels, height, width]`
+/// * a `sigma` that is not positive counts as 1
+pub fn gaussian_blur_sigma(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    sigma: f32,
+    k_size: usize,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let (c, h, w) = expect_planes(input, "gaussian_blur_sigma input")?;
+    if k_size == 0 || k_size > u16::MAX as usize {
+        return Err(crate::Error::InvalidInput(format!(
+            "gaussian_blur_sigma k_size must be in 1..=65535, got {k_size}"
+        )));
+    }
+
+    let kernel = crate::cpu::gaussian_kernel_1d(sigma, k_size);
+    let weights = proto::tensor_from_slice(client, &kernel, vec![k_size])?;
+    let output = empty(client, input.shape().clone());
+    let cube = CubeDim::new_2d(TILE as u32, TILE as u32);
+    if k_size <= BLUR_MAX_ONE_PASS_TAPS {
+        unsafe {
+            filters::blur_tile_kernel::launch_unchecked(
+                client,
+                tile_cubes(c, h, w),
+                cube,
+                packed(client, input).into_arg(),
+                weights.into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                k_size,
+            )
+        };
+        return Ok(output);
+    }
+
+    let rows = empty(client, input.shape().clone());
+    for (src, dst, vertical) in [(input, &rows, false), (&rows, &output, true)] {
+        unsafe {
+            filters::blur_pass_kernel::launch_unchecked(
+                client,
+                tile_cubes(c, h, w),
+                cube,
+                packed(client, src).into_arg(),
+                weights.clone().into_arg(),
+                dst.clone().into_arg(),
+                w as i32,
+                h as i32,
+                k_size,
+                vertical,
             )
         };
     }
