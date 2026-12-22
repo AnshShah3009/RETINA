@@ -51,7 +51,7 @@ use cubecl::std::tensor::TensorHandle;
 use crate::gpu_kernels::cubecl_optimized as opt;
 use crate::gpu_kernels::cubecl_proto as proto;
 
-use opt::{empty_contiguous, expect_points};
+use opt::expect_points;
 use proto::{CUBE_DIM, cubes_for, f32_storage, u32_storage};
 
 // ============================================================================
@@ -499,7 +499,7 @@ pub fn voxel_coordinates(
         )));
     }
     let num_points = expect_points(points, "voxel_coordinates points")?;
-    let output = empty_contiguous(client, vec![num_points, 3], u32_storage());
+    let output = proto::empty(client, vec![num_points, 3], u32_storage());
     if num_points == 0 {
         return Ok(output);
     }
@@ -539,7 +539,7 @@ pub fn voxel_hash(
         return Err(crate::Error::InvalidInput("voxel_size must be > 0".into()));
     }
     let num_points = expect_points(points, "voxel_hash points")?;
-    let output = empty_contiguous(client, vec![num_points, 2], u32_storage());
+    let output = proto::empty(client, vec![num_points, 2], u32_storage());
     if num_points == 0 {
         return Ok(output);
     }

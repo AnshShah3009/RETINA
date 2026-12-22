@@ -38,7 +38,15 @@ use cv_hal::gpu_kernels::cubecl_proto as proto;
 /// off on the CI machine is exactly the failure mode this crate is trying to
 /// avoid. If the client cannot be built the test fails and says why.
 fn client() -> Client {
-    cubecl::Device::Wgpu(WgpuDevice::default()).client()
+    // `CUBECL_TEST_RUNTIME=cuda` runs the suite on CUDA (feature `cubecl-cuda`).
+    // Use `--test-threads=1` there: capturing a pyramid plan fails while another
+    // thread uses the same CUDA context.
+    match std::env::var("CUBECL_TEST_RUNTIME").as_deref() {
+        Ok("cuda") => proto::device_on(cubecl::RuntimeId::Cuda)
+            .expect("CUBECL_TEST_RUNTIME=cuda needs a CUDA device")
+            .client(),
+        _ => cubecl::Device::Wgpu(WgpuDevice::default()).client(),
+    }
 }
 
 fn ctx_be(c: &Client) -> be::CubeCLContext {
