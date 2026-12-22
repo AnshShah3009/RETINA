@@ -167,6 +167,27 @@ fn parse_header<R: BufRead>(reader: &mut R) -> Result<PcdHeader> {
         counts = vec![1; fields.len()];
     }
 
+    // A field with `COUNT 0` owns no column and no bytes, yet every reader
+    // below looks its value up at the position it would have started at: past
+    // the end of an ASCII row, or inside the next field. PCL refuses such a
+    // header too ("Invalid COUNT value specified."). The sum is checked here
+    // because the ASCII reader adds the counts up to find each field's column.
+    let declared = &counts[..counts.len().min(fields.len())];
+    if declared.contains(&0) {
+        return Err(Error::ParseError(format!(
+            "PCD: COUNT must be at least 1 for every field, got {declared:?}"
+        )));
+    }
+    if (0..fields.len())
+        .map(|i| counts.get(i).copied().unwrap_or(1))
+        .try_fold(0usize, usize::checked_add)
+        .is_none()
+    {
+        return Err(Error::ParseError(format!(
+            "PCD: the COUNT values add up to too many columns: {declared:?}"
+        )));
+    }
+
     // A PCD record is only geometry if the header says which columns are the
     // coordinates. The ASCII reader used to fall back to "column 0 is x,
     // column 1 is y, column 2 is z" and the binary reader likewise, so a header
@@ -725,6 +746,12 @@ fn parse_pcd_binary_compressed<R: Read>(mut reader: R, header: &PcdHeader) -> Re
 fn deinterleave_field_major(data: &[u8], header: &PcdHeader) -> Result<Vec<u8>> {
     let count = header.points_count;
     let stride = header.point_stride();
+    // The length check below cannot bound `count` when a point has no bytes.
+    if stride == 0 {
+        return Err(Error::ParseError(
+            "PCD binary_compressed: point stride is zero (missing SIZE info)".to_string(),
+        ));
+    }
     let expected = stride.saturating_mul(count);
     if data.len() < expected {
         return Err(Error::ParseError(format!(
@@ -1034,11 +1061,16 @@ fn read_field_as_f32(
     let size = sizes.get(field_idx).copied().unwrap_or(4);
     let typ = types.get(field_idx).copied().unwrap_or('F');
 
-    if offset + size > point_data.len() {
-        return Ok(0.0);
-    }
-
-    let bytes = &point_data[offset..offset + size];
+    let bytes = offset
+        .checked_add(size)
+        .and_then(|end| point_data.get(offset..end))
+        .ok_or_else(|| {
+            Error::ParseError(format!(
+                "PCD binary: field #{field_idx} ({size} bytes at offset {offset}) lies outside \
+                 the {}-byte point record",
+                point_data.len()
+            ))
+        })?;
 
     Ok(match (typ, size) {
         ('F', 4) => {
