@@ -65,6 +65,11 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Changed
 
+- **Breaking:** `cv-sfm`: `bundle_adjust` uses `cv_optimize`'s `BundleProblem`
+  and returns its report or an error. `BundleAdjustmentConfig` loses `lambda` and
+  `use_sparsity`, `MapperConfig` loses `ba_use_sparsity`, and
+  `convergence_threshold` is now relative to the cost. `bundle_adjust_ctx` and the
+  parameter, residual and Jacobian methods of `SfMState` are gone.
 - `cv-plot`: `Plot::save` picks the format from the file extension; it wrote SVG
   into `.png` files.
 - **Breaking:** `GpuContext::create_compute_pipeline` returns a `ComputeKernel`
@@ -345,6 +350,8 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Performance
 
+- `cv-sfm`: bundle adjustment of 100 cameras and 10,000 points takes 0.1 s
+  instead of 6.6 s, and mapping rendered scenes about half the time.
 - GPU brute-force k-NN is 1.3 to 3.4 times faster up to k = 32, and 7 to 36 times at
   k = 128 (RTX 5070 Ti).
 - `PoseGraph` is sparse: 400 nodes take 23 ms instead of 36 s.
