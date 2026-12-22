@@ -2013,6 +2013,7 @@ dependencies = [
  "cv-math",
  "nalgebra",
  "pollster",
+ "rayon",
 ]
 
 [[package]]
