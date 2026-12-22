@@ -1,11 +1,13 @@
+use crate::channels::{Image8, border_value, from_planes, map_coord, to_planes};
 use crate::convolve::BorderMode;
 use cv_core::{TensorShape, storage::Storage};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::context::MorphologyType as HalMorphType;
 use cv_hal::tensor_ext::{TensorToCpu, TensorToGpu};
 use cv_runtime::orchestrator::{ResourceGroup, scheduler};
-use image::GrayImage;
+use image::Pixel;
 use rayon::prelude::*;
+use wide::u8x16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MorphShape {
@@ -58,64 +60,12 @@ pub fn create_morph_kernel(shape: MorphShape, width: u32, height: u32) -> Vec<(i
     kernel
 }
 
-fn map_coord(coord: i32, len: i32, border: BorderMode) -> Option<i32> {
-    if len <= 0 {
-        return None;
-    }
-
-    match border {
-        BorderMode::Constant(_) => {
-            if coord < 0 || coord >= len {
-                None
-            } else {
-                Some(coord)
-            }
-        }
-        BorderMode::Replicate => Some(coord.clamp(0, len - 1)),
-        BorderMode::Wrap => {
-            let mut c = coord % len;
-            if c < 0 {
-                c += len;
-            }
-            Some(c)
-        }
-        BorderMode::Reflect => {
-            if len == 1 {
-                return Some(0);
-            }
-            let period = 2 * len;
-            let mut c = coord % period;
-            if c < 0 {
-                c += period;
-            }
-            if c >= len {
-                c = period - c - 1;
-            }
-            Some(c)
-        }
-        BorderMode::Reflect101 => {
-            if len == 1 {
-                return Some(0);
-            }
-            let period = 2 * len - 2;
-            let mut c = coord % period;
-            if c < 0 {
-                c += period;
-            }
-            if c >= len {
-                c = period - c;
-            }
-            Some(c)
-        }
-    }
-}
-
 /// Separable fast path for rectangular kernels: identical bytes to the
 /// per-tap loops below (min/max are exact and the border maps are per-axis;
 /// see `cv_hal::cpu::morph_rect`). Returns `false` for any other kernel.
-fn rect_morph_once_into(
-    src: &GrayImage,
-    output: &mut GrayImage,
+fn rect_morph_once_into<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
+    output: &mut Image8<P>,
     kernel: &[(i32, i32)],
     border: BorderMode,
     is_max: bool,
@@ -123,132 +73,149 @@ fn rect_morph_once_into(
     let Some((x0, x1, y0, y1)) = cv_hal::cpu::morph_rect::as_rectangle(kernel) else {
         return false;
     };
-    let width = src.width() as i32;
-    let height = src.height() as i32;
+    let width = src.width() as usize;
+    let height = src.height() as usize;
     let kw = (x1 as i64 - x0 as i64 + 1) as usize;
     let kh = (y1 as i64 - y0 as i64 + 1) as usize;
-    let axis_map = |n: i32, lo: i32, k: usize| -> Vec<Option<usize>> {
-        (0..n as usize + k - 1)
-            .map(|j| map_coord(j as i32 + lo, n, border).map(|c| c as usize))
+    let axis_map = |n: usize, lo: i32, k: usize| -> Vec<Option<usize>> {
+        (0..n + k - 1)
+            .map(|j| map_coord(j as isize + lo as isize, n, border))
             .collect()
     };
+    let (columns, rows) = (axis_map(width, x0, kw), axis_map(height, y0, kh));
     let fill = match border {
         BorderMode::Constant(v) => v,
         // Every other mode maps each coordinate into a non-empty image.
         _ if is_max => 0,
         _ => 255,
     };
-    cv_hal::cpu::morph_rect::rect_extremum(
-        src.as_raw(),
-        width as usize,
-        height as usize,
-        output.as_mut(),
-        kw,
-        kh,
-        &axis_map(width, x0, kw),
-        &axis_map(height, y0, kh),
-        fill,
-        is_max,
-    );
+    let plane = |src: &[u8], out: &mut [u8]| {
+        cv_hal::cpu::morph_rect::rect_extremum(
+            src, width, height, out, kw, kh, &columns, &rows, fill, is_max,
+        );
+    };
+    let channels = usize::from(P::CHANNEL_COUNT);
+    if channels == 1 {
+        plane(src.as_raw(), output.as_mut());
+        return true;
+    }
+    let mut result = vec![0u8; width * height];
+    for c in 0..channels {
+        let input: Vec<u8> = src.iter().skip(c).step_by(channels).copied().collect();
+        plane(&input, &mut result);
+        for (out, &v) in output.iter_mut().skip(c).step_by(channels).zip(&result) {
+            *out = v;
+        }
+    }
     true
 }
 
-fn dilate_once_into(
-    src: &GrayImage,
-    output: &mut GrayImage,
+/// `out[i] = max(out[i], src[i])`, or `min`.
+fn extremum_into(out: &mut [u8], src: &[u8], is_max: bool) {
+    let op = |a: u8x16, b: u8x16| if is_max { a.max(b) } else { a.min(b) };
+    let (out, out_tail) = out.as_chunks_mut::<16>();
+    let (src, src_tail) = src.as_chunks::<16>();
+    for (out, &src) in out.iter_mut().zip(src) {
+        *out = op(u8x16::from(*out), u8x16::from(src)).to_array();
+    }
+    for (out, &src) in out_tail.iter_mut().zip(src_tail) {
+        *out = if is_max {
+            (*out).max(src)
+        } else {
+            (*out).min(src)
+        };
+    }
+}
+
+/// Dilate (`is_max`) or erode once.
+fn morph_once_into<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
+    output: &mut Image8<P>,
     kernel: &[(i32, i32)],
     border: BorderMode,
+    is_max: bool,
 ) {
-    let width = src.width() as i32;
-    let height = src.height() as i32;
-    let src_data = src.as_raw();
-    if output.width() != src.width() || output.height() != src.height() {
-        *output = GrayImage::new(src.width(), src.height());
+    if output.dimensions() != src.dimensions() {
+        *output = Image8::new(src.width(), src.height());
     }
-    if width == 0 || height == 0 {
+    if src.width() == 0 || src.height() == 0 {
         return;
     }
-    if rect_morph_once_into(src, output, kernel, border, true) {
+    if rect_morph_once_into(src, output, kernel, border, is_max) {
         return;
     }
 
+    let channels = usize::from(P::CHANNEL_COUNT);
+    let width = src.width() as usize;
+    let height = src.height() as usize;
+    let row_len = width * channels;
+    let src = src.as_raw();
+    let outside = vec![border_value(border); row_len];
     output
         .as_mut()
-        .par_chunks_mut(width as usize)
+        .par_chunks_mut(row_len)
         .enumerate()
-        .for_each(|(y, row)| {
-            let y = y as i32;
-            for x in 0..width {
-                let mut max_val = 0u8;
-                for &(kx, ky) in kernel {
-                    let px = x + kx;
-                    let py = y + ky;
-
-                    let val = match (map_coord(px, width, border), map_coord(py, height, border)) {
-                        (Some(ix), Some(iy)) => src_data[(iy * width + ix) as usize],
-                        _ => match border {
-                            BorderMode::Constant(v) => v,
-                            _ => 0,
-                        },
+        .for_each(|(y, out)| {
+            out.fill(if is_max { 0 } else { 255 });
+            for &(kx, ky) in kernel {
+                let row = match map_coord(y as isize + ky as isize, height, border) {
+                    Some(y) => &src[y * row_len..][..row_len],
+                    None => &outside,
+                };
+                // Columns whose tap is inside the image, then the others.
+                let shift = kx.unsigned_abs() as usize;
+                let inner = width.saturating_sub(shift);
+                let first = if kx < 0 { width - inner } else { 0 };
+                let from = if kx < 0 { 0 } else { width - inner };
+                extremum_into(
+                    &mut out[first * channels..][..inner * channels],
+                    &row[from * channels..][..inner * channels],
+                    is_max,
+                );
+                for x in (0..first).chain(first + inner..width) {
+                    let tap = match map_coord(x as isize + kx as isize, width, border) {
+                        Some(x) => &row[x * channels..][..channels],
+                        None => &outside[..channels],
                     };
-                    max_val = max_val.max(val);
+                    extremum_into(&mut out[x * channels..][..channels], tap, is_max);
                 }
-                row[x as usize] = max_val;
             }
         });
 }
 
-fn erode_once_into(
-    src: &GrayImage,
-    output: &mut GrayImage,
-    kernel: &[(i32, i32)],
-    border: BorderMode,
-) {
-    let width = src.width() as i32;
-    let height = src.height() as i32;
-    let src_data = src.as_raw();
-    if output.width() != src.width() || output.height() != src.height() {
-        *output = GrayImage::new(src.width(), src.height());
-    }
-    if width == 0 || height == 0 {
-        return;
-    }
-    if rect_morph_once_into(src, output, kernel, border, false) {
-        return;
-    }
-
-    output
-        .as_mut()
-        .par_chunks_mut(width as usize)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let y = y as i32;
-            for x in 0..width {
-                let mut min_val = 255u8;
-                for &(kx, ky) in kernel {
-                    let px = x + kx;
-                    let py = y + ky;
-
-                    let val = match (map_coord(px, width, border), map_coord(py, height, border)) {
-                        (Some(ix), Some(iy)) => src_data[(iy * width + ix) as usize],
-                        _ => match border {
-                            BorderMode::Constant(v) => v,
-                            _ => 255,
-                        },
-                    };
-                    min_val = min_val.min(val);
-                }
-                row[x as usize] = min_val;
-            }
-        });
-}
-
-pub fn dilate_with_border(
-    src: &GrayImage,
+/// Dilate (`is_max`) or erode `iterations` times.
+fn morph_into<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
+    dst: &mut Image8<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
     border: BorderMode,
-) -> GrayImage {
+    is_max: bool,
+) {
+    if iterations == 0 {
+        if dst.dimensions() != src.dimensions() {
+            *dst = src.clone();
+        } else {
+            dst.copy_from_slice(src.as_raw());
+        }
+        return;
+    }
+    morph_once_into(src, dst, kernel, border, is_max);
+    if iterations > 1 {
+        let mut previous = Image8::new(src.width(), src.height());
+        for _ in 1..iterations {
+            std::mem::swap(&mut previous, dst);
+            morph_once_into(&previous, dst, kernel, border, is_max);
+        }
+    }
+}
+
+pub fn dilate_with_border<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
+    kernel: &[(i32, i32)],
+    iterations: u32,
+    border: BorderMode,
+) -> Image8<P> {
     if let Ok(s) = scheduler()
         && let Ok(group) = s.get_default_group()
     {
@@ -262,37 +229,39 @@ pub fn dilate_with_border(
         );
     }
     // Fallback to basic parallel CPU if scheduler fails
-    let mut out = GrayImage::new(src.width(), src.height());
+    let mut out = Image8::new(src.width(), src.height());
     dilate_with_border_into(src, &mut out, kernel, iterations, border);
     out
 }
 
-pub fn erode_with_border(
-    src: &GrayImage,
+pub fn erode_with_border<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
     border: BorderMode,
-) -> GrayImage {
+) -> Image8<P> {
     if let Ok(s) = scheduler()
         && let Ok(group) = s.get_default_group()
     {
         return morphology_ctx(src, HalMorphType::Erode, kernel, iterations, border, &group);
     }
     // Fallback
-    let mut out = GrayImage::new(src.width(), src.height());
+    let mut out = Image8::new(src.width(), src.height());
     erode_with_border_into(src, &mut out, kernel, iterations, border);
     out
 }
 
-pub fn morphology_ctx(
-    src: &GrayImage,
+pub fn morphology_ctx<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
     typ: HalMorphType,
     kernel: &[(i32, i32)],
     iterations: u32,
-    _border: BorderMode,
+    border: BorderMode,
     group: &ResourceGroup,
-) -> GrayImage {
-    if let Ok(ComputeDevice::Gpu(gpu)) = group.device()
+) -> Image8<P> {
+    // The shader replicates the edge; the CPU handles every other border.
+    if border == BorderMode::Replicate
+        && let Ok(ComputeDevice::Gpu(gpu)) = group.device()
         && let Ok(result) = morphology_gpu(gpu, src, typ, kernel, iterations)
     {
         return result;
@@ -302,39 +271,34 @@ pub fn morphology_ctx(
     // catch-all arm below used to swallow them and return `GrayImage::new`,
     // i.e. an all-black image where `cv-hal`'s CPU backend returned the real
     // result (see `tests/morphology_open_close_parity.rs`).
-    let mut out = GrayImage::new(src.width(), src.height());
+    let mut out = Image8::new(src.width(), src.height());
     match typ {
-        HalMorphType::Dilate => dilate_with_border_into(src, &mut out, kernel, iterations, _border),
-        HalMorphType::Erode => erode_with_border_into(src, &mut out, kernel, iterations, _border),
+        HalMorphType::Dilate => dilate_with_border_into(src, &mut out, kernel, iterations, border),
+        HalMorphType::Erode => erode_with_border_into(src, &mut out, kernel, iterations, border),
         HalMorphType::Open => {
-            let mut mid = GrayImage::new(src.width(), src.height());
-            erode_with_border_into(src, &mut mid, kernel, iterations, _border);
-            dilate_with_border_into(&mid, &mut out, kernel, iterations, _border);
+            let mut mid = Image8::new(src.width(), src.height());
+            erode_with_border_into(src, &mut mid, kernel, iterations, border);
+            dilate_with_border_into(&mid, &mut out, kernel, iterations, border);
         }
         HalMorphType::Close => {
-            let mut mid = GrayImage::new(src.width(), src.height());
-            dilate_with_border_into(src, &mut mid, kernel, iterations, _border);
-            erode_with_border_into(&mid, &mut out, kernel, iterations, _border);
+            let mut mid = Image8::new(src.width(), src.height());
+            dilate_with_border_into(src, &mut mid, kernel, iterations, border);
+            erode_with_border_into(&mid, &mut out, kernel, iterations, border);
         }
     }
     out
 }
 
-fn morphology_gpu(
+fn morphology_gpu<P: Pixel<Subpixel = u8>>(
     gpu: &cv_hal::gpu::GpuContext,
-    src: &GrayImage,
+    src: &Image8<P>,
     typ: HalMorphType,
     kernel: &[(i32, i32)],
     iterations: u32,
-) -> cv_hal::Result<GrayImage> {
+) -> cv_hal::Result<Image8<P>> {
     use cv_hal::context::ComputeContext;
 
-    let input_tensor = cv_core::CpuTensor::from_vec(
-        src.as_raw().to_vec(),
-        TensorShape::new(1, src.height() as usize, src.width() as usize),
-    )
-    .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?;
-    let input_gpu = input_tensor.to_gpu_ctx(gpu)?;
+    let input_gpu = to_planes::<P, u8>(src)?.to_gpu_ctx(gpu)?;
 
     // Convert (i32, i32) kernel to Tensor<u8> mask
     let (min_kx, max_kx, min_ky, max_ky) = kernel
@@ -359,97 +323,93 @@ fn morphology_gpu(
     let output_gpu = gpu.morphology(&input_gpu, typ, &kernel_gpu, iterations)?;
     let output_cpu = output_gpu.to_cpu_ctx(gpu)?;
 
-    let data = output_cpu.storage.as_slice().unwrap().to_vec();
-    GrayImage::from_raw(src.width(), src.height(), data)
-        .ok_or_else(|| cv_hal::Error::MemoryError("Failed to create image from tensor".into()))
+    from_planes(
+        output_cpu.storage.as_slice().unwrap(),
+        src.width(),
+        src.height(),
+        |v| v,
+    )
 }
 
-pub fn dilate_with_border_into(
-    src: &GrayImage,
-    dst: &mut GrayImage,
+pub fn dilate_with_border_into<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
+    dst: &mut Image8<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
     border: BorderMode,
 ) {
-    if iterations == 0 {
-        if dst.width() != src.width() || dst.height() != src.height() {
-            *dst = src.clone();
-        } else {
-            dst.as_mut().copy_from_slice(src.as_raw());
-        }
-        return;
-    }
-    let mut cur = src.clone();
-    let mut tmp = GrayImage::new(src.width(), src.height());
-    for _ in 0..iterations {
-        dilate_once_into(&cur, &mut tmp, kernel, border);
-        std::mem::swap(&mut cur, &mut tmp);
-    }
-    if dst.width() != cur.width() || dst.height() != cur.height() {
-        *dst = cur;
-    } else {
-        dst.as_mut().copy_from_slice(cur.as_raw());
-    }
+    morph_into(src, dst, kernel, iterations, border, true);
 }
 
-pub fn erode_with_border_into(
-    src: &GrayImage,
-    dst: &mut GrayImage,
+pub fn erode_with_border_into<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
+    dst: &mut Image8<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
     border: BorderMode,
 ) {
-    if iterations == 0 {
-        if dst.width() != src.width() || dst.height() != src.height() {
-            *dst = src.clone();
-        } else {
-            dst.as_mut().copy_from_slice(src.as_raw());
-        }
-        return;
-    }
-    let mut cur = src.clone();
-    let mut tmp = GrayImage::new(src.width(), src.height());
-    for _ in 0..iterations {
-        erode_once_into(&cur, &mut tmp, kernel, border);
-        std::mem::swap(&mut cur, &mut tmp);
-    }
-    if dst.width() != cur.width() || dst.height() != cur.height() {
-        *dst = cur;
-    } else {
-        dst.as_mut().copy_from_slice(cur.as_raw());
-    }
+    morph_into(src, dst, kernel, iterations, border, false);
 }
 
-pub fn dilate(src: &GrayImage, kernel: &[(i32, i32)], iterations: u32) -> GrayImage {
+/// The largest value under `kernel`, `iterations` times over, replicating the
+/// image edge. Any `u8` pixel type works; each channel is dilated on its own.
+///
+/// ```
+/// use cv_imgproc::{MorphShape, create_morph_kernel, dilate};
+/// use image::{Rgb, RgbImage};
+///
+/// let mut img = RgbImage::new(7, 7);
+/// img.put_pixel(3, 3, Rgb([200, 0, 50]));
+/// let cross = create_morph_kernel(MorphShape::Cross, 3, 3);
+/// let dilated = dilate(&img, &cross, 1);
+/// assert_eq!(dilated.get_pixel(4, 3), &Rgb([200, 0, 50]));
+/// assert_eq!(dilated.get_pixel(4, 4), &Rgb([0, 0, 0]));
+/// ```
+pub fn dilate<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
+    kernel: &[(i32, i32)],
+    iterations: u32,
+) -> Image8<P> {
     dilate_with_border(src, kernel, iterations, BorderMode::Replicate)
 }
 
-pub fn erode(src: &GrayImage, kernel: &[(i32, i32)], iterations: u32) -> GrayImage {
+pub fn erode<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
+    kernel: &[(i32, i32)],
+    iterations: u32,
+) -> Image8<P> {
     erode_with_border(src, kernel, iterations, BorderMode::Replicate)
 }
 
-pub fn opening(src: &GrayImage, kernel: &[(i32, i32)], iterations: u32) -> GrayImage {
+pub fn opening<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
+    kernel: &[(i32, i32)],
+    iterations: u32,
+) -> Image8<P> {
     let eroded = erode(src, kernel, iterations);
     dilate(&eroded, kernel, iterations)
 }
 
-pub fn closing(src: &GrayImage, kernel: &[(i32, i32)], iterations: u32) -> GrayImage {
+pub fn closing<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
+    kernel: &[(i32, i32)],
+    iterations: u32,
+) -> Image8<P> {
     let dilated = dilate(src, kernel, iterations);
     erode(&dilated, kernel, iterations)
 }
 
-pub fn morphological_gradient(src: &GrayImage, kernel_size: u32) -> GrayImage {
+pub fn morphological_gradient<P: Pixel<Subpixel = u8>>(
+    src: &Image8<P>,
+    kernel_size: u32,
+) -> Image8<P> {
     let kernel = create_morph_kernel(MorphShape::Ellipse, kernel_size, kernel_size);
     let dilated = dilate(src, &kernel, 1);
     let eroded = erode(src, &kernel, 1);
 
-    let mut output = GrayImage::new(src.width(), src.height());
-    for y in 0..src.height() {
-        for x in 0..src.width() {
-            let d = dilated.get_pixel(x, y)[0];
-            let e = eroded.get_pixel(x, y)[0];
-            output.put_pixel(x, y, image::Luma([d.saturating_sub(e)]));
-        }
+    let mut output = dilated;
+    for (d, &e) in output.iter_mut().zip(eroded.iter()) {
+        *d = d.saturating_sub(e);
     }
     output
 }
@@ -457,7 +417,7 @@ pub fn morphological_gradient(src: &GrayImage, kernel_size: u32) -> GrayImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Luma;
+    use image::{GrayImage, Luma};
 
     #[test]
     fn iterations_zero_is_noop() {
