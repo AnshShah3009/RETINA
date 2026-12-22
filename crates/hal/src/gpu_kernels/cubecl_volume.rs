@@ -16,6 +16,7 @@ use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
 use crate::gpu_kernels::cubecl_proto as proto;
 use crate::gpu_kernels::marching_cubes::Vertex;
 use crate::gpu_kernels::marching_cubes_tables as tables;
+use crate::gpu_kernels::optical_flow::FlowBlurMode;
 
 use proto::{f32_storage, u32_storage};
 
@@ -3665,4 +3666,699 @@ pub fn optical_flow_lk(
     let flow = proto::tensor_to_slice(client, &flow)?;
     let moved = |(p, f): (&[f32; 2], &[f32])| [p[0] + f[0], p[1] + f[1]];
     Ok(points.iter().zip(flow.chunks_exact(2)).map(moved).collect())
+}
+
+// ============================================================================
+// Dense optical flow
+// ============================================================================
+
+/// Levels of a pyramid, and planar flow `[2, h, w]`.
+mod flow {
+    use super::*;
+
+    #[derive(CubeType, Clone, Copy)]
+    pub struct Between {
+        pub low: u32,
+        pub high: u32,
+        pub part: f32,
+    }
+
+    /// Where pixel `i` of a line of any length lies in a line of `len` pixels
+    /// that is `ratio` times as long, with half-pixel centres.
+    #[cube]
+    pub fn between(i: u32, ratio: f32, len: u32) -> Between {
+        let at = max((i as f32 + 0.5f32) * ratio - 0.5f32, 0.0f32);
+        let low = min(at as u32, len - 1u32);
+        let high = min(low + 1u32, len - 1u32);
+        Between {
+            low,
+            high,
+            part: select(high > low, at - low as f32, 0.0f32),
+        }
+    }
+
+    /// Mirror a coordinate at the outermost pixels, as `BORDER_REFLECT_101`.
+    #[cube]
+    fn mirrored(i: i32, len: u32) -> u32 {
+        let period = max(2u32 * (len - 1u32), 1u32);
+        let i = i.abs() as u32 % period;
+        select(i < len, i, period - i)
+    }
+
+    /// Blur the lines of an image and resample them to another length.
+    ///
+    /// Only what the resampling reads is blurred. `taps` has an odd number of
+    /// weights with a zero in front and behind, so that the weights for two
+    /// neighbouring pixels are `taps[1..]` and `taps[..len - 1]`.
+    #[cube(launch_unchecked)]
+    pub fn resample_kernel(
+        grid: Grid,
+        src: &Tensor<f32>,
+        taps: &Tensor<f32>,
+        dst: &mut Tensor<f32>,
+        num_pixels: usize,
+        src_w: u32,
+        dst_w: u32,
+        len: u32,
+        ratio: f32,
+        num_taps: u32,
+        #[comptime] vertical: bool,
+    ) {
+        let i = grid.unit();
+        if i >= num_pixels {
+            terminate!();
+        }
+        let x = i as u32 % dst_w;
+        let y = i as u32 / dst_w;
+        let (along, first, step) = if comptime!(vertical) {
+            (y, x, src_w)
+        } else {
+            (x, y * src_w, 1u32.runtime())
+        };
+        let at = between(along, ratio, len);
+        let start = at.low as i32 - (num_taps / 2u32) as i32;
+        let mut sum = 0.0f32;
+        // No weight is no reason to read a pixel, which may be NaN.
+        for j in 0..num_taps + u32::cast_from(at.part > 0.0f32) {
+            let weight =
+                taps[(j + 1u32) as usize] * (1.0f32 - at.part) + taps[j as usize] * at.part;
+            let pixel = first + step * mirrored(start + j as i32, len);
+            sum += weight * src[pixel as usize];
+        }
+        dst[i] = sum;
+    }
+
+    /// Take the flow of one level to a finer one, with vectors `gain` times as
+    /// long.
+    #[cube(launch_unchecked)]
+    pub fn enlarge_kernel(
+        grid: Grid,
+        src: &Tensor<f32>,
+        dst: &mut Tensor<f32>,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        gain: f32,
+    ) {
+        let i = grid.unit() as u32;
+        let area = dst_w * dst_h;
+        if i >= 2u32 * area {
+            terminate!();
+        }
+        let pixel = i % area;
+        let x = between(pixel % dst_w, src_w as f32 / dst_w as f32, src_w);
+        let y = between(pixel / dst_w, src_h as f32 / dst_h as f32, src_h);
+        let first = i / area * (src_w * src_h);
+        let top = first + y.low * src_w;
+        let bottom = first + y.high * src_w;
+        let above =
+            src[(top + x.low) as usize] * (1.0f32 - x.part) + src[(top + x.high) as usize] * x.part;
+        let below = src[(bottom + x.low) as usize] * (1.0f32 - x.part)
+            + src[(bottom + x.high) as usize] * x.part;
+        dst[i as usize] = (above * (1.0f32 - y.part) + below * y.part) * gain;
+    }
+
+    #[cube(launch_unchecked)]
+    pub fn clear_kernel(grid: Grid, dst: &mut Tensor<f32>, len: usize) {
+        let i = grid.unit();
+        if i < len {
+            dst[i] = 0.0f32;
+        }
+    }
+}
+
+/// Check the two frames of a dense flow method and pack them.
+fn flow_frames(
+    client: &Client,
+    name: &str,
+    prev: &TensorHandle,
+    next: &TensorHandle,
+) -> crate::Result<([TensorHandle; 2], usize, usize)> {
+    let (h, w) = expect_image(prev, &format!("{name} frame"))?;
+    if expect_image(next, &format!("{name} frame"))? != (h, w) || h == 0 || w == 0 {
+        return invalid(format!(
+            "{name} needs two frames of the same size, not empty, got {:?} and {:?}",
+            prev.shape(),
+            next.shape()
+        ));
+    }
+    // Six values per pixel are indexed with 32 bits.
+    if h * w > u32::MAX as usize / 8 {
+        return invalid(format!("{name}: a frame of {w}x{h} is too large"));
+    }
+    let frames = [proto::packed(client, prev), proto::packed(client, next)];
+    Ok((frames, h, w))
+}
+
+/// Blur an image with an odd number of weights and resize it, bilinearly with
+/// half-pixel centres.
+fn blur_and_resize(
+    client: &Client,
+    image: &TensorHandle,
+    [h, w]: [usize; 2],
+    [to_h, to_w]: [usize; 2],
+    weights: &[f32],
+) -> crate::Result<TensorHandle> {
+    let padded = [&[0.0], weights, &[0.0]].concat();
+    let taps = proto::tensor_from_slice(client, &padded, vec![padded.len()])?;
+    let pass = |src: &TensorHandle, shape: [usize; 2], len: usize, vertical: bool| {
+        let dst = proto::empty(client, shape.to_vec(), f32_storage());
+        let [rows, columns] = shape;
+        let src_w = if vertical { columns } else { w };
+        let to = if vertical { rows } else { columns };
+        launch::run(
+            client,
+            Kernel::new("flow::resample_kernel").variant(vertical as u64),
+            weights.len(),
+            proto::cubes_for(rows * columns),
+            |cubes, grid| unsafe {
+                flow::resample_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(proto::CUBE_DIM),
+                    grid,
+                    src.clone().into_arg(),
+                    taps.clone().into_arg(),
+                    dst.clone().into_arg(),
+                    rows * columns,
+                    src_w as u32,
+                    columns as u32,
+                    len as u32,
+                    (len as f64 / to as f64) as f32,
+                    weights.len() as u32,
+                    vertical,
+                )
+            },
+        );
+        dst
+    };
+    let rows = pass(image, [h, to_w], w, false);
+    Ok(pass(&rows, [to_h, to_w], h, true))
+}
+
+/// The flow a level of `h x w` starts from: that of the coarser one, with
+/// vectors `gain` times as long, or zero.
+fn first_flow(
+    client: &Client,
+    coarse: Option<(TensorHandle, usize, usize)>,
+    h: usize,
+    w: usize,
+    gain: f32,
+) -> TensorHandle {
+    let start = proto::empty(client, vec![2, h, w], f32_storage());
+    let cubes = proto::cubes_for(2 * h * w);
+    let cube = CubeDim::new_1d(proto::CUBE_DIM);
+    match coarse {
+        Some((coarse, from_h, from_w)) => launch::run(
+            client,
+            Kernel::new("flow::enlarge_kernel"),
+            1,
+            cubes,
+            |cubes, grid| unsafe {
+                flow::enlarge_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    cube,
+                    grid,
+                    coarse.clone().into_arg(),
+                    start.clone().into_arg(),
+                    from_w as u32,
+                    from_h as u32,
+                    w as u32,
+                    h as u32,
+                    gain,
+                )
+            },
+        ),
+        None => launch::run(
+            client,
+            Kernel::new("flow::clear_kernel"),
+            1,
+            cubes,
+            |cubes, grid| unsafe {
+                flow::clear_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    cube,
+                    grid,
+                    start.clone().into_arg(),
+                    2 * h * w,
+                )
+            },
+        ),
+    };
+    start
+}
+
+/// After OpenCV's `optflowgf.cpp` (Apache-2.0).
+mod farneback_flow {
+    use super::*;
+
+    /// The inverse of the normal matrix of the fit, without what is zero.
+    #[derive(CubeType, CubeLaunch, Clone, Copy)]
+    pub struct Fit {
+        /// Of `x` and of `y`.
+        pub linear: f32,
+        /// Between `1` and `x^2`, and `1` and `y^2`.
+        pub mixed: f32,
+        /// Of `x^2` and of `y^2`.
+        pub square: f32,
+        /// Of `x y`.
+        pub cross: f32,
+    }
+
+    /// Sums over a column of the window: of `f`, `f y` and `f y^2`, weighted.
+    /// `taps` has the weights of `1`, `y` and `y^2` for `y = 0..=n`.
+    #[cube(launch_unchecked)]
+    pub fn columns_kernel(
+        grid: Grid,
+        image: &Tensor<f32>,
+        taps: &Tensor<f32>,
+        sums: &mut Tensor<f32>,
+        w: u32,
+        h: u32,
+        n: u32,
+    ) {
+        let i = grid.unit() as u32;
+        if i >= w * h {
+            terminate!();
+        }
+        let x = i % w;
+        let y = i / w;
+        let mut one = image[i as usize] * taps[0];
+        let mut first = 0.0f32;
+        let mut second = 0.0f32;
+        for k in 1..n + 1u32 {
+            let above = image[((y - min(y, k)) * w + x) as usize];
+            let below = image[(min(y + k, h - 1u32) * w + x) as usize];
+            let tap = 3 * k as usize;
+            one += (above + below) * taps[tap];
+            first += (below - above) * taps[tap + 1];
+            second += (above + below) * taps[tap + 2];
+        }
+        let out = 3 * i as usize;
+        sums[out] = one;
+        sums[out + 1] = first;
+        sums[out + 2] = second;
+    }
+
+    /// Fit `f(p + d) = c + b d + d A d` to every pixel. Gives `b_x`, `b_y`,
+    /// `A_xx`, `A_yy` and `2 A_xy`.
+    #[cube(launch_unchecked)]
+    pub fn fit_kernel(
+        grid: Grid,
+        sums: &Tensor<f32>,
+        taps: &Tensor<f32>,
+        poly: &mut Tensor<f32>,
+        w: u32,
+        h: u32,
+        n: u32,
+        fit: Fit,
+    ) {
+        let i = grid.unit() as u32;
+        if i >= w * h {
+            terminate!();
+        }
+        let x = i % w;
+        let row = i - x;
+        let here = 3 * i as usize;
+        let mut one = sums[here] * taps[0];
+        let mut by_y = sums[here + 1] * taps[0];
+        let mut by_yy = sums[here + 2] * taps[0];
+        let mut by_x = 0.0f32;
+        let mut by_xx = 0.0f32;
+        let mut by_xy = 0.0f32;
+        for k in 1..n + 1u32 {
+            let left = 3 * (row + x - min(x, k)) as usize;
+            let right = 3 * (row + min(x + k, w - 1u32)) as usize;
+            let tap = 3 * k as usize;
+            let both = sums[left] + sums[right];
+            one += both * taps[tap];
+            by_xx += both * taps[tap + 2];
+            by_x += (sums[right] - sums[left]) * taps[tap + 1];
+            by_y += (sums[left + 1] + sums[right + 1]) * taps[tap];
+            by_xy += (sums[right + 1] - sums[left + 1]) * taps[tap + 1];
+            by_yy += (sums[left + 2] + sums[right + 2]) * taps[tap];
+        }
+        let out = 5 * i as usize;
+        poly[out] = by_x * fit.linear;
+        poly[out + 1] = by_y * fit.linear;
+        poly[out + 2] = one * fit.mixed + by_xx * fit.square;
+        poly[out + 3] = one * fit.mixed + by_yy * fit.square;
+        poly[out + 4] = by_xy * fit.cross;
+    }
+
+    /// Weight of a pixel `i` pixels from the border.
+    #[cube]
+    fn trust(i: u32) -> f32 {
+        select(i < 2u32, 0.14f32, select(i < 5u32, 0.4472f32, 1.0f32))
+    }
+
+    /// The normal equations for the flow of every pixel, around the flow so
+    /// far: `G_xx`, `G_xy`, `G_yy`, `h_x` and `h_y`.
+    #[cube(launch_unchecked)]
+    pub fn equations_kernel(
+        grid: Grid,
+        prev: &Tensor<f32>,
+        next: &Tensor<f32>,
+        flow: &Tensor<f32>,
+        equations: &mut Tensor<f32>,
+        w: u32,
+        h: u32,
+    ) {
+        let i = grid.unit() as u32;
+        if i >= w * h {
+            terminate!();
+        }
+        let x = i % w;
+        let y = i / w;
+        let u = flow[i as usize];
+        let v = flow[(w * h + i) as usize];
+        let own = 5 * i as usize;
+        let to_x = x as f32 + u;
+        let to_y = y as f32 + v;
+        let left = to_x.floor();
+        let top = to_y.floor();
+
+        let mut bx = 0.0f32;
+        let mut by = 0.0f32;
+        let mut xx = prev[own + 2];
+        let mut yy = prev[own + 3];
+        let mut xy = prev[own + 4] * 0.5f32;
+        // False for NaN as well.
+        let inside =
+            left >= 0.0f32 && top >= 0.0f32 && left < w as f32 - 1.0f32 && top < h as f32 - 1.0f32;
+        if inside {
+            let fx = to_x - left;
+            let fy = to_y - top;
+            let at = 5 * (top as u32 * w + left as u32) as usize;
+            let below = at + 5 * w as usize;
+            let mut sample = Array::<f32>::new(5usize);
+            #[unroll]
+            for c in 0usize..5 {
+                sample[c] = (next[at + c] * (1.0f32 - fx) + next[at + 5 + c] * fx) * (1.0f32 - fy)
+                    + (next[below + c] * (1.0f32 - fx) + next[below + 5 + c] * fx) * fy;
+            }
+            bx = sample[0];
+            by = sample[1];
+            xx = (xx + sample[2]) * 0.5f32;
+            yy = (yy + sample[3]) * 0.5f32;
+            xy = xy * 0.5f32 + sample[4] * 0.25f32;
+        }
+        let scale = trust(x) * trust(w - 1u32 - x) * trust(y) * trust(h - 1u32 - y);
+        let dx = ((prev[own] - bx) * 0.5f32 + xx * u + xy * v) * scale;
+        let dy = ((prev[own + 1] - by) * 0.5f32 + xy * u + yy * v) * scale;
+        xx *= scale;
+        yy *= scale;
+        xy *= scale;
+        equations[own] = xx * xx + xy * xy;
+        equations[own + 1] = (xx + yy) * xy;
+        equations[own + 2] = yy * yy + xy * xy;
+        equations[own + 3] = xx * dx + xy * dy;
+        equations[own + 4] = xy * dx + yy * dy;
+    }
+
+    /// Average the equations over the window, first along its columns, then
+    /// along its rows. The second pass solves them. `taps` has the weights of
+    /// the middle and the pixels to one side.
+    #[cube(launch_unchecked)]
+    pub fn average_kernel(
+        grid: Grid,
+        src: &Tensor<f32>,
+        taps: &Tensor<f32>,
+        dst: &mut Tensor<f32>,
+        w: u32,
+        h: u32,
+        radius: u32,
+        #[comptime] solve: bool,
+    ) {
+        let i = grid.unit() as u32;
+        if i >= w * h {
+            terminate!();
+        }
+        let (along, first, step, len) = if comptime!(solve) {
+            (i % w, i - i % w, 1u32.runtime(), w)
+        } else {
+            (i / w, i % w, w, h)
+        };
+        let own = 5 * i as usize;
+        let mut sum = Array::<f32>::new(5usize);
+        #[unroll]
+        for c in 0usize..5 {
+            sum[c] = src[own + c] * taps[0];
+        }
+        for k in 1..radius + 1u32 {
+            let before = 5 * (first + step * (along - min(along, k))) as usize;
+            let after = 5 * (first + step * min(along + k, len - 1u32)) as usize;
+            let weight = taps[k as usize];
+            #[unroll]
+            for c in 0usize..5 {
+                sum[c] = sum[c] + (src[before + c] + src[after + c]) * weight;
+            }
+        }
+        if comptime!(solve) {
+            let scale = 1.0f32 / (sum[0] * sum[2] - sum[1] * sum[1] + 1.0e-3f32);
+            dst[i as usize] = (sum[2] * sum[3] - sum[1] * sum[4]) * scale;
+            dst[(w * h + i) as usize] = (sum[0] * sum[4] - sum[1] * sum[3]) * scale;
+        } else {
+            #[unroll]
+            for c in 0usize..5 {
+                dst[own + c] = sum[c];
+            }
+        }
+    }
+}
+
+/// Weights of `1`, `x` and `x^2` for `x = 0..=n`, and the inverse of the normal
+/// matrix of a quadratic fit with them. `None` if a Gaussian this narrow leaves
+/// the fit undetermined.
+fn quadratic_fit(n: usize, sigma: f64) -> Option<(Vec<f32>, [f32; 4])> {
+    let gauss: Vec<f64> = (0..=n)
+        .map(|x| (-((x * x) as f64) / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let total = gauss[0] + 2.0 * gauss[1..].iter().sum::<f64>();
+    let gauss: Vec<f64> = gauss.iter().map(|g| g / total).collect();
+    let moment = |power: i32| -> f64 {
+        let term = |(x, g): (usize, &f64)| 2.0 * g * (x as f64).powi(power);
+        gauss.iter().enumerate().skip(1).map(term).sum()
+    };
+    let (second, fourth) = (moment(2), moment(4));
+    // The weights are separable, so that only `1` is tied to `x^2` and `y^2`.
+    let spread = fourth - second * second;
+    let fit = [
+        1.0 / second,
+        -second / spread,
+        1.0 / spread,
+        1.0 / (second * second),
+    ]
+    .map(|v| v as f32);
+    let taps = gauss
+        .iter()
+        .enumerate()
+        .flat_map(|(x, g)| {
+            [
+                *g as f32,
+                (x as f64 * g) as f32,
+                ((x * x) as f64 * g) as f32,
+            ]
+        })
+        .collect();
+    fit.iter().all(|v| v.is_finite()).then_some((taps, fit))
+}
+
+/// Dense optical flow by Farneback's polynomial expansion, as OpenCV's
+/// `calcOpticalFlowFarneback` and the WGSL backend's `farneback`.
+///
+/// * `prev`, `next`: `[height, width]`, on a scale of `0..255`: a constant of
+///   OpenCV's that keeps the flow in flat regions at zero assumes it
+/// * `num_levels`: pyramid levels with the frame itself, 1 for no pyramid. That
+///   is one more than OpenCV's `levels`. Levels narrower than 32 pixels are
+///   left out
+/// * `pyr_scale`: size of a level relative to the finer one, between 0 and 1
+/// * `window_size`: side of the averaging window, up to 513; an even one covers
+///   one pixel more
+/// * `num_iters`: iterations per level
+/// * `poly_n`: the fit covers `2 * poly_n + 1` pixels, `poly_n` up to 64
+/// * `poly_sigma`: standard deviation of its Gaussian weights
+///
+/// Returns `[2, height, width]`: the horizontal flow `u`, then the vertical
+/// flow `v`, with `prev(x, y) = next(x + u, y + v)`.
+///
+/// The result is that of OpenCV to a few millionths of a pixel. `farneback` of
+/// the WGSL backend blurs the frames a little less at full size, and scales the
+/// flow by the rounded sizes of the levels.
+#[allow(clippy::too_many_arguments)]
+pub fn farneback(
+    ctx: &AdvancedContext,
+    prev: &TensorHandle,
+    next: &TensorHandle,
+    num_levels: u32,
+    pyr_scale: f32,
+    window_size: u32,
+    num_iters: u32,
+    poly_n: u32,
+    poly_sigma: f32,
+    blur_mode: FlowBlurMode,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let (frames, h, w) = flow_frames(client, "farneback", prev, next)?;
+    if num_levels == 0 || num_iters == 0 {
+        return invalid("farneback needs at least one level and one iteration".into());
+    }
+    if !(pyr_scale > 0.0 && pyr_scale < 1.0) {
+        return invalid(format!(
+            "farneback: pyr_scale must be between 0 and 1, got {pyr_scale}"
+        ));
+    }
+    if !(1..=513).contains(&window_size) || !(1..=64).contains(&poly_n) {
+        return invalid(format!(
+            "farneback takes window_size 1 to 513 and poly_n 1 to 64, got {window_size} and {poly_n}"
+        ));
+    }
+    if !(poly_sigma > 0.0 && poly_sigma.is_finite()) {
+        return invalid(format!(
+            "farneback: poly_sigma must be positive, got {poly_sigma}"
+        ));
+    }
+    let Some((poly_taps, fit)) = quadratic_fit(poly_n as usize, f64::from(poly_sigma)) else {
+        return invalid(format!(
+            "farneback: a poly_sigma of {poly_sigma} leaves too few pixels for a fit"
+        ));
+    };
+    let poly_taps = proto::tensor_from_slice(client, &poly_taps, vec![poly_n as usize + 1, 3])?;
+
+    let radius = window_size as usize / 2;
+    let window: Vec<f32> = match blur_mode {
+        // As in OpenCV also for an even size, which matters to the constant
+        // in the solution only.
+        FlowBlurMode::Box => vec![1.0 / window_size as f32; radius + 1],
+        FlowBlurMode::Gaussian if radius == 0 => vec![1.0],
+        FlowBlurMode::Gaussian => {
+            let sigma = 0.3 * radius as f64;
+            let gauss = |x: usize| (-((x * x) as f64) / (2.0 * sigma * sigma)).exp();
+            let total = 1.0 + 2.0 * (1..=radius).map(gauss).sum::<f64>();
+            (0..=radius).map(|x| (gauss(x) / total) as f32).collect()
+        }
+    };
+    let window = proto::tensor_from_slice(client, &window, vec![radius + 1])?;
+
+    let scale_of = |level: u32| f64::from(pyr_scale).powi(level as i32);
+    let coarsest = (1..num_levels)
+        .take_while(|&level| h.min(w) as f64 * scale_of(level) >= 32.0)
+        .last()
+        .unwrap_or(0);
+
+    let cube = CubeDim::new_1d(proto::CUBE_DIM);
+    let mut coarse = None;
+    for level in (0..=coarsest).rev() {
+        let scale = scale_of(level);
+        let size = |len: usize| ((len as f64 * scale).round_ties_even() as usize).max(1);
+        let (lh, lw) = (size(h), size(w));
+        let cubes = || proto::cubes_for(lh * lw);
+        let scratch = |per_pixel| proto::empty(client, vec![lh, lw, per_pixel], f32_storage());
+
+        // At full size sigma is 0, for which OpenCV has fixed weights.
+        let sigma = (1.0 / scale - 1.0) * 0.5;
+        let taps = ((sigma * 5.0).round_ties_even() as usize | 1).max(3);
+        let weights = crate::cpu::gaussian_kernel_1d(sigma as f32, taps);
+        let mut polys = Vec::with_capacity(2);
+        for frame in &frames {
+            let image = blur_and_resize(client, frame, [h, w], [lh, lw], &weights)?;
+            let (sums, poly) = (scratch(3), scratch(5));
+            launch::run(
+                client,
+                Kernel::new("farneback::columns_kernel"),
+                poly_n as usize,
+                cubes(),
+                |cubes, grid| unsafe {
+                    farneback_flow::columns_kernel::launch_unchecked(
+                        client,
+                        cubes,
+                        cube,
+                        grid,
+                        image.clone().into_arg(),
+                        poly_taps.clone().into_arg(),
+                        sums.clone().into_arg(),
+                        lw as u32,
+                        lh as u32,
+                        poly_n,
+                    )
+                },
+            );
+            launch::run(
+                client,
+                Kernel::new("farneback::fit_kernel"),
+                poly_n as usize,
+                cubes(),
+                |cubes, grid| unsafe {
+                    farneback_flow::fit_kernel::launch_unchecked(
+                        client,
+                        cubes,
+                        cube,
+                        grid,
+                        sums.clone().into_arg(),
+                        poly_taps.clone().into_arg(),
+                        poly.clone().into_arg(),
+                        lw as u32,
+                        lh as u32,
+                        poly_n,
+                        farneback_flow::FitLaunch::new(fit[0], fit[1], fit[2], fit[3]),
+                    )
+                },
+            );
+            polys.push(poly);
+        }
+
+        let flow = first_flow(client, coarse.take(), lh, lw, 1.0 / pyr_scale);
+        let (equations, columns) = (scratch(5), scratch(5));
+        for _ in 0..num_iters {
+            launch::run(
+                client,
+                Kernel::new("farneback::equations_kernel"),
+                1,
+                cubes(),
+                |cubes, grid| unsafe {
+                    farneback_flow::equations_kernel::launch_unchecked(
+                        client,
+                        cubes,
+                        cube,
+                        grid,
+                        polys[0].clone().into_arg(),
+                        polys[1].clone().into_arg(),
+                        flow.clone().into_arg(),
+                        equations.clone().into_arg(),
+                        lw as u32,
+                        lh as u32,
+                    )
+                },
+            );
+            for (src, dst, solve) in [(&equations, &columns, false), (&columns, &flow, true)] {
+                launch::run(
+                    client,
+                    Kernel::new("farneback::average_kernel").variant(solve as u64),
+                    radius + 1,
+                    cubes(),
+                    |cubes, grid| unsafe {
+                        farneback_flow::average_kernel::launch_unchecked(
+                            client,
+                            cubes,
+                            cube,
+                            grid,
+                            src.clone().into_arg(),
+                            window.clone().into_arg(),
+                            dst.clone().into_arg(),
+                            lw as u32,
+                            lh as u32,
+                            radius as u32,
+                            solve,
+                        )
+                    },
+                );
+            }
+        }
+        coarse = Some((flow, lh, lw));
+    }
+    let (flow, ..) = coarse.expect("there is at least one level");
+    Ok(flow)
 }

@@ -29,6 +29,7 @@ use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
 use cv_hal::gpu_kernels::cubecl_proto as proto;
 use cv_hal::gpu_kernels::cubecl_volume as vol;
 use cv_hal::gpu_kernels::marching_cubes::{Vertex, extract_mesh_v2};
+use cv_hal::gpu_kernels::optical_flow::{self as wgsl_flow, FlowBlurMode};
 use cv_hal::gpu_kernels::radix_sort::radix_sort_key_value_u32;
 use cv_hal::gpu_kernels::spatial::voxel_downsample;
 use cv_hal::tensor_ext::TensorToGpu;
@@ -1476,6 +1477,219 @@ fn optical_flow_lk_checks_its_arguments() {
     assert!(got[0][0].is_nan() && got[0][1].is_nan());
 }
 
+// ============================================================================
+// Dense optical flow
+// ============================================================================
+
+type Flow<'a> = &'a dyn Fn(&AdvancedContext, &TensorHandle, &TensorHandle) -> TensorHandle;
+
+/// `[levels, height, width]` of a file next to the tests, flat.
+fn flow_fixture(name: &str) -> Vec<f32> {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/optical_flow")
+        .join(name);
+    let data: ndarray::ArrayD<f32> = ndarray_npy::read_npy(file).unwrap();
+    data.iter().copied().collect()
+}
+
+/// Size of the OpenCV pair: a texture rotated by 3 degrees and scaled by 1.04.
+const PAIR: [usize; 2] = [80, 96];
+
+fn opencv_pair(ctx: &AdvancedContext) -> [TensorHandle; 2] {
+    ["dense_parity_frame1.npy", "dense_parity_frame2.npy"]
+        .map(|name| upload_padded(ctx, &flow_fixture(name), &PAIR))
+}
+
+/// Largest distance between two flow fields `[2, h, w]`, away from the border
+/// and over the whole image.
+fn flow_distance(got: &[f32], want: &[f32], [h, w]: [usize; 2], margin: usize) -> [f32; 2] {
+    assert_eq!((got.len(), want.len()), (2 * h * w, 2 * h * w));
+    let mut worst = [0.0f32; 2];
+    for i in 0..h * w {
+        let (x, y) = (i % w, i / w);
+        let off = (got[i] - want[i]).hypot(got[h * w + i] - want[h * w + i]);
+        let off = if off.is_nan() { f32::INFINITY } else { off };
+        worst[1] = worst[1].max(off);
+        if x.min(w - 1 - x).min(y).min(h - 1 - y) >= margin {
+            worst[0] = worst[0].max(off);
+        }
+    }
+    worst
+}
+
+/// The flow of [`waves`] shifted by `(dx, dy)` is known.
+fn assert_finds_shift(label: &str, flow: Flow, dx: f32, dy: f32, tol: f32) {
+    let size @ [h, w] = [151, 203];
+    for (rt, ctx) in runtimes() {
+        let prev = upload_padded(&ctx, &waves(w, h, 0.0, 0.0, 0), &size);
+        let next = upload_padded(&ctx, &waves(w, h, dx, dy, 0), &size);
+        let got = flow(&ctx, &prev, &next);
+        assert_eq!(got.shape()[..], [2, h, w]);
+        let want = [vec![dx; h * w], vec![dy; h * w]].concat();
+        let [inner, _] = flow_distance(&download(&ctx, &got), &want, size, 20);
+        assert!(inner < tol, "{rt} {label}: off by {inner}");
+    }
+}
+
+/// `cv2.calcOpticalFlowFarneback` of OpenCV 5.1 on the pair. Its `levels` does
+/// not count the frame itself.
+#[test]
+fn farneback_matches_opencv() {
+    use FlowBlurMode::{Box, Gaussian};
+    for (rt, ctx) in runtimes() {
+        let [prev, next] = &opencv_pair(&ctx);
+        for (mode, name) in [(Box, "box"), (Gaussian, "gauss")] {
+            let got = vol::farneback(&ctx, prev, next, 3, 0.5, 15, 3, 5, 1.2, mode).unwrap();
+            assert_eq!(got.shape()[..], [2, 80, 96]);
+            let want = flow_fixture(&format!("dense_parity_farneback_{name}.npy"));
+            let off = flow_distance(&download(&ctx, &got), &want, PAIR, 8);
+            assert!(off[1] < 2e-5, "{rt} {name}: {off:?}");
+        }
+    }
+}
+/// The same function at a few pixels, for levels that are not half the size of
+/// the finer one, an even window, and windows of one pixel.
+#[test]
+fn farneback_matches_opencv_for_other_parameters() {
+    use FlowBlurMode::{Box, Gaussian};
+    type Case = (f32, u32, u32, u32, u32, f32, FlowBlurMode, [[f32; 2]; 6]);
+    const AT: [(usize, usize); 6] = [(0, 0), (95, 79), (12, 9), (50, 40), (83, 20), (30, 70)];
+    #[rustfmt::skip]
+    let cases: [Case; 4] = [
+        (0.5, 2, 14, 2, 7, 1.5, Box, [
+            [0.23044, -3.06543], [-0.10695, 3.53007], [0.27299, -3.06489],
+            [0.10153, 0.10912], [2.47606, 1.09125], [-2.30558, 0.14488],
+        ]),
+        (0.8, 4, 9, 2, 5, 1.1, Gaussian, [
+            [0.00080, -0.00324], [-0.11414, 0.12727], [0.31106, -3.03263],
+            [0.09417, -0.04529], [2.29940, 1.20196], [-2.34858, 0.05426],
+        ]),
+        (0.7, 3, 33, 1, 1, 0.9, Box, [
+            [0.20448, -3.11244], [-0.10757, 2.99328], [0.16593, -2.69890],
+            [0.16339, -0.01174], [2.23263, 0.83685], [-2.01604, -0.00160],
+        ]),
+        (0.5, 1, 1, 1, 3, 0.9, Gaussian, [
+            [0.0, -0.00006], [-0.00037, -0.00032], [0.11374, -4.09494],
+            [0.02688, -0.03384], [3.70501, 1.32261], [-1.58255, 5.59273],
+        ]),
+    ];
+    for (rt, ctx) in runtimes() {
+        let [prev, next] = &opencv_pair(&ctx);
+        for (scale, levels, window, iters, poly_n, sigma, mode, want) in cases {
+            let got = vol::farneback(
+                &ctx, prev, next, levels, scale, window, iters, poly_n, sigma, mode,
+            );
+            let got = download(&ctx, &got.unwrap());
+            let at = |(x, y): (usize, usize)| [got[y * 96 + x], got[(80 + y) * 96 + x]];
+            let got: Vec<[f32; 2]> = AT.into_iter().map(at).collect();
+            let label = format!("{rt} scale {scale} window {window}");
+            assert_close(&label, got.as_flattened(), want.as_flattened(), 3e-5);
+        }
+    }
+}
+
+/// OpenCV is off by 0.0229 with a box and by 0.1401 with a Gaussian window.
+#[test]
+fn farneback_finds_a_known_shift() {
+    for (mode, tol) in [(FlowBlurMode::Box, 0.023), (FlowBlurMode::Gaussian, 0.141)] {
+        let flow = |ctx: &AdvancedContext, prev: &TensorHandle, next: &TensorHandle| {
+            vol::farneback(ctx, prev, next, 1, 0.5, 15, 3, 5, 1.2, mode).unwrap()
+        };
+        assert_finds_shift(&format!("{mode:?}"), &flow, 0.6, -0.35, tol);
+    }
+}
+
+/// OpenCV 5.1 for frames smaller than the windows, in the middle and in the
+/// last corner. There is no flow along a side of one pixel.
+#[test]
+fn farneback_matches_opencv_at_any_size() {
+    let zero = [0.0; 2];
+    #[rustfmt::skip]
+    let cases = [
+        ([1, 1], FlowBlurMode::Box, zero, zero),
+        ([1, 9], FlowBlurMode::Box, zero, zero),
+        ([9, 1], FlowBlurMode::Gaussian, zero, zero),
+        ([2, 2], FlowBlurMode::Box, zero, zero),
+        ([3, 65], FlowBlurMode::Box, [0.00827062, -0.00253886], [0.000107656, 0.000540341]),
+        ([3, 65], FlowBlurMode::Gaussian, [-0.000418223, 0.00343594], zero),
+        ([67, 33], FlowBlurMode::Box, [0.595284, -0.355841], [0.533637, -0.322725]),
+        ([67, 33], FlowBlurMode::Gaussian, [0.630567, -0.350819], [0.0573595, -0.077822]),
+    ];
+    for (rt, ctx) in runtimes() {
+        for (size @ [h, w], mode, middle, corner) in cases {
+            let prev = upload_padded(&ctx, &waves(w, h, 0.0, 0.0, 0), &size);
+            let next = upload_padded(&ctx, &waves(w, h, 0.6, -0.35, 0), &size);
+            let got = vol::farneback(&ctx, &prev, &next, 3, 0.5, 15, 2, 5, 1.2, mode);
+            let got = download(&ctx, &got.unwrap());
+            let at = |i: usize| [got[i], got[h * w + i]];
+            let label = format!("{rt} {size:?} {mode:?}");
+            assert_close(&label, &at(h / 2 * w + w / 2), &middle, 2e-5);
+            assert_close(&label, &at(h * w - 1), &corner, 2e-5);
+        }
+    }
+}
+
+/// NaN spreads as far as the pixels around it are used, and no further.
+#[test]
+fn farneback_keeps_nan_in_its_neighbourhood() {
+    let (h, w) = (60, 90);
+    let next = waves(w, h, 0.6, -0.35, 0);
+    let mut prev = waves(w, h, 0.0, 0.0, 0);
+    let flow = |ctx: &AdvancedContext, prev: &[f32]| {
+        let [prev, next] = [prev, &next].map(|f| upload(ctx, f, &[h, w]));
+        let got = vol::farneback(ctx, &prev, &next, 1, 0.5, 7, 1, 3, 1.1, FlowBlurMode::Box);
+        download(ctx, &got.unwrap())
+    };
+    for (rt, ctx) in runtimes() {
+        let clean = flow(&ctx, &prev);
+        prev[20 * w + 30] = f32::NAN;
+        let got = flow(&ctx, &prev);
+        prev[20 * w + 30] = 0.0;
+        for (i, (got, clean)) in got.iter().zip(&clean).enumerate() {
+            let (x, y) = (i % w, i / w % h);
+            // Blur 1, fit 3 and window 3 pixels to each side.
+            let near = x.abs_diff(30) <= 7 && y.abs_diff(20) <= 7;
+            assert_eq!(got.is_nan(), near, "{rt} at {x}, {y}");
+            assert!(near || got == clean, "{rt} at {x}, {y}: {got} vs {clean}");
+        }
+        prev = waves(w, h, 0.0, 0.0, 0);
+    }
+}
+
+#[test]
+fn dense_flow_rejects_bad_arguments() {
+    let (ctx, wide, tall) = {
+        let ctx = runtimes().remove(0).1;
+        let [wide, tall] = [[48, 64], [64, 48]].map(|s| upload(&ctx, &[0.0; 64 * 48], &s));
+        (ctx, wide, tall)
+    };
+    let empty = upload(&ctx, &[], &[0, 4]);
+    let planes = upload(&ctx, &[0.0; 64 * 48], &[1, 48, 64]);
+    let run = |a: &TensorHandle, b: &TensorHandle, levels, scale, window, iters, poly_n, sigma| {
+        let mode = FlowBlurMode::Box;
+        vol::farneback(
+            &ctx, a, b, levels, scale, window, iters, poly_n, sigma, mode,
+        )
+    };
+    assert!(run(&wide, &wide, 1, 0.5, 15, 1, 5, 1.2).is_ok());
+    assert!(run(&wide, &tall, 1, 0.5, 15, 1, 5, 1.2).is_err());
+    assert!(run(&empty, &empty, 1, 0.5, 15, 1, 5, 1.2).is_err());
+    assert!(run(&planes, &planes, 1, 0.5, 15, 1, 5, 1.2).is_err());
+    assert!(run(&wide, &wide, 0, 0.5, 15, 1, 5, 1.2).is_err());
+    for scale in [0.0, 1.0, f32::NAN] {
+        assert!(run(&wide, &wide, 1, scale, 15, 1, 5, 1.2).is_err());
+    }
+    assert!(run(&wide, &wide, 1, 0.5, 0, 1, 5, 1.2).is_err());
+    assert!(run(&wide, &wide, 1, 0.5, 514, 1, 5, 1.2).is_err());
+    assert!(run(&wide, &wide, 1, 0.5, 15, 0, 5, 1.2).is_err());
+    assert!(run(&wide, &wide, 1, 0.5, 15, 1, 0, 1.2).is_err());
+    assert!(run(&wide, &wide, 1, 0.5, 15, 1, 65, 1.2).is_err());
+    // The last leaves no weight on any pixel but the middle one.
+    for sigma in [0.0, -1.0, f32::NAN, f32::INFINITY, 0.05] {
+        assert!(run(&wide, &wide, 1, 0.5, 15, 1, 5, sigma).is_err());
+    }
+}
+
 /// A 256^3 volume and a VGA camera, the setting of KinectFusion.
 #[test]
 #[ignore = "prints timings, asserts nothing"]
@@ -1926,4 +2140,54 @@ fn timings_lk() {
             &mut contenders,
         );
     }
+}
+
+/// Dense flow of a pair of 640x480 and one of 1080p.
+fn race_dense_flow(
+    title: &str,
+    cubecl: Flow,
+    wgsl: &dyn Fn(&GpuContext, &cv_hal::GpuTensor<f32>, &cv_hal::GpuTensor<f32>),
+) {
+    let gpu = wgsl_context();
+    let runtimes = runtimes();
+    for (w, h, rounds) in [(640, 480, 10), (1920, 1080, 5)] {
+        let frames = [waves(w, h, 0.0, 0.0, 0), waves(w, h, 5.3, -3.1, 0)];
+        let mut contenders: Vec<Contender> = Vec::new();
+        for (rt, ctx) in &runtimes {
+            let [prev, next] = [&frames[0], &frames[1]].map(|f| upload(ctx, f, &[h, w]));
+            let run = move |calls| {
+                for _ in 0..calls {
+                    black_box(cubecl(ctx, &prev, &next));
+                }
+                wait(ctx);
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        let [prev, next] =
+            [&frames[0], &frames[1]].map(|f| cpu_tensor(f, 1, h, w).to_gpu_ctx(gpu).unwrap());
+        contenders.push((
+            "WGSL".into(),
+            Box::new(move |calls| {
+                for _ in 0..calls {
+                    wgsl(gpu, &prev, &next);
+                }
+                wait_wgsl(gpu);
+            }),
+        ));
+        race(&format!("{title} at {w}x{h}"), rounds, &mut contenders);
+    }
+}
+
+#[test]
+#[ignore = "timing"]
+fn timings_farneback() {
+    let mode = FlowBlurMode::Box;
+    race_dense_flow(
+        "farneback, 4 levels, window 15, 3 iterations",
+        &|ctx, prev, next| vol::farneback(ctx, prev, next, 4, 0.5, 15, 3, 5, 1.2, mode).unwrap(),
+        &|ctx, prev, next| {
+            let flow = wgsl_flow::farneback(ctx, prev, next, 4, 0.5, 15, 3, 5, 1.2, mode);
+            black_box(flow.unwrap());
+        },
+    );
 }
