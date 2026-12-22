@@ -116,7 +116,8 @@ fn no_overlap() -> Error {
 ///     max_iterations: the most iterations.
 ///
 /// Returns:
-///     A RegistrationResult.
+///     A RegistrationResult for the step with the highest fitness. A distance so small that
+///     some points stay without a pair can make that the first step, and the result `init`.
 ///
 /// Raises:
 ///     RuntimeError: fewer than 3 points are within the distance at `init`.
