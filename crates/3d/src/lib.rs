@@ -17,6 +17,7 @@
 //! - [`raycasting`]: Ray intersection with meshes
 //! - [`spatial`]: Spatial data structures (KDTree, Octree, VoxelGrid)
 //! - [`odometry`]: RGB-D odometry computation
+//! - [`depth`]: Moving depth images between cameras
 //! - [`gpu`]: GPU-accelerated operations
 //! - [`async_ops`]: Asynchronous operation pipelines
 //! - [`batch`]: Batch processing utilities
@@ -76,6 +77,7 @@
 
 pub mod async_ops;
 pub mod batch;
+pub mod depth;
 pub mod filters;
 pub mod gpu;
 pub mod hidden_point_removal;
@@ -98,6 +100,7 @@ pub use batch::{
 };
 
 pub use cv_core::PointCloud;
+pub use depth::{DepthRegistration, DepthSample, WarpedFrame, warp_frame};
 pub use gpu::{
     force_cpu_mode, force_gpu_mode, gpu_info, is_gpu_available, mesh as gpu_mesh,
     point_cloud as gpu_point_cloud, raycasting as gpu_raycasting, registration as gpu_registration,

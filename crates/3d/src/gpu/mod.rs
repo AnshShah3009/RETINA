@@ -938,14 +938,28 @@ pub fn voxel_downsample(points: &[Point3<f32>], voxel_size: f32) -> Vec<Point3<f
         .collect()
 }
 
-pub fn is_gpu_available() -> bool {
-    GpuContext::new().is_ok()
+/// The process-wide GPU context, created on first use by the runtime's device
+/// registry.
+fn global_context() -> Option<&'static GpuContext> {
+    cv_runtime::registry().ok()?;
+    GpuContext::global().ok()
 }
 
+/// Whether there is a GPU the kernels of this crate can use.
+///
+/// The first call may have to start the GPU; later ones only look it up.
+pub fn is_gpu_available() -> bool {
+    global_context().is_some()
+}
+
+/// Name, kind and backend of the GPU in use, such as
+/// `NVIDIA GeForce RTX 5070 (DiscreteGpu, Vulkan)`, or `None` without one.
 pub fn gpu_info() -> Option<String> {
-    GpuContext::new()
-        .ok()
-        .map(|ctx| format!("{:?}", ctx.device))
+    let info = global_context()?.device.adapter_info();
+    Some(format!(
+        "{} ({:?}, {:?})",
+        info.name, info.device_type, info.backend
+    ))
 }
 
 pub fn force_cpu_mode() -> cv_hal::gpu_kernels::unified::ComputeConfig {
