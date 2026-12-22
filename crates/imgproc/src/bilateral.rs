@@ -110,6 +110,65 @@ fn reflect_101(mut p: i32, len: i32) -> usize {
     p as usize
 }
 
+/// Where each tap reads, for an image of interleaved `channels`-sample pixels.
+///
+/// [`TapRows::load`] lays out the `2 radius + 1` source rows that an output row
+/// needs, extended by the radius on both sides (reflect-101). A tap is then a
+/// fixed offset into that window instead of two border lookups per pixel.
+struct TapRows {
+    radius: usize,
+    height: i32,
+    channels: usize,
+    row_len: usize,
+    /// Source columns of the `radius` pixels left and right of a row.
+    left: Vec<usize>,
+    right: Vec<usize>,
+    /// Offset into the window of the first sample a tap reads for the output
+    /// row, and the tap's spatial weight, in tap order.
+    taps: Vec<(usize, f32)>,
+}
+
+impl TapRows {
+    fn new(taps: &[(i32, i32, f32)], width: u32, height: u32, channels: usize) -> Self {
+        // The disc is in raster order, so its last tap is `(radius, 0)`.
+        let radius = taps.last().map_or(0, |&(dy, _, _)| dy);
+        let w = width as i32;
+        let columns = |range: std::ops::Range<i32>| range.map(|p| reflect_101(p, w)).collect();
+        let stride = (w + 2 * radius) as usize * channels;
+        Self {
+            radius: radius as usize,
+            height: height as i32,
+            channels,
+            row_len: width as usize * channels,
+            left: columns(-radius..0),
+            right: columns(w..w + radius),
+            taps: taps
+                .iter()
+                .map(|&(dy, dx, weight)| {
+                    let (dy, dx) = ((dy + radius) as usize, (dx + radius) as usize);
+                    (dy * stride + dx * channels, weight)
+                })
+                .collect(),
+        }
+    }
+
+    /// Fill `window` with the source rows around output row `y`.
+    fn load<T: Copy>(&self, image: &[T], y: usize, window: &mut Vec<T>) {
+        window.clear();
+        for i in 0..=2 * self.radius {
+            let sy = reflect_101((y + i) as i32 - self.radius as i32, self.height);
+            let row = &image[sy * self.row_len..][..self.row_len];
+            for &x in &self.left {
+                window.extend_from_slice(&row[x * self.channels..][..self.channels]);
+            }
+            window.extend_from_slice(row);
+            for &x in &self.right {
+                window.extend_from_slice(&row[x * self.channels..][..self.channels]);
+            }
+        }
+    }
+}
+
 /// `cv::bilateralFilter` on an 8-bit single-channel image (OpenCV's
 /// `bilateralFilter_8u`, `cn = 1`), byte for byte.
 ///
@@ -155,26 +214,31 @@ pub fn bilateral_filter_gray(
 
     let raw = src.as_raw();
     let stride = width as usize;
-    let (w, h) = (width as i32, height as i32);
-    dst.par_chunks_mut(stride).enumerate().for_each(|(y, row)| {
-        let y = y as i32;
-        for (x, out) in row.iter_mut().enumerate() {
-            let center = raw[y as usize * stride + x];
-            let mut sum = 0.0f32;
-            let mut weight_sum = 0.0f32;
-            for &(dy, dx, space_w) in &taps {
-                let ny = reflect_101(y + dy, h);
-                let nx = reflect_101(x as i32 + dx, w);
-                let val = raw[ny * stride + nx];
-                let weight = space_w * color_w[val.abs_diff(center) as usize];
-                sum += val as f32 * weight;
-                weight_sum += weight;
+    let tap_rows = TapRows::new(&taps, width, height, 1);
+    dst.par_chunks_mut(stride).enumerate().for_each_init(
+        || (Vec::new(), vec![(0.0f32, 0.0f32); stride]),
+        |(window, sums), (y, row)| {
+            tap_rows.load(raw, y, window);
+            sums.fill((0.0, 0.0));
+            let centers = &raw[y * stride..][..stride];
+            // One tap over the whole row at a time: every pixel still adds its
+            // taps in OpenCV's order, but the sums no longer wait on each other.
+            for &(offset, space_w) in &tap_rows.taps {
+                let values = &window[offset..][..stride];
+                for (((sum, weight_sum), &val), &center) in sums.iter_mut().zip(values).zip(centers)
+                {
+                    let weight = space_w * color_w[val.abs_diff(center) as usize];
+                    *sum += val as f32 * weight;
+                    *weight_sum += weight;
+                }
             }
-            // The centre tap has weight `space_w(0) * 1 = 1`, so
-            // `weight_sum >= 1`.
-            *out = (sum / weight_sum).round_ties_even().clamp(0.0, 255.0) as u8;
-        }
-    });
+            for (out, (sum, weight_sum)) in row.iter_mut().zip(sums.iter()) {
+                // The centre tap has weight `space_w(0) * 1 = 1`, so
+                // `weight_sum >= 1`.
+                *out = (sum / weight_sum).round_ties_even().clamp(0.0, 255.0) as u8;
+            }
+        },
+    );
     dst
 }
 
@@ -364,44 +428,39 @@ fn bilateral_filter_rgb_internal(
 
     let channels = 3;
     let stride = width as usize * channels;
-    let (w, h) = (width as i32, height as i32);
+    let tap_rows = TapRows::new(&taps, width, height, channels);
 
     output
         .par_chunks_mut(stride)
+        .take(height as usize)
         .enumerate()
-        .for_each(|(y, row)| {
-            let y = y as i32;
-            for x in 0..width as usize {
-                let idx = (y as usize * width as usize + x) * channels;
-                let c0 = image[idx];
-                let c1 = image[idx + 1];
-                let c2 = image[idx + 2];
-
+        .for_each_init(Vec::new, |window, (y, row)| {
+            tap_rows.load(image, y, window);
+            let centers = &image[y * stride..][..stride];
+            for (x, (out, c)) in row
+                .chunks_exact_mut(channels)
+                .zip(centers.chunks_exact(channels))
+                .enumerate()
+            {
                 let mut sum0 = 0.0f32;
                 let mut sum1 = 0.0f32;
                 let mut sum2 = 0.0f32;
                 let mut weight_sum = 0.0f32;
 
-                for &(dy, dx, space_w) in &taps {
-                    let ny = reflect_101(y + dy, h);
-                    let nx = reflect_101(x as i32 + dx, w);
-                    let nidx = (ny * width as usize + nx) * channels;
-                    let n0 = image[nidx];
-                    let n1 = image[nidx + 1];
-                    let n2 = image[nidx + 2];
-                    let l1 = n0.abs_diff(c0) as usize
-                        + n1.abs_diff(c1) as usize
-                        + n2.abs_diff(c2) as usize;
+                for &(offset, space_w) in &tap_rows.taps {
+                    let n = &window[offset + x * channels..][..channels];
+                    let l1 = n[0].abs_diff(c[0]) as usize
+                        + n[1].abs_diff(c[1]) as usize
+                        + n[2].abs_diff(c[2]) as usize;
                     let weight = space_w * color_w[l1];
                     weight_sum += weight;
-                    sum0 += n0 as f32 * weight;
-                    sum1 += n1 as f32 * weight;
-                    sum2 += n2 as f32 * weight;
+                    sum0 += n[0] as f32 * weight;
+                    sum1 += n[1] as f32 * weight;
+                    sum2 += n[2] as f32 * weight;
                 }
 
                 // The centre tap always has weight `space_w(0) * 1 = 1`, so
                 // `weight_sum >= 1`.
-                let out = &mut row[x * channels..x * channels + channels];
                 out[0] = (sum0 / weight_sum).round_ties_even().clamp(0.0, 255.0) as u8;
                 out[1] = (sum1 / weight_sum).round_ties_even().clamp(0.0, 255.0) as u8;
                 out[2] = (sum2 / weight_sum).round_ties_even().clamp(0.0, 255.0) as u8;
