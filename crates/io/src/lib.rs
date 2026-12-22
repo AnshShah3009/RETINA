@@ -35,6 +35,12 @@ pub use mesh::TriangleMesh;
 
 pub use cv_core::{Error, Result};
 
+/// A 0-1 colour channel as a byte, rounded to nearest like Open3D.
+pub(crate) fn color_to_u8(v: f32) -> u8 {
+    // The cast saturates, and maps NaN to 0.
+    (v * 255.0).round() as u8
+}
+
 /// Backward compatibility alias for deprecated custom error type
 #[deprecated(
     since = "0.1.0",

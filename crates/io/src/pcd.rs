@@ -1202,9 +1202,7 @@ fn write_pcd_header<W: Write>(
 /// Pack a colour triple the way a PCD `rgb` field stores it: a u32 whose bit
 /// pattern is a `f32`.
 fn packed_rgb_bits(c: Point3<f32>) -> u32 {
-    let r = (c.x.clamp(0.0, 1.0) * 255.0) as u32;
-    let g = (c.y.clamp(0.0, 1.0) * 255.0) as u32;
-    let b = (c.z.clamp(0.0, 1.0) * 255.0) as u32;
+    let [r, g, b] = [c.x, c.y, c.z].map(|v| u32::from(crate::color_to_u8(v)));
     (r << 16) | (g << 8) | b
 }
 

@@ -443,9 +443,7 @@ pub fn write_ply<W: Write>(writer: &mut W, cloud: &PointCloud) -> Result<()> {
 
         if let Some(ref colors) = cloud.colors {
             let c = colors[i];
-            let r = (c.x.clamp(0.0, 1.0) * 255.0) as u8;
-            let g = (c.y.clamp(0.0, 1.0) * 255.0) as u8;
-            let b = (c.z.clamp(0.0, 1.0) * 255.0) as u8;
+            let [r, g, b] = [c.x, c.y, c.z].map(crate::color_to_u8);
             write!(writer, " {} {} {}", r, g, b)?;
         }
 
