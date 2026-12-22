@@ -3,14 +3,13 @@
 
 mod common;
 
-use common::{model_file, onnx};
-use cv_dnn::DnnNet;
+use common::onnx;
+use cv_dnn::{DnnNet, LoadOptions};
 use cv_runtime::orchestrator::scheduler;
 use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage};
 
 fn planes(image: DynamicImage, dims: &str) -> cv_dnn::Result<Vec<f32>> {
-    let name = format!("colour_{}.onnx", dims.replace(',', "_"));
-    let net = DnnNet::load(model_file(&name, &onnx::identity(dims))).expect("load");
+    let net = DnnNet::from_bytes(&onnx::identity(dims), &LoadOptions::new()).expect("load");
     let group = scheduler().unwrap().get_default_group().unwrap();
     let tensor = net.preprocess(&image, &group)?;
     let input = tensor.as_slice().unwrap().to_vec();
