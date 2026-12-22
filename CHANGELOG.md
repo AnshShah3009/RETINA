@@ -43,6 +43,10 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - `cubecl_backend::voxel_coordinates`, a CubeCL kernel that returns exact integer
   voxel coordinates.
 - Benchmarks: `crates/hal/benches/gpu_ops.rs`, `crates/features/benches/features_cpu.rs`.
+- `cubecl_geometry`, CubeCL `cvt_color`, `threshold`, `resize`, `resize_with`,
+  `warp`, `warp_with`, `remap`, `undistort`, `morphology`, `pyramid_down` and
+  `convolve_2d`, with every filter, border and structuring element, matching
+  OpenCV 5.1.
 - CI runs on `research/cubecl`, tests CubeCL and f16/bf16 kernels on the macOS
   Metal runner, triggers on shader and fixture changes, and fails on any warning.
 
