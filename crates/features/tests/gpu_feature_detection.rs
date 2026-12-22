@@ -229,12 +229,13 @@ fn sift_runs_on_the_gpu_and_agrees_with_the_cpu() {
     assert!(cpu_kps.len() > 50, "only {} keypoints", cpu_kps.len());
     assert_eq!(cpu_kps.len(), gpu_kps.len());
 
-    // The descriptors themselves are not compared: cv-hal's GPU kernel weights
-    // and interpolates the histogram as SIFT does, its CPU one does not.
+    // Orientations and descriptors come from the same code on both devices, so
+    // features of one can be matched against a map built on the other.
     let mut same_angle = 0;
     for (a, b) in cpu.iter().zip(gpu.iter()) {
         assert_eq!((a.keypoint.x, a.keypoint.y), (b.keypoint.x, b.keypoint.y));
         assert_eq!(b.data.len(), 128);
+        assert_eq!(a.data, b.data);
         let turn = (a.keypoint.angle - b.keypoint.angle + 180.0).rem_euclid(360.0) - 180.0;
         same_angle += usize::from(turn.abs() < 1.0);
     }

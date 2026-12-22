@@ -134,6 +134,45 @@ which GPU to use (`DeviceSelector`).
 | `cv-features`, `cv-calib3d`, `cv-objdetect` | `gpu` | GPU-accelerated paths |
 | `cv-localization` | `synthetic` | The synthetic-scene example |
 
+## Sharing the GPU
+
+A GPU does not interrupt a compute dispatch to draw a window. If RETINA held it
+for a second, the desktop would freeze for a second; after a few seconds the
+driver resets the GPU, which can end the desktop session. This matters most on an
+integrated GPU, where the compositor and RETINA share one hardware queue.
+
+All compute work is therefore launched through `GpuContext::run_kernel` or a
+`KernelBatch`, which keep each submission near a *slice budget*: 4 ms on a GPU
+that shares its memory with the CPU, 10 ms on others.
+
+- A dispatch expected to take longer is split into boxes of workgroups, submitted
+  one after the other. The measured time of each sets the size of the next. The
+  first launch of a kernel starts with one workgroup.
+- Kernels known to be shorter are submitted without waiting, but never more than
+  one budget of them at a time.
+- Shaders are written as if the dispatch ran whole: `create_compute_pipeline`
+  corrects `global_invocation_id`, `workgroup_id` and `num_workgroups`.
+- A single workgroup cannot be split. A kernel that loops over an input of any
+  length in each invocation goes through `gpu_kernels::run_in_passes`, which
+  gives it a bounded range at a time.
+
+`CV_GPU_SLICE_MS` sets the budget in milliseconds and `0` turns the splitting
+off, which is only sensible on a GPU that nothing else uses.
+`GpuContext::set_slice_budget` does the same per device.
+The splitting has a cost. On an RTX 5070 Ti with the 10 ms budget, kernels took
+0 to 16 % longer, except where the measurements were too noisy to tell. At 4 ms
+the brute-force searches with slow workgroups suffer: k-NN of 100,000 points
+(k = 32) went from 92 to 291 ms, and fast normals of 60,000 points from 36 to
+131 ms.
+
+A trial on a Radeon 890M that was drawing the desktop kept it usable: over 12
+seconds of continuous bilateral filtering and normal estimation, a small job from
+another device waited 11 ms at most. The longest slice took 14 ms, so the budget
+is a target and not a limit.
+
+RETINA uses a discrete GPU if there is one, and the integrated GPU otherwise or
+when asked for it (`GpuContext::init_global_on`).
+
 ## Testing layers
 
 | Layer | Where | What it guards |

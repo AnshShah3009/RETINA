@@ -4,15 +4,14 @@ use nalgebra::{Point3, Vector3};
 use wgpu::util::DeviceExt;
 
 /// Matches `struct RaycastParams` in `ray_mesh_intersection.wgsl`. A WGSL uniform
-/// struct must be a multiple of its alignment (16), so the two counts are
-/// padded out to four scalars.
+/// struct must be a multiple of 16 bytes.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct RaycastUniforms {
     num_rays: u32,
-    num_faces: u32,
-    _pad0: u32,
-    _pad1: u32,
+    first: u32,
+    end: u32,
+    _pad: u32,
 }
 
 #[repr(C)]
@@ -154,74 +153,36 @@ pub fn cast_rays(
         mapped_at_creation: false,
     });
 
-    let uniforms = RaycastUniforms {
-        num_rays: num_rays as u32,
-        num_faces: faces.len() as u32,
-        _pad0: 0,
-        _pad1: 0,
-    };
-    let uniforms_buf = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Raycast Uniforms"),
-            contents: bytemuck::bytes_of(&uniforms),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-
     // 2. Pipeline
     let shader_source = include_str!("ray_mesh_intersection.wgsl");
     let pipeline = ctx.create_compute_pipeline(shader_source, "main");
 
-    let bg0 = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Raycast BG0"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: rays_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: vertices_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: faces_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: hits_buf.as_entire_binding(),
-            },
-        ],
-    });
-
-    // `num_rays` and `num_faces` both moved into the single @group(1) uniform
-    // struct. Binding only one entry here while the shader's layout derives
-    // binding 1 as well was rejected: "Number of bindings in bind group
-    // descriptor (1) does not match the number of bindings defined in the
-    // bind group layout (2)".
-    let bg1 = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Raycast BG1"),
-        layout: &pipeline.get_bind_group_layout(1),
-        entries: &[wgpu::BindGroupEntry {
-            binding: 0,
-            resource: uniforms_buf.as_entire_binding(),
-        }],
-    });
-
     // 3. Dispatch
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bg0, &[]);
-        pass.set_bind_group(1, &bg1, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_rays as u32, 256);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    ctx.submit(encoder);
+    let groups = super::dispatch_1d(num_rays as u32, 256);
+    super::run_in_passes(ctx, &pipeline, groups, faces.len() as u32, |range| {
+        let uniforms = RaycastUniforms {
+            num_rays: num_rays as u32,
+            first: range.start,
+            end: range.end,
+            _pad: 0,
+        };
+        let uniforms = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Raycast Uniforms"),
+                contents: bytemuck::bytes_of(&uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        vec![
+            super::bind_buffers(
+                ctx,
+                &pipeline,
+                0,
+                &[&rays_buf, &vertices_buf, &faces_buf, &hits_buf],
+            ),
+            super::bind_buffers(ctx, &pipeline, 1, &[&uniforms]),
+        ]
+    });
 
     // 4. Read back the interleaved hits
     let final_hits: Vec<GpuHit> =

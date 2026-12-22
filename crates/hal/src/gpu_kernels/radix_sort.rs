@@ -77,6 +77,7 @@ pub fn radix_sort_u32(
                 label: Some("Histogram Pass"),
             });
         encoder.clear_buffer(&histogram_buffer, 0, None);
+        ctx.submit(encoder);
 
         let histogram_pipeline = ctx.create_compute_pipeline(sort_source, "histogram");
         let bg_hist = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -97,14 +98,12 @@ pub fn radix_sort_u32(
                 },
             ],
         });
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            cpass.set_pipeline(&histogram_pipeline);
-            cpass.set_bind_group(0, &bg_hist, &[]);
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(num_workgroups);
-            cpass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
-        ctx.submit(encoder);
+        ctx.run_kernel(
+            &histogram_pipeline,
+            &[&bg_hist],
+            crate::gpu_kernels::dispatch_groups_1d(num_workgroups),
+            1,
+        );
 
         // 2. GPU-Side Scan Histogram
         if let Err(e) = gpu_exclusive_scan(ctx, &histogram_buffer, histogram_size, scan_source) {
@@ -113,11 +112,6 @@ pub fn radix_sort_u32(
         }
 
         // 3. Scatter Pass
-        let mut encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Scatter Pass"),
-            });
         let scatter_pipeline = ctx.create_compute_pipeline(sort_source, "scatter");
         let bg_scatter = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Scatter BG"),
@@ -142,13 +136,13 @@ pub fn radix_sort_u32(
             ],
         });
         {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            cpass.set_pipeline(&scatter_pipeline);
-            cpass.set_bind_group(0, &bg_scatter, &[]);
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(num_workgroups);
-            cpass.dispatch_workgroups(wg_x, wg_y, wg_z);
+            ctx.run_kernel(
+                &scatter_pipeline,
+                &[&bg_scatter],
+                crate::gpu_kernels::dispatch_groups_1d(num_workgroups),
+                1,
+            );
         }
-        ctx.submit(encoder);
 
         std::mem::swap(&mut in_ref, &mut out_ref);
     }
@@ -206,11 +200,6 @@ pub fn radix_sort_key_value_u32(
     let scan_source = include_str!("prefix_sum.wgsl");
 
     // 1. Pack Pass
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("KV Pack"),
-        });
     let pack_pipeline = ctx.create_compute_pipeline(sort_source, "pack");
 
     // Using a special params for packing
@@ -246,13 +235,13 @@ pub fn radix_sort_key_value_u32(
         ],
     });
     {
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        cpass.set_pipeline(&pack_pipeline);
-        cpass.set_bind_group(0, &bg_pack, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_elements, 256);
-        cpass.dispatch_workgroups(wg_x, wg_y, wg_z);
+        ctx.run_kernel(
+            &pack_pipeline,
+            &[&bg_pack],
+            crate::gpu_kernels::dispatch_1d(num_elements, 256),
+            1,
+        );
     }
-    ctx.submit(encoder);
 
     let mut in_ref: &wgpu::Buffer = &in_kv_buf;
     let mut out_ref: &wgpu::Buffer = &out_kv_buf;
@@ -274,6 +263,7 @@ pub fn radix_sort_key_value_u32(
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         encoder.clear_buffer(&histogram_buffer, 0, None);
+        ctx.submit(encoder);
         let histogram_pipeline = ctx.create_compute_pipeline(sort_source, "histogram");
         let bg_hist = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Hist BG"),
@@ -293,14 +283,12 @@ pub fn radix_sort_key_value_u32(
                 },
             ],
         });
-        {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            cpass.set_pipeline(&histogram_pipeline);
-            cpass.set_bind_group(0, &bg_hist, &[]);
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(num_workgroups);
-            cpass.dispatch_workgroups(wg_x, wg_y, wg_z);
-        }
-        ctx.submit(encoder);
+        ctx.run_kernel(
+            &histogram_pipeline,
+            &[&bg_hist],
+            crate::gpu_kernels::dispatch_groups_1d(num_workgroups),
+            1,
+        );
 
         if let Err(e) = gpu_exclusive_scan(ctx, &histogram_buffer, histogram_size, scan_source) {
             loop_res = Err(e);
@@ -308,9 +296,6 @@ pub fn radix_sort_key_value_u32(
         }
 
         // Scatter Pass
-        let mut encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let scatter_pipeline = ctx.create_compute_pipeline(sort_source, "scatter");
         let bg_scatter = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Scatter BG"),
@@ -335,13 +320,13 @@ pub fn radix_sort_key_value_u32(
             ],
         });
         {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            cpass.set_pipeline(&scatter_pipeline);
-            cpass.set_bind_group(0, &bg_scatter, &[]);
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(num_workgroups);
-            cpass.dispatch_workgroups(wg_x, wg_y, wg_z);
+            ctx.run_kernel(
+                &scatter_pipeline,
+                &[&bg_scatter],
+                crate::gpu_kernels::dispatch_groups_1d(num_workgroups),
+                1,
+            );
         }
-        ctx.submit(encoder);
 
         std::mem::swap(&mut in_ref, &mut out_ref);
     }
@@ -350,11 +335,6 @@ pub fn radix_sort_key_value_u32(
     let result_keys_buf = ctx.get_buffer((num_elements as u64) * 4, usages);
     let result_values_buf = ctx.get_buffer((num_elements as u64) * 4, usages);
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("KV Unpack"),
-        });
     let unpack_pipeline = ctx.create_compute_pipeline(sort_source, "unpack");
     let bg_unpack = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Unpack BG"),
@@ -379,13 +359,13 @@ pub fn radix_sort_key_value_u32(
         ],
     });
     {
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        cpass.set_pipeline(&unpack_pipeline);
-        cpass.set_bind_group(0, &bg_unpack, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_elements, 256);
-        cpass.dispatch_workgroups(wg_x, wg_y, wg_z);
+        ctx.run_kernel(
+            &unpack_pipeline,
+            &[&bg_unpack],
+            crate::gpu_kernels::dispatch_1d(num_elements, 256),
+            1,
+        );
     }
-    ctx.submit(encoder);
 
     // Return temporary packed buffers
     ctx.return_buffer(in_kv_buf, usages);
@@ -439,11 +419,6 @@ pub fn gpu_exclusive_scan(
         });
 
     // 1. Dispatch Block Scan
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Scan Blocks"),
-        });
     let scan_pipeline = ctx.create_compute_pipeline(scan_source, "scan_blocks");
 
     let bg_scan = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -466,24 +441,19 @@ pub fn gpu_exclusive_scan(
     });
 
     {
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        cpass.set_pipeline(&scan_pipeline);
-        cpass.set_bind_group(0, &bg_scan, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(num_workgroups);
-        cpass.dispatch_workgroups(wg_x, wg_y, wg_z);
+        ctx.run_kernel(
+            &scan_pipeline,
+            &[&bg_scan],
+            crate::gpu_kernels::dispatch_groups_1d(num_workgroups),
+            1,
+        );
     }
-    ctx.submit(encoder);
 
     // 2. Scan Block Sums (Recursive)
     if num_workgroups > 1 {
         gpu_exclusive_scan(ctx, &block_sums_buffer, num_workgroups, scan_source)?;
 
         // 3. Add Offsets Back
-        let mut encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Add Offsets"),
-            });
         let add_pipeline = ctx.create_compute_pipeline(scan_source, "add_offsets");
 
         let bg_add = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -506,13 +476,13 @@ pub fn gpu_exclusive_scan(
         });
 
         {
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            cpass.set_pipeline(&add_pipeline);
-            cpass.set_bind_group(0, &bg_add, &[]);
-            let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_groups_1d(num_workgroups);
-            cpass.dispatch_workgroups(wg_x, wg_y, wg_z);
+            ctx.run_kernel(
+                &add_pipeline,
+                &[&bg_add],
+                crate::gpu_kernels::dispatch_groups_1d(num_workgroups),
+                1,
+            );
         }
-        ctx.submit(encoder);
     }
 
     ctx.return_buffer(block_sums_buffer, usages);

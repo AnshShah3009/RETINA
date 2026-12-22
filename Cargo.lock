@@ -1970,9 +1970,11 @@ dependencies = [
  "cv-core",
  "cv-eval",
  "cv-features",
+ "cv-hal",
  "cv-io",
  "image",
  "nalgebra",
+ "rayon",
 ]
 
 [[package]]
@@ -2029,6 +2031,7 @@ dependencies = [
 name = "cv-plot"
 version = "0.2.0"
 dependencies = [
+ "png",
  "tempfile",
  "thiserror 2.0.21",
 ]

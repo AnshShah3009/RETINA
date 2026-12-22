@@ -93,15 +93,16 @@ fn ply_format_line_without_argument_errors() {
     parse_err(run_ply, &file, "bare format line");
 }
 
-/// Binary PLY: rejected, because only ASCII is implemented.
+/// Binary PLY with a complete header and no body. (Binary was rejected outright
+/// while only ASCII was implemented.)
 #[test]
-fn ply_binary_format_rejected() {
+fn ply_binary_format_without_a_body_errors() {
     let file = ply(
         "ply\nformat binary_little_endian 1.0\nelement vertex 1\n",
         &format!("{XYZ_PROPS}end_header\n"),
     );
     let err = parse_err(run_ply, &file, "binary PLY");
-    assert!(err.to_lowercase().contains("ascii"), "got: {err}");
+    assert!(err.contains("EOF"), "got: {err}");
 }
 
 /// A missing `format` line leaves the format string empty, which must be

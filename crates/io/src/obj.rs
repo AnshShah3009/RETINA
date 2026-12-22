@@ -3,6 +3,7 @@
 //! OBJ is a common format for storing 3D mesh geometry.
 
 use crate::Result;
+use crate::georef::Frame;
 use crate::mesh::TriangleMesh;
 use cv_core::Error;
 use cv_core::point_cloud::PointCloud;
@@ -49,6 +50,8 @@ fn unspaced_keyword(line: &str) -> Option<&'static str> {
 }
 
 /// Read vertex positions from an OBJ file
+///
+/// Points are `f32`. For map coordinates, use [`ObjMesh::read_with_offset`].
 pub fn read_obj<R: BufRead>(reader: R) -> Result<PointCloud> {
     let mut points = Vec::new();
 
@@ -81,9 +84,9 @@ pub fn read_obj<R: BufRead>(reader: R) -> Result<PointCloud> {
                 )));
             }
             points.push(Point3::new(
-                parse_obj_coordinate(parts[1], "x", line)?,
-                parse_obj_coordinate(parts[2], "y", line)?,
-                parse_obj_coordinate(parts[3], "z", line)?,
+                parse_obj_coordinate(parts[1], "x", line, &Frame::World)? as f32,
+                parse_obj_coordinate(parts[2], "y", line, &Frame::World)? as f32,
+                parse_obj_coordinate(parts[3], "z", line, &Frame::World)? as f32,
             ));
         }
     }
@@ -98,8 +101,8 @@ pub fn read_obj<R: BufRead>(reader: R) -> Result<PointCloud> {
 /// produced a point at infinity that is indistinguishable from real data once
 /// it is inside a `PointCloud`, and every bound, centroid and RANSAC threshold
 /// computed from the cloud is then garbage.
-fn parse_obj_coordinate(token: &str, axis: &str, line: &str) -> Result<f32> {
-    let value: f32 = token.parse().map_err(|_| {
+fn parse_obj_coordinate(token: &str, axis: &str, line: &str, frame: &Frame) -> Result<f64> {
+    let value = frame.parse(token).ok_or_else(|| {
         Error::ParseError(format!("Invalid {axis} coordinate: {token} in {line:?}"))
     })?;
     if !value.is_finite() {
@@ -170,6 +173,28 @@ impl ObjMesh {
 
     /// Read a mesh with faces from OBJ
     pub fn read<R: BufRead>(reader: R) -> Result<Self> {
+        Self::read_in_frame(reader, &mut Frame::World)
+    }
+
+    /// Read an OBJ mesh whose coordinates are too large for `f32`.
+    ///
+    /// Returns the mesh relative to an offset, and that offset: `offset +
+    /// vertex`, computed in `f64`, is the coordinate in the file. The offset is
+    /// the first vertex rounded to whole units, or zero without vertices.
+    ///
+    /// ```
+    /// let obj = "v 500000 5000000 420\nv 500000.01 5000000.02 420\n";
+    /// let (mesh, offset) = cv_io::ObjMesh::read_with_offset(obj.as_bytes())?;
+    /// assert!((offset.y + mesh.vertices[1].y as f64 - 5_000_000.02).abs() < 1e-6);
+    /// # Ok::<(), cv_core::Error>(())
+    /// ```
+    pub fn read_with_offset<R: BufRead>(reader: R) -> Result<(Self, Vector3<f64>)> {
+        let mut frame = Frame::Local(None);
+        let mesh = Self::read_in_frame(reader, &mut frame)?;
+        Ok((mesh, frame.offset()))
+    }
+
+    fn read_in_frame<R: BufRead>(reader: R, frame: &mut Frame) -> Result<Self> {
         let mut mesh = Self::new();
 
         for line in reader.lines() {
@@ -194,10 +219,16 @@ impl ObjMesh {
                         parts.len().saturating_sub(1)
                     )));
                 }
-                let x = parse_obj_coordinate(parts[1], "x", line)?;
-                let y = parse_obj_coordinate(parts[2], "y", line)?;
-                let z = parse_obj_coordinate(parts[3], "z", line)?;
-                mesh.vertices.push(Point3::new(x, y, z));
+                let x = parse_obj_coordinate(parts[1], "x", line, frame)?;
+                let y = parse_obj_coordinate(parts[2], "y", line, frame)?;
+                let z = parse_obj_coordinate(parts[3], "z", line, frame)?;
+                let vertex = frame.point(x, y, z);
+                if !vertex.coords.iter().all(|c| c.is_finite()) {
+                    return Err(Error::ParseError(format!(
+                        "Non-finite coordinate: too far from the first vertex for f32 in {line:?}"
+                    )));
+                }
+                mesh.vertices.push(vertex);
             } else if starts_with_keyword(line, "f") {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 // A face needs at least three corners. The old
@@ -297,14 +328,14 @@ impl Default for ObjMesh {
     }
 }
 
-/// Triangulate one OBJ face into `[usize; 3]` triangles of `vertices`.
+/// Triangulate one OBJ or PLY face into `[usize; 3]` triangles of `vertices`.
 ///
 /// Ear clipping, as described on [`ObjMesh::to_triangle_mesh`]. Returns the
 /// fan of the face whenever it cannot do better - a degenerate face, a repeated
 /// index, an out-of-range index, or a polygon for which no ear exists within a
 /// bounded number of passes - so the result is never worse than the fan that
 /// was the only triangulation before, and never an infinite loop.
-fn triangulate_face(vertices: &[Point3<f32>], face: &[usize]) -> Vec<[usize; 3]> {
+pub(crate) fn triangulate_face(vertices: &[Point3<f32>], face: &[usize]) -> Vec<[usize; 3]> {
     let fan = |face: &[usize]| -> Vec<[usize; 3]> {
         (1..face.len().saturating_sub(1))
             .map(|i| [face[0], face[i], face[i + 1]])

@@ -23,6 +23,7 @@
 //! Nothing is fabricated: if the mapper cannot seed, the example says so and
 //! exits 0 with the diagnostic instead of inventing numbers.
 
+use cv_calib3d::TwoViewModel;
 use cv_core::{CameraIntrinsics, Pose};
 use cv_eval::{Alignment, Trajectory};
 use cv_features::orb::{orb_detect_and_compute, orb_detect_and_compute_scale_aware};
@@ -63,7 +64,7 @@ OPTIONS:
     --ratio <R>           Lowe ratio-test threshold              [default: 0.75]
     --window <W>          sequential pair window: view i pairs with
                           i+1..=i+W                             [default: 3]
-    --f-threshold <P>     fundamental RANSAC Sampson threshold, px
+    --f-threshold <P>     essential RANSAC Sampson threshold, px
                           [default: 1.5]
     --map-ratio <R>       Lowe ratio test for query-to-landmark map matching
                           [default: 0.75]
@@ -79,10 +80,11 @@ OPTIONS:
                           [default: 2.0]
     --no-loop-gnc         fuse every verified loop, without the consistency
                           check (default: check on)
-    --h-threshold <P>     homography RANSAC transfer threshold, px [default: 1.5]
+    --h-threshold <P>     homography RANSAC transfer threshold, px [default: 1.9]
     --h-iters <N>         homography RANSAC iterations           [default: 500]
-    --planar-margin <S>   homography-vs-essential score margin
-                          required to exclude a seed pair          [default: 0.05]
+    --max-homography-ratio <R>
+                          share of the essential inliers a homography has to
+                          explain for a pair to count as planar    [default: 0.8]
     --retrieval <V>       enable the bag-of-words widening with a vocabulary of
                           V words (default: sequential pairs only)
     --neighbours <M>      retrieved neighbours per view when --retrieval is set
@@ -152,7 +154,7 @@ struct Args {
     f_ransac_threshold_px: f64,
     h_ransac_threshold_px: f64,
     h_ransac_iters: usize,
-    planar_score_margin: f64,
+    max_homography_ratio: f64,
     retrieval: Option<usize>,
     neighbours: usize,
     max_dt: f64,
@@ -297,7 +299,7 @@ fn run(args: &mut Args) -> Result<(), String> {
         loop_closure_max_px: args.loop_max_px,
         h_ransac_threshold_px: args.h_ransac_threshold_px,
         h_ransac_iters: args.h_ransac_iters,
-        planar_score_margin: args.planar_score_margin,
+        max_homography_ratio: args.max_homography_ratio,
         min_seed_inliers: args.min_seed_inliers,
         seed_hypotheses: args.seed_hypotheses,
         seed_pair: args.seed_pair,
@@ -505,12 +507,12 @@ fn print_config(
     println!("  ratio              : {:.3}", args.ratio);
     println!("  pair selection     : {pairs}");
     println!(
-        "  fundamental RANSAC : {:.2} px (Sampson)",
+        "  essential RANSAC   : {:.2} px (Sampson)",
         args.f_ransac_threshold_px
     );
     println!(
-        "  homography RANSAC  : {:.2} px / {} iterations; planar margin {:.3}",
-        args.h_ransac_threshold_px, args.h_ransac_iters, args.planar_score_margin
+        "  homography RANSAC  : {:.2} px / {} iterations; planar at {:.2} of E",
+        args.h_ransac_threshold_px, args.h_ransac_iters, args.max_homography_ratio
     );
     println!("  max-dt             : {:.4} s", args.max_dt);
     println!(
@@ -579,7 +581,7 @@ fn print_report(mapping: &Mapping, ground_truth: &[Pose], views: &[View], args: 
     println!("  pairs selected     : {}", report.pairs_selected);
     println!("  pairs verified     : {}", report.pairs_verified);
     println!(
-        "  planar/degenerate  : {} (kept in tracks, excluded from seeding)",
+        "  planar/degenerate  : {} (kept in tracks, seeds of last resort)",
         report.pairs_planar
     );
     println!(
@@ -700,10 +702,10 @@ fn print_report(mapping: &Mapping, ground_truth: &[Pose], views: &[View], args: 
             let essential_score = diagnostic.essential_score;
             let homography_score = diagnostic.homography_score;
             let score_margin = diagnostic.score_margin;
-            let decision = if diagnostic.planar {
-                "PLANAR (tracks only)"
-            } else {
-                "seed-eligible"
+            let decision = match diagnostic.motion {
+                TwoViewModel::General => "seed-eligible",
+                TwoViewModel::Planar => "PLANAR (seed of last resort)",
+                TwoViewModel::PureRotation => "ROTATION (tracks only)",
             };
             println!(
                 "  ({a:3}, {b:3})  matches {matches:5}  E/H inliers {fundamental_inliers:5}/\
@@ -1381,9 +1383,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     // fails to seed cannot be recovered from later.
     let mut window = 5usize;
     let mut f_ransac_threshold_px = 1.5f64;
-    let mut h_ransac_threshold_px = 1.5f64;
+    let mut h_ransac_threshold_px = 1.9f64;
     let mut h_ransac_iters = 500usize;
-    let mut planar_score_margin = 0.05f64;
+    let mut max_homography_ratio = 0.8f64;
     let mut retrieval: Option<usize> = None;
     let mut neighbours = 5usize;
     let mut max_dt = 0.02f64;
@@ -1435,7 +1437,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--f-threshold" => f_ransac_threshold_px = parse(&take(argv, &mut i, flag)?, flag)?,
             "--h-threshold" => h_ransac_threshold_px = parse(&take(argv, &mut i, flag)?, flag)?,
             "--h-iters" => h_ransac_iters = parse(&take(argv, &mut i, flag)?, flag)?,
-            "--planar-margin" => planar_score_margin = parse(&take(argv, &mut i, flag)?, flag)?,
+            "--max-homography-ratio" => {
+                max_homography_ratio = parse(&take(argv, &mut i, flag)?, flag)?
+            }
             "--retrieval" => retrieval = Some(parse(&take(argv, &mut i, flag)?, flag)?),
             "--neighbours" => neighbours = parse(&take(argv, &mut i, flag)?, flag)?,
             "--max-dt" => max_dt = parse(&take(argv, &mut i, flag)?, flag)?,
@@ -1497,8 +1501,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     if h_ransac_iters == 0 {
         return Err("--h-iters must be at least 1".to_string());
     }
-    if !(planar_score_margin.is_finite() && planar_score_margin > 0.0) {
-        return Err("--planar-margin must be positive".to_string());
+    if !(max_homography_ratio.is_finite() && max_homography_ratio > 0.0) {
+        return Err("--max-homography-ratio must be positive".to_string());
     }
     if neighbours == 0 {
         return Err("--neighbours must be at least 1".to_string());
@@ -1548,7 +1552,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         f_ransac_threshold_px,
         h_ransac_threshold_px,
         h_ransac_iters,
-        planar_score_margin,
+        max_homography_ratio,
         retrieval,
         neighbours,
         max_dt,

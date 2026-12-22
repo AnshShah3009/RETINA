@@ -1,30 +1,40 @@
-//! Binary-descriptor vocabulary (visual words) trained with k-medians in
-//! Hamming space.
+//! Vocabulary (visual words) trained with k-medians in Hamming space for binary
+//! descriptors and with k-means in Euclidean space for float ones.
 
+use crate::matcher::DescriptorKind;
 use crate::retrieval::hamming_distance;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use rayon::prelude::*;
 
-/// A trained vocabulary of binary visual words.
+/// A trained vocabulary of visual words.
 ///
-/// Each word is a `dim`-byte centroid produced by k-medians clustering of the
-/// training descriptors under the Hamming distance. Centroids are re-estimated
-/// by per-bit majority vote (`> 50%` of the assigned descriptors have the bit
-/// set); a cluster that loses all of its members keeps its previous centroid.
+/// Each word is a `dim`-byte centroid. The descriptor length selects the
+/// clustering (see [`DescriptorKind::from_len`]):
+///
+/// - binary descriptors use k-medians under the Hamming distance, with
+///   centroids re-estimated by per-bit majority vote (`> 50%` of the assigned
+///   descriptors have the bit set);
+/// - float descriptors (128-byte SIFT) use k-means under the Euclidean
+///   distance, with centroids re-estimated as the per-byte mean, rounded to the
+///   nearest integer.
+///
+/// A cluster that loses all of its members keeps its previous centroid.
 #[derive(Debug, Clone)]
 pub struct Vocabulary {
     centroids: Vec<Vec<u8>>,
     dim: usize,
+    kind: DescriptorKind,
     df: Vec<u32>,
     n_train: u32,
 }
 
 impl Vocabulary {
-    /// Train a vocabulary of `k` words over `iterations` k-medians iterations.
+    /// Train a vocabulary of `k` words over `iterations` clustering iterations.
     ///
     /// `descriptors` is any slice of values coercible to `&[u8]` (all are
-    /// assumed to share the same length, e.g. 32-byte ORB descriptors). `seed`
-    /// deterministically fixes k-means++ initialization.
+    /// assumed to share the same length, e.g. 32-byte ORB or 128-byte SIFT
+    /// descriptors). `seed` deterministically fixes k-means++ initialization.
     ///
     /// Returns an empty vocabulary (zero words, `dim == 0`) when `descriptors`
     /// is empty or `k == 0`.
@@ -40,55 +50,34 @@ impl Vocabulary {
             return Self {
                 centroids: Vec::new(),
                 dim: 0,
+                kind: DescriptorKind::Binary,
                 df: Vec::new(),
                 n_train: 0,
             };
         }
         let dim = descs[0].len();
+        let kind = DescriptorKind::from_len(dim);
         let mut rng = StdRng::seed_from_u64(seed);
-        let mut centroids = kmeans_plus_plus_init(&descs, k, &mut rng);
-        let dim_bits = dim * 8;
+        let mut centroids = kmeans_plus_plus_init(kind, &descs, k, &mut rng);
 
         for _ in 0..iterations {
-            let mut bit_sums = vec![vec![0u32; dim_bits]; centroids.len()];
-            let mut counts = vec![0u32; centroids.len()];
-
-            for d in &descs {
-                let (w, _) = nearest(&centroids, d);
-                let w = w as usize;
-                counts[w] += 1;
-                for (bit, sum) in bit_sums[w].iter_mut().enumerate() {
-                    let byte = bit / 8;
-                    if byte < d.len() && (d[byte] >> (bit % 8)) & 1 == 1 {
-                        *sum += 1;
-                    }
-                }
-            }
-
-            for (c, (&count, sums)) in counts.iter().zip(bit_sums.iter()).enumerate() {
-                if count == 0 {
-                    continue; // Empty cluster: keep the previous centroid.
-                }
-                let mut new_c = vec![0u8; dim];
-                for (bit, &sum) in sums.iter().enumerate() {
-                    if (sum as u64) * 2 > count as u64 {
-                        new_c[bit / 8] |= 1 << (bit % 8);
-                    }
-                }
-                centroids[c] = new_c;
+            let words = assign(kind, &centroids, &descs);
+            match kind {
+                DescriptorKind::Binary => update_medians(&mut centroids, dim, &descs, &words),
+                DescriptorKind::Float => update_means(&mut centroids, dim, &descs, &words),
             }
         }
 
         // Document frequency: how many training descriptors fell into each word.
         let mut df = vec![0u32; centroids.len()];
-        for d in &descs {
-            let (w, _) = nearest(&centroids, d);
+        for w in assign(kind, &centroids, &descs) {
             df[w as usize] += 1;
         }
 
         Self {
             centroids,
             dim,
+            kind,
             df,
             n_train: n as u32,
         }
@@ -104,12 +93,21 @@ impl Vocabulary {
         self.dim
     }
 
+    /// The kind of descriptor the vocabulary was trained on
+    /// ([`DescriptorKind::Binary`] for an empty vocabulary).
+    pub fn kind(&self) -> DescriptorKind {
+        self.kind
+    }
+
     /// Find the closest word to `descriptor`.
     ///
-    /// Returns `(word_id, hamming_distance)`; ties resolve to the lowest word
-    /// id. An empty vocabulary yields `(0, 0)`.
+    /// Returns `(word_id, distance)`, where the distance is the Hamming distance
+    /// for a binary vocabulary and the *squared* Euclidean distance over the
+    /// bytes for a float one; ties resolve to the lowest word id. An empty
+    /// vocabulary yields `(0, 0)`, and a descriptor of another length is
+    /// `u32::MAX` away from every word.
     pub fn nearest_word(&self, descriptor: &[u8]) -> (u32, u32) {
-        nearest(&self.centroids, descriptor)
+        nearest(self.kind, &self.centroids, descriptor)
     }
 
     /// Inverse document frequency of `word`, derived from training statistics.
@@ -133,16 +131,33 @@ impl Vocabulary {
     }
 }
 
-/// Return the nearest centroid index and Hamming distance, resolving ties to the
+/// Distance the vocabulary clusters under: Hamming, or squared Euclidean.
+fn distance(kind: DescriptorKind, a: &[u8], b: &[u8]) -> u32 {
+    match kind {
+        DescriptorKind::Binary => hamming_distance(a, b),
+        DescriptorKind::Float => {
+            if a.len() != b.len() {
+                return u32::MAX;
+            }
+            // At most 128 * 255^2, far from the end of an `i32`.
+            a.iter().zip(b).fold(0i32, |sum, (&x, &y)| {
+                let d = i32::from((x as i16).wrapping_sub(y as i16));
+                sum.wrapping_add(d.wrapping_mul(d))
+            }) as u32
+        }
+    }
+}
+
+/// Return the nearest centroid index and its distance, resolving ties to the
 /// lowest index. An empty centroid set yields `(0, 0)`.
-fn nearest(centroids: &[Vec<u8>], descriptor: &[u8]) -> (u32, u32) {
+fn nearest(kind: DescriptorKind, centroids: &[Vec<u8>], descriptor: &[u8]) -> (u32, u32) {
     if centroids.is_empty() {
         return (0, 0);
     }
     let mut best = 0usize;
     let mut best_dist = u32::MAX;
     for (i, c) in centroids.iter().enumerate() {
-        let d = hamming_distance(c, descriptor);
+        let d = distance(kind, c, descriptor);
         if d < best_dist {
             best_dist = d;
             best = i;
@@ -151,21 +166,92 @@ fn nearest(centroids: &[Vec<u8>], descriptor: &[u8]) -> (u32, u32) {
     (best as u32, best_dist)
 }
 
+/// Nearest word of every descriptor, in input order.
+fn assign(kind: DescriptorKind, centroids: &[Vec<u8>], descs: &[&[u8]]) -> Vec<u32> {
+    descs
+        .par_iter()
+        .map(|d| nearest(kind, centroids, d).0)
+        .collect()
+}
+
+/// Per-bit majority vote over each word's members.
+fn update_medians(centroids: &mut [Vec<u8>], dim: usize, descs: &[&[u8]], words: &[u32]) {
+    let dim_bits = dim * 8;
+    let mut bit_sums = vec![vec![0u32; dim_bits]; centroids.len()];
+    let mut counts = vec![0u32; centroids.len()];
+
+    for (d, &w) in descs.iter().zip(words) {
+        let w = w as usize;
+        counts[w] += 1;
+        for (bit, sum) in bit_sums[w].iter_mut().enumerate() {
+            let byte = bit / 8;
+            if byte < d.len() && (d[byte] >> (bit % 8)) & 1 == 1 {
+                *sum += 1;
+            }
+        }
+    }
+
+    for (c, (&count, sums)) in counts.iter().zip(bit_sums.iter()).enumerate() {
+        if count == 0 {
+            continue; // Empty cluster: keep the previous centroid.
+        }
+        let mut new_c = vec![0u8; dim];
+        for (bit, &sum) in sums.iter().enumerate() {
+            if (sum as u64) * 2 > count as u64 {
+                new_c[bit / 8] |= 1 << (bit % 8);
+            }
+        }
+        centroids[c] = new_c;
+    }
+}
+
+/// Per-byte rounded mean over each word's members.
+fn update_means(centroids: &mut [Vec<u8>], dim: usize, descs: &[&[u8]], words: &[u32]) {
+    let mut sums = vec![vec![0u64; dim]; centroids.len()];
+    let mut counts = vec![0u64; centroids.len()];
+    for (d, &w) in descs.iter().zip(words) {
+        // A descriptor of another length is not comparable to any word.
+        if d.len() != dim {
+            continue;
+        }
+        let w = w as usize;
+        counts[w] += 1;
+        for (sum, &v) in sums[w].iter_mut().zip(d.iter()) {
+            *sum += u64::from(v);
+        }
+    }
+    for ((centroid, sum), &count) in centroids.iter_mut().zip(&sums).zip(&counts) {
+        if count == 0 {
+            continue; // Empty cluster: keep the previous centroid.
+        }
+        for (c, &s) in centroid.iter_mut().zip(sum) {
+            *c = ((s + count / 2) / count) as u8;
+        }
+    }
+}
+
 /// Deterministic k-means++ seeding: spread initial centroids across the data
 /// proportional to their squared distance from the nearest chosen centroid.
-fn kmeans_plus_plus_init(descs: &[&[u8]], k: usize, rng: &mut StdRng) -> Vec<Vec<u8>> {
+fn kmeans_plus_plus_init(
+    kind: DescriptorKind,
+    descs: &[&[u8]],
+    k: usize,
+    rng: &mut StdRng,
+) -> Vec<Vec<u8>> {
+    let squared = |a: &[u8], b: &[u8]| -> f64 {
+        let d = distance(kind, a, b) as f64;
+        match kind {
+            DescriptorKind::Binary => d * d,
+            // Already the squared distance.
+            DescriptorKind::Float => d,
+        }
+    };
     let n = descs.len();
     let mut centroids = Vec::with_capacity(k);
 
     let first = rng.random_range(0..n);
     centroids.push(descs[first].to_vec());
-    let mut dist2: Vec<f64> = descs
-        .iter()
-        .map(|d| {
-            let h = hamming_distance(d, &centroids[0]) as f64;
-            h * h
-        })
-        .collect();
+    let mut dist2: Vec<f64> = descs.iter().map(|d| squared(d, &centroids[0])).collect();
 
     while centroids.len() < k {
         let total: f64 = dist2.iter().sum();
@@ -188,8 +274,7 @@ fn kmeans_plus_plus_init(descs: &[&[u8]], k: usize, rng: &mut StdRng) -> Vec<Vec
 
         let new_c = descs[pick].to_vec();
         for (i, d) in descs.iter().enumerate() {
-            let h = hamming_distance(d, &new_c) as f64;
-            let nd = h * h;
+            let nd = squared(d, &new_c);
             if nd < dist2[i] {
                 dist2[i] = nd;
             }
@@ -274,5 +359,40 @@ mod tests {
 
         let zero_k = Vocabulary::train::<Vec<u8>>(&[vec![0u8; 4]], 0, 5, 1);
         assert_eq!(zero_k.k(), 0);
+    }
+
+    /// SIFT descriptors live in Euclidean space: bins of 127 and 128 are one
+    /// level apart although they differ in all 8 bits, and 0 and 128 are far
+    /// apart although they differ in one.
+    #[test]
+    fn sift_length_descriptors_are_clustered_by_euclidean_distance() {
+        let mut descs = Vec::new();
+        for i in 0..40u8 {
+            // Around 127.5 in every bin, crossing the 127/128 bit boundary.
+            descs.push(vec![126 + i % 4; 128]);
+            // Around 1.5: one bit from 128..=131, 126 levels away.
+            descs.push(vec![i % 4; 128]);
+        }
+        let vocab = Vocabulary::train(&descs, 2, 10, 3);
+        assert_eq!(vocab.kind(), DescriptorKind::Float);
+        let bright: Vec<u32> = descs
+            .iter()
+            .step_by(2)
+            .map(|d| vocab.nearest_word(d).0)
+            .collect();
+        let dark: Vec<u32> = descs
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|d| vocab.nearest_word(d).0)
+            .collect();
+        assert!(bright.iter().all(|&w| w == bright[0]), "{bright:?}");
+        assert!(dark.iter().all(|&w| w == dark[0]), "{dark:?}");
+        assert_ne!(bright[0], dark[0]);
+        // The mean of 126..=129 is 127.5, rounded up.
+        assert_eq!(vocab.word(bright[0]), Some([128u8; 128].as_slice()));
+        assert_eq!(vocab.nearest_word(&[130; 128]), (bright[0], 128 * 4));
+        // Another length is not comparable.
+        assert_eq!(vocab.nearest_word(&[130; 32]).1, u32::MAX);
     }
 }

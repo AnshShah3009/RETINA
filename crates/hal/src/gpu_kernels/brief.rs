@@ -105,20 +105,12 @@ pub fn compute_brief(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_kp, 256);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
-    }
-    ctx.submit(encoder);
+    ctx.run_kernel(
+        &pipeline,
+        &[&bind_group],
+        crate::gpu_kernels::dispatch_1d(num_kp, 256),
+        1,
+    );
 
     // Read back descriptors
     let descriptors = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(

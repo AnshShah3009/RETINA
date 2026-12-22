@@ -98,21 +98,9 @@ pub fn sift_extrema(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let x = (w as u32).div_ceil(4).div_ceil(16);
-        let y = (h as u32).div_ceil(16);
-        pass.dispatch_workgroups(x, y, 1);
-    }
-    ctx.submit(encoder);
+    let x = (w as u32).div_ceil(4).div_ceil(16);
+    let y = (h as u32).div_ceil(16);
+    ctx.run_kernel(&pipeline, &[&bind_group], (x, y, 1), 1);
 
     // Store the total bytes (total_u32 * 4) as the storage length so readback
     // retrieves the full packed buffer. Use a 1-D shape for the packed data.

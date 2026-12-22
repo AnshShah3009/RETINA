@@ -109,32 +109,22 @@ fn canny_states(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Canny"),
-        });
     {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Canny Sobel"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&sobel_pipeline);
-        pass.set_bind_group(0, &bg_sobel, &[]);
-        let (x, y, z) = crate::gpu_kernels::dispatch_1d(n as u32, 256);
-        pass.dispatch_workgroups(x, y, z);
+        ctx.run_kernel(
+            &sobel_pipeline,
+            &[&bg_sobel],
+            crate::gpu_kernels::dispatch_1d(n as u32, 256),
+            1,
+        );
     }
     {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Canny NMS"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&nms_pipeline);
-        pass.set_bind_group(0, &bg_nms, &[]);
-        let (x, y, z) = crate::gpu_kernels::dispatch_1d(words as u32, 256);
-        pass.dispatch_workgroups(x, y, z);
+        ctx.run_kernel(
+            &nms_pipeline,
+            &[&bg_nms],
+            crate::gpu_kernels::dispatch_1d(words as u32, 256),
+            1,
+        );
     }
-    ctx.submit(encoder);
 
     let packed: Result<Vec<u32>> =
         pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(

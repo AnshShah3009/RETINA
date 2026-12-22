@@ -107,24 +107,9 @@ pub fn sobel(
         ],
     });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Sobel Dispatch"),
-        });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: None,
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-
-        let wg_x = (w as u32).div_ceil(16);
-        let wg_y = (h as u32).div_ceil(16);
-        pass.dispatch_workgroups(wg_x, wg_y, planes);
-    }
-    ctx.submit(encoder);
+    let wg_x = (w as u32).div_ceil(16);
+    let wg_y = (h as u32).div_ceil(16);
+    ctx.run_kernel(&pipeline, &[&bind_group], (wg_x, wg_y, planes), 1);
 
     Ok((
         Tensor {

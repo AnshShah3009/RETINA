@@ -20,8 +20,9 @@
 //!
 //! `C0 = 0.28209479` is the degree-0 SH basis constant, and `+ 0.5` is the
 //! offset INRIA adds to the evaluated SH before using it as an RGB colour. This
-//! crate renders `SphericalHarmonics::dc()` directly as the colour, so the reader
-//! stores the *activated* colour there and the writer inverts it.
+//! crate uses `SphericalHarmonics::dc()` directly as the colour that the higher
+//! bands add to, so the reader stores the *activated* colour there and the writer
+//! inverts it.
 //!
 //! The reader maps columns **by property name**, so any column order and any
 //! scalar property type is accepted, in `ascii`, `binary_little_endian` and

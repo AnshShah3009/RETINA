@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::gpu::GpuContext;
+use crate::gpu::{GpuContext, KernelBatch};
 use crate::storage::GpuStorage;
 use cv_core::Tensor;
 use std::sync::Arc;
@@ -100,11 +100,8 @@ pub fn lucas_kanade(
             usage: wgpu::BufferUsages::UNIFORM,
         });
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("LK Dispatch"),
-        });
+    let lk_work = u64::from(max_iters) * (window_size as u64).pow(2);
+    let mut batch = ctx.kernel_batch();
     for level in (0..levels).rev() {
         let prev_img = &prev_pyramid[level];
         let next_img = &next_pyramid[level];
@@ -150,15 +147,12 @@ pub fn lucas_kanade(
             ],
         });
 
-        // Successive passes in one encoder are ordered, so each level reads the
-        // guess the coarser level wrote.
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let (wg_x, wg_y, wg_z) = crate::gpu_kernels::dispatch_1d(num_points as u32, 64);
-        pass.dispatch_workgroups(wg_x, wg_y, wg_z);
+        // Kernels of a batch run in order, so each level reads the guess the
+        // coarser level wrote.
+        let groups = crate::gpu_kernels::dispatch_1d(num_points as u32, 64);
+        batch.run(&pipeline, &[&bind_group], groups, lk_work);
     }
-    ctx.submit(encoder);
+    drop(batch);
 
     let flows: Vec<Point> = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
         ctx.device.clone(),
@@ -238,8 +232,9 @@ pub enum FlowBlurMode {
 /// than this.
 const FARNEBACK_MIN_LEVEL_SIZE: f64 = 32.0;
 
-fn flow_dispatch(pass: &mut wgpu::ComputePass<'_>, w: u32, h: u32) {
-    pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+/// Workgroups that cover a `w` x `h` image.
+fn flow_groups(w: u32, h: u32) -> (u32, u32, u32) {
+    (w.div_ceil(16), h.div_ceil(16), 1)
 }
 
 /// Bind group with `buffers` at bindings `0..n`.
@@ -325,9 +320,9 @@ fn check_flow_frames(
 
 /// Encode `flow_upsample.wgsl`: planar `src` (`src_w x src_h`) to planar `dst`
 /// (`dst_w x dst_h`), flow values scaled by the size ratio per axis.
-fn encode_flow_upsample(
+fn flow_upsample(
     ctx: &GpuContext,
-    encoder: &mut wgpu::CommandEncoder,
+    batch: &mut KernelBatch<'_>,
     src: &wgpu::Buffer,
     (src_w, src_h): (u32, u32),
     dst: &wgpu::Buffer,
@@ -350,10 +345,7 @@ fn encode_flow_upsample(
         },
     );
     let bg = flow_bind_group(ctx, &pipeline, "Flow Upsample", &[src, dst, &params]);
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-    pass.set_pipeline(&pipeline);
-    pass.set_bind_group(0, &bg, &[]);
-    flow_dispatch(&mut pass, dst_w, dst_h);
+    batch.run(&pipeline, &[&bg], flow_groups(dst_w, dst_h), 1);
 }
 
 /// Dense optical flow by Farnebäck's polynomial expansion, following OpenCV's
@@ -451,6 +443,8 @@ pub fn farneback(
     );
 
     let half_window = window_size / 2;
+    let window_work = u64::from(window_size).pow(2);
+    let poly_work = u64::from(2 * poly_n + 1).pow(2);
     let win_sigma = match blur_mode {
         FlowBlurMode::Box => 0.0,
         FlowBlurMode::Gaussian => 0.3 * half_window as f32,
@@ -555,38 +549,23 @@ pub fn farneback(
             &[&mats, &flow_buf, &flow_params],
         );
 
-        let mut encoder = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Farneback Level"),
-            });
+        let mut batch = ctx.kernel_batch();
         // The coarsest level starts from zero flow (the buffer is zeroed);
         // finer ones from the coarser estimate, scaled to this level.
         if let Some((coarse, cw, ch)) = &flow {
-            encode_flow_upsample(ctx, &mut encoder, coarse, (*cw, *ch), &flow_buf, (lw, lh));
+            flow_upsample(ctx, &mut batch, coarse, (*cw, *ch), &flow_buf, (lw, lh));
         }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            if flow.is_none() {
-                pass.set_pipeline(&setup_pipeline);
-                pass.set_bind_group(0, &setup_bg, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
-            }
-            pass.set_pipeline(&poly_pipeline);
-            pass.set_bind_group(0, &poly1_bg, &[]);
-            flow_dispatch(&mut pass, lw, lh);
-            pass.set_bind_group(0, &poly2_bg, &[]);
-            flow_dispatch(&mut pass, lw, lh);
-            for _ in 0..num_iters {
-                pass.set_pipeline(&mats_pipeline);
-                pass.set_bind_group(0, &mats_bg, &[]);
-                flow_dispatch(&mut pass, lw, lh);
-                pass.set_pipeline(&solve_pipeline);
-                pass.set_bind_group(0, &solve_bg, &[]);
-                flow_dispatch(&mut pass, lw, lh);
-            }
+        let groups = flow_groups(lw, lh);
+        if flow.is_none() {
+            batch.run(&setup_pipeline, &[&setup_bg], (1, 1, 1), 1);
         }
-        ctx.submit(encoder);
+        batch.run(&poly_pipeline, &[&poly1_bg], groups, poly_work);
+        batch.run(&poly_pipeline, &[&poly2_bg], groups, poly_work);
+        for _ in 0..num_iters {
+            batch.run(&mats_pipeline, &[&mats_bg], groups, 1);
+            batch.run(&solve_pipeline, &[&solve_bg], groups, window_work);
+        }
+        drop(batch);
         flow = Some((flow_buf, lw, lh));
     }
 
@@ -776,11 +755,7 @@ pub fn tvl1_optical_flow(
     let median_pipeline =
         ctx.create_compute_pipeline(include_str!("../../shaders/tvl1_median.wgsl"), "main");
 
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("TVL1"),
-        });
+    let mut batch = ctx.kernel_batch();
     // The previous (coarser) scale's final state and its size.
     let mut coarse: Option<(wgpu::Buffer, u32, u32)> = None;
     for (i0, i1) in pyramid.iter().rev() {
@@ -844,9 +819,9 @@ pub fn tvl1_optical_flow(
         // coarser estimate, scaled to this scale. The upsample reads and
         // writes only the flow planes, which come first in a state.
         if let Some((prev_state, cw, ch)) = &coarse {
-            encode_flow_upsample(
+            flow_upsample(
                 ctx,
-                &mut encoder,
+                &mut batch,
                 prev_state,
                 (*cw, *ch),
                 &states[0],
@@ -854,25 +829,17 @@ pub fn tvl1_optical_flow(
             );
         }
         let mut cur = 0usize;
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            for _ in 0..config.num_warps {
-                pass.set_pipeline(&warp_pipeline);
-                pass.set_bind_group(0, &bgs[cur][0], &[]);
-                flow_dispatch(&mut pass, sw, sh);
-                for _ in 0..config.num_outer_iters {
-                    if median_radius > 0 {
-                        pass.set_pipeline(&median_pipeline);
-                        pass.set_bind_group(0, &bgs[cur][2], &[]);
-                        flow_dispatch(&mut pass, sw, sh);
-                        cur = 1 - cur;
-                    }
-                    pass.set_pipeline(&primal_dual_pipeline);
-                    for _ in 0..config.num_inner_iters {
-                        pass.set_bind_group(0, &bgs[cur][1], &[]);
-                        flow_dispatch(&mut pass, sw, sh);
-                        cur = 1 - cur;
-                    }
+        let groups = flow_groups(sw, sh);
+        for _ in 0..config.num_warps {
+            batch.run(&warp_pipeline, &[&bgs[cur][0]], groups, 1);
+            for _ in 0..config.num_outer_iters {
+                if median_radius > 0 {
+                    batch.run(&median_pipeline, &[&bgs[cur][2]], groups, 1);
+                    cur = 1 - cur;
+                }
+                for _ in 0..config.num_inner_iters {
+                    batch.run(&primal_dual_pipeline, &[&bgs[cur][1]], groups, 1);
+                    cur = 1 - cur;
                 }
             }
         }
@@ -892,6 +859,10 @@ pub fn tvl1_optical_flow(
             | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    drop(batch);
+    let mut encoder = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     encoder.copy_buffer_to_buffer(&state, 0, &flow, 0, flow_bytes);
     ctx.submit(encoder);
     Ok(Tensor {
