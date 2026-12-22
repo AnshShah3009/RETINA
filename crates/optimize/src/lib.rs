@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 pub mod block_cholesky;
+pub mod bundle_adjustment;
 pub mod factor_graph;
 pub mod factors;
 pub mod general;
 pub mod gpu_solver;
 pub mod isam2;
 pub mod pose_graph;
+pub mod robust_kernel;
 pub mod sparse;
 
 // Note: isam2 has its own inline factor graph types that predate the
