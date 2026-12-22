@@ -1461,6 +1461,24 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | `pointcloud_transform` read rows of three values four at a time | a (1, 5, 3) cloud | `InvalidInput` on both backends |
 | `cast_rays_mesh_ctx` with a GPU runner returned triangle 0 and barycentric weights (0, 0, 0) for every hit | comparison with `cast_ray_mesh` on a grid mesh | always uses the CPU BVH, which reports both |
 
+## A crash after the last line of a program
+
+Now and then a program that used an NVIDIA GPU dies with a segmentation fault
+after it has finished: a test prints `ok` and the process then ends with signal 11.
+Two full test runs in about seven thousand tests showed it, and 25 repeats of the
+test that failed last did not.
+
+The core dumps (driver 620.85.02) place it in the driver. The main thread is in
+`exit()`, running the driver's own shutdown function, while one of the driver's
+background threads is still compiling a shader in `libnvidia-gpucomp.so`. No code
+of this workspace is on either stack. It shows up more when the machine is busy,
+because the compile then takes longer, and in programs that end shortly after they
+create a pipeline. Results written before the exit are complete.
+
+There is no workaround in the code. The tests are not retried for it either, since
+a retry would also hide a crash of our own: read the dump
+(`coredumpctl info <pid>`) before blaming the driver.
+
 ## Counted
 
 | | |
