@@ -22,8 +22,7 @@
 //! that way should not be trusted.
 
 use cubecl::prelude::*;
-use cubecl::std::tensor::{TensorHandle, into_contiguous};
-use cubecl::zspace::Shape;
+use cubecl::std::tensor::TensorHandle;
 
 use crate::gpu_kernels::cubecl_proto as proto;
 
@@ -155,16 +154,16 @@ pub fn icp_residuals(
         ));
     }
 
-    let residuals = empty(client, vec![num_points]);
+    let residuals = proto::empty(client, vec![num_points], f32_storage());
 
     unsafe {
         icp::icp_residual_kernel::launch_unchecked(
             client,
             cubes_for(num_points),
             CubeDim::new_1d(CUBE_DIM),
-            packed(client, source).into_arg(),
-            packed(client, target).into_arg(),
-            packed(client, transform).into_arg(),
+            proto::packed(client, source).into_arg(),
+            proto::packed(client, target).into_arg(),
+            proto::packed(client, transform).into_arg(),
             residuals.clone().into_arg(),
             num_points as u32,
             num_target as u32,
@@ -172,32 +171,6 @@ pub fn icp_residuals(
     };
 
     Ok(residuals)
-}
-
-/// Allocate an uninitialised `f32` tensor with densely packed rows.
-///
-/// Not `TensorHandle::empty`, which lets the runtime choose the strides: CUDA
-/// pads the rows of rank-2 and higher tensors (a 5x7 `f32` gets 8 elements per
-/// row). Every kernel here indexes flat and row-major, so it would write one
-/// layout and the read-back would take another. wgpu never pads.
-fn empty(client: &Client, shape: impl Into<Shape>) -> TensorHandle {
-    let shape: Shape = shape.into();
-    let bytes = shape.iter().product::<usize>() * size_of::<f32>();
-    TensorHandle::new_contiguous(shape, client.empty(bytes), f32_storage())
-}
-
-/// `tensor` itself when its elements are densely packed in row-major order,
-/// otherwise a packed copy, which is what a kernel that indexes flat can read.
-fn packed(client: &Client, tensor: &TensorHandle) -> TensorHandle {
-    let mut dense = 1;
-    for (&len, &stride) in tensor.shape().iter().zip(tensor.strides().iter()).rev() {
-        // The stride of a one-element axis is never used.
-        if len != 1 && stride != dense {
-            return into_contiguous(client, tensor.clone().binding(), tensor.dtype);
-        }
-        dense *= len;
-    }
-    tensor.clone()
 }
 
 fn expect_points(tensor: &TensorHandle, what: &str) -> crate::Result<usize> {
@@ -401,8 +374,8 @@ pub fn compute_gradients(
     let client = ctx.client();
     let (h, w) = expect_image(image, "compute_gradients image")?;
 
-    let grad_x = empty(client, vec![h, w]);
-    let grad_y = empty(client, vec![h, w]);
+    let grad_x = proto::empty(client, vec![h, w], f32_storage());
+    let grad_y = proto::empty(client, vec![h, w], f32_storage());
     launch_gradients_into(client, image, &grad_x, &grad_y);
     Ok((grad_x, grad_y))
 }
@@ -421,7 +394,7 @@ fn launch_gradients_into(
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            packed(client, image).into_arg(),
+            proto::packed(client, image).into_arg(),
             grad_x.clone().into_arg(),
             grad_y.clone().into_arg(),
             w as u32,
@@ -461,15 +434,15 @@ pub fn lucas_kanade_flow(
 
     let (grad_x, grad_y) = compute_gradients(ctx, prev)?;
 
-    let flow = empty(client, vec![2, h, w]);
+    let flow = proto::empty(client, vec![2, h, w], f32_storage());
 
     unsafe {
         optical_flow::lk_flow_kernel::launch_unchecked(
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            packed(client, prev).into_arg(),
-            packed(client, next).into_arg(),
+            proto::packed(client, prev).into_arg(),
+            proto::packed(client, next).into_arg(),
             grad_x.clone().into_arg(),
             grad_y.clone().into_arg(),
             flow.clone().into_arg(),
@@ -698,14 +671,14 @@ pub fn depth_to_normals(
         )));
     }
 
-    let normals = empty(client, vec![h, w, 3]);
+    let normals = proto::empty(client, vec![h, w, 3], f32_storage());
 
     unsafe {
         normals::depth_to_normal_kernel::launch_unchecked(
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            packed(client, depth).into_arg(),
+            proto::packed(client, depth).into_arg(),
             normals.clone().into_arg(),
             w as u32,
             h as u32,
@@ -847,7 +820,7 @@ pub fn gaussian_blur(ctx: &AdvancedContext, input: &TensorHandle) -> crate::Resu
     let client = ctx.client();
     let (h, w) = expect_image(input, "gaussian_blur input")?;
 
-    let output = empty(client, vec![h, w]);
+    let output = proto::empty(client, vec![h, w], f32_storage());
     launch_gaussian_blur_into(client, input, &output);
     Ok(output)
 }
@@ -861,7 +834,7 @@ fn launch_gaussian_blur_into(client: &Client, input: &TensorHandle, output: &Ten
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            packed(client, input).into_arg(),
+            proto::packed(client, input).into_arg(),
             output.clone().into_arg(),
             w as u32,
             h as u32,
@@ -890,14 +863,14 @@ pub fn bilateral_filter(
         )));
     }
 
-    let output = empty(client, vec![h, w]);
+    let output = proto::empty(client, vec![h, w], f32_storage());
 
     unsafe {
         image::bilateral_filter_kernel::launch_unchecked(
             client,
             cubes_for(h * w),
             CubeDim::new_1d(CUBE_DIM),
-            packed(client, input).into_arg(),
+            proto::packed(client, input).into_arg(),
             output.clone().into_arg(),
             w as u32,
             h as u32,
@@ -1298,8 +1271,8 @@ fn expect_planes(tensor: &TensorHandle, what: &str) -> crate::Result<(usize, usi
 /// * `input`: `[height, width]`
 /// * `d`: kernel diameter; the radius is `d / 2`, or
 ///   `cvRound(1.5 * sigma_space)` when `d <= 0`, and at least 1
-/// * `sigma_color` is in the image's own units; a sigma that is not positive
-///   counts as 1
+/// * `sigma_color` is in the image's own units; with a sigma that is not positive
+///   the result is a copy of the input
 ///
 /// The kernel is the disc of offsets within the radius, the border is
 /// reflect-101 and the result is not rounded. A shader is compiled per radius
@@ -1315,12 +1288,18 @@ pub fn bilateral_filter_opencv(
     expect_image(input, "bilateral_filter_opencv input")?;
     let (_, h, w) = expect_planes(input, "bilateral_filter_opencv input")?;
 
+    if !(sigma_color > 0.0 && sigma_space > 0.0) {
+        // A new buffer, so that writing to one does not change the other.
+        return Ok(cubecl::std::tensor::into_contiguous(
+            client,
+            input.clone().binding(),
+            input.dtype,
+        ));
+    }
+
     let radius = crate::context::bilateral_radius(d, sigma_space);
-    let coeff = |sigma: f32| {
-        let sigma = if sigma > 0.0 { sigma } else { 1.0 };
-        -0.5 / (sigma * sigma)
-    };
-    let output = empty(client, vec![h, w]);
+    let coeff = |sigma: f32| -0.5 / (sigma * sigma);
+    let output = proto::empty(client, vec![h, w], f32_storage());
     let cube = CubeDim::new_2d(TILE as u32, TILE as u32);
     if radius as usize <= BILATERAL_MAX_TILED_RADIUS {
         unsafe {
@@ -1328,7 +1307,7 @@ pub fn bilateral_filter_opencv(
                 client,
                 tile_cubes(1, h, w),
                 cube,
-                packed(client, input).into_arg(),
+                proto::packed(client, input).into_arg(),
                 output.clone().into_arg(),
                 w as i32,
                 h as i32,
@@ -1344,7 +1323,7 @@ pub fn bilateral_filter_opencv(
                 client,
                 tile_cubes(1, h, w),
                 cube,
-                packed(client, input).into_arg(),
+                proto::packed(client, input).into_arg(),
                 output.clone().into_arg(),
                 w as i32,
                 h as i32,
@@ -1362,7 +1341,7 @@ pub fn bilateral_filter_opencv(
 /// `BORDER_REPLICATE`).
 ///
 /// * `input`: `[height, width]`, or planar `[channels, height, width]`
-/// * a `sigma` that is not positive counts as 1
+/// * a `sigma` that is not positive is taken from `k_size`, as in OpenCV
 pub fn gaussian_blur_sigma(
     ctx: &AdvancedContext,
     input: &TensorHandle,
@@ -1379,7 +1358,7 @@ pub fn gaussian_blur_sigma(
 
     let kernel = crate::cpu::gaussian_kernel_1d(sigma, k_size);
     let weights = proto::tensor_from_slice(client, &kernel, vec![k_size])?;
-    let output = empty(client, input.shape().clone());
+    let output = proto::empty(client, input.shape().clone(), f32_storage());
     let cube = CubeDim::new_2d(TILE as u32, TILE as u32);
     if k_size <= BLUR_MAX_ONE_PASS_TAPS {
         unsafe {
@@ -1387,7 +1366,7 @@ pub fn gaussian_blur_sigma(
                 client,
                 tile_cubes(c, h, w),
                 cube,
-                packed(client, input).into_arg(),
+                proto::packed(client, input).into_arg(),
                 weights.into_arg(),
                 output.clone().into_arg(),
                 w as i32,
@@ -1398,14 +1377,14 @@ pub fn gaussian_blur_sigma(
         return Ok(output);
     }
 
-    let rows = empty(client, input.shape().clone());
+    let rows = proto::empty(client, input.shape().clone(), f32_storage());
     for (src, dst, vertical) in [(input, &rows, false), (&rows, &output, true)] {
         unsafe {
             filters::blur_pass_kernel::launch_unchecked(
                 client,
                 tile_cubes(c, h, w),
                 cube,
-                packed(client, src).into_arg(),
+                proto::packed(client, src).into_arg(),
                 weights.clone().into_arg(),
                 dst.clone().into_arg(),
                 w as i32,
@@ -1441,14 +1420,14 @@ pub fn sobel(
         )));
     }
 
-    let grad_x = empty(client, input.shape().clone());
-    let grad_y = empty(client, input.shape().clone());
+    let grad_x = proto::empty(client, input.shape().clone(), f32_storage());
+    let grad_y = proto::empty(client, input.shape().clone(), f32_storage());
     unsafe {
         filters::sobel_kernel::launch_unchecked(
             client,
             tile_cubes(c, h, w),
             CubeDim::new_2d(TILE as u32, TILE as u32),
-            packed(client, input).into_arg(),
+            proto::packed(client, input).into_arg(),
             grad_x.clone().into_arg(),
             grad_y.clone().into_arg(),
             w as i32,
@@ -1623,14 +1602,14 @@ pub fn max_pool2d(
     let (h, w) = expect_image(input, "max_pool2d input")?;
     let (out_h, out_w) = pooled_shape(w, h, pool_size, stride)?;
 
-    let output = empty(client, vec![out_h, out_w]);
+    let output = proto::empty(client, vec![out_h, out_w], f32_storage());
 
     unsafe {
         pooling::max_pool2d_kernel::launch_unchecked(
             client,
             cubes_for(out_w * out_h),
             CubeDim::new_1d(CUBE_DIM),
-            packed(client, input).into_arg(),
+            proto::packed(client, input).into_arg(),
             output.clone().into_arg(),
             w,
             h,
@@ -1656,7 +1635,7 @@ pub fn avg_pool2d(
     let (h, w) = expect_image(input, "avg_pool2d input")?;
     let (out_h, out_w) = pooled_shape(w, h, pool_size, stride)?;
 
-    let output = empty(client, vec![out_h, out_w]);
+    let output = proto::empty(client, vec![out_h, out_w], f32_storage());
     launch_avg_pool2d_into(client, input, &output, pool_size, stride);
     Ok(output)
 }
@@ -1678,7 +1657,7 @@ fn launch_avg_pool2d_into(
             client,
             cubes_for(out_w * out_h),
             CubeDim::new_1d(CUBE_DIM),
-            packed(client, input).into_arg(),
+            proto::packed(client, input).into_arg(),
             output.clone().into_arg(),
             w,
             h,
@@ -1786,7 +1765,7 @@ impl GaussianPyramidPlan {
             let (h, w) = *shapes.last().expect("non-empty");
             shapes.push(((h - 1) / 2 + 1, (w - 1) / 2 + 1));
         }
-        let alloc = |&(h, w): &(usize, usize)| empty(&client, vec![h, w]);
+        let alloc = |&(h, w): &(usize, usize)| proto::empty(&client, vec![h, w], f32_storage());
         let level_tensors = shapes.iter().map(alloc).collect();
         let blurred = shapes[..levels - 1].iter().map(alloc).collect();
         let grad_x = shapes.iter().map(alloc).collect();
