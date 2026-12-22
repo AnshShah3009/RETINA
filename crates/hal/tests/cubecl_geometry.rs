@@ -1,6 +1,6 @@
 //! The CubeCL image geometry kernels against OpenCV and the CPU backend.
 //!
-//! Every operation is held to `cv2` 4.13 (IPP off) at a few pixels chosen to
+//! Every operation is held to `cv2` 5.1.0 (IPP off) at a few pixels chosen to
 //! reach every corner and edge, and then, where the CPU backend implements it,
 //! to that backend at every pixel of images of awkward sizes. The CPU backend
 //! has no `remap` or `undistort`, and one filter in `resize_with`, so there
@@ -631,11 +631,11 @@ const AFFINE: [[f32; 3]; 3] = [[0.5, 0.25, -3.0], [-0.25, 0.75, 5.5], [0.0, 0.0,
 /// WARP_INVERSE_MAP, border, 7.5)` at `at_size((41, 29))`.
 #[rustfmt::skip]
 const WARP: [(Interpolation, BorderMode<f32>, [f32; 10]); 20] = [
-    (Nearest, Constant(7.5), [7.5, 7.5, 49.0, 52.0, 93.0, 112.0, 252.0, 141.0, 12.0, 216.0]),
-    (Nearest, Replicate, [177.0, 107.0, 49.0, 52.0, 93.0, 112.0, 252.0, 141.0, 12.0, 216.0]),
-    (Nearest, Reflect, [40.0, 251.0, 49.0, 52.0, 93.0, 112.0, 252.0, 141.0, 12.0, 216.0]),
-    (Nearest, Wrap, [215.0, 78.0, 49.0, 52.0, 93.0, 112.0, 252.0, 141.0, 12.0, 216.0]),
-    (Nearest, Reflect101, [168.0, 118.0, 49.0, 52.0, 93.0, 112.0, 252.0, 141.0, 12.0, 216.0]),
+    (Nearest, Constant(7.5), [7.5, 7.5, 154.0, 185.0, 123.0, 112.0, 130.0, 141.0, 12.0, 216.0]),
+    (Nearest, Replicate, [177.0, 107.0, 154.0, 185.0, 123.0, 112.0, 130.0, 141.0, 12.0, 216.0]),
+    (Nearest, Reflect, [40.0, 251.0, 154.0, 185.0, 123.0, 112.0, 130.0, 141.0, 12.0, 216.0]),
+    (Nearest, Wrap, [215.0, 78.0, 154.0, 185.0, 123.0, 112.0, 130.0, 141.0, 12.0, 216.0]),
+    (Nearest, Reflect101, [168.0, 118.0, 154.0, 185.0, 123.0, 112.0, 130.0, 141.0, 12.0, 216.0]),
     (Linear, Constant(7.5), [7.5, 7.5, 101.5, 118.5, 108.0, 180.125, 175.75, 148.5625, 43.5, 209.75]),
     (Linear, Replicate, [204.5, 107.0, 101.5, 118.5, 108.0, 180.125, 175.75, 148.5625, 43.5, 209.75]),
     (Linear, Reflect, [137.5, 184.5, 101.5, 118.5, 108.0, 180.125, 175.75, 148.5625, 43.5, 209.75]),
@@ -660,8 +660,7 @@ fn warp_matches_opencv() {
     for (rt, ctx) in runtimes() {
         let img = upload(&ctx, &texture(H * W), &[H, W]);
         for (interpolation, border, want) in &WARP {
-            let typ = WarpType::Affine;
-            let out = geo::warp_with(&ctx, &img, &AFFINE, size, typ, *interpolation, *border);
+            let out = geo::warp_with(&ctx, &img, &AFFINE, size, *interpolation, *border);
             let got = sampled(&download(&ctx, &out.unwrap()), size.0, &at_size(size));
             let label = format!("{rt} {interpolation:?} {border:?}");
             compare(&mut failures, label, &got, want, TOL);

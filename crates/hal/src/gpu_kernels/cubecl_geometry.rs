@@ -889,15 +889,6 @@ fn upload_u32(client: &Client, data: Vec<u32>) -> TensorHandle {
 // Warp, remap and undistort
 // ============================================================================
 
-/// How a source coordinate becomes the pixel of a nearest sample at a tie.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum NearestRule {
-    /// `cv2.warpAffine`: up.
-    HalfUp,
-    /// `cv2.warpPerspective` and `cv2.remap`: to even.
-    HalfEven,
-}
-
 /// What a sample does at the edge of the image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Edge {
@@ -913,15 +904,13 @@ enum Edge {
 struct Sampling {
     /// Taps along each axis: 1, 2, 4 or 8.
     taps: usize,
-    nearest: NearestRule,
     edge: Edge,
 }
 
 impl Sampling {
-    fn new(interpolation: Interpolation, nearest: NearestRule, edge: Edge) -> Self {
+    fn new(interpolation: Interpolation, edge: Edge) -> Self {
         Self {
             taps: taps_of(interpolation),
-            nearest,
             edge,
         }
     }
@@ -954,19 +943,18 @@ mod sampling {
         clamp(select(is_nan, NAN_COORDINATE, c), -FAR, FAR)
     }
 
-    /// The pixel nearest to `c`, clamped and not NaN, by `rule` at a tie.
+    /// The pixel nearest to `c`, clamped and not NaN, the even one at a tie.
     #[cube]
-    fn nearest(c: f32, #[comptime] rule: NearestRule) -> i32 {
+    fn nearest(c: f32) -> i32 {
         let below = c.floor();
         let half = c - below;
         let i = below as i32;
         // Not `round`, whose ties are left to the runtime.
-        let up_at_tie = if comptime!(rule == NearestRule::HalfUp) {
-            true.runtime()
-        } else {
-            i % 2i32 != 0i32
-        };
-        select(half > 0.5f32 || (half == 0.5f32 && up_at_tie), i + 1i32, i)
+        select(
+            half > 0.5f32 || (half == 0.5f32 && i % 2i32 != 0i32),
+            i + 1i32,
+            i,
+        )
     }
 
     /// One pixel of the plane that starts at `base`, or `outside` where the
@@ -1019,8 +1007,8 @@ mod sampling {
         let mut sum = 0.0f32;
         if covered {
             if comptime!(how.taps == 1) {
-                let column = border_index(nearest(x, comptime!(how.nearest)), width, border);
-                let row = border_index(nearest(y, comptime!(how.nearest)), height, border);
+                let column = border_index(nearest(x), width, border);
+                let row = border_index(nearest(y), height, border);
                 sum = fetch(input, base, width, column, row, outside, border);
             } else {
                 let taps = comptime!(how.taps);
@@ -1175,43 +1163,35 @@ fn project(
 /// `cv2.WARP_INVERSE_MAP`. An output whose source lies outside the image is 0,
 /// where `cv2` with a constant border blends across the edge; [`warp_with`]
 /// does that. As on the CPU backend the coordinates are divided by the last
-/// row of the matrix for either type, so `typ` changes nothing.
+/// row of the matrix for either type, so the type changes nothing.
 pub fn warp(
     ctx: &AdvancedContext,
     input: &TensorHandle,
     matrix: &[[f32; 3]; 3],
     new_shape: (usize, usize),
-    typ: WarpType,
+    _typ: WarpType,
 ) -> crate::Result<TensorHandle> {
-    warp_sampled(
-        ctx,
-        input,
-        matrix,
-        new_shape,
-        typ,
-        Interpolation::Linear,
-        None,
-    )
+    warp_sampled(ctx, input, matrix, new_shape, Interpolation::Linear, None)
 }
 
 /// Affine or perspective warp to `new_shape = (width, height)` with a chosen
 /// filter and border, as `cv2.warpAffine` and `cv2.warpPerspective` with
 /// `cv2.WARP_INVERSE_MAP`.
 ///
-/// `cv2` rounds the coordinates to 1/32 pixel, except for bilinear warps, and
-/// this does not. A nearest sample halfway between two pixels takes the upper
-/// one in an affine warp and the even one in a perspective warp, as in `cv2`.
+/// The coordinates are divided by the last row of the matrix, which is `0 0 1`
+/// for an affine warp. `cv2` rounds them to 1/32 pixel for `Lanczos`, and this
+/// does not. A nearest sample halfway between two pixels takes the even one,
+/// as in `cv2` 5; before, an affine warp took the upper one.
 pub fn warp_with(
     ctx: &AdvancedContext,
     input: &TensorHandle,
     matrix: &[[f32; 3]; 3],
     new_shape: (usize, usize),
-    typ: WarpType,
     interpolation: Interpolation,
     border_mode: BorderMode<f32>,
 ) -> crate::Result<TensorHandle> {
     let border = Some(border_mode);
-    warp_sampled(ctx, input, matrix, new_shape, typ, interpolation, border)
+    warp_sampled(ctx, input, matrix, new_shape, interpolation, border)
 }
 
 /// [`warp_with`], or [`warp`] without a border mode.
@@ -1220,7 +1200,6 @@ fn warp_sampled(
     input: &TensorHandle,
     matrix: &[[f32; 3]; 3],
     (nw, nh): (usize, usize),
-    typ: WarpType,
     interpolation: Interpolation,
     border_mode: Option<BorderMode<f32>>,
 ) -> crate::Result<TensorHandle> {
@@ -1240,11 +1219,7 @@ fn warp_sampled(
         Some((border, value)) => (Edge::Blend(border), value),
         None => (Edge::Cut, 0.0),
     };
-    let nearest = match typ {
-        WarpType::Affine => NearestRule::HalfUp,
-        WarpType::Perspective => NearestRule::HalfEven,
-    };
-    let how = Sampling::new(interpolation, nearest, edge);
+    let how = Sampling::new(interpolation, edge);
     project(
         ctx,
         input,
@@ -1261,7 +1236,7 @@ fn warp_sampled(
 ///
 /// * `map_x`, `map_y`: `[height, width]`, source pixels. A NaN lies outside
 ///   the image, like any coordinate far from it. `cv2` rounds the coordinates
-///   to 1/32 pixel, except for bilinear samples, and this does not.
+///   to 1/32 pixel for `Lanczos`, and this does not.
 ///
 /// An empty map gives an empty result, an empty image is then an error.
 pub fn remap(
@@ -1293,7 +1268,7 @@ pub fn remap(
         ));
     }
     let (border, outside) = split_border(border_mode);
-    let how = Sampling::new(interpolation, NearestRule::HalfEven, Edge::Blend(border));
+    let how = Sampling::new(interpolation, Edge::Blend(border));
     let cubes = tile_cubes(c, nh, nw, "remap output")?;
     let input = proto::packed(client, input);
     let map_x = proto::packed(client, map_x);
@@ -1374,7 +1349,7 @@ pub fn undistort(
     let projection: Vec<f32> = normalise.iter().chain(&camera).map(|&v| v as f32).collect();
 
     let (border, outside) = split_border(border_mode);
-    let how = Sampling::new(interpolation, NearestRule::HalfEven, Edge::Blend(border));
+    let how = Sampling::new(interpolation, Edge::Blend(border));
     project(ctx, input, (nw, nh), &projection, outside, how, "undistort")
 }
 
