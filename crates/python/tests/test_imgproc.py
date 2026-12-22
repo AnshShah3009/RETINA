@@ -484,6 +484,22 @@ def test_every_layout_and_device_gives_the_same_result(name):
             off_by(got, want, most=1, share=0.1)
 
 
+@pytest.mark.parametrize("border", ["reflect101", "reflect", "replicate", "wrap", "constant"])
+def test_borders_are_the_same_on_the_gpu(border):
+    if not runtime.gpu_available():
+        pytest.skip("no GPU")
+    options = {"border": border, "border_value": 50}
+    for call in (
+        lambda: imgproc.blur(GRAY, (5, 5), **options),
+        lambda: imgproc.gaussian_blur(GRAY, (0, 0), 1.5, **options),
+        lambda: imgproc.sobel(GRAY, 1, 0, **options),
+    ):
+        with runtime.use_device("cpu"):
+            want = call()
+        with runtime.use_device("gpu"):
+            off_by(call(), want, most=1, share=0.1)
+
+
 def test_filters_keep_the_channel_axis():
     assert imgproc.blur(GRAY[..., None], (3, 3)).shape == (*GRAY.shape, 1)
     assert imgproc.resize(GRAY[..., None], (20, 10)).shape == (10, 20, 1)

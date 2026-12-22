@@ -117,8 +117,9 @@ fn gaussian_blur<'py>(
             "a positive number when ksize is (0, 0)",
         )?;
         return image.filter(py, "gaussian_blur", |src| {
-            // The GPU kernel always replicates the border.
-            let runner = runner_if(border == BorderMode::Replicate)?;
+            // On a GPU cv-imgproc counts the value of a constant border twice.
+            let twice = matches!(border, BorderMode::Constant(value) if value != 0);
+            let runner = runner_if(!twice)?;
             Ok(cv_imgproc::gaussian_blur_ctx(src, sigma_x, border, &runner))
         });
     }
@@ -294,7 +295,7 @@ fn sobel<'py>(
 ) -> PyResult<Image<'py>> {
     let border = border_mode(border, border_value)?;
     Gray::read("image", image)?.filter(py, "sobel", |src| {
-        // The GPU kernel always replicates the border.
+        // On a GPU cv-imgproc always replicates the border.
         let runner = runner_if(border == BorderMode::Replicate)?;
         Ok(cv_imgproc::sobel_ex_ctx(
             src, dx, dy, ksize, scale, delta, border, &runner,
