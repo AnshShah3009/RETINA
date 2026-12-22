@@ -365,7 +365,7 @@ pub fn estimate_two_view_geometry(
 }
 
 /// A correspondence in normalised image coordinates.
-type Pair = (Vector2<f64>, Vector2<f64>);
+pub(crate) type Pair = (Vector2<f64>, Vector2<f64>);
 
 fn inverse_intrinsics(intrinsics: &CameraIntrinsics) -> Result<Matrix3<f64>> {
     intrinsics
@@ -389,13 +389,13 @@ fn nearest_rotation(m: &Matrix3<f64>) -> Option<Matrix3<f64>> {
 
 /// A relative pose with a translation of length 1.
 #[derive(Debug, Clone, Copy)]
-struct Motion {
+pub(crate) struct Motion {
     r: Matrix3<f64>,
     t: Vector3<f64>,
 }
 
 impl Motion {
-    fn essential(&self) -> Matrix3<f64> {
+    pub(crate) fn essential(&self) -> Matrix3<f64> {
         skew_symmetric(&self.t) * self.r
     }
 
@@ -460,7 +460,7 @@ impl Motion {
     ///
     /// Unlike a linear 8-point fit this has no degenerate answer on a plane: it
     /// starts at a valid motion and stays on the manifold.
-    fn refine(self, pairs: &[Pair], threshold: f64) -> Motion {
+    pub(crate) fn refine(self, pairs: &[Pair], threshold: f64) -> Motion {
         let mut best = self;
         let mut best_cost = epipolar_cost(&best.essential(), pairs, threshold, f64::INFINITY);
         let mut damping = 1e-6;
@@ -482,10 +482,19 @@ impl Motion {
                 if value * value * weight > threshold {
                     continue;
                 }
-                // d(x2' [t] R x1), with the denominator held constant.
+                // d(x2' [t] R x1).
                 let ray = best.r * x1;
-                let to_t = ray.cross(&x2);
-                let to_r = ray.cross(&x2.cross(&best.t));
+                let turned = x2.cross(&best.t);
+                let mut to_t = ray.cross(&x2);
+                let mut to_r = ray.cross(&turned);
+                // The denominator moves too: half the derivative of its square.
+                let l2 = best.t.cross(&ray);
+                let l2 = Vector3::new(l2.x, l2.y, 0.0);
+                let l1 = best.r.tr_mul(&turned);
+                let l1 = best.r * Vector3::new(l1.x, l1.y, 0.0);
+                let relative = value * weight;
+                to_t -= (ray.cross(&l2) + l1.cross(&x2)) * relative;
+                to_r -= (ray.cross(&l2.cross(&best.t)) - turned.cross(&l1)) * relative;
                 let j = SVector::<f64, 5>::new(to_r.x, to_r.y, to_r.z, to_t.dot(&u), to_t.dot(&v));
                 jtj.syger(weight, &j, &j, 1.0);
                 jtr.axpy(weight * value, &j, 1.0);
@@ -668,7 +677,7 @@ fn ransac_motion(pairs: &[Pair], threshold: f64, config: &TwoViewConfig) -> Opti
 }
 
 /// One of the four motions of an essential matrix.
-fn motion_from_essential(e: &Matrix3<f64>) -> Option<Motion> {
+pub(crate) fn motion_from_essential(e: &Matrix3<f64>) -> Option<Motion> {
     if !e.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -860,5 +869,41 @@ mod tests {
         let mut all: [usize; 5] = a.draw(5);
         all.sort_unstable();
         assert_eq!(all, [0, 1, 2, 3, 4]);
+    }
+
+    /// `refine` ends where the cost has no slope, for close points and noise
+    /// that leave the denominator of the distance far from constant.
+    #[test]
+    fn refinement_ends_at_a_minimum() {
+        let truth = Motion {
+            r: Rotation3::new(Vector3::new(0.05, -0.12, 0.08)).into_inner(),
+            t: Vector3::new(0.6, 0.1, 0.75).normalize(),
+        };
+        let mut noise = Sampler(3);
+        let mut jitter = || (noise.draw::<1>(1001)[0] as f64 - 500.0) * 2e-5;
+        let pairs: Vec<Pair> = (0..40)
+            .map(|i| {
+                let ray = Vector3::new((i % 8) as f64 * 0.2 - 0.7, (i / 8) as f64 * 0.3 - 0.6, 1.0);
+                let there = truth.r * ray * (2.0 + (i % 5) as f64) + truth.t;
+                let mut jittered =
+                    |p: Vector3<f64>| Vector2::new(p.x / p.z + jitter(), p.y / p.z + jitter());
+                (jittered(ray), jittered(there))
+            })
+            .collect();
+        let best = truth.refine(&pairs, f64::INFINITY);
+        let cost = |step: Vector3<f64>, slide: Vector3<f64>| {
+            let moved = Motion {
+                r: Rotation3::new(step).into_inner() * best.r,
+                t: (best.t + slide).normalize(),
+            };
+            epipolar_cost(&moved.essential(), &pairs, f64::INFINITY, f64::INFINITY)
+        };
+        let least = cost(Vector3::zeros(), Vector3::zeros());
+        for axis in [Vector3::x(), Vector3::y(), Vector3::z()] {
+            for size in [-2e-6, 2e-6] {
+                assert!(cost(axis * size, Vector3::zeros()) > least);
+                assert!(cost(Vector3::zeros(), axis * size) > least);
+            }
+        }
     }
 }

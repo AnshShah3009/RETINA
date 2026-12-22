@@ -13,6 +13,12 @@ pub use distortion::{
     undistort_image, undistort_points,
 };
 
+/// Camera matrices for undistorted images.
+pub mod new_camera;
+pub use new_camera::{
+    default_new_camera_matrix, fisheye_new_camera_matrix, get_optimal_new_camera_matrix,
+};
+
 // The single normalised-DLT / Hartley-normalisation implementation, shared with
 // `cv-features`' RANSAC estimators.
 pub mod dlt;
@@ -39,8 +45,28 @@ pub use ransac::{
 pub mod usac;
 pub use usac::*;
 
+mod robust_fit;
+pub use robust_fit::UsacOptions;
+
+/// Homography, fundamental and essential matrix and pose with a choice of
+/// sampling, scoring and local optimisation.
+pub mod usac_models;
+pub use usac_models::{
+    find_essential_mat_usac, find_fundamental_mat_usac, find_homography_usac, solve_pnp_usac,
+};
+
+/// Robust 2-D and 3-D affine and similarity transforms.
+pub mod affine;
+pub use affine::{
+    estimate_affine_2d, estimate_affine_3d, estimate_affine_partial_2d, estimate_similarity_3d,
+    fit_similarity_3d,
+};
+
 pub mod pnp;
-pub use pnp::{solve_pnp_dlt, solve_pnp_ransac, solve_pnp_refine};
+pub use pnp::{
+    solve_pnp_dlt, solve_pnp_lens, solve_pnp_ransac, solve_pnp_ransac_lens, solve_pnp_refine,
+    solve_pnp_refine_lens,
+};
 
 pub mod essential_fundamental;
 pub use essential_fundamental::{
@@ -59,12 +85,15 @@ pub mod triangulation;
 pub use triangulation::{recover_pose_from_essential, triangulate_points};
 
 pub mod calibration;
+mod calibration_solver;
 pub use calibration::{
     CalibrationFileReport, CameraCalibrationOptions, CameraCalibrationResult,
-    calibrate_camera_from_chessboard_files, calibrate_camera_from_chessboard_files_with_options,
-    calibrate_camera_from_chessboard_images, calibrate_camera_from_chessboard_images_with_options,
-    calibrate_camera_planar, calibrate_camera_planar_with_options,
-    generate_chessboard_object_points, refine_camera_calibration_iterative,
+    ExtendedCalibrationOptions, FisheyeCalibrationOptions, calibrate_camera_extended,
+    calibrate_camera_fisheye, calibrate_camera_from_chessboard_files,
+    calibrate_camera_from_chessboard_files_with_options, calibrate_camera_from_chessboard_images,
+    calibrate_camera_from_chessboard_images_with_options, calibrate_camera_planar,
+    calibrate_camera_planar_with_options, generate_chessboard_object_points,
+    refine_camera_calibration_iterative,
 };
 
 pub mod essential;

@@ -173,6 +173,12 @@ impl BlockMatcher {
         self
     }
 
+    /// The match on `gpu`, or `NotSupported` when the kernel would not give
+    /// the CPU's answer.
+    ///
+    /// The kernel sums absolute differences and keeps the cheapest disparity.
+    /// It has no other metric and no uniqueness test, and an even `block_size`
+    /// gives it a window one narrower than the CPU's.
     fn compute_gpu(
         &self,
         gpu: &cv_hal::gpu::GpuContext,
@@ -180,38 +186,70 @@ impl BlockMatcher {
         right: &GrayImage,
     ) -> cv_hal::Result<DisparityMap> {
         use cv_hal::context::{ComputeContext, StereoMatchMethod, StereoMatchParams};
-        use cv_hal::tensor_ext::TensorCast;
 
-        let l_tensor = cv_core::CpuTensor::from_vec(
-            left.as_raw().to_vec(),
-            cv_core::TensorShape::new(1, left.height() as usize, left.width() as usize),
-        )
-        .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?;
-        let r_tensor = cv_core::CpuTensor::from_vec(
-            right.as_raw().to_vec(),
-            cv_core::TensorShape::new(1, right.height() as usize, right.width() as usize),
-        )
-        .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?;
+        let window = 2 * (self.block_size / 2) + 1;
+        if !matches!(self.metric, MatchingMetric::SAD)
+            || self.uniqueness_ratio > 0.0
+            || !box_sum_exact_in_f32(window, false)
+        {
+            return Err(cv_hal::Error::NotSupported(
+                "GPU block matching has only SAD, without a uniqueness test".into(),
+            ));
+        }
+        let (width, height) = (left.width() as usize, left.height() as usize);
+        if width < window || height < window {
+            return Err(cv_hal::Error::NotSupported(
+                "GPU block matching needs an image as large as the window".into(),
+            ));
+        }
 
-        let l_gpu = l_tensor.to_gpu_ctx(gpu)?;
-        let r_gpu = r_tensor.to_gpu_ctx(gpu)?;
-
-        let l_f32 = l_gpu.to_f32_ctx(gpu)?;
-        let r_f32 = r_gpu.to_f32_ctx(gpu)?;
+        // Whole grey levels, which the kernel adds up exactly. `to_f32_ctx`
+        // divides by 255; its sums rounded, and equal costs then came apart.
+        let upload = |image: &GrayImage| {
+            cv_core::CpuTensor::from_vec(
+                image.as_raw().iter().map(|&v| f32::from(v)).collect(),
+                cv_core::TensorShape::new(1, height, width),
+            )
+            .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?
+            .to_gpu_ctx(gpu)
+        };
+        let l_f32 = upload(left)?;
+        let r_f32 = upload(right)?;
 
         let params = StereoMatchParams {
             method: StereoMatchMethod::BlockMatching,
             min_disparity: self.min_disparity,
-            num_disparities: self.max_disparity - self.min_disparity,
-            block_size: self.block_size,
+            // A count, and `max_disparity` is part of the range.
+            num_disparities: self
+                .max_disparity
+                .saturating_sub(self.min_disparity)
+                .saturating_add(1),
+            block_size: window,
         };
 
         let res_gpu: Tensor<f32, cv_hal::storage::GpuStorage<f32>> =
             gpu.stereo_match(&l_f32, &r_f32, &params)?;
         let res_cpu = res_gpu.to_cpu_ctx(gpu)?;
 
+        let mut data = res_cpu
+            .storage
+            .as_slice()
+            .ok_or_else(|| cv_hal::Error::MemoryError("Failed to get CPU slice".into()))?
+            .to_vec();
+        // The kernel writes -1 where the window does not fit; `DisparityMap`
+        // has NaN there, and -1 only for a pixel that was searched in vain.
+        let half = window / 2;
+        for (y, row) in data.chunks_exact_mut(width).enumerate() {
+            if y < half || y >= height - half {
+                row.fill(f32::NAN);
+            } else {
+                row[..half].fill(f32::NAN);
+                row[width - half..].fill(f32::NAN);
+            }
+        }
+
         Ok(DisparityMap {
-            data: res_cpu.storage.as_slice().unwrap().to_vec(),
+            data,
             width: left.width(),
             height: left.height(),
             min_disparity: self.min_disparity,

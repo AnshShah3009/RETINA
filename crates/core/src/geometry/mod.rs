@@ -1,9 +1,11 @@
 pub mod camera;
 pub mod distortion;
+pub mod lens;
 pub mod pose;
 
 pub use camera::*;
 pub use distortion::*;
+pub use lens::*;
 pub use pose::*;
 
 pub type Vector6<T> = nalgebra::Vector6<T>;
