@@ -62,9 +62,40 @@ fn nearest_neighbours() {
     let points = random.points(TARGETS);
     let queries = random.points(100);
     let tree = build_kdtree(&ctx, &points).unwrap();
-    let gpu = batch_nearest_neighbors(&ctx, &tree, &queries, 12).unwrap();
-    let cpu = batch_nearest_neighbors_cpu(&ctx, &tree, &queries, 12).unwrap();
-    assert_eq!(gpu, cpu);
+    let all = batch_nearest_neighbors_cpu(&ctx, &tree, &queries, 128).unwrap();
+    // Above 32 neighbours the kernel scans the points more than once.
+    for k in [1, 12, 32, 33, 100, 128] {
+        let gpu = batch_nearest_neighbors(&ctx, &tree, &queries, k).unwrap();
+        for (gpu, all) in gpu.iter().zip(&all) {
+            assert_eq!(gpu, &all[..k as usize], "k = {k}");
+        }
+    }
+}
+
+#[test]
+fn nearest_neighbours_of_few_points_and_odd_queries() {
+    use kernels::spatial_gpu::{
+        batch_nearest_neighbors, batch_nearest_neighbors_cpu, build_kdtree,
+    };
+    let Some(ctx) = context() else { return };
+    let mut random = Random(5);
+    let mut queries = random.points(65);
+    queries.push(Vector3::new(f32::NAN, 0.0, 0.0));
+    queries.push(Vector3::repeat(f32::MAX));
+    queries.push(Vector3::new(0.0, f32::NEG_INFINITY, 0.0));
+    queries.push(Vector3::repeat(1e19));
+    let bits = |found: Vec<Vec<(u32, f32)>>| -> Vec<Vec<(u32, u32)>> {
+        let query = |q: Vec<(u32, f32)>| q.into_iter().map(|(i, d)| (i, d.to_bits())).collect();
+        found.into_iter().map(query).collect()
+    };
+    for n in [1, 3, 40, 257] {
+        let tree = build_kdtree(&ctx, &random.points(n)).unwrap();
+        for k in [1, 5, 50] {
+            let gpu = batch_nearest_neighbors(&ctx, &tree, &queries, k).unwrap();
+            let cpu = batch_nearest_neighbors_cpu(&ctx, &tree, &queries, k).unwrap();
+            assert_eq!(bits(gpu), bits(cpu), "n = {n}, k = {k}");
+        }
+    }
 }
 
 #[test]

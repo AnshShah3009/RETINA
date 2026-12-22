@@ -1,4 +1,5 @@
 use crate::Result;
+use crate::context::BorderMode;
 use crate::gpu::GpuContext;
 use crate::storage::GpuStorage;
 use cv_core::Tensor;
@@ -11,10 +12,12 @@ use wgpu::util::DeviceExt;
 struct SobelParams {
     width: u32,
     height: u32,
-    ksize: u32,
     border_mode: u32,
+    /// Sample outside the image, for a constant border.
+    border_value: f32,
 }
 
+/// [`sobel_with_border`] with the edge pixel repeated outside the image.
 #[allow(clippy::type_complexity)]
 pub fn sobel(
     ctx: &GpuContext,
@@ -22,6 +25,20 @@ pub fn sobel(
     dx: i32,
     dy: i32,
     ksize: usize,
+) -> Result<(Tensor<f32, GpuStorage<f32>>, Tensor<f32, GpuStorage<f32>>)> {
+    sobel_with_border(ctx, input, dx, dy, ksize, BorderMode::Replicate)
+}
+
+/// The 3x3 derivatives in x and y. Other sizes and orders are
+/// [`Error::NotSupported`](crate::Error::NotSupported).
+#[allow(clippy::type_complexity)]
+pub fn sobel_with_border(
+    ctx: &GpuContext,
+    input: &Tensor<f32, GpuStorage<f32>>,
+    dx: i32,
+    dy: i32,
+    ksize: usize,
+    border: BorderMode<f32>,
 ) -> Result<(Tensor<f32, GpuStorage<f32>>, Tensor<f32, GpuStorage<f32>>)> {
     if dx != 1 || dy != 1 || ksize != 3 {
         return Err(crate::Error::NotSupported(
@@ -64,11 +81,12 @@ pub fn sobel(
         mapped_at_creation: false,
     });
 
+    let (border_mode, border_value) = border.shader_parameters();
     let params = SobelParams {
         width: w as u32,
         height: h as u32,
-        ksize: ksize as u32,
-        border_mode: 1, // Replicate
+        border_mode,
+        border_value,
     };
 
     let params_buffer = ctx
