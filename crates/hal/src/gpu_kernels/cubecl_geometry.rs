@@ -18,8 +18,9 @@
 use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
+use cv_core::{CameraIntrinsics, Distortion};
 
-use crate::context::{ColorConversion, Interpolation, ThresholdType};
+use crate::context::{BorderMode, ColorConversion, Interpolation, ThresholdType, WarpType};
 use crate::gpu_kernels::cubecl_advanced::AdvancedContext;
 use crate::gpu_kernels::cubecl_proto as proto;
 
@@ -417,6 +418,81 @@ fn tile_dim() -> CubeDim {
     CubeDim::new_2d(TILE as u32, TILE as u32)
 }
 
+/// [`BorderMode`] without its value, as a kernel constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Border {
+    Constant,
+    Replicate,
+    Reflect,
+    Reflect101,
+    Wrap,
+}
+
+/// A border mode as a kernel constant and the value outside the image.
+fn split_border(mode: BorderMode<f32>) -> (Border, f32) {
+    match mode {
+        BorderMode::Constant(value) => (Border::Constant, value),
+        BorderMode::Replicate => (Border::Replicate, 0.0),
+        BorderMode::Reflect => (Border::Reflect, 0.0),
+        BorderMode::Reflect101 => (Border::Reflect101, 0.0),
+        BorderMode::Wrap => (Border::Wrap, 0.0),
+    }
+}
+
+mod border {
+    use super::*;
+
+    /// The pixel of `0..n` that stands for coordinate `p`, at any distance, or
+    /// -1 for the constant outside it.
+    ///
+    /// `cv::borderInterpolate`; inside the image it is `p` without a division.
+    #[cube]
+    pub fn border_index(p: i32, n: i32, #[comptime] mode: Border) -> i32 {
+        let mut index = p;
+        match mode {
+            Border::Constant => {
+                index = select(p >= 0i32 && p < n, p, -1i32);
+            }
+            Border::Replicate => {
+                index = clamp(p, 0i32, n - 1i32);
+            }
+            Border::Reflect => {
+                if p < 0i32 || p >= n {
+                    let c = positive_rem(p, 2i32 * n);
+                    index = select(c >= n, 2i32 * n - 1i32 - c, c);
+                }
+            }
+            Border::Reflect101 => {
+                if p < 0i32 || p >= n {
+                    // At least 1 for a one-pixel axis, whose only pixel is 0.
+                    let period = max(2i32 * n - 2i32, 1i32);
+                    let c = positive_rem(p, period);
+                    index = select(c >= n, period - c, c);
+                }
+            }
+            Border::Wrap => {
+                if p < 0i32 || p >= n {
+                    index = positive_rem(p, n);
+                }
+            }
+        }
+        index
+    }
+
+    /// `p.rem_euclid(n)` for a positive `n`. The remainder of a negative number
+    /// is spelled out because the runtimes need not agree on its sign.
+    #[cube]
+    fn positive_rem(p: i32, n: i32) -> i32 {
+        if p >= 0i32 {
+            p % n
+        } else {
+            n - 1i32 - (-p - 1i32) % n
+        }
+    }
+}
+
+use border::border_index;
+
 // ============================================================================
 // Resize
 // ============================================================================
@@ -736,4 +812,476 @@ fn upload_u32(client: &Client, data: Vec<u32>) -> TensorHandle {
     let len = data.len();
     let handle = client.create(Bytes::from_elems(data));
     TensorHandle::new_contiguous(vec![len], handle, proto::u32_storage())
+}
+
+// ============================================================================
+// Warp, remap and undistort
+// ============================================================================
+
+/// How a source coordinate becomes the pixel of a nearest sample at a tie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum NearestRule {
+    /// `cv2.warpAffine`: up.
+    HalfUp,
+    /// `cv2.warpPerspective` and `cv2.remap`: to even.
+    HalfEven,
+}
+
+/// What a sample does at the edge of the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Edge {
+    /// Taps outside the image follow the border mode.
+    Blend(Border),
+    /// The rule of the CPU backend's `warp`: a coordinate more than 1/64 pixel
+    /// outside gives 0, any other is clamped onto the image.
+    Cut,
+}
+
+/// The filter and border of the shared sampler, as a kernel constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Sampling {
+    /// Taps along each axis: 1, 2, 4 or 8.
+    taps: usize,
+    nearest: NearestRule,
+    edge: Edge,
+}
+
+impl Sampling {
+    fn new(interpolation: Interpolation, nearest: NearestRule, edge: Edge) -> Self {
+        Self {
+            taps: taps_of(interpolation),
+            nearest,
+            edge,
+        }
+    }
+
+    fn border(&self) -> Border {
+        match self.edge {
+            Edge::Blend(border) => border,
+            Edge::Cut => Border::Replicate,
+        }
+    }
+}
+
+/// Source coordinates are clamped to this many pixels, so that converting them
+/// to an integer, and adding a few pixels or a period, is defined.
+const FAR: f32 = (1u32 << 29) as f32;
+
+/// The coordinate that stands for a NaN: outside the image, the same on every
+/// runtime, and the one the WGSL kernels use.
+const NAN_COORDINATE: f32 = -1_048_576.0;
+
+mod sampling {
+    use super::resample::tap_weights;
+    use super::*;
+
+    /// `c` within `-FAR..=FAR`, a NaN replaced. The test is on the bits because
+    /// a shader compiler may take `c != c` for false.
+    #[cube]
+    fn finite(c: f32) -> f32 {
+        let is_nan = (c.to_bits() & 0x7fff_ffffu32) > 0x7f80_0000u32;
+        clamp(select(is_nan, NAN_COORDINATE, c), -FAR, FAR)
+    }
+
+    /// The pixel nearest to `c`, clamped and not NaN, by `rule` at a tie.
+    #[cube]
+    fn nearest(c: f32, #[comptime] rule: NearestRule) -> i32 {
+        let below = c.floor();
+        let half = c - below;
+        let i = below as i32;
+        // Not `round`, whose ties are left to the runtime.
+        let up_at_tie = if comptime!(rule == NearestRule::HalfUp) {
+            true.runtime()
+        } else {
+            i % 2i32 != 0i32
+        };
+        select(half > 0.5f32 || (half == 0.5f32 && up_at_tie), i + 1i32, i)
+    }
+
+    /// One pixel of the plane that starts at `base`, or `outside` where the
+    /// border mode gave an index of -1.
+    #[cube]
+    fn fetch(
+        input: &Tensor<f32>,
+        base: i32,
+        width: i32,
+        x: i32,
+        y: i32,
+        outside: f32,
+        #[comptime] border: Border,
+    ) -> f32 {
+        if comptime!(border == Border::Constant) {
+            let mut v = outside;
+            if x >= 0i32 && y >= 0i32 {
+                v = input[(base + y * width + x) as usize];
+            }
+            v
+        } else {
+            input[(base + y * width + x) as usize]
+        }
+    }
+
+    /// The image at `(x, y)`, in pixels of the plane that starts at `base`.
+    #[cube]
+    pub fn sample(
+        input: &Tensor<f32>,
+        base: i32,
+        width: i32,
+        height: i32,
+        x: f32,
+        y: f32,
+        outside: f32,
+        #[comptime] how: Sampling,
+    ) -> f32 {
+        let border = comptime!(how.border());
+        let mut x = finite(x);
+        let mut y = finite(y);
+        let mut covered = true;
+        if comptime!(how.edge == Edge::Cut) {
+            let eps = 0.015_625f32;
+            let max_x = (width - 1i32) as f32;
+            let max_y = (height - 1i32) as f32;
+            covered = x >= -eps && x <= max_x + eps && y >= -eps && y <= max_y + eps;
+            x = clamp(x, 0.0f32, max_x);
+            y = clamp(y, 0.0f32, max_y);
+        }
+        let mut sum = 0.0f32;
+        if covered {
+            if comptime!(how.taps == 1) {
+                let column = border_index(nearest(x, comptime!(how.nearest)), width, border);
+                let row = border_index(nearest(y, comptime!(how.nearest)), height, border);
+                sum = fetch(input, base, width, column, row, outside, border);
+            } else {
+                let taps = comptime!(how.taps);
+                let left = x.floor();
+                let top = y.floor();
+                let wx = tap_weights(x - left, taps);
+                let wy = tap_weights(y - top, taps);
+                let mut columns = Array::<i32>::new(taps);
+                #[unroll]
+                for i in 0..taps {
+                    let column = left as i32 + comptime!(i as i32 + 1 - (taps / 2) as i32);
+                    columns[i] = border_index(column, width, border);
+                }
+                #[unroll]
+                for j in 0..taps {
+                    let row = top as i32 + comptime!(j as i32 + 1 - (taps / 2) as i32);
+                    let row = border_index(row, height, border);
+                    let mut line = 0.0f32;
+                    #[unroll]
+                    for i in 0..taps {
+                        let v = fetch(input, base, width, columns[i], row, outside, border);
+                        line += v * wx[i];
+                    }
+                    sum += line * wy[j];
+                }
+            }
+        }
+        sum
+    }
+
+    /// Samples every plane at the coordinates two maps give.
+    #[cube(launch_unchecked)]
+    pub fn remap_kernel(
+        input: &Tensor<f32>,
+        map_x: &Tensor<f32>,
+        map_y: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        src_w: i32,
+        src_h: i32,
+        dst_w: i32,
+        dst_h: i32,
+        outside: f32,
+        #[comptime] how: Sampling,
+    ) {
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        let z = ABSOLUTE_POS_Z as i32;
+        if x >= dst_w || y >= dst_h {
+            terminate!();
+        }
+        let i = y * dst_w + x;
+        let (sx, sy) = (map_x[i as usize], map_y[i as usize]);
+        let base = z * src_w * src_h;
+        let v = sample(input, base, src_w, src_h, sx, sy, outside, how);
+        output[(z * dst_w * dst_h + i) as usize] = v;
+    }
+
+    /// Samples every plane at the coordinates of a projection.
+    ///
+    /// `projection` holds a row-major 3x3 matrix from output pixels to source
+    /// pixels. With `camera` the matrix gives normalised image coordinates,
+    /// and `fx fy cx cy k1 k2 k3 p1 p2` after it distort and project those.
+    #[cube(launch_unchecked)]
+    pub fn project_kernel(
+        input: &Tensor<f32>,
+        projection: &Sequence<f32>,
+        output: &mut Tensor<f32>,
+        src_w: i32,
+        src_h: i32,
+        dst_w: i32,
+        dst_h: i32,
+        outside: f32,
+        #[comptime] camera: bool,
+        #[comptime] how: Sampling,
+    ) {
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        let z = ABSOLUTE_POS_Z as i32;
+        if x >= dst_w || y >= dst_h {
+            terminate!();
+        }
+        let m = projection;
+        let (fx, fy) = (x as f32, y as f32);
+        let depth = m[6] * fx + m[7] * fy + m[8];
+        let mut sx = (m[0] * fx + m[1] * fy + m[2]) / depth;
+        let mut sy = (m[3] * fx + m[4] * fy + m[5]) / depth;
+        if comptime!(camera) {
+            let (k1, k2, k3) = (m[13], m[14], m[15]);
+            let (p1, p2) = (m[16], m[17]);
+            let (xx, yy, xy) = (sx * sx, sy * sy, sx * sy);
+            let r2 = xx + yy;
+            let radial = 1.0f32 + r2 * (k1 + r2 * (k2 + r2 * k3));
+            let u = sx * radial + 2.0f32 * p1 * xy + p2 * (r2 + 2.0f32 * xx);
+            let v = sy * radial + p1 * (r2 + 2.0f32 * yy) + 2.0f32 * p2 * xy;
+            sx = u * m[9] + m[11];
+            sy = v * m[10] + m[12];
+        }
+        let base = z * src_w * src_h;
+        let v = sample(input, base, src_w, src_h, sx, sy, outside, how);
+        output[((z * dst_h + y) * dst_w + x) as usize] = v;
+    }
+}
+
+/// Launches [`sampling::project_kernel`] into a new `(width, height)` image.
+fn project(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    (nw, nh): (usize, usize),
+    projection: &[f32],
+    outside: f32,
+    how: Sampling,
+    what: &str,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let (c, h, w) = image_shape(input, what)?;
+    let cubes = tile_cubes(c, nh, nw, what)?;
+    let output = proto::empty(client, with_size(input, nh, nw), f32_storage());
+    unsafe {
+        sampling::project_kernel::launch_unchecked(
+            client,
+            cubes,
+            tile_dim(),
+            proto::packed(client, input).into_arg(),
+            projection.iter().copied().collect(),
+            output.clone().into_arg(),
+            w as i32,
+            h as i32,
+            nw as i32,
+            nh as i32,
+            outside,
+            projection.len() > 9,
+            how,
+        )
+    };
+    Ok(output)
+}
+
+/// Bilinear affine or perspective warp to `new_shape = (width, height)`, as
+/// the CPU backend's `warp`.
+///
+/// `matrix` maps output pixels to source pixels, the direction of
+/// `cv2.WARP_INVERSE_MAP`. An output whose source lies outside the image is 0,
+/// where `cv2` with a constant border blends across the edge; [`warp_with`]
+/// does that. As on the CPU backend the coordinates are divided by the last
+/// row of the matrix for either type, so `typ` changes nothing.
+pub fn warp(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    matrix: &[[f32; 3]; 3],
+    new_shape: (usize, usize),
+    typ: WarpType,
+) -> crate::Result<TensorHandle> {
+    warp_sampled(
+        ctx,
+        input,
+        matrix,
+        new_shape,
+        typ,
+        Interpolation::Linear,
+        None,
+    )
+}
+
+/// Affine or perspective warp to `new_shape = (width, height)` with a chosen
+/// filter and border, as `cv2.warpAffine` and `cv2.warpPerspective` with
+/// `cv2.WARP_INVERSE_MAP`.
+///
+/// `cv2` rounds the coordinates to 1/32 pixel, except for bilinear warps, and
+/// this does not. A nearest sample halfway between two pixels takes the upper
+/// one in an affine warp and the even one in a perspective warp, as in `cv2`.
+pub fn warp_with(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    matrix: &[[f32; 3]; 3],
+    new_shape: (usize, usize),
+    typ: WarpType,
+    interpolation: Interpolation,
+    border_mode: BorderMode<f32>,
+) -> crate::Result<TensorHandle> {
+    let border = Some(border_mode);
+    warp_sampled(ctx, input, matrix, new_shape, typ, interpolation, border)
+}
+
+/// [`warp_with`], or [`warp`] without a border mode.
+fn warp_sampled(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    matrix: &[[f32; 3]; 3],
+    (nw, nh): (usize, usize),
+    typ: WarpType,
+    interpolation: Interpolation,
+    border_mode: Option<BorderMode<f32>>,
+) -> crate::Result<TensorHandle> {
+    let (c, h, w) = image_shape(input, "warp input")?;
+    let out_len = check_len(&[c, nh, nw], "warp output")?;
+    if c * h * w == 0 {
+        return Err(crate::Error::InvalidInput(format!(
+            "warp: the source image {:?} is empty",
+            input.shape()
+        )));
+    }
+    if out_len == 0 {
+        let shape = with_size(input, nh, nw);
+        return Ok(proto::empty(ctx.client(), shape, f32_storage()));
+    }
+    let (edge, outside) = match border_mode.map(split_border) {
+        Some((border, value)) => (Edge::Blend(border), value),
+        None => (Edge::Cut, 0.0),
+    };
+    let nearest = match typ {
+        WarpType::Affine => NearestRule::HalfUp,
+        WarpType::Perspective => NearestRule::HalfEven,
+    };
+    let how = Sampling::new(interpolation, nearest, edge);
+    project(
+        ctx,
+        input,
+        (nw, nh),
+        matrix.as_flattened(),
+        outside,
+        how,
+        "warp",
+    )
+}
+
+/// Samples every plane of `input` at `(map_x, map_y)`, as `cv2.remap` with
+/// `CV_32FC1` maps, of which the output takes its size.
+///
+/// * `map_x`, `map_y`: `[height, width]`, source pixels. A NaN lies outside
+///   the image, like any coordinate far from it. `cv2` rounds the coordinates
+///   to 1/32 pixel, except for bilinear samples, and this does not.
+///
+/// An empty map gives an empty result, an empty image is then an error.
+pub fn remap(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    map_x: &TensorHandle,
+    map_y: &TensorHandle,
+    interpolation: Interpolation,
+    border_mode: BorderMode<f32>,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let (c, h, w) = image_shape(input, "remap input")?;
+    let (nh, nw) = match (&map_x.shape()[..], &map_y.shape()[..]) {
+        (&[nh, nw], other) if other == [nh, nw] => (nh, nw),
+        (x, y) => {
+            return Err(crate::Error::InvalidInput(format!(
+                "remap: the maps must be [height, width] and alike, got {x:?} and {y:?}"
+            )));
+        }
+    };
+    let out_len = check_len(&[c, nh, nw], "remap output")?;
+    let output = proto::empty(client, with_size(input, nh, nw), f32_storage());
+    if out_len == 0 {
+        return Ok(output);
+    }
+    if h * w == 0 {
+        return Err(crate::Error::InvalidInput(
+            "remap: cannot sample an empty image".into(),
+        ));
+    }
+    let (border, outside) = split_border(border_mode);
+    let cubes = tile_cubes(c, nh, nw, "remap output")?;
+    unsafe {
+        sampling::remap_kernel::launch_unchecked(
+            client,
+            cubes,
+            tile_dim(),
+            proto::packed(client, input).into_arg(),
+            proto::packed(client, map_x).into_arg(),
+            proto::packed(client, map_y).into_arg(),
+            output.clone().into_arg(),
+            w as i32,
+            h as i32,
+            nw as i32,
+            nh as i32,
+            outside,
+            Sampling::new(interpolation, NearestRule::HalfEven, Edge::Blend(border)),
+        )
+    };
+    Ok(output)
+}
+
+/// Undistorts and rectifies every plane of `input`, as `cv2.remap` with the
+/// maps of `cv2.initUndistortRectifyMap`, without building them.
+///
+/// The output has the size of `new_intrinsics`, which with `rectification`
+/// must be invertible. The coordinates are computed in `f32`, which puts them
+/// within about 1e-4 pixel of OpenCV's at 1080p.
+#[allow(clippy::too_many_arguments)]
+pub fn undistort(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    intrinsics: &CameraIntrinsics,
+    distortion: &Distortion,
+    rectification: &nalgebra::Matrix3<f64>,
+    new_intrinsics: &CameraIntrinsics,
+    interpolation: Interpolation,
+    border_mode: BorderMode<f32>,
+) -> crate::Result<TensorHandle> {
+    let (c, h, w) = image_shape(input, "undistort input")?;
+    let (nw, nh) = (
+        new_intrinsics.width as usize,
+        new_intrinsics.height as usize,
+    );
+    if check_len(&[c, nh, nw], "undistort output")? == 0 {
+        let shape = with_size(input, nh, nw);
+        return Ok(proto::empty(ctx.client(), shape, f32_storage()));
+    }
+    if h * w == 0 {
+        return Err(crate::Error::InvalidInput(
+            "undistort: cannot sample an empty image".into(),
+        ));
+    }
+    let singular = |what: &str| {
+        crate::Error::InvalidInput(format!(
+            "undistort: {what} has no inverse, so no map exists"
+        ))
+    };
+    let from_new = new_intrinsics
+        .try_inverse_matrix()
+        .ok_or_else(|| singular("new_intrinsics"))?;
+    let unrotate = rectification
+        .try_inverse()
+        .ok_or_else(|| singular("rectification"))?;
+    // nalgebra iterates by column.
+    let normalise = (unrotate * from_new).transpose();
+    let (k, d) = (intrinsics, distortion);
+    let camera = [k.fx, k.fy, k.cx, k.cy, d.k1, d.k2, d.k3, d.p1, d.p2];
+    let projection: Vec<f32> = normalise.iter().chain(&camera).map(|&v| v as f32).collect();
+
+    let (border, outside) = split_border(border_mode);
+    let how = Sampling::new(interpolation, NearestRule::HalfEven, Edge::Blend(border));
+    project(ctx, input, (nw, nh), &projection, outside, how, "undistort")
 }

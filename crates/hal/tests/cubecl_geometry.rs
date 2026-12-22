@@ -496,3 +496,351 @@ fn every_resize_filter_keeps_what_it_must() {
     }
     check(failures);
 }
+
+// ----------------------------------------------------- warp, remap, undistort
+
+/// The 7x5 image the remap values were taken from.
+fn small_image() -> Vec<f32> {
+    (0..35)
+        .map(|i| {
+            let (x, y) = (i % 7, i / 7);
+            ((x * 37 + y * 61 + x * y * 13) % 97) as f32 - 20.5
+        })
+        .collect()
+}
+
+/// Map coordinates inside, on, just past and far past every edge. They are
+/// multiples of 1/32, the grid `cv2.remap` rounds to.
+#[rustfmt::skip]
+const MAP_X: [f32; 30] = [
+    -9.0, -2.5, -0.25, 0.0, 1.75, 3.5, 5.96875, 6.25, 7.0, 15.5,
+    -6.9375, -3.3125, 10.21875, 4.96875, -6.75, 1.40625, 2.5, -5.15625, 8.625, -6.28125,
+    0.375, 3.40625, 1.34375, 5.09375, 8.71875, 13.9375, -2.1875, 6.5625, 7.71875, -1.96875,
+];
+#[rustfmt::skip]
+const MAP_Y: [f32; 30] = [
+    -6.5, -1.0, -0.5, 0.0, 2.25, 3.5, 4.0, 4.75, 11.0, 2.0,
+    -6.96875, 10.53125, -1.625, -1.34375, 9.0625, 3.53125, 1.46875, 6.90625, -6.46875, 5.71875,
+    -0.25, -5.375, 4.875, 9.78125, -3.28125, 4.34375, -1.625, 6.34375, 6.0, -3.0625,
+];
+
+/// `cv2.remap(small_image, MAP_X, MAP_Y, interpolation, border, 7.5)`.
+#[rustfmt::skip]
+const REMAP: [(Interpolation, BorderMode<f32>, [f32; 30]); 20] = [
+    (Nearest, Constant(7.5), [7.5, 7.5, -20.5, -20.5, 33.5, -2.5, -18.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 21.5, 43.5, 7.5, 7.5, 7.5, -20.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5]),
+    (Nearest, Replicate, [-20.5, -20.5, -20.5, -20.5, 33.5, -2.5, -18.5, -18.5, -18.5, -5.5, -20.5, 29.5, 7.5, 67.5, 29.5, 21.5, 43.5, 29.5, 7.5, 29.5, -20.5, -6.5, 21.5, -10.5, 7.5, -18.5, -20.5, -18.5, -18.5, -20.5]),
+    (Nearest, Reflect, [-10.5, 16.5, -20.5, -20.5, 33.5, -2.5, -18.5, -18.5, 49.5, 33.5, 36.5, 43.5, -3.5, 67.5, 7.5, 21.5, 43.5, 62.5, -2.5, 57.5, -20.5, 5.5, 21.5, 67.5, 62.5, 29.5, -6.5, 36.5, 57.5, 67.5]),
+    (Nearest, Wrap, [-10.5, -10.5, -20.5, -20.5, 33.5, -2.5, -18.5, 7.5, 40.5, 33.5, 65.5, 46.5, 2.5, -10.5, 29.5, 21.5, 43.5, 33.5, 13.5, -6.5, -20.5, -6.5, 16.5, 67.5, 33.5, 29.5, 57.5, 40.5, -6.5, 28.5]),
+    (Nearest, Reflect101, [-0.5, 43.5, -20.5, -20.5, 33.5, -2.5, -18.5, 36.5, 57.5, 62.5, -0.5, 2.5, 33.5, -0.5, -0.5, 21.5, 43.5, -0.5, -0.5, -5.5, -20.5, 2.5, 44.5, 28.5, 2.5, 13.5, 33.5, 28.5, 62.5, 23.5]),
+    (Linear, Constant(7.5), [7.5, 7.5, -3.0, -20.5, 38.6875, -3.25, -18.25, 2.625, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 26.5557, 18.3594, 7.5, 7.5, 7.5, -3.0938, 7.5, 8.9062, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5]),
+    (Linear, Replicate, [-20.5, -20.5, -20.5, -20.5, 38.6875, -3.25, -18.25, -18.5, -18.5, -5.5, -20.5, 29.5, 7.5, 66.3438, 29.5, 26.5557, 18.3594, 29.5, 7.5, 29.5, -6.625, 8.5312, 18.75, -11.25, 7.5, -18.5, -20.5, -18.5, -18.5, -20.5]),
+    (Linear, Reflect, [23.5, 35.0, -20.5, -20.5, 38.6875, -3.25, -18.25, -18.5, 49.5, 50.5, 36.0684, 31.5957, 6.7227, 43.8711, 22.5, 26.5557, 18.3594, 51.2051, 1.7656, 33.4971, -6.625, 2.25, 18.75, 61.875, 38.8574, 29.5, 10.5859, 22.0625, 51.5938, 64.2578]),
+    (Linear, Wrap, [23.5, -6.5, 2.0, -20.5, 38.6875, -3.25, -18.25, -1.25, 40.5, 50.5, 63.0879, 25.2793, 0.0977, 12.2227, 25.0781, 26.5557, 18.3594, 38.5195, 23.4727, 6.543, 1.6562, 6.1758, 27.9102, 45.8789, 39.2305, 10.9453, 23.6562, 29.2051, 6.7188, 25.7891]),
+    (Linear, Reflect101, [-2.0, 20.0, 8.75, -20.5, 38.6875, -3.25, -18.25, 27.1875, 57.5, 31.0, 3.3672, 6.8359, 37.7969, 10.7979, 12.5, 26.5557, 18.3594, 8.8008, 19.4336, 14.8467, 0.75, 5.6406, 34.9648, 20.6914, -1.5342, 17.7168, 29.9609, 16.2891, 52.9375, 23.5059]),
+    (Cubic, Constant(7.5), [7.5, 7.5, -10.533, -20.5, 44.7943, -12.8682, -18.8843, 1.3055, 7.5, 7.5, 7.5, 7.5, 7.5, 0.788, 7.5, 24.7802, 13.3087, 7.5, 7.5, 7.5, -11.9672, 7.5, 8.4608, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5, 7.5]),
+    (Cubic, Replicate, [-20.5, -20.5, -30.9517, -20.5, 44.7943, -12.3057, -18.3124, -21.2291, -18.5, -5.5, -20.5, 29.5, 7.5, 67.9523, 29.5, 23.7315, 13.3087, 29.5, 7.5, 29.5, -12.7567, -1.0512, 18.2827, -11.5739, 7.5, -24.6067, -20.5, -19.146, -18.5, -20.5]),
+    (Cubic, Reflect, [26.2188, 44.0938, -39.3555, -20.5, 44.7943, -12.3057, -18.3124, -27.1023, 49.5, 59.5938, 37.3187, 36.9004, 2.566, 43.875, 21.7738, 23.7315, 13.3087, 59.2439, -3.8706, 46.0527, -13.8069, 4.8296, 16.9855, 73.3062, 48.7495, 23.6641, 1.0496, 19.8841, 60.3398, 68.7502]),
+    (Cubic, Wrap, [18.9062, -6.5, -10.8628, -20.5, 44.7943, -12.4375, -19.3682, -15.0301, 40.5, 59.5938, 66.1758, 24.3602, -3.5351, 4.3104, 29.1592, 21.6054, 13.3087, 42.4424, 18.7098, -6.7773, -6.8927, -0.6169, 36.2002, 54.6524, 46.0225, 3.8277, 22.515, 37.1246, -0.1527, 24.0789]),
+    (Cubic, Reflect101, [-2.0, 20.0, 4.9923, -20.5, 44.7943, -10.5625, -18.4884, 30.8069, 57.5, 31.0, -0.6771, 1.5609, 43.07, 0.4274, 5.9443, 22.0026, 13.3087, 0.7501, 21.4362, 7.7723, -8.8336, -1.5114, 32.397, 13.853, -7.4425, 15.9388, 29.2522, 5.2793, 62.0042, 23.4598]),
+    (Lanczos, Constant(7.5), [7.5, 7.5, -13.936, -20.5, 49.8624, -16.178, -18.8847, -0.5204, 7.5, 7.5, 7.5, 7.5, 7.5, -3.8102, 7.5, 17.5392, 7.286, 7.5, 7.5, 7.5, -16.3058, 7.5, 8.5592, 7.5, 7.5046, 7.5, 7.7823, 6.6648, 7.5, 7.4982]),
+    (Lanczos, Replicate, [-20.5, -20.9673, -33.9905, -20.5, 49.4994, -15.5351, -18.3541, -23.6929, -18.5, -5.5, -20.5, 29.5, 9.6158, 64.6787, 29.5, 18.7202, 7.8549, 29.4796, 7.0048, 30.911, -16.9863, -7.1745, 18.4096, -11.43, 7.2026, -28.2102, -18.2214, -19.885, -18.2933, -20.3838]),
+    (Lanczos, Reflect, [28.2931, 47.3404, -49.2426, -20.5, 49.2166, -17.1857, -18.3248, -31.4821, 49.5, 64.6343, 39.642, 38.1704, 4.0628, 41.5153, 23.4334, 19.5065, 7.9212, 60.9643, -6.8075, 50.7494, -16.2678, 10.0408, 18.6592, 76.1505, 52.1172, 15.5281, -0.8686, 8.8689, 62.7814, 69.0954]),
+    (Lanczos, Wrap, [11.8779, -3.8605, -21.8128, -20.5, 50.7786, -14.5462, -19.363, -23.2903, 40.5, 64.5292, 67.8355, 15.9225, -4.7914, -1.3526, 28.8704, 11.1687, 6.94, 44.6323, 9.4782, -12.3792, -9.0018, -1.9139, 41.1642, 53.0578, 48.3884, -4.0722, 16.9819, 42.4925, -5.8056, 21.3153]),
+    (Lanczos, Reflect101, [-1.7172, 19.9621, 5.2634, -20.5, 51.8122, -10.5439, -18.488, 30.0237, 57.5, 31.3663, -1.6461, -1.5967, 46.3149, -8.1394, 3.9431, 18.1536, 7.7945, -2.1152, 26.1093, 7.9589, -10.337, -6.0738, 28.8024, 5.8475, -8.7678, 15.3357, 24.3842, -2.6812, 65.6594, 22.8341]),
+];
+
+#[test]
+fn remap_matches_opencv() {
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        let img = upload(&ctx, &small_image(), &[5, 7]);
+        // The second plane differs by a constant, which every filter keeps.
+        let mut planes = small_image();
+        planes.extend(small_image().iter().map(|v| v + 32.0));
+        let planes = upload(&ctx, &planes, &[2, 5, 7]);
+        let (mx, my) = (
+            upload(&ctx, &MAP_X, &[3, 10]),
+            upload(&ctx, &MAP_Y, &[3, 10]),
+        );
+        for (interpolation, border, want) in &REMAP {
+            let label = format!("{rt} {interpolation:?} {border:?}");
+            let out = geo::remap(&ctx, &img, &mx, &my, *interpolation, *border).unwrap();
+            assert_eq!(out.shape()[..], [3, 10]);
+            compare(
+                &mut failures,
+                label.clone(),
+                &download(&ctx, &out),
+                want,
+                TOL,
+            );
+
+            if matches!(border, Constant(_)) {
+                continue;
+            }
+            let out = geo::remap(&ctx, &planes, &mx, &my, *interpolation, *border).unwrap();
+            assert_eq!(out.shape()[..], [2, 3, 10]);
+            let mut both = want.to_vec();
+            both.extend(want.iter().map(|v| v + 32.0));
+            compare(
+                &mut failures,
+                label + " planes",
+                &download(&ctx, &out),
+                &both,
+                TOL,
+            );
+        }
+    }
+    check(failures);
+}
+
+/// A coordinate that is not finite, or far outside `i32`, samples the constant
+/// border exactly, as in `cv2.remap`, and never reads out of bounds.
+#[test]
+fn remap_of_a_coordinate_that_is_not_finite() {
+    let (nan, inf) = (f32::NAN, f32::INFINITY);
+    let mx = [nan, inf, -inf, 1.0, 1.0, 1e30, -3e9, 1.0];
+    let my = [1.0, 1.0, 1.0, nan, inf, 1.0, 1.0, 1.0];
+    let mut want = [7.5f32; 8];
+    want[7] = small_image()[8];
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        let img = upload(&ctx, &small_image(), &[5, 7]);
+        let (mx, my) = (upload(&ctx, &mx, &[1, 8]), upload(&ctx, &my, &[1, 8]));
+        for interpolation in INTERPOLATIONS {
+            for border in BORDERS {
+                let out = geo::remap(&ctx, &img, &mx, &my, interpolation, border).unwrap();
+                let got = download(&ctx, &out);
+                let label = format!("{rt} {interpolation:?} {border:?}");
+                if border == Constant(7.5) {
+                    compare(&mut failures, label, &got, &want, 0.0);
+                } else if !got.iter().all(|v| small_image().contains(v)) {
+                    failures.push(format!("{label}: {got:?} is not made of pixels"));
+                }
+            }
+        }
+    }
+    check(failures);
+}
+
+/// Inverse map whose coordinates are multiples of 1/4, half of them ties for
+/// the nearest rule, reaching past the image on two sides.
+const AFFINE: [[f32; 3]; 3] = [[0.5, 0.25, -3.0], [-0.25, 0.75, 5.5], [0.0, 0.0, 1.0]];
+
+/// `cv2.warpAffine(texture, AFFINE, (41, 29), interpolation |
+/// WARP_INVERSE_MAP, border, 7.5)` at `at_size((41, 29))`.
+#[rustfmt::skip]
+const WARP: [(Interpolation, BorderMode<f32>, [f32; 10]); 20] = [
+    (Nearest, Constant(7.5), [7.5, 7.5, 49.0, 52.0, 93.0, 112.0, 252.0, 141.0, 12.0, 216.0]),
+    (Nearest, Replicate, [177.0, 107.0, 49.0, 52.0, 93.0, 112.0, 252.0, 141.0, 12.0, 216.0]),
+    (Nearest, Reflect, [40.0, 251.0, 49.0, 52.0, 93.0, 112.0, 252.0, 141.0, 12.0, 216.0]),
+    (Nearest, Wrap, [215.0, 78.0, 49.0, 52.0, 93.0, 112.0, 252.0, 141.0, 12.0, 216.0]),
+    (Nearest, Reflect101, [168.0, 118.0, 49.0, 52.0, 93.0, 112.0, 252.0, 141.0, 12.0, 216.0]),
+    (Linear, Constant(7.5), [7.5, 7.5, 101.5, 118.5, 108.0, 180.125, 175.75, 148.5625, 43.5, 209.75]),
+    (Linear, Replicate, [204.5, 107.0, 101.5, 118.5, 108.0, 180.125, 175.75, 148.5625, 43.5, 209.75]),
+    (Linear, Reflect, [137.5, 184.5, 101.5, 118.5, 108.0, 180.125, 175.75, 148.5625, 43.5, 209.75]),
+    (Linear, Wrap, [227.5, 135.5, 101.5, 118.5, 108.0, 180.125, 175.75, 148.5625, 43.5, 209.75]),
+    (Linear, Reflect101, [84.5, 177.0, 101.5, 118.5, 108.0, 180.125, 175.75, 148.5625, 43.5, 209.75]),
+    (Cubic, Constant(7.5), [7.5, 7.5, 106.375, 112.3125, 114.6562, 214.1771, 170.5081, 165.8804, 26.6846, 216.1016]),
+    (Cubic, Replicate, [212.6562, 107.0, 106.375, 112.3125, 114.6562, 214.1771, 170.5081, 165.8804, 26.6846, 216.1016]),
+    (Cubic, Reflect, [131.2188, 192.0938, 106.375, 112.3125, 114.6562, 214.1771, 170.5081, 165.8804, 26.6846, 216.1016]),
+    (Cubic, Wrap, [250.2812, 141.3125, 106.375, 112.3125, 114.6562, 214.1771, 170.5081, 165.8804, 26.6846, 216.1016]),
+    (Cubic, Reflect101, [75.4062, 179.8125, 106.375, 112.3125, 114.6562, 214.1771, 170.5081, 165.8804, 26.6846, 216.1016]),
+    (Lanczos, Constant(7.5), [7.5, 7.5, 105.7237, 103.0036, 127.1661, 221.3513, 150.1339, 167.6668, 14.8139, 217.1209]),
+    (Lanczos, Replicate, [217.7812, 107.0, 105.7237, 103.0036, 127.1661, 221.3513, 148.8341, 167.6668, 14.8139, 217.1209]),
+    (Lanczos, Reflect, [134.3249, 189.3856, 105.7237, 103.0036, 127.1661, 221.3513, 148.8341, 167.6668, 14.8139, 217.1209]),
+    (Lanczos, Wrap, [263.7878, 137.5425, 105.7237, 103.0036, 127.1661, 221.3513, 150.0125, 167.6668, 14.8139, 217.1209]),
+    (Lanczos, Reflect101, [61.2915, 180.9473, 105.7237, 103.0036, 127.1661, 221.3513, 147.3228, 167.6668, 14.8139, 217.1209]),
+];
+
+#[test]
+fn warp_matches_opencv() {
+    let size = (41, 29);
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        let img = upload(&ctx, &texture(H * W), &[H, W]);
+        for (interpolation, border, want) in &WARP {
+            let typ = WarpType::Affine;
+            let out = geo::warp_with(&ctx, &img, &AFFINE, size, typ, *interpolation, *border);
+            let got = sampled(&download(&ctx, &out.unwrap()), size.0, &at_size(size));
+            let label = format!("{rt} {interpolation:?} {border:?}");
+            compare(&mut failures, label, &got, want, TOL);
+        }
+        // `warp` is bilinear with 0 outside, not blended across the edge.
+        let out = geo::warp(&ctx, &img, &AFFINE, size, WarpType::Affine).unwrap();
+        let got = sampled(&download(&ctx, &out), size.0, &at_size(size));
+        let mut want = WARP[5].2;
+        want[..2].fill(0.0);
+        compare(&mut failures, format!("{rt} warp"), &got, &want, TOL);
+
+        // On the ramp 3x + 5y - 40 a bilinear sample is that of its
+        // coordinates, here those of cv2.perspectiveTransform.
+        let ramp: Vec<f32> = (0..50 * 60)
+            .map(|i| 3.0 * (i % 60) as f32 + 5.0 * (i / 60) as f32 - 40.0)
+            .collect();
+        let ramp = upload(&ctx, &ramp, &[50, 60]);
+        let m = [[1.1, 0.2, -3.0], [-0.1, 0.9, 2.0], [0.002, -0.003, 1.0]];
+        let mut want = [
+            -39.0, 64.6296, 116.9869, 216.8273, 88.6573, 32.7363, 58.2676, 85.4432, 152.678,
+            38.3333,
+        ];
+        // Those two are left of and above the ramp.
+        want[..2].fill(0.0);
+        let out = geo::warp(&ctx, &ramp, &m, size, WarpType::Perspective).unwrap();
+        let got = sampled(&download(&ctx, &out), size.0, &at_size(size));
+        compare(&mut failures, format!("{rt} perspective"), &got, &want, TOL);
+    }
+    check(failures);
+}
+
+#[test]
+fn warp_matches_the_cpu_backend_at_every_pixel() {
+    let cpu = CpuBackend::new().unwrap();
+    let mut failures = Vec::new();
+    let nan = f32::NAN;
+    let matrices: [[[f32; 3]; 3]; 7] = [
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        AFFINE,
+        // Coordinates within the 1/64 pixel that counts as on the edge.
+        [[1.0, 0.0, -0.01], [0.0, 1.0, 0.015], [0.0, 0.0, 1.0]],
+        // A last row that is not 0 0 1, which the CPU divides by even for
+        // an affine warp.
+        [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+        // The denominator is 0 along x = 8, and negative beyond.
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.125, 0.0, 1.0]],
+        [[0.0; 3]; 3],
+        [[nan, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    ];
+    for (rt, ctx) in runtimes() {
+        for (h, w) in SIZES {
+            let data = fractional(3 * h * w);
+            let img = upload(&ctx, &data, &[3, h, w]);
+            let cpu_img = cpu_tensor(&data, 3, h, w);
+            for m in &matrices {
+                for typ in [WarpType::Affine, WarpType::Perspective] {
+                    let out = geo::warp(&ctx, &img, m, (33, 18), typ).unwrap();
+                    assert_eq!(out.shape()[..], [3, 18, 33]);
+                    let want = cpu.warp(&cpu_img, m, (33, 18), typ).unwrap();
+                    let label = format!("{rt} {h}x{w} {m:?} {typ:?}");
+                    let want = want.as_slice().unwrap();
+                    compare(&mut failures, label, &download(&ctx, &out), want, TOL);
+                }
+            }
+        }
+    }
+    check(failures);
+}
+
+/// Maps from `cv2.initUndistortRectifyMap(K, D, R, N, (9, 6), CV_32FC1)` with
+/// all five distortion coefficients and a rotation, the values of
+/// `gpu_remap_undistort.rs`. On the ramp `3x + 5y - 40` a bilinear sample is
+/// `3 mx + 5 my - 40`; on `100y + x` a nearest sample names its pixel.
+#[test]
+fn undistort_matches_opencv() {
+    #[rustfmt::skip]
+    let linear = [
+        -20.0296, -10.7758, -0.5464, 10.5629, 22.3974, 34.7543, 47.3979, 60.0776, 72.5478,
+        0.219, 10.1097, 20.9158, 32.5151, 44.729, 57.3355, 70.0848, 82.7196, 94.9947,
+        21.6963, 32.2319, 43.5983, 55.6475, 68.1787, 80.9531, 93.7107, 106.1913, 118.1552,
+        44.0218, 55.1755, 67.0555, 79.4895, 92.2575, 105.1072, 117.7725, 129.9951, 141.5459,
+        66.7526, 78.4629, 90.7805, 103.512, 116.4212, 129.2467, 141.7212, 153.5932, 164.6492,
+        89.4225, 101.596, 114.2497, 127.1725, 140.117, 152.8174, 165.0103, 176.4562, 186.9622,
+    ];
+    #[rustfmt::skip]
+    let nearest = [
+        301.0, 305.0, 209.0, 213.0, 218.0, 222.0, 127.0, 131.0, 235.0,
+        801.0, 705.0, 709.0, 613.0, 618.0, 623.0, 627.0, 631.0, 636.0,
+        1201.0, 1205.0, 1109.0, 1114.0, 1118.0, 1023.0, 1027.0, 1032.0, 1036.0,
+        1601.0, 1605.0, 1609.0, 1614.0, 1518.0, 1523.0, 1528.0, 1532.0, 1536.0,
+        2101.0, 2105.0, 2010.0, 2014.0, 2019.0, 2023.0, 2028.0, 1932.0, 1937.0,
+        2502.0, 2506.0, 2510.0, 2514.0, 2519.0, 2424.0, 2428.0, 2432.0, 2337.0,
+    ];
+    let (h, w) = (30usize, 40usize);
+    let ramp = |fx: f32, fy: f32, offset: f32| -> Vec<f32> {
+        (0..h * w)
+            .map(|i| fx * (i % w) as f32 + fy * (i / w) as f32 + offset)
+            .collect()
+    };
+    let k = CameraIntrinsics::new(42.0, 40.0, 19.5, 14.5, w as u32, h as u32);
+    let new_k = CameraIntrinsics::new(9.0, 8.5, 4.5, 3.0, 9, 6);
+    let d = Distortion::new(-0.28, 0.09, 0.004, -0.006, -0.012);
+    #[rustfmt::skip]
+    let r = nalgebra::Matrix3::new(
+        0.9983005382651491, -0.05026824436148817, -0.02948116192295254,
+        0.04966843433742315, 0.9985504591085095, -0.020737098269863537,
+        0.030480845296394242, 0.019237573209700987, 0.9993502058072629,
+    );
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        let sum = upload(&ctx, &ramp(3.0, 5.0, -40.0), &[h, w]);
+        let names = upload(&ctx, &ramp(1.0, 100.0, 0.0), &[h, w]);
+        for (img, interpolation, want, tol) in [
+            (&sum, Linear, &linear, TOL),
+            (&names, Nearest, &nearest, 0.0),
+        ] {
+            for border in BORDERS {
+                let out = geo::undistort(&ctx, img, &k, &d, &r, &new_k, interpolation, border);
+                let out = out.unwrap();
+                assert_eq!(out.shape()[..], [6, 9]);
+                let label = format!("{rt} {interpolation:?} {border:?}");
+                compare(&mut failures, label, &download(&ctx, &out), want, tol);
+            }
+        }
+    }
+    check(failures);
+}
+
+/// With maps that reach past the image, `undistort` samples what `remap` does
+/// with the same coordinates, for every filter and border.
+#[test]
+fn undistort_samples_as_remap_does() {
+    let (h, w) = (21usize, 26usize);
+    let k = CameraIntrinsics::new(20.0, 22.0, 12.0, 10.0, w as u32, h as u32);
+    let new_k = CameraIntrinsics::new(16.0, 16.0, 20.0, 14.0, 37, 29);
+    let d = Distortion::new(0.1, -0.02, 0.003, 0.002, 0.001);
+    let (mut mx, mut my) = (Vec::new(), Vec::new());
+    for i in 0..37 * 29 {
+        let (x, y) = (
+            ((i % 37) as f64 - 20.0) / 16.0,
+            ((i / 37) as f64 - 14.0) / 16.0,
+        );
+        let r2 = x * x + y * y;
+        let radial = 1.0 + r2 * (0.1 + r2 * (-0.02 + r2 * 0.001));
+        let xd = x * radial + 2.0 * 0.003 * x * y + 0.002 * (r2 + 2.0 * x * x);
+        let yd = y * radial + 0.003 * (r2 + 2.0 * y * y) + 2.0 * 0.002 * x * y;
+        mx.push((20.0 * xd + 12.0) as f32);
+        my.push((22.0 * yd + 10.0) as f32);
+    }
+    assert!(mx.iter().any(|&x| x < -10.0) && my.iter().any(|&y| y > 30.0));
+    // A nearest sample this close to a tie may fall on either side of it.
+    let is_tie = |c: f32| (c - c.floor() - 0.5).abs() < 1e-4;
+    let ties: Vec<bool> = mx
+        .iter()
+        .zip(&my)
+        .map(|(&x, &y)| is_tie(x) || is_tie(y))
+        .collect();
+    assert!(ties.iter().filter(|&&tie| tie).count() < 10);
+    let r = nalgebra::Matrix3::identity();
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        let img = upload(&ctx, &fractional(3 * h * w), &[3, h, w]);
+        let (mx, my) = (upload(&ctx, &mx, &[29, 37]), upload(&ctx, &my, &[29, 37]));
+        for interpolation in INTERPOLATIONS {
+            for border in BORDERS {
+                let want = geo::remap(&ctx, &img, &mx, &my, interpolation, border).unwrap();
+                let got = geo::undistort(&ctx, &img, &k, &d, &r, &new_k, interpolation, border);
+                let (mut got, want) = (download(&ctx, &got.unwrap()), download(&ctx, &want));
+                if interpolation == Nearest {
+                    for (i, v) in got.iter_mut().enumerate() {
+                        if ties[i % ties.len()] {
+                            *v = want[i];
+                        }
+                    }
+                }
+                let label = format!("{rt} {interpolation:?} {border:?}");
+                // f32 against f64 coordinates, times a slope of 255 a pixel.
+                compare(&mut failures, label, &got, &want, 5e-3);
+            }
+        }
+    }
+    check(failures);
+}
