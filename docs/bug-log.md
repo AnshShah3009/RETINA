@@ -526,8 +526,7 @@ rather than a defect. `score_ransac` is the scorer that works.
 ### Also recorded there
 
 `plot::Figure::subplot()` accepts an index and discards it — no panel layout exists;
-`video`'s `MOG2::new` has two inert parameters; `hal`'s `compute_distance_field` is
-neither signed nor a surface distance; `hal`'s `build_kdtree` returns Morton codes
+`hal`'s `compute_distance_field` is neither signed nor a surface distance; `hal`'s `build_kdtree` returns Morton codes
 rather than a tree; `optimize`'s `Isam2` config is accepted and ignored; `3d` has two
 "different" normal algorithms that ignore their distinguishing parameters; and
 `runtime::best_runner` drops the GPU/CPU distinction its `_gpu_wait` siblings return.
@@ -1364,6 +1363,9 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | `stereo_match.wgsl` returned `min_disparity` for pixels with no testable candidate and compared clamped windows past the right edge | Comparing the GPU kernel with the CPU backend for positive and negative disparity ranges | Start from -1 and skip windows outside the right image (`crates/hal/tests/gpu_matching_vs_cpu.rs`) |
 | GPU `tsdf_extract_mesh` read back as many vertices as were counted, past the end of the buffer, when the mesh exceeded `max_triangles`; the last triangle that fits was never written | Reading the shader's atomic counter against the host readback | Limit the count to the buffer, `<=` in the shader, early return for 0 (`crates/hal/tests/tsdf_extract_mesh_surface.rs`) |
 | `spatial_gpu::batch_radius_search` searched the 1024 nearest points only, so larger neighbourhoods were cut without an error | Reading the kernel for silent limits | Filter the whole cloud by radius, then sort (`crates/hal/tests/spatial_gpu_tests.rs`) |
+| GPU Gaussian blur read 0 outside the image for every constant border, and GPU Sobel had no border argument at all | comparison with OpenCV 5.1 copyMakeBorder + filter | border mode and value passed to both shaders; `*_with_border` on `ComputeContext` |
+| `stereo_match` ignored the requested method, so `SgmMatcher` returned one-pixel winner-take-all disparities whenever a GPU was present; even block sizes used one row and column too many on the GPU | reading the kernel, then a CPU/GPU comparison | `NotSupported` for semi-global matching; window of `block_size` samples; negative counts clamped to 0 |
+| `compute_sift_descriptors` lacked the Gaussian weight and interpolation on the CPU, interpolated half a cell off on the GPU, and used a small window and reversed orientation bins on both | comparison with cv2.SIFT 5.1 | both follow `calcSIFTDescriptor` |
 
 ### cv-imgproc, cv-photo, cv-video
 
@@ -1373,6 +1375,11 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | `tonemap_drago` clamped mapped values to 1 before dividing by their maximum, so radiances from 0.35 to 1.0 all came out as 1.0 | comparison with `cv2.createTonemapDrago` 4.13 | Mapped values are kept unclamped until normalisation. `crates/photo/tests/drago_opencv_parity.rs` |
 | `inpaint_ns` seeded only the outermost layer of a hole; deeper masked pixels kept their damaged value, which diffused into the fill and stayed for good on the image edge (0.0 or 1.0 at the same pixel for a black or white hole) | filling the same hole with different content; `cv2.inpaint(..., INPAINT_NS)` 4.13 ignores it | The hole is seeded layer by layer from its rim, never reading a masked value. `crates/photo/tests/inpaint_ns_ignores_hole_content.rs` |
 | The gray, RGB, depth and joint bilateral filters replaced a sigma `<= 0` by 1 where OpenCV returns a copy, and `joint_bilateral_filter` weighted guidance colour by the L2 distance where OpenCV uses L1 (1.602 instead of 1.370 on a two-pixel case) | `cv2.bilateralFilter` 4.13 for the sigmas; the closed-form L1 weight for the joint filter | All four return the input for a non-positive sigma; the joint filter shares the RGB filter's L1 table. `tests/bilateral_sigma_and_guidance.rs`, `tests/bilateral_gray_opencv_parity.rs` |
+| `gaussian_blur_ctx` on a GPU runner ignored its border and replicated the edge; the default `Reflect101` was up to 37 grey levels off along the image edge | GPU against CPU border test | pass the border to the shader; `tests/gpu_filter_borders.rs` |
+| `morphology_ctx` on a GPU runner ignored its border and replicated the edge | GPU against CPU border test | Only `Replicate` goes to the shader, every other border runs on the CPU |
+| `remap` with an infinite map coordinate overflowed the index of the next pixel, and NaN gave 0 whatever the border | multi-channel tests | Clamp coordinates to a finite range before sampling, NaN to the low side as OpenCV does |
+| `Mog2::new` accepted `detect_shadows` and ignored it, and colour frames were an error although the documentation promised a conversion | comparison with OpenCV | OpenCV's MOG2 algorithm in `cv-video` for shadows and colour frames |
+| `sobel_gpu` had no border argument and replicated the edge | GPU against CPU border test | cv-hal's `sobel_with_border`; `tests/gpu_filter_borders.rs` |
 
 ### cv-features, cv-objdetect
 
@@ -1404,6 +1411,8 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | Hand-eye motions about a single axis returned an arbitrary transform | exact views with parallel rotation axes | refuse motions with fewer than two axes; `tests/hand_eye_methods.rs` |
 | SfM and localization compared SIFT descriptors with the Hamming distance: 0/8 views of a rendered orbit registered | rendered scene with known cameras | the distance follows `DescriptorKind`; `cv-sfm` `tests/rendered_scene.rs` |
 | Maps of a wall had relative rotations wrong by up to 40 degrees: the 8-point solver has no unique answer on a plane, and the planar test could not fire | rendered wall with known cameras | `estimate_two_view_geometry`; `cv-sfm` `tests/rendered_scene.rs` |
+| `PoseGraph::optimize` used wrong Jacobians and no damping, so it stopped above the minimum on loops that do not close, and one false loop bent the whole trajectory | comparison with SciPy on a ring that does not close | Levenberg-Marquardt with exact Jacobians, optional robust kernels; `tests/pose_graph_reference.rs` |
+| `Slam` never recognised a place it had left, and mapped it twice | rendered lap with biased depth, 0.71 m of drift | loop closure, 0.18 m; `cv-slam` `tests/loop_closure.rs` |
 
 ### 3D: cv-3d, cv-pointcloud, cv-registration, cv-rendering
 
@@ -1426,6 +1435,7 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | `eigsh` dropped copies of repeated eigenvalues (diag(3,3,1), k=2 gave 3, 1), used an absolute breakdown test, and panicked on NaN (previously logged as read, not measured); `eigs_inverse_power` kept the all-ones start and gave 1 for a shift of 2.9 where 3 is nearest | probes with repeated spectra and scaled matrices against numpy | restart in the orthogonal complement with zero coupling; breakdown relative to the matrix norm; finite-input check; pseudo-random start |
 | `minimize` without a gradient stepped by 1e-8*abs(x), so a start at 1e-10 had gradient 0 and came back unchanged with `converged = true` | probe with starts near 0 against `scipy.optimize.minimize` | SciPy's 3-point step, `eps^(1/3) * max(1, abs(x))` |
 | `math::spatial::KDTree::new` sorted with `partial_cmp().unwrap_or(Equal)`: with NaN points it panicked, or built a tree that gave wrong neighbours for 176 of 200 queries | probe with NaN points against brute force | non-finite points stay out of the tree |
+| `DnnNet::preprocess` made every image grey and copied the luma plane into all input channels, so an RGB model got a wrong picture and no error | comparison with `cv2.dnn.blobFromImage` | three-channel models get R, G and B, one-channel models get BT.601 luma, other channel counts are an error |
 
 ### cv-io, cv-runtime, cv-distributed, cv-plot, cv-eval
 
