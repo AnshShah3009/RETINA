@@ -378,6 +378,14 @@ mod pointcloud {
     /// voxel coordinates by large literals, which overflows in debug builds.
     /// Here the output is `[n, 2]` u32 (hash, point index) with reduced
     /// multipliers, and the caller re-scans the hashes to group points.
+    ///
+    /// BUG(original): the hash does not identify a voxel. The conversion to
+    /// `i32` rounds towards zero, so the cells on either side of each
+    /// coordinate plane are one cell of twice the width, and the reduced
+    /// multipliers collide. A 20k-point surface in `[-2, 2)^2` occupies 423
+    /// voxels of edge 0.25 and gets 299 hashes. The output is unchanged because
+    /// `cubecl_kernels_test.rs` pins it; group by [`voxel_coordinates_kernel`]
+    /// instead.
     #[cube(launch_unchecked)]
     pub fn voxel_hash_kernel(
         points: &Tensor<f32>,
@@ -405,6 +413,34 @@ mod pointcloud {
 
         voxel_keys[idx * 2] = h;
         voxel_keys[idx * 2 + 1] = idx as u32;
+    }
+
+    /// `floor((points[i] - origin) / voxel_size)` per axis, as `i32` bits.
+    ///
+    /// The conversion of NaN or of a value outside `i32` is up to the backend,
+    /// so both are settled first: NaN becomes `i32::MIN`, the rest is clamped.
+    #[cube(launch_unchecked)]
+    pub fn voxel_coordinates_kernel(
+        points: &Tensor<f32>,
+        origin: &Tensor<f32>,
+        coordinates: &mut Tensor<i32>,
+        num_values: usize,
+        voxel_size: f32,
+    ) {
+        let idx = ABSOLUTE_POS;
+        if idx >= num_values {
+            terminate!();
+        }
+        let cell = ((points[idx] - origin[idx % 3]) / voxel_size).floor();
+        // The largest f32 below 2^31.
+        let top = 2147483520.0f32;
+        if cell >= top {
+            coordinates[idx] = top as i32;
+        } else if cell > -2147483648.0f32 {
+            coordinates[idx] = cell as i32;
+        } else {
+            coordinates[idx] = i32::MIN;
+        }
     }
 }
 
@@ -449,9 +485,54 @@ pub fn knn(
     opt::knn(&ctx, points, queries, k, 0.0)
 }
 
+/// Voxel of every point: `floor((p - origin) / voxel_size)` per axis.
+///
+/// Returns `[num_points, 3]`, the bits of an `i32` in each `u32`. Two points are
+/// in the same voxel exactly when their triples are equal, which [`voxel_hash`]
+/// does not guarantee. Open3D's `voxel_down_sample` uses the minimum corner
+/// minus half a voxel as `origin`. A NaN coordinate becomes `i32::MIN`.
+pub fn voxel_coordinates(
+    ctx: &CubeCLContext,
+    points: &TensorHandle,
+    origin: [f32; 3],
+    voxel_size: f32,
+) -> crate::Result<TensorHandle> {
+    let client = &ctx.client;
+    if !(voxel_size > 0.0) {
+        return Err(crate::Error::InvalidInput(format!(
+            "voxel_size must be > 0, got {voxel_size}"
+        )));
+    }
+    let num_points = expect_points(points, "voxel_coordinates points")?;
+    let output = empty_contiguous(client, vec![num_points, 3], u32_storage());
+    if num_points == 0 {
+        return Ok(output);
+    }
+    let origin = tensor_from_slice(client, &origin, vec![3])?;
+
+    unsafe {
+        pointcloud::voxel_coordinates_kernel::launch_unchecked(
+            client,
+            cubes_for(num_points * 3),
+            CubeDim::new_1d(CUBE_DIM),
+            points.clone().into_arg(),
+            origin.into_arg(),
+            output.clone().into_arg(),
+            num_points * 3,
+            voxel_size,
+        )
+    };
+
+    Ok(output)
+}
+
 /// Voxel grid hashing for downsampling.
 ///
 /// Returns a `[num_points, 2]` u32 tensor of `(hash, point_index)`.
+///
+/// BUG(original): distinct voxels share hashes, on both sides of every
+/// coordinate plane and by collision; see [`pointcloud::voxel_hash_kernel`].
+/// Use [`voxel_coordinates`] to group points.
 pub fn voxel_hash(
     ctx: &CubeCLContext,
     points: &TensorHandle,

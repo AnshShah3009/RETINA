@@ -430,6 +430,69 @@ fn morton_codes_of_an_empty_cloud_are_empty() {
 }
 
 // ---------------------------------------------------------------------------
+// Voxel grid
+// ---------------------------------------------------------------------------
+
+/// Open3D's `voxel_down_sample(0.25)` keeps 487 points of the 20k surface, one
+/// per occupied voxel of a grid that starts half a voxel below the minimum.
+#[test]
+fn voxel_coordinates_group_points_like_open3d_voxel_down_sample() {
+    let (points, _) = surface(20_000, 12345);
+    let origin: [f32; 3] = std::array::from_fn(|axis| {
+        let min = points
+            .iter()
+            .skip(axis)
+            .step_by(3)
+            .fold(f32::MAX, |m, &v| m.min(v));
+        min - 0.125
+    });
+    for (name, c) in clients() {
+        let b = be::CubeCLContext::new(c.clone());
+        let p = up_points(&c, &points);
+        let count = |origin| {
+            let cells = down_u32(&c, &be::voxel_coordinates(&b, &p, origin, 0.25).unwrap());
+            let cells: std::collections::HashSet<[u32; 3]> =
+                cells.chunks_exact(3).map(|v| [v[0], v[1], v[2]]).collect();
+            cells.len()
+        };
+        assert_eq!(count(origin), 487, "{name}");
+        assert_eq!(count([0.0; 3]), 423, "{name}");
+    }
+}
+
+#[test]
+fn voxel_coordinates_round_down_and_settle_values_i32_cannot_hold() {
+    #[rustfmt::skip]
+    let points = [
+        -0.5, 0.5, -1.0,
+        2.5, -2.5, 0.0,
+        f32::NAN, f32::INFINITY, f32::NEG_INFINITY,
+        1e12, -1e12, 7.0,
+    ];
+    #[rustfmt::skip]
+    let want = [
+        -1, 0, -1,
+        2, -3, 0,
+        i32::MIN, 2147483520, i32::MIN,
+        2147483520, i32::MIN, 7,
+    ];
+    for (name, c) in clients() {
+        let b = be::CubeCLContext::new(c.clone());
+        let p = up_points(&c, &points);
+        let got = down_u32(&c, &be::voxel_coordinates(&b, &p, [0.0; 3], 1.0).unwrap());
+        assert_eq!(
+            got.iter().map(|&v| v as i32).collect::<Vec<_>>(),
+            want,
+            "{name}"
+        );
+        assert!(be::voxel_coordinates(&b, &p, [0.0; 3], f32::NAN).is_err());
+        let none = up(&c, &[], vec![0, 3]);
+        let cells = be::voxel_coordinates(&b, &none, [0.0; 3], 1.0).unwrap();
+        assert_eq!(cells.shape()[..], [0, 3], "{name}");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Histogram and argmax
 // ---------------------------------------------------------------------------
 
