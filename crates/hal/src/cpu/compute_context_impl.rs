@@ -3872,15 +3872,29 @@ impl ComputeContext for CpuBackend {
         // gaps reuse the same `d² * color_coeff` product. The exp stays
         // `exp(space_term + range_term)`: `exp(a) * exp(b)` is a different
         // f32 and would change output bytes.
+        let mut dist_sqs = Vec::new();
         let mut taps = Vec::new();
         for (jy, j) in (-radius..=radius).enumerate() {
             for (ix, i) in (-radius..=radius).enumerate() {
                 let dist_sq = i * i + j * j;
                 if dist_sq <= radius * radius {
-                    taps.push((jy, ix, T::from_f32(dist_sq as f32) * space_coeff));
+                    taps.push((jy, ix, dist_sq));
+                    dist_sqs.push(dist_sq);
                 }
             }
         }
+        // Taps at the same distance share a spatial factor: the index into
+        // `space_terms` replaces the squared distance.
+        dist_sqs.sort_unstable();
+        dist_sqs.dedup();
+        let space_terms: Vec<T> = dist_sqs
+            .iter()
+            .map(|&d2| T::from_f32(d2 as f32) * space_coeff)
+            .collect();
+        let taps: Vec<(usize, usize, usize)> = taps
+            .into_iter()
+            .map(|(jy, ix, d2)| (jy, ix, dist_sqs.partition_point(|&v| v < d2)))
+            .collect();
         // Source index of each coordinate in `-radius..len + radius`, under
         // OpenCV's default border (reflect-101).
         let border = |len: usize| -> Vec<usize> {
@@ -3900,28 +3914,45 @@ impl ComputeContext for CpuBackend {
             range_term[gap] = T::from_f32((gap * gap) as f32) * color_coeff;
         }
 
+        // On an integer-valued image (the usual u8-derived input) a weight
+        // depends only on the distance and a gap in 0..=255, so each `exp` is
+        // evaluated once: `weights[distance * 256 + gap]`. Filling the table
+        // pays off from about 8 taps per entry.
+        let int_gap = |gap: f32| -> Option<usize> {
+            // A NaN or infinite gap fails the round trip.
+            let i = gap as i32;
+            (i <= 255 && i as f32 == gap).then_some(i as usize)
+        };
+        let entries = space_terms.len() * 256;
+        let weights: Option<Vec<T>> = ((h * w).saturating_mul(taps.len()) >= 8 * entries
+            && src.iter().all(|v| {
+                let v = Float::to_f32(*v);
+                v == v.trunc()
+            }))
+        .then(|| {
+            space_terms
+                .iter()
+                .flat_map(|&space| range_term.iter().map(move |&range| (space + range).exp()))
+                .collect()
+        });
+
         dst.par_chunks_mut(w).enumerate().for_each(|(y, row_out)| {
+            let tap_rows: Vec<&[T]> = (0..=2 * radius as usize)
+                .map(|jy| &src[rows[y + jy] * w..][..w])
+                .collect();
             for x in 0..w {
                 let center_val = src[y * w + x];
                 let mut sum = T::ZERO;
                 let mut norm = T::ZERO;
 
-                for &(jy, ix, space_term) in &taps {
-                    let val = src[rows[y + jy] * w + cols[x + ix]];
-                    let diff = (val - center_val).to_f32();
-                    let range = if diff.is_finite() {
-                        let gap = diff.abs();
-                        let rounded = gap.round();
-                        if gap == rounded && rounded <= 255.0 {
-                            range_term[rounded as usize]
-                        } else {
-                            (val - center_val) * (val - center_val) * color_coeff
-                        }
-                    } else {
-                        (val - center_val) * (val - center_val) * color_coeff
+                for &(jy, ix, space) in &taps {
+                    let val = tap_rows[jy][cols[x + ix]];
+                    let diff = val - center_val;
+                    let weight = match (int_gap(diff.to_f32().abs()), &weights) {
+                        (Some(gap), Some(weights)) => weights[space * 256 + gap],
+                        (Some(gap), None) => (space_terms[space] + range_term[gap]).exp(),
+                        (None, _) => (space_terms[space] + diff * diff * color_coeff).exp(),
                     };
-
-                    let weight = (space_term + range).exp();
                     sum += val * weight;
                     norm += weight;
                 }
