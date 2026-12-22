@@ -1901,3 +1901,186 @@ pub fn pyramid_down(ctx: &AdvancedContext, input: &TensorHandle) -> crate::Resul
     };
     Ok(output)
 }
+
+// ============================================================================
+// Convolution
+// ============================================================================
+
+/// Largest filter whose taps are unrolled.
+const FILTER_MAX_UNROLLED_TAPS: usize = 64;
+
+mod filter {
+    use super::*;
+
+    /// One pixel of the plane that starts at `base`, borders resolved.
+    #[cube]
+    fn pixel(
+        input: &Tensor<f32>,
+        base: i32,
+        width: i32,
+        height: i32,
+        x: i32,
+        y: i32,
+        outside: f32,
+        #[comptime] border: Border,
+    ) -> f32 {
+        let column = border_index(x, width, border);
+        let row = border_index(y, height, border);
+        let mut v = outside;
+        // Only a constant border has an outside.
+        if comptime!(border != Border::Constant) || (column >= 0i32 && row >= 0i32) {
+            v = input[(base + row * width + column) as usize];
+        }
+        v
+    }
+
+    /// A `kw x kh` filter, one 16x16 tile per cube.
+    ///
+    /// The cube copies its tile and the pixels around it that the filter
+    /// reaches into shared memory, which resolves the border once per pixel
+    /// and not once per tap.
+    #[cube(launch_unchecked)]
+    pub fn filter_tile_kernel(
+        input: &Tensor<f32>,
+        weights: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        outside: f32,
+        #[comptime] kw: usize,
+        #[comptime] kh: usize,
+        #[comptime] border: Border,
+    ) {
+        let edge = comptime!(TILE + kw - 1);
+        let cells = comptime!((TILE + kw - 1) * (TILE + kh - 1));
+        let mut tile = Shared::<[f32]>::new_slice(cells);
+        let plane = CUBE_POS_Z as i32 * width * height;
+        let ox = CUBE_POS_X as i32 * comptime!(TILE as i32) - comptime!((kw / 2) as i32);
+        let oy = CUBE_POS_Y as i32 * comptime!(TILE as i32) - comptime!((kh / 2) as i32);
+        let mut i = UNIT_POS as usize;
+        while i < cells {
+            let column = ox + (i % edge) as i32;
+            let row = oy + (i / edge) as i32;
+            tile[i] = pixel(input, plane, width, height, column, row, outside, border);
+            i += comptime!(TILE * TILE);
+        }
+        sync_cube();
+
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x < width && y < height {
+            let base = UNIT_POS_Y as usize * edge + UNIT_POS_X as usize;
+            let mut sum = 0.0f32;
+            #[unroll(kw * kh <= FILTER_MAX_UNROLLED_TAPS)]
+            for j in 0..kh {
+                #[unroll(kw * kh <= FILTER_MAX_UNROLLED_TAPS)]
+                for i in 0..kw {
+                    sum += tile[base + j * edge + i] * weights[j * kw + i];
+                }
+            }
+            output[(plane + y * width + x) as usize] = sum;
+        }
+    }
+
+    /// A filter of any size, reading every tap from the image.
+    #[cube(launch_unchecked)]
+    pub fn filter_direct_kernel(
+        input: &Tensor<f32>,
+        weights: &Tensor<f32>,
+        output: &mut Tensor<f32>,
+        width: i32,
+        height: i32,
+        kw: i32,
+        kh: i32,
+        outside: f32,
+        #[comptime] border: Border,
+    ) {
+        let x = ABSOLUTE_POS_X as i32;
+        let y = ABSOLUTE_POS_Y as i32;
+        if x >= width || y >= height {
+            terminate!();
+        }
+        let plane = ABSOLUTE_POS_Z as i32 * width * height;
+        let mut sum = 0.0f32;
+        for j in 0..kh {
+            for i in 0..kw {
+                let column = x + i - kw / 2i32;
+                let row = y + j - kh / 2i32;
+                let v = pixel(input, plane, width, height, column, row, outside, border);
+                sum += v * weights[(j * kw + i) as usize];
+            }
+        }
+        output[(plane + y * width + x) as usize] = sum;
+    }
+}
+
+/// Filters every plane of `input`, as the CPU backend's `convolve_2d` and
+/// `cv2.filter2D`: a correlation, the kernel is not flipped.
+///
+/// * `kernel`: `[height, width]`, any size, its anchor at
+///   `(width / 2, height / 2)`
+///
+/// `cv2.filter2D` has no `Wrap` and a constant border of 0 only; padding the
+/// image with `cv2.copyMakeBorder` gives the others. A shader is compiled per
+/// kernel size up to about 49x49; larger ones share a slower one.
+pub fn convolve_2d(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    kernel: &TensorHandle,
+    border_mode: BorderMode<f32>,
+) -> crate::Result<TensorHandle> {
+    let client = ctx.client();
+    let (c, h, w) = image_shape(input, "convolve_2d input")?;
+    let (kh, kw) = match kernel.shape()[..] {
+        [kh, kw] if kh * kw > 0 => (kh, kw),
+        _ => {
+            return Err(crate::Error::InvalidInput(format!(
+                "convolve_2d kernel must be [height, width] and not empty, got {:?}",
+                kernel.shape()
+            )));
+        }
+    };
+    check_len(kernel.shape(), "convolve_2d kernel")?;
+    let output = proto::empty(client, input.shape().clone(), f32_storage());
+    if c * h * w == 0 {
+        return Ok(output);
+    }
+    let cubes = tile_cubes(c, h, w, "convolve_2d input")?;
+    let (border, outside) = split_border(border_mode);
+    if (TILE + kw - 1).saturating_mul(TILE + kh - 1) <= TILE_SMEM {
+        unsafe {
+            filter::filter_tile_kernel::launch_unchecked(
+                client,
+                cubes,
+                tile_dim(),
+                proto::packed(client, input).into_arg(),
+                proto::packed(client, kernel).into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                outside,
+                kw,
+                kh,
+                border,
+            )
+        };
+    } else {
+        unsafe {
+            filter::filter_direct_kernel::launch_unchecked(
+                client,
+                cubes,
+                tile_dim(),
+                proto::packed(client, input).into_arg(),
+                proto::packed(client, kernel).into_arg(),
+                output.clone().into_arg(),
+                w as i32,
+                h as i32,
+                kw as i32,
+                kh as i32,
+                outside,
+                border,
+            )
+        };
+    }
+    Ok(output)
+}

@@ -1134,3 +1134,508 @@ fn pyramid_down_matches_the_cpu_backend_at_every_pixel() {
     }
     check(failures);
 }
+
+// --------------------------------------------------------------- convolve_2d
+
+/// A filter: `(weights, (height, width))`.
+type Filter = (Vec<f32>, (usize, usize));
+
+#[rustfmt::skip]
+fn filter(name: &str) -> Filter {
+    match name {
+        "3x3" => (vec![1.0, -2.0, 3.0, 0.5, 4.0, -1.0, -3.0, 2.0, 0.25], (3, 3)),
+        "4x5" => ((0..20).map(|i| i as f32 * 0.125 - 1.0).collect(), (4, 5)),
+        _ => ((0..9).map(|i| (i as f32 - 3.0) * 0.5).collect(), (1, 9)),
+    }
+}
+
+/// `(filter, border, values at AT)`: `cv2.filter2D` of the texture, padded
+/// with `cv2.copyMakeBorder`, because `filter2D` takes no wrapping border.
+#[rustfmt::skip]
+const FILTER: [(&str, BorderMode<f32>, [f32; AT.len()]); 15] = [
+    ("3x3", Constant(7.5), [498.25, 526.875, 970.625, 243.875, 1159.0, 147.5, 448.5, 1143.75, -189.5, 275.5, 247.5, 269.0]),
+    ("3x3", Replicate, [459.5, 599.75, 975.25, 240.75, 1159.0, 651.5, 372.25, 1143.75, -189.5, 275.5, 247.5, 269.0]),
+    ("3x3", Reflect, [459.5, 599.75, 975.25, 240.75, 1159.0, 651.5, 372.25, 1143.75, -189.5, 275.5, 247.5, 269.0]),
+    ("3x3", Wrap, [-159.5, 1213.75, 729.75, 535.75, 1159.0, 142.5, 452.75, 1143.75, -189.5, 275.5, 247.5, 269.0]),
+    ("3x3", Reflect101, [212.5, 860.75, 1019.5, 301.0, 1159.0, 162.5, 315.25, 1143.75, -189.5, 275.5, 247.5, 269.0]),
+    ("4x5", Constant(7.5), [838.3125, 716.0625, -7.5, -414.5, 391.0, 1027.8125, 246.75, 165.0, 751.0, 776.375, 226.25, 321.625]),
+    ("4x5", Replicate, [924.875, 990.0, 819.0, -369.0, 447.5, 390.0, 77.375, 165.0, 751.0, 776.375, 226.25, 321.625]),
+    ("4x5", Reflect, [568.125, 582.0, 613.75, -293.125, 447.5, 411.875, 85.25, 165.0, 751.0, 776.375, 226.25, 321.625]),
+    ("4x5", Wrap, [867.0, 727.0, 301.75, 440.25, 284.5, 527.875, 274.375, 165.0, 751.0, 776.375, 226.25, 321.625]),
+    ("4x5", Reflect101, [613.75, 794.0, 312.5, 553.0, 316.875, 512.125, 210.5, 165.0, 751.0, 776.375, 226.25, 321.625]),
+    ("1x9", Constant(7.5), [979.0, -171.0, 932.0, -512.0, 1192.0, 190.5, 791.0, 405.5, 366.5, 519.0, 578.5, 671.5]),
+    ("1x9", Replicate, [818.5, 861.5, 243.5, -361.5, 965.5, 190.5, 738.5, 405.5, 366.5, 519.0, 578.5, 671.5]),
+    ("1x9", Reflect, [373.5, 754.5, 741.0, 312.0, 867.5, 190.5, 319.5, 405.5, 366.5, 519.0, 578.5, 671.5]),
+    ("1x9", Wrap, [555.5, 1091.5, 496.0, 131.0, 877.0, 190.5, 729.0, 405.5, 366.5, 519.0, 578.5, 671.5]),
+    ("1x9", Reflect101, [668.5, 483.5, 563.5, 613.5, 943.5, 190.5, 510.5, 405.5, 366.5, 519.0, 578.5, 671.5]),
+];
+
+#[test]
+fn convolve_2d_matches_opencv() {
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        let img = upload(&ctx, &texture(H * W), &[H, W]);
+        for (name, border, want) in &FILTER {
+            let (weights, (kh, kw)) = filter(name);
+            let kernel = upload(&ctx, &weights, &[kh, kw]);
+            let out = geo::convolve_2d(&ctx, &img, &kernel, *border).unwrap();
+            let got = sampled(&download(&ctx, &out), W, &AT);
+            compare(
+                &mut failures,
+                format!("{rt} {name} {border:?}"),
+                &got,
+                want,
+                TOL,
+            );
+        }
+    }
+    check(failures);
+}
+
+#[test]
+fn convolve_2d_matches_the_cpu_backend_at_every_pixel() {
+    let cpu = CpuBackend::new().unwrap();
+    let mut failures = Vec::new();
+    for (rt, ctx) in runtimes() {
+        for (h, w) in SIZES {
+            let data = fractional(2 * h * w);
+            let img = upload(&ctx, &data, &[2, h, w]);
+            let cpu_img = cpu_tensor(&data, 2, h, w);
+            // One tap, even, one-dimensional, the last that fits in shared
+            // memory for its width, and the first that does not.
+            for (kh, kw) in [(1, 1), (3, 3), (4, 5), (1, 9), (11, 11), (49, 49), (50, 49)] {
+                // Weights of magnitude 1/taps or less, so the sum stays in the
+                // range of the image and the tolerance means the same.
+                let n = (kh * kw) as f32;
+                let weights: Vec<f32> = texture(kh * kw)
+                    .iter()
+                    .map(|v| (v / 128.0 - 0.5) / n)
+                    .collect();
+                let kernel = upload(&ctx, &weights, &[kh, kw]);
+                let cpu_kernel = cpu_tensor(&weights, 1, kh, kw);
+                for border in BORDERS {
+                    let out = geo::convolve_2d(&ctx, &img, &kernel, border).unwrap();
+                    assert_eq!(out.shape()[..], [2, h, w]);
+                    let want = cpu.convolve_2d(&cpu_img, &cpu_kernel, border).unwrap();
+                    let label = format!("{rt} {h}x{w} {kh}x{kw} {border:?}");
+                    let want = want.as_slice().unwrap();
+                    compare(&mut failures, label, &download(&ctx, &out), want, 1e-3);
+                }
+            }
+        }
+    }
+    check(failures);
+}
+
+// -------------------------------------------------- bad and empty input, NaN
+
+#[test]
+fn malformed_input_is_rejected() {
+    let k = CameraIntrinsics::new(4.0, 4.0, 2.0, 1.5, 4, 3);
+    let singular = CameraIntrinsics::new(0.0, 4.0, 2.0, 1.5, 4, 3);
+    let d = Distortion::new(0.0, 0.0, 0.0, 0.0, 0.0);
+    let id = nalgebra::Matrix3::identity();
+    for (rt, ctx) in runtimes() {
+        println!("{rt}");
+        let ctx = &ctx;
+        let t = |shape: &[usize]| upload(ctx, &texture(shape.iter().product()), shape);
+        let (row, img, planes) = (t(&[12]), t(&[3, 4]), t(&[3, 3, 4]));
+        let typ = WarpType::Affine;
+        assert!(geo::cvt_color(ctx, &img, ColorConversion::RgbToGray).is_err());
+        assert!(geo::cvt_color(ctx, &planes, ColorConversion::GrayToRgb).is_err());
+        assert!(geo::cvt_color(ctx, &row, ColorConversion::GrayToRgb).is_err());
+        assert!(geo::resize(ctx, &row, (2, 2)).is_err());
+        assert!(geo::resize(ctx, &img, (usize::MAX, 2)).is_err());
+        assert!(geo::warp(ctx, &row, &AFFINE, (2, 2), typ).is_err());
+        assert!(geo::warp(ctx, &img, &AFFINE, (usize::MAX, 2), typ).is_err());
+        assert!(geo::remap(ctx, &img, &img, &t(&[4, 3]), Linear, Wrap).is_err());
+        assert!(geo::remap(ctx, &img, &planes, &planes, Linear, Wrap).is_err());
+        assert!(geo::undistort(ctx, &row, &k, &d, &id, &k, Linear, Wrap).is_err());
+        assert!(geo::undistort(ctx, &img, &k, &d, &id, &singular, Linear, Wrap).is_err());
+        let zero = nalgebra::Matrix3::zeros();
+        assert!(geo::undistort(ctx, &img, &k, &d, &zero, &k, Linear, Wrap).is_err());
+        assert!(geo::morphology(ctx, &row, Erode, &[1], (1, 1), 1).is_err());
+        assert!(geo::morphology(ctx, &img, Erode, &[1], (1, 2), 1).is_err());
+        assert!(geo::pyramid_down(ctx, &row).is_err());
+        assert!(geo::convolve_2d(ctx, &row, &img, Wrap).is_err());
+        assert!(geo::convolve_2d(ctx, &img, &row, Wrap).is_err());
+        // More rows than WebGPU can dispatch tiles for: an error and not a
+        // lost device, which the next call shows.
+        let tall = upload(ctx, &vec![1.0; 1_100_000], &[1_100_000, 1]);
+        assert!(geo::pyramid_down(ctx, &tall).is_ok());
+        assert!(geo::convolve_2d(ctx, &tall, &t(&[1, 1]), Wrap).is_err());
+        assert!(geo::resize(ctx, &img, (4, 3)).is_ok());
+        assert_eq!(download(ctx, &img).len(), 12);
+    }
+}
+
+/// Empty images give what they give on the CPU backend: an empty result, or an
+/// error where there is nothing to sample.
+#[test]
+fn empty_images() {
+    let cpu = CpuBackend::new().unwrap();
+    let k = CameraIntrinsics::new(4.0, 4.0, 2.0, 1.5, 4, 3);
+    let none = CameraIntrinsics::new(4.0, 4.0, 2.0, 1.5, 0, 3);
+    let d = Distortion::new(0.0, 0.0, 0.0, 0.0, 0.0);
+    let id = nalgebra::Matrix3::identity();
+    let typ = WarpType::Affine;
+    for (rt, ctx) in runtimes() {
+        println!("{rt}");
+        let ctx = &ctx;
+        let t = |shape: &[usize]| upload(ctx, &texture(shape.iter().product()), shape);
+        let is_empty = |out: cv_hal::Result<TensorHandle>, shape: &[usize]| {
+            let out = out.unwrap();
+            assert_eq!(out.shape()[..], *shape);
+            assert!(download(ctx, &out).is_empty());
+        };
+        let (img, one) = (t(&[3, 4]), t(&[1, 1]));
+        let cpu_empty = cpu_tensor(&[], 1, 0, 4);
+        let empty = t(&[0, 4]);
+
+        is_empty(
+            geo::threshold(ctx, &empty, 1.0, 2.0, ThresholdType::Trunc),
+            &[0, 4],
+        );
+        let gray = geo::cvt_color(ctx, &t(&[3, 0, 4]), ColorConversion::BgrToGray);
+        is_empty(gray, &[0, 4]);
+        is_empty(
+            geo::cvt_color(ctx, &empty, ColorConversion::GrayToRgb),
+            &[3, 0, 4],
+        );
+
+        is_empty(geo::resize(ctx, &img, (0, 5)), &[5, 0]);
+        is_empty(geo::resize_with(ctx, &empty, (0, 5), Cubic), &[5, 0]);
+        is_empty(geo::resize(ctx, &t(&[0, 3, 4]), (2, 5)), &[0, 5, 2]);
+        assert!(geo::resize(ctx, &empty, (2, 5)).is_err());
+        assert!(cpu.resize(&cpu_empty, (2, 5)).is_err());
+
+        is_empty(geo::warp(ctx, &img, &AFFINE, (0, 5), typ), &[5, 0]);
+        assert!(geo::warp(ctx, &empty, &AFFINE, (0, 5), typ).is_err());
+        assert!(cpu.warp(&cpu_empty, &AFFINE, (0, 5), typ).is_err());
+        is_empty(
+            geo::remap(ctx, &empty, &empty, &empty, Linear, Wrap),
+            &[0, 4],
+        );
+        assert!(geo::remap(ctx, &empty, &img, &img, Linear, Wrap).is_err());
+        is_empty(
+            geo::undistort(ctx, &img, &k, &d, &id, &none, Linear, Wrap),
+            &[3, 0],
+        );
+        assert!(geo::undistort(ctx, &empty, &k, &d, &id, &k, Linear, Wrap).is_err());
+
+        is_empty(
+            geo::morphology(ctx, &empty, Open, &[1; 9], (3, 3), 1),
+            &[0, 4],
+        );
+        assert!(geo::pyramid_down(ctx, &empty).is_err());
+        assert!(cpu.pyramid_down(&cpu_empty).is_err());
+        is_empty(geo::pyramid_down(ctx, &t(&[0, 3, 4])), &[0, 2, 2]);
+        is_empty(geo::convolve_2d(ctx, &empty, &one, Wrap), &[0, 4]);
+        assert!(geo::convolve_2d(ctx, &img, &empty, Wrap).is_err());
+        assert!(cpu.convolve_2d(&cpu_empty, &cpu_empty, Wrap).is_err());
+    }
+}
+
+/// A NaN and an infinity reach the outputs they reach on the CPU backend.
+#[test]
+fn nan_and_infinity_spread_as_on_the_cpu_backend() {
+    let cpu = CpuBackend::new().unwrap();
+    let mut failures = Vec::new();
+    let (h, w) = (19, 21);
+    let mut data = fractional(h * w);
+    data[4 * w + 5] = f32::NAN;
+    data[12 * w + 17] = f32::INFINITY;
+    data[17 * w] = f32::NEG_INFINITY;
+    let cpu_img = cpu_tensor(&data, 1, h, w);
+    let weights = [0.5, 0.0, -0.25, 1.0, 0.125, 0.0];
+    let cpu_kernel = cpu_tensor(&weights, 1, 2, 3);
+    for (rt, ctx) in runtimes() {
+        let img = upload(&ctx, &data, &[h, w]);
+        let kernel = upload(&ctx, &weights, &[2, 3]);
+        let half = [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]];
+        let typ = WarpType::Affine;
+        let cases = [
+            (
+                "resize",
+                geo::resize(&ctx, &img, (30, 40)),
+                cpu.resize(&cpu_img, (30, 40)),
+            ),
+            (
+                "warp",
+                geo::warp(&ctx, &img, &half, (40, 38), typ),
+                cpu.warp(&cpu_img, &half, (40, 38), typ),
+            ),
+            (
+                "pyramid_down",
+                geo::pyramid_down(&ctx, &img),
+                cpu.pyramid_down(&cpu_img),
+            ),
+            (
+                "convolve_2d",
+                geo::convolve_2d(&ctx, &img, &kernel, Reflect),
+                cpu.convolve_2d(&cpu_img, &cpu_kernel, Reflect),
+            ),
+        ];
+        for (name, got, want) in cases {
+            let (got, want) = (download(&ctx, &got.unwrap()), want.unwrap());
+            assert!(got.iter().any(|v| v.is_nan()));
+            let want = want.as_slice().unwrap();
+            compare(&mut failures, format!("{rt} {name}"), &got, want, 1e-4);
+        }
+    }
+    check(failures);
+}
+
+/// The kernels index flat and row-major, so an input with padded rows has to
+/// be packed before it reaches one.
+#[test]
+fn padded_rows_do_not_reach_the_kernels() {
+    let (h, w) = (9usize, 11usize);
+    let k = CameraIntrinsics::new(9.0, 9.0, 5.0, 4.0, w as u32, h as u32);
+    let d = Distortion::new(0.1, 0.0, 0.0, 0.0, 0.0);
+    let id = nalgebra::Matrix3::identity();
+    let run = |ctx: &AdvancedContext, a: &TensorHandle, map: &TensorHandle| {
+        [
+            geo::threshold(ctx, a, 100.0, 1.0, ThresholdType::ToZero),
+            geo::cvt_color(ctx, a, ColorConversion::GrayToRgb),
+            geo::resize(ctx, a, (13, 8)),
+            geo::resize_with(ctx, a, (13, 8), Lanczos),
+            geo::warp(ctx, a, &AFFINE, (9, 5), WarpType::Affine),
+            geo::remap(ctx, a, map, map, Linear, Wrap),
+            geo::undistort(ctx, a, &k, &d, &id, &k, Linear, Reflect),
+            geo::morphology(ctx, a, Erode, &[1; 9], (3, 3), 1),
+            geo::morphology(ctx, a, Open, &asym().0, (5, 4), 2),
+            geo::pyramid_down(ctx, a),
+            geo::convolve_2d(ctx, a, map, Reflect),
+        ]
+        .map(|out| download(ctx, &out.unwrap()))
+    };
+    let small: Vec<f32> = fractional(h * w).iter().map(|v| v / 24.0).collect();
+    for (rt, ctx) in runtimes() {
+        let pad = |data: &[f32]| {
+            let stride = w + 5;
+            let mut rows = vec![-1000.0f32; h * stride];
+            for (y, row) in data.chunks(w).enumerate() {
+                rows[y * stride..y * stride + w].copy_from_slice(row);
+            }
+            let bytes: Vec<u8> = rows.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let handle = ctx.client().create_from_slice(&bytes);
+            TensorHandle::new(handle, [h, w], [stride, 1], proto::f32_storage())
+        };
+        let data = fractional(h * w);
+        let want = run(
+            &ctx,
+            &upload(&ctx, &data, &[h, w]),
+            &upload(&ctx, &small, &[h, w]),
+        );
+        let got = run(&ctx, &pad(&data), &pad(&small));
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(got, want, "{rt}, call {i}");
+        }
+    }
+}
+
+// ------------------------------------------------------------------- timings
+
+type Contender<'a> = (String, Box<dyn FnMut(usize) + 'a>);
+
+/// Median times in microseconds: one call then a wait for the device, and
+/// eight calls then one wait, divided by eight, also at the 10th percentile.
+/// The contenders take turns, so a neighbour's load on the machine falls on all
+/// of them.
+fn race(rounds: usize, contenders: &mut [Contender]) {
+    const BATCH: usize = 8;
+    let mut times = vec![[Vec::new(), Vec::new()]; contenders.len()];
+    for (_, run) in contenders.iter_mut() {
+        // Compiles the kernels and fills the allocators.
+        run(BATCH);
+        run(1);
+    }
+    for _ in 0..rounds {
+        for ((_, run), times) in contenders.iter_mut().zip(&mut times) {
+            for (calls, times) in [1, BATCH].into_iter().zip(times) {
+                let start = Instant::now();
+                run(calls);
+                times.push(start.elapsed().as_secs_f64() * 1e6 / calls as f64);
+            }
+        }
+    }
+    for ((name, _), [single, batched]) in contenders.iter().zip(&mut times) {
+        single.sort_by(f64::total_cmp);
+        batched.sort_by(f64::total_cmp);
+        println!(
+            "  {name:<12} {:>9.1} {:>9.1} {:>9.1}",
+            single[rounds / 2],
+            batched[rounds / 2],
+            batched[rounds / 10]
+        );
+    }
+}
+
+/// CubeCL against the hand-written WGSL kernels at 1080p, on the same wgpu
+/// device and on CUDA. `CASE=warp` in the environment runs the cases whose
+/// name contains it.
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings() {
+    /// What a WGSL kernel returns, kept alive until the timed region ends.
+    type Kept = Box<dyn std::any::Any>;
+
+    let g = pollster::block_on(GpuContext::init_global()).unwrap();
+    println!("WGSL on {}", g.device.adapter_info().name);
+    let runtimes = runtimes();
+    let (h, w) = (1080usize, 1920usize);
+
+    let kept = |t: cv_hal::Result<cv_hal::GpuTensor<f32>>| -> Kept { Box::new(t.unwrap()) };
+    let to_gpu = |data: &[f32], c, h, w| cpu_tensor(data, c, h, w).to_gpu_ctx(g).unwrap();
+    let data = texture(3 * h * w);
+    let gray = to_gpu(&data[..h * w], 1, h, w);
+    let rgb = to_gpu(&data, 3, h, w);
+    // A swirl of a few pixels, as a lens correction gives.
+    let map = |vertical: bool| -> Vec<f32> {
+        (0..h * w)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                if vertical {
+                    y + 5.0 * (x * 0.02).sin()
+                } else {
+                    x + 5.0 * (y * 0.01).sin()
+                }
+            })
+            .collect()
+    };
+    let (map_x, map_y) = (map(false), map(true));
+    let (mx, my) = (to_gpu(&map_x, 1, h, w), to_gpu(&map_y, 1, h, w));
+    let bytes: Vec<u8> = data[..h * w].iter().map(|&v| v as u8).collect();
+    let bytes: CpuTensor<u8> = Tensor::from_vec(bytes, TensorShape::new(1, h, w)).unwrap();
+    let bytes = bytes.to_gpu_ctx(g).unwrap();
+    // The gray image, the colour one and the two maps.
+    let inputs: Vec<[TensorHandle; 4]> = runtimes
+        .iter()
+        .map(|(_, ctx)| {
+            [
+                upload(ctx, &data[..h * w], &[h, w]),
+                upload(ctx, &data, &[3, h, w]),
+                upload(ctx, &map_x, &[h, w]),
+                upload(ctx, &map_y, &[h, w]),
+            ]
+        })
+        .collect();
+
+    let filter = std::env::var("CASE").unwrap_or_default();
+    type Cube<'a> =
+        &'a dyn Fn(&AdvancedContext, &[TensorHandle; 4]) -> cv_hal::Result<TensorHandle>;
+    let time = |name: String, cube: Cube, wgsl: Option<&dyn Fn() -> Kept>| {
+        if !name.contains(&filter) {
+            return;
+        }
+        println!("{name}: us, synced each call / every eighth / 10th percentile");
+        let mut contenders: Vec<Contender> = Vec::new();
+        for ((rt, ctx), input) in runtimes.iter().zip(&inputs) {
+            let run = move |calls: usize| {
+                for _ in 0..calls {
+                    black_box(cube(ctx, input).unwrap());
+                }
+                pollster::block_on(ctx.client().sync()).unwrap();
+            };
+            contenders.push((format!("CubeCL {rt}"), Box::new(run)));
+        }
+        if let Some(wgsl) = wgsl {
+            let run = move |calls: usize| {
+                for _ in 0..calls {
+                    black_box(wgsl());
+                }
+                let wait = wgpu::PollType::wait_indefinitely();
+                g.device.poll(wait).unwrap();
+            };
+            contenders.push(("WGSL".into(), Box::new(run)));
+        }
+        race(40, &mut contenders);
+    };
+
+    let code = ColorConversion::RgbToGray;
+    time(
+        "cvt_color RgbToGray".into(),
+        &|c, t| geo::cvt_color(c, &t[1], code),
+        Some(&|| kept(g.cvt_color(&rgb, code))),
+    );
+    let code = ColorConversion::GrayToRgb;
+    time(
+        "cvt_color GrayToRgb".into(),
+        &|c, t| geo::cvt_color(c, &t[0], code),
+        None,
+    );
+    let typ = ThresholdType::Binary;
+    time(
+        "threshold".into(),
+        &|c, t| geo::threshold(c, &t[0], 99.0, 255.0, typ),
+        Some(&|| kept(g.threshold(&gray, 99.0, 255.0, typ))),
+    );
+    for size in [(1280, 720), (2560, 1440)] {
+        for interpolation in INTERPOLATIONS {
+            // WGSL runs Lanczos for Cubic and has no Nearest.
+            let wgsl = || kept(g.resize_with(&gray, size, interpolation));
+            time(
+                format!("resize {interpolation:?} to {size:?}"),
+                &|c, t| geo::resize_with(c, &t[0], size, interpolation),
+                (interpolation != Nearest).then_some(&wgsl),
+            );
+        }
+    }
+    let m = [[0.98, 0.05, 3.0], [-0.04, 0.97, 20.0], [1e-5, 2e-5, 1.0]];
+    let typ = WarpType::Perspective;
+    time(
+        "warp".into(),
+        &|c, t| geo::warp(c, &t[0], &m, (w, h), typ),
+        Some(&|| kept(g.warp(&gray, &m, (w, h), typ))),
+    );
+    let k = CameraIntrinsics::new(1000.0, 1000.0, 960.0, 540.0, w as u32, h as u32);
+    let d = Distortion::new(-0.2, 0.05, 0.001, -0.001, 0.0);
+    let id = nalgebra::Matrix3::identity();
+    let black = Constant(0.0);
+    for interpolation in INTERPOLATIONS {
+        let wgsl = || kept(g.remap(&gray, &mx, &my, interpolation, Reflect101));
+        time(
+            format!("remap {interpolation:?}"),
+            &|c, t| geo::remap(c, &t[0], &t[2], &t[3], interpolation, Reflect101),
+            (interpolation != Lanczos).then_some(&wgsl),
+        );
+    }
+    time(
+        "undistort".into(),
+        &|c, t| geo::undistort(c, &t[0], &k, &d, &id, &k, Linear, black),
+        Some(&|| kept(g.undistort(&gray, &k, &d, &id, &k, Linear, black))),
+    );
+    for (name, (mask, (kh, kw))) in [
+        ("rect 3", rect(3, 3)),
+        ("rect 7", rect(7, 7)),
+        ("rect 15", rect(15, 15)),
+        ("rect 21", rect(21, 21)),
+        ("cross 3", cross(3)),
+        ("ellipse 7", ellipse(7)),
+        ("ellipse 15", ellipse(15)),
+    ] {
+        let shape = TensorShape::new(1, kh, kw);
+        let kernel: CpuTensor<u8> = Tensor::from_vec(mask.clone(), shape).unwrap();
+        let kernel = kernel.to_gpu_ctx(g).unwrap();
+        time(
+            format!("dilate {name}"),
+            &|c, t| geo::morphology(c, &t[0], Dilate, &mask, (kh, kw), 1),
+            Some(&|| Box::new(g.morphology(&bytes, Dilate, &kernel, 1).unwrap())),
+        );
+    }
+    time(
+        "pyramid_down".into(),
+        &|c, t| geo::pyramid_down(c, &t[0]),
+        Some(&|| kept(g.pyramid_down(&gray))),
+    );
+    for n in [3usize, 5, 9, 15] {
+        let weights = vec![1.0 / (n * n) as f32; n * n];
+        let kernel = to_gpu(&weights, 1, n, n);
+        time(
+            format!("convolve_2d {n}x{n}"),
+            &|c, t| geo::convolve_2d(c, &t[0], &upload(c, &weights, &[n, n]), Reflect101),
+            Some(&|| kept(g.convolve_2d(&gray, &kernel, Reflect101))),
+        );
+    }
+}
