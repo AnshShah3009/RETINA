@@ -2645,8 +2645,9 @@ impl ComputeContext for CpuBackend {
 
                     // Detect zero-crossing (positive to negative)
                     if prev_tsdf > 0.0 && tsdf_val < 0.0 {
-                        // Linear interpolation to find exact crossing
-                        let t_cross = t - step * tsdf_val / (prev_tsdf - tsdf_val);
+                        // Linear interpolation to find exact crossing. It
+                        // lies before `t`, whose sample is negative.
+                        let t_cross = t + step * tsdf_val / (prev_tsdf - tsdf_val);
                         // Clamp to avoid going backwards
                         let t_cross = if t_cross < t - step {
                             t - step

@@ -68,11 +68,9 @@
 //!   crossing converted to a camera-frame Z (`t * dir_cam.z`); the CPU emits
 //!   ray range. Measured on a pixel where the true ray range is 1.2379, the CPU
 //!   says 1.2821 and the shader says 1.2093.
-//! - The CPU's crossing interpolation overshoots by up to a full march step
-//!   (`t - step * v/(prev-v)` with both terms already measured *at* `t`), and
-//!   the shader's `t_step` is `voxel_size * 0.5` while the CPU's `step` is the
-//!   same - so one step's worth of error is *expected* on any non-axis ray,
-//!   where that step spans `0.5 * voxel_size / |dir_cam|` along the ray.
+//! - The CPU's crossing interpolation overshot by up to two march steps
+//!   (`t - step * v/(prev-v)`, whose second term is negative). Fixed since,
+//!   and checked against an exact surface in `tsdf_raycast_depth.rs`.
 //! - The shader samples the nearest voxel while the CPU interpolates
 //!   trilinearly, and their out-of-volume rules differ.
 //! - `CpuBackend::tsdf_raycast`'s sampler returns "empty space" for any point
@@ -81,11 +79,9 @@
 //!   principal point is therefore placed just off the image corner, which makes
 //!   every ray's `mx` and `my` strictly positive and clears that restriction.
 //!
-//! Analytic ground truth is deliberately *not* used as the reference: both
-//! backends overshoot the true surface by about one march step (CPU 1.2821 vs
-//! true ray range 1.2379 on the pixel above), so neither currently satisfies an
-//! exact-surface assertion and asserting one would be asserting a defect as
-//! correct.
+//! Analytic ground truth is deliberately *not* used as the reference here: the
+//! shader samples the nearest voxel, so it does not satisfy an exact-surface
+//! assertion. The CPU does, and `tsdf_raycast_depth.rs` asserts it.
 
 use cv_core::storage::CpuStorage;
 use cv_core::{Tensor, TensorShape};
