@@ -390,6 +390,21 @@ def test_hough(cv2):
     assert np.array_equal(segments, want)
 
 
+@pytest.mark.parametrize("dp, min_dist, radii", [(1, 10, (5, 30)), (1.5, 25, (0, 0))])
+def test_hough_circles(cv2, dp, min_dist, radii):
+    y, x = np.mgrid[:101, :131]
+    image = np.full((101, 131), 20, np.uint8)
+    for cx, cy, r in ((30, 40, 14), (85, 50, 25), (100, 14, 7), (20, 85, 9)):
+        image[(x - cx) ** 2 + (y - cy) ** 2 <= r * r] += 90
+    got = imgproc.hough_circles(image, dp, min_dist, 100, 12, *radii)
+    want = cv2.HoughCirclesWithAccumulator(
+        image, cv2.HOUGH_GRADIENT, dp, min_dist, None, 100, 12, *radii
+    )
+    assert len(got) >= 3 and np.array_equal(got, want.reshape(-1, 4))
+    with pytest.raises(ValueError):
+        imgproc.hough_circles(image, min_dist=0)
+
+
 def test_corner_subpix(cv2):
     y, x = np.mgrid[:60, :60]
     image = np.uint8(200 / ((1 + np.exp(-(x - 29.6))) * (1 + np.exp(-(y - 24.3)))))
@@ -425,6 +440,7 @@ IMAGE_CALLS = {
     "find_contours": lambda f, i: f(i, "tree")[1],
     "gaussian_blur": lambda f, i: f(i, (5, 5)),
     "histogram": lambda f, i: f(i),
+    "hough_circles": lambda f, i: f(i, threshold=20),
     "hough_lines": lambda f, i: f(i, 1, 0.1, 50),
     "hough_lines_p": lambda f, i: f(i, 1, 0.1, 50),
     "laplacian": lambda f, i: f(i),

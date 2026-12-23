@@ -26,6 +26,7 @@ __all__ = [
     "fit_ellipse",
     "gaussian_blur",
     "histogram",
+    "hough_circles",
     "hough_lines",
     "hough_lines_p",
     "is_contour_convex",
@@ -218,6 +219,15 @@ def hough_lines_p(
     threshold: int,
     min_line_length: float = 0.0,
     max_line_gap: float = 0.0,
+) -> _F32: ...
+def hough_circles(
+    image: _U8,
+    dp: float = 1.0,
+    min_dist: float = 10.0,
+    canny_threshold: int = 100,
+    threshold: int = 100,
+    min_radius: int = 0,
+    max_radius: int = 0,
 ) -> _F32: ...
 def corner_subpix(
     image: _U8,

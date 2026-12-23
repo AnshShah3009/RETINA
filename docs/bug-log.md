@@ -1477,6 +1477,14 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | Two PCD memory probes failed in about 1 run of 30 | a full run on a busy machine | the waiting test's thread allocated its arena during the measurement; one test runs both now |
 | `cv-math` failed the clippy step of CI on Rust 1.100 | running that step | the standard library's constants |
 
+### Found by comparing the GPU with the CPU and with OpenCV 5.1
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| RGB-D tracking on a GPU ended kilometres away after 20 frames. The dense refinement swapped the source and the target depth, passed a bare depth where the kernel read depths and normals, and inverted a singular matrix whenever a single plane was in view | the Python binding's rendered sequence on both devices | the arguments are in the order of the transform, the kernel takes a depth image, and the step is solved only in the directions that the pairs determine |
+| `dense_icp_step` gave a different system on the CPU and the GPU. The GPU paired points outside the image with column or row 0 and ignored `max_angle`; the CPU compared the target normal with the view axis, which dropped floors and side walls | NumPy and Open3D on the same pair of depth images | one definition, held to 2e-5 of NumPy on both |
+| `hough_circles` had a different rule on the CPU, in the WGSL shader and in `cv-imgproc`, and none was OpenCV's: 159, 5 and 0 circles on an image where `cv2.HoughCircles` finds 3. An edge pixel next to a NaN or infinite value voted for the first column or row | comparison with cv2 5.1.0 | one transform after `HoughCirclesGradient` for all paths, equal to cv2 bit for bit; a pixel next to a non-finite value is no edge |
+
 ## A crash after the last line of a program
 
 Now and then a program that used an NVIDIA GPU dies with a segmentation fault
