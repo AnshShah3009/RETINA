@@ -11,7 +11,7 @@ python -c "import cv_native; print(cv_native.__version__)"
 
 | Module | Content |
 |---|---|
-| `imgproc` | filters, edges, morphology, resize and warps, thresholds, histograms, contours, Hough lines |
+| `imgproc` | filters, edges, morphology, resize and warps, thresholds, histograms, contours, Hough lines and circles |
 | `features` | FAST, Harris, Shi-Tomasi, ORB, SIFT, AKAZE, BRIEF, LBD; matching |
 | `geometry` | `PointCloud`, `TriangleMesh`, `KDTree`, `TSDFVolume`; normals, registration, reconstruction |
 | `slam` | RGB-D and monocular camera tracking |
@@ -78,7 +78,7 @@ a `NotImplementedError`, everything else a `RuntimeError`. A panic inside RETINA
 `runtime.set_device("auto" | "cpu" | "gpu")`, or `with runtime.use_device("cpu"):` for
 one block. `runtime.devices()` lists what there is. Where the GPU version of a function
 gives another result than the CPU version, the binding uses the CPU and a comment says why:
-warps and `slam.Slam`.
+warps.
 
 **Differences from OpenCV.** The docstring names the OpenCV function that a function
 stands for, and says where the two differ. The reference is OpenCV 5; the tests also accept

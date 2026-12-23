@@ -3383,187 +3383,31 @@ impl ComputeContext for CpuBackend {
         max_dist: T,
         max_angle: T,
     ) -> Result<(nalgebra::Matrix6<T>, nalgebra::Vector6<T>)> {
-        let src_depth = source_depth
+        let step = super::dense_icp::DenseIcp::new(
+            source_depth.shape,
+            target_data.shape,
+            intrinsics.map(|v| v.to_f32()),
+            initial_guess.map(|v| v.to_f32()),
+            max_dist.to_f32(),
+            max_angle.to_f32(),
+        )?;
+        // No pixels, no correspondences: a zero system.
+        let Some(step) = step else {
+            return Ok((nalgebra::Matrix6::zeros(), nalgebra::Vector6::zeros()));
+        };
+        let source = source_depth
             .storage
             .as_slice()
             .ok_or_else(|| crate::Error::MemoryError("Source depth not on CPU".into()))?;
-        let tgt_data = target_data
+        let target = target_data
             .storage
             .as_slice()
             .ok_or_else(|| crate::Error::MemoryError("Target data not on CPU".into()))?;
-
-        // No pixels, no correspondences: a zero system. A depth plane with no
-        // channels has no pixels either, although its size is not zero.
-        if source_depth.shape.len() == 0 || target_data.shape.len() == 0 {
-            return Ok((nalgebra::Matrix6::zeros(), nalgebra::Vector6::zeros()));
-        }
-
-        let (src_h, src_w) = source_depth.shape.hw();
-
-        // target_data is expected to be (h, w) with 7 channels: depth, vx, vy, vz, nx, ny, nz
-        // or alternatively (h, w*7) — we handle both via total element count
-        let tgt_h = target_data.shape.height;
-        let tgt_w = target_data.shape.width;
-        let tgt_channels = target_data.shape.channels;
-        let tgt_stride = tgt_w * tgt_channels; // elements per row in target
-
-        let fx = intrinsics[0].to_f32();
-        let fy = intrinsics[1].to_f32();
-        let cx = intrinsics[2].to_f32();
-        let cy = intrinsics[3].to_f32();
-        let fx_inv = 1.0 / fx;
-        let fy_inv = 1.0 / fy;
-
-        let max_dist_f = max_dist.to_f32();
-        let max_angle_f = max_angle.to_f32();
-        let cos_max_angle = max_angle_f.cos();
-
-        // Convert initial_guess to f32
-        let mut tf = [[0.0f32; 4]; 4];
-        for i in 0..4 {
-            for j in 0..4 {
-                tf[i][j] = initial_guess[(i, j)].to_f32();
-            }
-        }
-
-        // Parallel accumulation using fold + reduce
-        let (jtj_upper, jtr_acc) = (0..src_h)
-            .into_par_iter()
-            .fold(
-                || ([0.0f32; 21], [0.0f32; 6]),
-                |(mut jtj_upper, mut jtr), y| {
-                    for x in 0..src_w {
-                        let d_src = src_depth[y * src_w + x].to_f32();
-                        if d_src <= 0.0 || !d_src.is_finite() {
-                            continue;
-                        }
-
-                        // Back-project source pixel to 3D
-                        let sx = d_src * (x as f32 - cx) * fx_inv;
-                        let sy = d_src * (y as f32 - cy) * fy_inv;
-                        let sz = d_src;
-
-                        // Transform source point
-                        let tx = tf[0][0] * sx + tf[0][1] * sy + tf[0][2] * sz + tf[0][3];
-                        let ty_p = tf[1][0] * sx + tf[1][1] * sy + tf[1][2] * sz + tf[1][3];
-                        let tz = tf[2][0] * sx + tf[2][1] * sy + tf[2][2] * sz + tf[2][3];
-
-                        if tz <= 0.0 {
-                            continue;
-                        }
-
-                        // Project transformed point into target image
-                        let u = tx * fx / tz + cx;
-                        let v = ty_p * fy / tz + cy;
-                        let iu = u.round() as i32;
-                        let iv = v.round() as i32;
-
-                        if iu < 0 || iu >= tgt_w as i32 || iv < 0 || iv >= tgt_h as i32 {
-                            continue;
-                        }
-
-                        // Read target vertex and normal
-                        // Layout: 7 channels per pixel [depth, vx, vy, vz, nx, ny, nz]
-                        let tgt_base = iv as usize * tgt_stride + iu as usize * tgt_channels;
-                        if tgt_base + 6 >= tgt_data.len() {
-                            continue;
-                        }
-
-                        let tgt_d = tgt_data[tgt_base].to_f32();
-                        if tgt_d <= 0.0 || !tgt_d.is_finite() {
-                            continue;
-                        }
-
-                        let tgt_vx = tgt_data[tgt_base + 1].to_f32();
-                        let tgt_vy = tgt_data[tgt_base + 2].to_f32();
-                        let tgt_vz = tgt_data[tgt_base + 3].to_f32();
-                        let nx = tgt_data[tgt_base + 4].to_f32();
-                        let ny = tgt_data[tgt_base + 5].to_f32();
-                        let nz = tgt_data[tgt_base + 6].to_f32();
-
-                        let n_len = (nx * nx + ny * ny + nz * nz).sqrt();
-                        if n_len < 1e-6 {
-                            continue;
-                        }
-
-                        // Distance check
-                        let dx = tx - tgt_vx;
-                        let dy = ty_p - tgt_vy;
-                        let dz = tz - tgt_vz;
-                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                        if dist > max_dist_f {
-                            continue;
-                        }
-
-                        // Normal angle check: dot product between transform's Z-axis and target normal
-                        let rz_x = tf[0][2];
-                        let rz_y = tf[1][2];
-                        let rz_z = tf[2][2];
-                        let cos_angle = (rz_x * nx + rz_y * ny + rz_z * nz).abs() / n_len;
-                        if cos_angle < cos_max_angle {
-                            continue;
-                        }
-
-                        // Point-to-plane residual: (p_transformed - p_target) . n
-                        let residual = dx * nx + dy * ny + dz * nz;
-
-                        // Jacobian for point-to-plane ICP (rotation, translation)
-                        // J = [n^T, (p_transformed x n)^T]
-                        // where rotation part uses cross product of transformed point with normal
-                        let cross_x = ty_p * nz - tz * ny;
-                        let cross_y = tz * nx - tx * nz;
-                        let cross_z = tx * ny - ty_p * nx;
-
-                        let j = [nx, ny, nz, cross_x, cross_y, cross_z];
-
-                        // Accumulate upper triangle of JtJ
-                        let mut idx = 0;
-                        for row in 0..6 {
-                            for col in row..6 {
-                                jtj_upper[idx] += j[row] * j[col];
-                                idx += 1;
-                            }
-                        }
-                        // Accumulate Jtr
-                        for row in 0..6 {
-                            jtr[row] += j[row] * residual;
-                        }
-                    }
-
-                    (jtj_upper, jtr)
-                },
-            )
-            .reduce(
-                || ([0.0f32; 21], [0.0f32; 6]),
-                |(mut a_jtj, mut a_jtr), (b_jtj, b_jtr)| {
-                    for i in 0..21 {
-                        a_jtj[i] += b_jtj[i];
-                    }
-                    for i in 0..6 {
-                        a_jtr[i] += b_jtr[i];
-                    }
-                    (a_jtj, a_jtr)
-                },
-            );
-
-        // Convert to nalgebra types
-        let mut jtj = nalgebra::Matrix6::<T>::zeros();
-        let mut idx = 0;
-        for row in 0..6 {
-            for col in row..6 {
-                let v = T::from_f32(jtj_upper[idx]);
-                jtj[(row, col)] = v;
-                jtj[(col, row)] = v;
-                idx += 1;
-            }
-        }
-
-        let mut jtr_out = nalgebra::Vector6::<T>::zeros();
-        for i in 0..6 {
-            jtr_out[i] = T::from_f32(jtr_acc[i]);
-        }
-
-        Ok((jtj, jtr_out))
+        let system = step.normal_equations(source, target);
+        Ok((
+            system.jtj.map(|v| T::from_f32(v as f32)),
+            system.jtr.map(|v| T::from_f32(v as f32)),
+        ))
     }
 
     #[allow(clippy::needless_range_loop)]

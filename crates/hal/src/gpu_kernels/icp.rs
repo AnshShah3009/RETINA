@@ -1,9 +1,9 @@
 use crate::Result;
+use crate::cpu::dense_icp::{DENSE_PARTIAL_LEN, DenseIcp, sum_partials};
 use crate::gpu::GpuContext;
 use crate::gpu_kernels::buffer_utils::{create_buffer, read_buffer};
 use crate::storage::GpuStorage;
 use cv_core::Tensor;
-use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -411,12 +411,21 @@ pub fn icp_normal_equations(
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 struct IcpDenseParams {
-    width: u32,
-    height: u32,
-    max_dist: f32,
-    max_angle: f32,
+    linear: [[f32; 4]; 3],
+    translation: [f32; 3],
+    max_dist_sq: f32,
+    intrinsics: [f32; 4],
+    source_size: [u32; 2],
+    target_size: [u32; 2],
+    cos_max_angle: f32,
+    invocations: u32,
+    has_normals: u32,
+    _pad: u32,
 }
 
+/// The normal equations `(J^T J, J^T r)` of one dense point-to-plane ICP step.
+/// See [`ComputeContext::dense_icp_step`](crate::context::ComputeContext::dense_icp_step)
+/// for the arguments, the conventions and the errors.
 pub fn dense_step(
     ctx: &GpuContext,
     source_depth: &Tensor<f32, GpuStorage<f32>>,
@@ -426,191 +435,73 @@ pub fn dense_step(
     max_dist: f32,
     max_angle: f32,
 ) -> Result<(nalgebra::Matrix6<f32>, nalgebra::Vector6<f32>)> {
-    let (h, w) = source_depth.shape.hw();
-    let num_pixels = (w * h) as u32;
+    use wgpu::BufferUsages as Usage;
     // No pixels, no correspondences: an empty system, as on the CPU, without
     // binding a zero-size buffer.
-    if source_depth.shape.len() == 0 || target_data.shape.len() == 0 {
-        return Ok((nalgebra::Matrix6::zeros(), nalgebra::Vector6::zeros()));
-    }
-
-    let scratch_size = (num_pixels * 27 * 4) as u64;
-    let scratch_buffer = ctx.get_buffer(
-        scratch_size,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-    );
-
-    let params = IcpDenseParams {
-        width: w as u32,
-        height: h as u32,
+    let Some(step) = DenseIcp::new(
+        source_depth.shape,
+        target_data.shape,
+        *intrinsics,
+        *initial_guess,
         max_dist,
-        max_angle: max_angle.cos(),
+        max_angle,
+    )?
+    else {
+        return Ok((nalgebra::Matrix6::zeros(), nalgebra::Vector6::zeros()));
     };
-    let params_buffer = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ICP Dense Params"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
 
-    let intrinsics_buffer = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ICP Intrinsics"),
-            contents: bytemuck::cast_slice(intrinsics),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+    let size = |(w, h): (usize, usize)| [w as u32, h as u32];
+    let pixels = source_depth.shape.len() as u32;
+    let groups = pixels.div_ceil(64).min(MAX_REDUCE_GROUPS);
+    let partials_bytes = groups as usize * DENSE_PARTIAL_LEN * 4;
+    let partials_usage = Usage::STORAGE | Usage::COPY_SRC;
+    let partials = ctx.get_buffer(partials_bytes as u64, partials_usage);
 
-    let inv_intrinsics = [
-        1.0 / intrinsics[0],
-        1.0 / intrinsics[1],
-        intrinsics[2],
-        intrinsics[3],
-    ];
-    let inv_intrinsics_buffer = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ICP Inv Intrinsics"),
-            contents: bytemuck::cast_slice(&inv_intrinsics),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-
-    let mut pose_flat = [0.0f32; 16];
-    pose_flat.copy_from_slice(initial_guess.as_slice());
-    let pose_buffer = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ICP Pose"),
-            contents: bytemuck::cast_slice(&pose_flat),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-
-    let shader_source = include_str!("../../shaders/icp_dense.wgsl");
-    let pipeline = ctx.create_compute_pipeline(shader_source, "main");
-
-    let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("ICP Dense BG"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: source_depth.storage.buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: target_data.storage.buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: scratch_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: params_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: intrinsics_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: inv_intrinsics_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: pose_buffer.as_entire_binding(),
-            },
+    let m = initial_guess;
+    let column = |c: usize| [m[(0, c)], m[(1, c)], m[(2, c)], 0.0];
+    let params = IcpDenseParams {
+        linear: [column(0), column(1), column(2)],
+        translation: [m[(0, 3)], m[(1, 3)], m[(2, 3)]],
+        // Finite, because WGSL has no infinity to compare with.
+        max_dist_sq: (step.max_dist * step.max_dist).min(f32::MAX),
+        intrinsics: step.intrinsics,
+        source_size: size(step.source_size),
+        target_size: size(step.target_size),
+        cos_max_angle: step.cos_max_angle,
+        invocations: groups * 64,
+        has_normals: step.has_normals.into(),
+        _pad: 0,
+    };
+    let params = create_buffer(&ctx.device, &[params], Usage::UNIFORM);
+    let kernel = ctx.create_compute_pipeline(include_str!("../../shaders/icp_dense.wgsl"), "main");
+    let bind_group = super::bind_buffers(
+        ctx,
+        &kernel,
+        0,
+        &[
+            source_depth.storage.buffer(),
+            target_data.storage.buffer(),
+            &partials,
+            &params,
         ],
-    });
-
+    );
+    let pixels_per_invocation = pixels.div_ceil(groups * 64);
     ctx.run_kernel(
-        &pipeline,
+        &kernel,
         &[&bind_group],
-        ((w as u32).div_ceil(16), (h as u32).div_ceil(16), 1),
-        1,
+        (groups, 1, 1),
+        pixels_per_invocation.into(),
     );
 
-    // Reduction
-    let reduce_shader = include_str!("../../shaders/icp_reduce.wgsl");
-    let reduce_pipeline = ctx.create_compute_pipeline(reduce_shader, "main");
-
-    let mut current_elements = num_pixels;
-    let mut current_input = scratch_buffer;
-
-    while current_elements > 1 {
-        let workgroups = current_elements.div_ceil(128);
-        let out_size = (workgroups * 27 * 4) as u64;
-        let out_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Reduction Step"),
-            size: out_size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let reduce_params = ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::bytes_of(&current_elements),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-
-        let reduce_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ICP Reduce BG"),
-            layout: &reduce_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: current_input.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: out_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: reduce_params.as_entire_binding(),
-                },
-            ],
-        });
-
-        ctx.run_kernel(
-            &reduce_pipeline,
-            &[&reduce_bg],
-            crate::gpu_kernels::dispatch_groups_1d(workgroups),
-            1,
-        );
-
-        current_input = out_buffer;
-        current_elements = workgroups;
-    }
-
-    let final_data: Vec<f32> = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
+    let sums: Vec<f32> = pollster::block_on(read_buffer(
         ctx.device.clone(),
         &ctx.queue,
-        &current_input, // Final result is here
+        &partials,
         0,
-        27 * 4,
+        partials_bytes,
     ))?;
-
-    let mut ata = nalgebra::Matrix6::zeros();
-    let mut atb = nalgebra::Vector6::zeros();
-
-    let mut idx = 0;
-    for i in 0..6 {
-        for j in i..6 {
-            ata[(i, j)] = final_data[idx];
-            ata[(j, i)] = final_data[idx];
-            idx += 1;
-        }
-    }
-    for i in 0..6 {
-        atb[i] = final_data[idx];
-        idx += 1;
-    }
-
-    Ok((ata, atb))
+    ctx.return_buffer(partials, partials_usage);
+    let partials = sums.as_chunks::<DENSE_PARTIAL_LEN>().0;
+    let system = sum_partials(partials.iter().map(|p| p.map(f64::from)));
+    Ok((system.jtj.cast(), system.jtr.cast()))
 }

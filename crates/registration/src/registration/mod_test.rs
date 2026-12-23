@@ -292,7 +292,7 @@ mod tests {
     fn test_gnc_optimizer_creation() {
         let opt_gm = GNCOptimizer::new_geman_mcclure(1.0);
         assert_eq!(opt_gm.max_iterations, 50);
-        assert_eq!(opt_gm.gnc_iterations, 10);
+        assert_eq!(opt_gm.gnc_iterations, 100);
 
         let opt_tls = GNCOptimizer::new_tls(1.0);
         assert_eq!(opt_tls.max_iterations, 50);

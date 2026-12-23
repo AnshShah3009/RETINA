@@ -562,6 +562,65 @@ fn hough_lines_p<'py>(
     rows(py, segments.iter().map(|s| [s.x1, s.y1, s.x2, s.y2]))
 }
 
+/// Find circles in a gray image, `cv2.HoughCircles` with `HOUGH_GRADIENT`.
+///
+/// Args:
+///     image: (H, W) uint8. Edges are found inside, so do not run `canny` first.
+///     dp: pixels per cell of the grid that centres are counted in, at least 1.
+///     min_dist: least distance between two centres, in pixels.
+///     canny_threshold: the upper threshold of `canny`; the lower one is half of it.
+///     threshold: votes that the centre and the radius must exceed.
+///     min_radius, max_radius: in pixels; a `max_radius` of 0 is the longer image side.
+///
+/// Returns:
+///     (N, 4) float32 of (x, y, radius, votes), the most votes first. The centre of a
+///     circle around pixel (30, 40) is (30.5, 40.5), as in OpenCV.
+///
+/// Example:
+///     >>> import numpy as np
+///     >>> from cv_native import imgproc
+///     >>> y, x = np.mgrid[:64, :64]
+///     >>> disk = np.uint8((x - 30) ** 2 + (y - 40) ** 2 <= 196) * 255
+///     >>> circles = imgproc.hough_circles(disk, threshold=12, min_radius=5, max_radius=30)
+///     >>> circles[0, :2]
+///     array([30.5, 40.5], dtype=float32)
+#[pyfunction]
+#[pyo3(signature = (
+    image, dp=1.0, min_dist=10.0, canny_threshold=100, threshold=100, min_radius=0, max_radius=0
+))]
+#[allow(clippy::too_many_arguments)]
+fn hough_circles<'py>(
+    py: Python<'py>,
+    image: &Bound<'py, PyAny>,
+    dp: f32,
+    min_dist: f32,
+    canny_threshold: u32,
+    threshold: u32,
+    min_radius: u32,
+    max_radius: u32,
+) -> PyResult<Bound<'py, PyArray2<f32>>> {
+    let image = Gray::read("image", image)?.image;
+    let params = hough::HoughCirclesParams {
+        dp,
+        min_dist,
+        canny_threshold,
+        acc_threshold: threshold,
+        min_radius,
+        max_radius,
+    };
+    let circles = run(py, "hough_circles", || {
+        Ok(hough::hough_circles_with_params_ctx(
+            &image,
+            &params,
+            &*group()?,
+        )?)
+    })?;
+    rows(
+        py,
+        circles.iter().map(|c| [c.cx, c.cy, c.r, c.score as f32]),
+    )
+}
+
 /// Move corners to their exact position, `cv2.cornerSubPix`.
 ///
 /// Args:
@@ -623,6 +682,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         distance_transform,
         hough_lines,
         hough_lines_p,
+        hough_circles,
         corner_subpix,
     );
     Ok(())

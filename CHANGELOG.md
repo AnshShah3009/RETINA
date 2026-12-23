@@ -12,6 +12,10 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Added
 
+- `cv_imgproc::hough::hough_circles_with_params` with all parameters of
+  `cv2.HoughCircles(HOUGH_GRADIENT)`, and `cv_native.imgproc.hough_circles`.
+- `cv_slam::tracking::Tracker::depth_refinement` says what the dense refinement of
+  the last RGB-D frame did.
 - `cv-io`: binary PLY in both byte orders and PLY meshes with faces; COLMAP binary
   models; `*_with_offset` readers and writers that keep map coordinates precise
   in LAS, PCD, OBJ and PLY.
@@ -119,8 +123,21 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - `cv-imgproc`: `ColorModel::Oklab`; `alpha_composite` with the 13 Porter-Duff
   operators; `phase_correlate`. `cv-video`: `find_transform_ecc` aligns two images.
 
+- `cv-registration`: `registration_ransac` with `RansacRegistrationOption` (samples,
+  confidence, mutual filter, edge length check, seed), and
+  `cv_native.geometry.registration_ransac`; `registration_gnc` in Python takes the loss.
+- `cv-3d`: `KDTree::nearest_within`.
+
 ### Changed
 
+- **Breaking:** `GNCOptimizer` loses `geometric_cost_threshold`, takes 100
+  `gnc_iterations` by default, and `solve_registration` takes `&self`.
+- **Breaking:** `ComputeContext::hough_circles` takes the gray image, not an edge
+  map, and finds the edges itself.
+- **Breaking:** `ComputeContext::dense_icp_step` takes a `(1, H, W)` depth image or
+  the planar `(4, H, W)` output of `tsdf_raycast` as its target; anything else is an
+  error. The CPU and the GPU used to expect two other, different layouts.
+- `cv_native.slam.Slam` follows the chosen device; it used to run on the CPU only.
 - **Breaking:** the Python package `cv_native` is rebuilt around NumPy arrays, with
   one submodule per domain, type stubs, and Python 3.10 or later. The `Py*` classes
   are gone. See [docs/PYTHON.md](docs/PYTHON.md).
@@ -211,6 +228,18 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- `registration_ransac_based_on_feature_matching` finds the alignment as often as
+  Open3D. It used the 1000 closest feature matches only, and on clouds of 12000
+  points at most 6 of those were right.
+- `registration_gnc` aligns clouds that start any distance apart, with every loss. It
+  used to return the identity for them.
+- `registration_icp` and its variants return the pose the iterations end at, not an
+  earlier one with a higher fitness.
+- RGB-D tracking on a GPU no longer diverges. Its error is that of the CPU: 0.037 m
+  against kilometres on a rendered sequence of 20 frames.
+- `hough_circles` returns the circles of `cv2.HoughCircles(HOUGH_GRADIENT)` bit for
+  bit on the CPU and the GPU, which used to disagree. On the GPU it takes 2 to 3 ms
+  instead of 130 ms at 1080p.
 - AprilTags with a few wrong cells are read, with OpenCV 5.1's limits, and
   `AprilTagDetection::hamming` counts them.
 - `draw_text` no longer mirrors its characters.

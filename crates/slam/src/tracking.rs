@@ -2,7 +2,7 @@ use crate::loop_closure::LoopClosure;
 use crate::mapping::MapExt;
 use crate::stereo::{self, StereoRig};
 use crate::types::{KeyFrame, MapPoint, WorldMap};
-use crate::{local_ba, local_map};
+use crate::{depth_refine, local_ba, local_map};
 use cv_calib3d::{recover_pose_from_essential, solve_pnp_ransac, triangulate_points};
 use cv_core::storage::CpuStorage;
 use cv_core::{CameraIntrinsics, KeyPoints, Pose, Tensor, storage::Storage};
@@ -38,6 +38,25 @@ pub enum TrackingState {
     /// kept, and every following frame is matched against all of it again, so
     /// returning to a mapped view relocalises.
     Lost,
+}
+
+/// What the dense refinement of the last frame did; see
+/// [`Tracker::process_frame_with_depth`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepthRefinement {
+    /// There was nothing to do: the resource group is not on a GPU, or this
+    /// frame or the one before it came without a depth image.
+    NotRun,
+    /// The returned pose is the refined one.
+    Applied {
+        /// Pixels whose depths were aligned.
+        pairs: usize,
+        /// Directions of motion, out of six, that they determine. In the others
+        /// the pose is that of the feature tracking; a single plane leaves three.
+        directions: usize,
+    },
+    /// The returned pose is that of the feature tracking, for this reason.
+    Failed(String),
 }
 
 /// Minimum PnP inliers for a frame to count as tracked.
@@ -89,7 +108,10 @@ pub struct Tracker {
     pub last_frame: Option<TrackingFrame<CpuStorage<u8>>>,
     pub intrinsics: CameraIntrinsics,
     pub detector: Orb,
+    /// The depth of `current_frame`, if it came with a depth image.
     pub last_depth: Option<Tensor<f32, CpuStorage<f32>>>,
+    /// Outcome of the dense refinement of the last frame.
+    pub depth_refinement: DepthRefinement,
     pub state: TrackingState,
     /// Monocular initialisation reference (world origin once initialised).
     pub init_reference: Option<TrackingFrame<CpuStorage<u8>>>,
@@ -138,6 +160,7 @@ impl Tracker {
             intrinsics,
             detector: Orb::default().with_n_features(500),
             last_depth: None,
+            depth_refinement: DepthRefinement::NotRun,
             state: TrackingState::NotInitialized,
             init_reference: None,
             velocity: None,
@@ -182,6 +205,7 @@ impl Tracker {
         depth: Option<Depth>,
         map: &mut WorldMap,
     ) -> Result<(Pose, Vec<usize>), String> {
+        self.depth_refinement = DepthRefinement::NotRun;
         // The device must be chosen to match where the *data* is, not just what
         // the resource group happens to be bound to. See
         // `device_for_u8_tensor` for why.
@@ -348,6 +372,7 @@ impl Tracker {
     fn push_frame(&mut self, frame: TrackingFrame<CpuStorage<u8>>) {
         self.last_frame = self.current_frame.take();
         self.current_frame = Some(frame);
+        self.last_depth = None;
     }
 
     /// Locate the frame against the map.
@@ -660,6 +685,11 @@ impl Tracker {
     ///   bundle adjustment as the monocular path then runs, with each new
     ///   point's depth as an extra residual so the keyframe cannot slide off
     ///   the measurement that placed it.
+    ///
+    /// If the resource group is on a GPU, one dense ICP step then aligns the depth
+    /// with that of the previous frame and refines the returned pose relative to
+    /// that frame's. [`Tracker::depth_refinement`] says how it went. The map and
+    /// the pose the next frame starts from are those of the feature tracking.
     pub fn process_frame_with_depth<
         S: Storage<u8> + cv_core::StorageFactory<u8> + 'static,
         D: Storage<f32> + cv_core::StorageFactory<f32> + 'static,
@@ -714,17 +744,32 @@ impl Tracker {
             ));
         }
 
-        let (mut pose, tracked_indices) = self.track(image, Some(Depth::Image(&depth_cpu)), map)?;
+        // Taken before `track` replaces it, and put back if this frame is lost:
+        // the last good frame then stays the current one.
+        let last_depth = self.last_depth.take();
+        let (mut pose, tracked_indices) =
+            match self.track(image, Some(Depth::Image(&depth_cpu)), map) {
+                Ok(tracked) => tracked,
+                Err(e) => {
+                    self.last_depth = last_depth;
+                    return Err(e);
+                }
+            };
 
-        // Attempt ICP refinement if we have GPU support and previous depth data
-        if let (Some(last_depth), Some(last_frame)) = (&self.last_depth, &self.last_frame) {
-            let prev_pose = last_frame.pose;
-            // Try to refine pose using dense ICP
-            if let Err(e) = self.refine_pose_with_icp(&mut pose, &prev_pose, last_depth, &depth_cpu)
-            {
-                // If ICP fails, just continue with sparse tracking result
-                eprintln!("ICP refinement failed: {}", e);
-            }
+        // A failed refinement leaves the pose of the sparse tracking.
+        if let (Some(last_depth), Some(last_frame)) = (&last_depth, &self.last_frame) {
+            self.depth_refinement =
+                match self.refine_pose_with_icp(&pose, &last_frame.pose, last_depth, &depth_cpu) {
+                    Ok(None) => DepthRefinement::NotRun,
+                    Ok(Some((refined, step))) => {
+                        pose = refined;
+                        DepthRefinement::Applied {
+                            pairs: step.pairs,
+                            directions: step.directions,
+                        }
+                    }
+                    Err(e) => DepthRefinement::Failed(e),
+                };
         }
 
         // Store current depth for next frame
@@ -733,13 +778,15 @@ impl Tracker {
         Ok((pose, tracked_indices))
     }
 
+    /// `pose` after one dense ICP step against the previous frame. `None` if the
+    /// group is not on a GPU.
     fn refine_pose_with_icp(
         &self,
-        pose: &mut Pose,
+        pose: &Pose,
         prev_pose: &Pose,
         prev_depth: &Tensor<f32, cv_core::storage::CpuStorage<f32>>,
         curr_depth: &Tensor<f32, cv_core::storage::CpuStorage<f32>>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<(Pose, depth_refine::Step)>, String> {
         use cv_hal::tensor_ext::TensorToGpu;
 
         let device = self
@@ -749,7 +796,7 @@ impl Tracker {
 
         let gpu_ctx = match device {
             ComputeDevice::Gpu(g) => g,
-            ComputeDevice::Cpu(_) | ComputeDevice::Mlx(_) => return Ok(()),
+            ComputeDevice::Cpu(_) | ComputeDevice::Mlx(_) => return Ok(None),
         };
 
         // Convert depth tensors to GPU
@@ -768,43 +815,26 @@ impl Tracker {
             self.intrinsics.cy as f32,
         ];
 
-        // The shader aligns current-frame points into the previous frame, so
-        // the estimate it needs is the RELATIVE transform
+        // The kernel moves its source points into the target frame. The current
+        // frame is the source and the previous one the target, so the estimate
+        // it needs is the RELATIVE transform
         //   T_rel = T_prev · T_curr⁻¹   (curr-cam coords -> prev-cam coords),
         // not the absolute world->camera pose.
         let t_rel = prev_pose.matrix() * pose.inverse().matrix();
-        let pose_matrix_f32 = nalgebra::Matrix4::from_iterator(t_rel.iter().map(|&x| x as f32));
-
-        // Call dense ICP
-        let (ata, atb) = cv_hal::gpu_kernels::icp::dense_step(
+        let (jtj, jtr) = cv_hal::gpu_kernels::icp::dense_step(
             gpu_ctx,
-            &prev_depth_gpu,
             &curr_depth_gpu,
+            &prev_depth_gpu,
             &intrinsics,
-            &pose_matrix_f32,
-            0.05,                  // max_dist: 5cm
-            30.0_f32.to_radians(), // max_angle: 30 degrees
+            &t_rel.cast(),
+            depth_refine::MAX_PAIR_DISTANCE as f32,
+            depth_refine::MAX_PAIR_ANGLE_DEG.to_radians() as f32,
         )
         .map_err(|e| format!("ICP step failed: {}", e))?;
 
-        // Solve the linear system for pose update: atA * delta = -atb
-        // The ICP energy is E = sum ||r_i||^2 where r_i are residuals.
-        // The normal equations give atA * delta = -atb (gradient descent direction).
-        let delta = -(ata
-            .try_inverse()
-            .ok_or_else(|| "ICP AtA matrix not invertible".to_string())?
-            * atb);
-
-        // Update pose with delta. The GPU kernel packs the ICP Jacobian as
-        //   J = [ n (translation) , cross(p, n) (rotation) ],
-        // so the solved increment is delta = [translation(3), omega(3)].
-        let translation = nalgebra::Vector3::new(delta[0] as f64, delta[1] as f64, delta[2] as f64);
-        // Small angle approximation for rotation from omega
-        let omega = nalgebra::Vector3::new(delta[3] as f64, delta[4] as f64, delta[5] as f64);
-
-        *pose = apply_icp_increment(&t_rel, prev_pose, &translation, &omega);
-
-        Ok(())
+        let step = depth_refine::solve(&jtj.cast(), &jtr.cast(), curr_depth.shape.len())?;
+        let refined = apply_icp_increment(&t_rel, prev_pose, &step.translation, &step.omega);
+        Ok(Some((refined, step)))
     }
 }
 

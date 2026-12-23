@@ -583,6 +583,32 @@ pub trait ComputeContext: Send + Sync {
         transform: &nalgebra::Matrix4<T>,
     ) -> Result<(nalgebra::Matrix6<T>, nalgebra::Vector6<T>)>;
 
+    /// The normal equations `(J^T J, J^T r)` of one dense point-to-plane ICP
+    /// step between two depth images of the same camera.
+    ///
+    /// * `source_depth`: `(1, H, W)`, camera z. A value that is not positive and
+    ///   finite is missing.
+    /// * `target_data`: `(1, H, W)` depth, whose normals are then taken from
+    ///   central differences, or a planar `(4, H, W)` image of depth and normal,
+    ///   as [`Self::tsdf_raycast`] returns. The normals must be in the frame of
+    ///   the target camera. The size may differ from that of the source.
+    /// * `intrinsics`: `[fx, fy, cx, cy]` of both images.
+    /// * `initial_guess`: the affine transform that moves points of the source
+    ///   camera into the target camera.
+    ///
+    /// Each source point is moved, projected, and paired with the target pixel it
+    /// falls on. A pair counts if the points are within `max_dist` and the
+    /// surfaces within `max_angle` radians. With `p` the moved source point and
+    /// `q`, `n` the target point and unit normal, its row is `J = [n, p x n]`
+    /// (translation first) and `r = n . (p - q)`. The step `x = [v, w]` solves
+    /// `J^T J x = -J^T r` and is applied on the left: `exp(x) * initial_guess`.
+    /// The trace of the upper left 3x3 block is the number of pairs; without a
+    /// pair the system is zero.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for other channel counts, a focal length of zero, values
+    /// that are not finite, or a negative `max_dist`.
     fn dense_icp_step<
         T: Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,

@@ -1487,7 +1487,6 @@ fn shader_storage_element_types_match_their_hosts() {
         ("hough.wgsl", &[(0, "f32"), (2, "u32"), (3, "u32")]),
         // hough_circles: the first of its passes; the others reuse the numbers.
         ("hough_circles.wgsl", &[(0, "u32"), (1, "u32")]),
-        ("icp_reduce.wgsl", &[(0, "f32"), (1, "f32")]),
         ("lbvh_build.wgsl", &[(0, "u32"), (1, "u32")]),
         ("lucas_kanade.wgsl", &[(0, "f32"), (1, "f32")]),
         ("match_template.wgsl", &[(0, "f32"), (1, "f32"), (2, "f32")]),
@@ -1504,7 +1503,8 @@ fn shader_storage_element_types_match_their_hosts() {
         ("convolve_2d.wgsl", &[(0, "f32"), (1, "f32"), (2, "f32")]),
         ("fast_f32.wgsl", &[(0, "f32")]),
         ("fast_nms_f32.wgsl", &[(0, "f32")]),
-        ("icp_dense.wgsl", &[(0, "f32")]),
+        // icp_dense: f32 depths and normals, read as bits so that a NaN is seen.
+        ("icp_dense.wgsl", &[(0, "u32"), (1, "u32"), (2, "f32")]),
         ("iou_matrix.wgsl", &[(0, "f32")]),
         (
             "matrix_multiply.wgsl",

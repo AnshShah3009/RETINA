@@ -16,7 +16,9 @@ use crate::runtime;
 ///     size: (width, height) of the images.
 ///     camera_matrix: (3, 3) float64 pinhole matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]].
 ///
-/// It always runs on the CPU. Without depth the map has no known scale: its unit is arbitrary.
+/// Without depth the map has no known scale: its unit is arbitrary. With depth, a tracker made
+/// while `runtime.set_device` selects a GPU also aligns each depth image with the last one there,
+/// which refines the returned pose; everything else runs on the CPU.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -39,8 +41,7 @@ impl Slam {
         let [fx, fy, cx, cy] = pinhole("camera_matrix", camera_matrix)?;
         let intrinsics = CameraIntrinsics::new(fx, fy, cx, cy, width, height);
         let inner = run(py, "Slam", || {
-            // On a GPU the refinement against the depth image diverges.
-            Ok(cv_slam::Slam::new(runtime::cpu_group()?, intrinsics))
+            Ok(cv_slam::Slam::new(runtime::group()?, intrinsics))
         })?;
         Ok(Self {
             inner,

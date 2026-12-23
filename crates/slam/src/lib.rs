@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub(crate) mod depth_refine;
 pub mod local_ba;
 pub(crate) mod local_map;
 pub mod loop_closure;
