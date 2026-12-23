@@ -128,6 +128,8 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   `cv_native.geometry.registration_ransac`; `registration_gnc` in Python takes the loss.
 - `cv-3d`: `KDTree::nearest_within`.
 
+- `cv-hal`: `cubecl_volume::dense_icp_step`, the CubeCL kernel of dense ICP.
+
 ### Changed
 
 - **Breaking:** `GNCOptimizer` loses `geometric_cost_threshold`, takes 100

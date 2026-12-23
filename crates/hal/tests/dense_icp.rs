@@ -1,4 +1,4 @@
-//! `dense_icp_step`: the CPU and the GPU against NumPy on one rendered pair.
+//! `dense_icp_step`: the CPU, WGSL and CubeCL against NumPy on one rendered pair.
 //! The literals are the output of `fixtures/dense_icp_reference.py`, whose step
 //! agrees with Open3D's to 1.1e-5 on the same maps.
 
@@ -129,6 +129,56 @@ fn with_normals(depth: &[f32]) -> Vec<f32> {
     planes
 }
 
+/// What CubeCL gives, on every runtime that this build and machine offer.
+#[cfg(feature = "cubecl")]
+fn on_cubecl(
+    source: &CpuTensor<f32>,
+    target: &CpuTensor<f32>,
+    k: &[f32; 4],
+    guess: &Matrix4<f32>,
+    max_dist: f32,
+    max_angle: f32,
+) -> Vec<(&'static str, Result<System>)> {
+    use cv_core::Storage;
+    use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
+    use cv_hal::gpu_kernels::cubecl_proto::tensor_from_slice;
+    use cv_hal::gpu_kernels::cubecl_volume::dense_icp_step;
+
+    let mut devices = vec![("CubeCL on wgpu", cubecl::Device::Wgpu(Default::default()))];
+    match cubecl::Device::cuda(0) {
+        Ok(cuda) => devices.push(("CubeCL on CUDA", cuda)),
+        Err(e) => println!("CUDA not covered: {e}"),
+    }
+    let step = |(name, device)| {
+        let ctx = AdvancedContext::from_device(&device);
+        let upload = |t: &CpuTensor<f32>| {
+            let (h, w) = t.shape.hw();
+            // A single plane goes without its channel.
+            let shape = match t.shape.channels {
+                1 => vec![h, w],
+                c => vec![c, h, w],
+            };
+            tensor_from_slice(ctx.client(), t.storage.as_slice().unwrap(), shape).unwrap()
+        };
+        let (source, target) = (upload(source), upload(target));
+        let step = dense_icp_step(&ctx, &source, &target, k, guess, max_dist, max_angle);
+        (name, step.map(|s| (s.jtj.cast(), s.jtr.cast())))
+    };
+    devices.into_iter().map(step).collect()
+}
+
+#[cfg(not(feature = "cubecl"))]
+fn on_cubecl(
+    _: &CpuTensor<f32>,
+    _: &CpuTensor<f32>,
+    _: &[f32; 4],
+    _: &Matrix4<f32>,
+    _: f32,
+    _: f32,
+) -> Vec<(&'static str, Result<System>)> {
+    Vec::new()
+}
+
 /// The step on every device there is.
 fn steps(
     source: &CpuTensor<f32>,
@@ -150,6 +200,7 @@ fn steps(
             gpu.dense_icp_step(&s.unwrap(), &t.unwrap(), k, guess, max_dist, max_angle),
         ));
     }
+    out.extend(on_cubecl(source, target, k, guess, max_dist, max_angle));
     out
 }
 
@@ -218,7 +269,6 @@ fn a_target_with_normals_gives_the_reference_step() {
 /// More pixels than the reduction has invocations, and a target of another size.
 #[test]
 fn the_devices_agree_on_a_larger_pair() {
-    let Some(_) = gpu() else { return };
     let (w, h, k) = (321, 243, [290.0f32, 300.0, 160.5, 121.25]);
     let k64 = k.map(f64::from);
     let source = render(&pose([0.02, -0.03, 0.01], [0.05, -0.02, 0.04]), w, h, k64);
@@ -226,14 +276,20 @@ fn the_devices_agree_on_a_larger_pair() {
     for th in [h, h - 40] {
         let target = image(render(&Matrix4::identity(), w, th, k64), 1, th, w);
         let steps = steps(&source, &target, &k, &guess(), MAX_DIST, MAX_ANGLE);
-        let [(_, Ok(cpu)), (_, Ok(gpu))] = &steps[..] else {
-            panic!("{steps:?}")
-        };
+        let cpu = steps[0].1.as_ref().unwrap();
         assert!(cpu.0.trace() > 1e4);
         // The squared error is about count * (1 cm)^2.
         let squared_error = f64::from(cpu.0.fixed_view::<3, 3>(0, 0).trace()) * 1e-4;
         let expected = (cpu.0.cast(), cpu.1.cast());
-        assert_close("gpu", gpu, (&expected.0, &expected.1, squared_error), 5e-5);
+        for (device, step) in &steps[1..] {
+            let step = step.as_ref().unwrap();
+            assert_close(
+                device,
+                step,
+                (&expected.0, &expected.1, squared_error),
+                5e-5,
+            );
+        }
     }
 }
 
@@ -361,5 +417,81 @@ fn bad_arguments_are_errors() {
         for (device, step) in steps(&source, &target, &k, &guess, max_dist, max_angle) {
             assert!(step.is_err(), "{what} on the {device}: {step:?}");
         }
+    }
+}
+
+/// A normal that is not finite or zero is a missing one.
+#[test]
+fn bad_target_normals_give_no_pairs() {
+    let source = image(vec![1.0; 25], 1, 5, 5);
+    let k = [4.0, 4.0, 2.0, 2.0];
+    for bad in [0.0, f32::NAN, f32::INFINITY] {
+        let mut target = vec![1.0; 25];
+        target.extend([0.0; 50]);
+        target.extend([bad; 25]);
+        // One good normal.
+        target[75 + 12] = -2.0;
+        let target = image(target, 4, 5, 5);
+        for (device, step) in steps(&source, &target, &k, &Matrix4::identity(), 1.0, 0.5) {
+            let count = step.unwrap().0.fixed_view::<3, 3>(0, 0).trace();
+            assert_eq!(count, 1.0, "{bad} on the {device}");
+        }
+    }
+}
+
+#[cfg(feature = "cubecl")]
+#[test]
+#[ignore = "prints timings, asserts nothing"]
+fn timings() {
+    let k64 = [525.0, 525.0, 319.5, 239.5];
+    let (w, h, k) = (640, 480, k64.map(|v| v as f32));
+    let source = render(&pose([0.02, -0.03, 0.01], [0.05, -0.02, 0.04]), w, h, k64);
+    let (source, target) = (
+        image(source, 1, h, w),
+        image(render(&Matrix4::identity(), w, h, k64), 1, h, w),
+    );
+    let time = |name: &str, step: &dyn Fn() -> System| {
+        let mut times: Vec<_> = (0..60)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                std::hint::black_box(step());
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        println!("{name}: median {:?}, least {:?}", times[30], times[0]);
+    };
+    let args = (&k, &guess(), MAX_DIST, MAX_ANGLE);
+    let cpu = CpuBackend::new().unwrap();
+    time("CPU", &|| {
+        cpu.dense_icp_step(&source, &target, args.0, args.1, args.2, args.3)
+            .unwrap()
+    });
+    if let Some(gpu) = gpu() {
+        let (s, t) = (
+            source.to_gpu_ctx(gpu).unwrap(),
+            target.to_gpu_ctx(gpu).unwrap(),
+        );
+        time("WGSL", &|| {
+            gpu.dense_icp_step(&s, &t, args.0, args.1, args.2, args.3)
+                .unwrap()
+        });
+    }
+    use cv_core::Storage;
+    use cv_hal::gpu_kernels::cubecl_volume::dense_icp_step;
+    use cv_hal::gpu_kernels::{cubecl_advanced::AdvancedContext, cubecl_proto::tensor_from_slice};
+    let wgpu = cubecl::Device::Wgpu(Default::default());
+    for device in [Some(wgpu), cubecl::Device::cuda(0).ok()]
+        .into_iter()
+        .flatten()
+    {
+        let ctx = AdvancedContext::from_device(&device);
+        let [s, t] = [&source, &target].map(|t| {
+            tensor_from_slice(ctx.client(), t.storage.as_slice().unwrap(), vec![h, w]).unwrap()
+        });
+        time(&format!("CubeCL on {device:?}"), &|| {
+            let step = dense_icp_step(&ctx, &s, &t, args.0, args.1, args.2, args.3).unwrap();
+            (step.jtj.cast(), step.jtr.cast())
+        });
     }
 }

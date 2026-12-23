@@ -10,10 +10,14 @@ use cubecl::bytes::Bytes;
 use cubecl::prelude::*;
 use cubecl::std::tensor::TensorHandle;
 
+use cv_core::TensorShape;
+
 use crate::context::Mog2Params;
+use crate::cpu::dense_icp::{DENSE_PARTIAL_LEN, DenseIcp, sum_partials};
 use crate::gpu_kernels::cubecl_advanced::AdvancedContext;
 use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
 use crate::gpu_kernels::cubecl_proto as proto;
+use crate::gpu_kernels::icp::IcpNormalEquations;
 use crate::gpu_kernels::marching_cubes::Vertex;
 use crate::gpu_kernels::marching_cubes_tables as tables;
 use crate::gpu_kernels::optical_flow::{FlowBlurMode, Tvl1Config};
@@ -618,6 +622,363 @@ pub fn tsdf_raycast(
         },
     );
     Ok(output)
+}
+
+// ============================================================================
+// Dense ICP
+// ============================================================================
+
+/// Cubes that a dense ICP step is spread over at most, so that the host has few
+/// partial sums to read back.
+const DENSE_ICP_CUBES: usize = 256;
+
+mod dense_icp {
+    use super::*;
+
+    const SUMS: usize = DENSE_PARTIAL_LEN;
+    const UNITS: usize = proto::CUBE_DIM as usize;
+    const SHARED: usize = SUMS * UNITS;
+
+    /// Bits of the smallest value that is not finite.
+    const INFINITE: u32 = 0x7f80_0000;
+
+    /// Three coordinates and a 0.
+    type Vec3 = Vector<f32, Const<4>>;
+
+    #[cube]
+    fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
+        let mut v = Vec3::new(0.0f32);
+        v.insert(0usize, x);
+        v.insert(1usize, y);
+        v.insert(2usize, z);
+        v
+    }
+
+    #[cube]
+    fn dot(a: Vec3, b: Vec3) -> f32 {
+        a.extract(0usize) * b.extract(0usize)
+            + a.extract(1usize) * b.extract(1usize)
+            + a.extract(2usize) * b.extract(2usize)
+    }
+
+    #[cube]
+    fn cross(a: Vec3, b: Vec3) -> Vec3 {
+        let (ax, ay, az) = (a.extract(0usize), a.extract(1usize), a.extract(2usize));
+        let (bx, by, bz) = (b.extract(0usize), b.extract(1usize), b.extract(2usize));
+        vec3(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
+    }
+
+    /// The rotation of `v`.
+    #[cube]
+    fn rotate(pose: &Rigid, v: Vec3) -> Vec3 {
+        let (x, y, z) = (v.extract(0usize), v.extract(1usize), v.extract(2usize));
+        vec3(
+            pose.r00 * x + pose.r01 * y + pose.r02 * z,
+            pose.r10 * x + pose.r11 * y + pose.r12 * z,
+            pose.r20 * x + pose.r21 * y + pose.r22 * z,
+        )
+    }
+
+    /// Whether a value is positive and finite. On the bits, because a float
+    /// comparison may assume that there is no NaN.
+    #[cube]
+    fn is_positive(v: f32) -> bool {
+        let bits = u32::reinterpret(v);
+        bits > 0u32 && bits < INFINITE
+    }
+
+    /// `v` with length 1, or zero if it has no direction.
+    #[cube]
+    fn unit(v: Vec3) -> Vec3 {
+        let square = dot(v, v);
+        let mut out = Vec3::new(0.0f32);
+        if is_positive(square) {
+            out = v / Vec3::new(square.sqrt());
+        }
+        out
+    }
+
+    /// The point that pixel `(x, y)` sees at depth `z`.
+    #[cube]
+    fn unproject(camera: &Pinhole, x: u32, y: u32, z: f32) -> Vec3 {
+        vec3(
+            (x as f32 - camera.cx) / camera.fx * z,
+            (y as f32 - camera.cy) / camera.fy * z,
+            z,
+        )
+    }
+
+    /// The central-difference normal of a depth image, or zero at its border and
+    /// next to a missing depth.
+    #[cube]
+    fn normal(
+        depth: &Tensor<f32>,
+        camera: &Pinhole,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Vec3 {
+        let mut n = Vec3::new(0.0f32);
+        if x > 0u32 && y > 0u32 && x + 1u32 < width && y + 1u32 < height {
+            let i = (y * width + x) as usize;
+            let left = depth[i - 1];
+            let right = depth[i + 1];
+            let up = depth[i - width as usize];
+            let down = depth[i + width as usize];
+            if is_positive(left) && is_positive(right) && is_positive(up) && is_positive(down) {
+                let dx =
+                    unproject(camera, x + 1u32, y, right) - unproject(camera, x - 1u32, y, left);
+                let dy = unproject(camera, x, y + 1u32, down) - unproject(camera, x, y - 1u32, up);
+                n = unit(cross(dx, dy));
+            }
+        }
+        n
+    }
+
+    /// The row `[n, p x n, r]` of source pixel `i`, and whether it has a
+    /// correspondence.
+    #[cube]
+    fn row_of(
+        source: &Tensor<f32>,
+        target: &Tensor<f32>,
+        pose: &Rigid,
+        camera: &Pinhole,
+        i: u32,
+        source_width: u32,
+        source_height: u32,
+        target_width: u32,
+        target_height: u32,
+        max_dist_sq: f32,
+        cos_max_angle: f32,
+        row: &mut Array<f32>,
+        #[comptime] has_normals: bool,
+    ) -> bool {
+        let mut found = false;
+        let depth = source[i as usize];
+        if is_positive(depth) {
+            let x = i % source_width;
+            let y = i / source_width;
+            let p = rotate(pose, unproject(camera, x, y, depth)) + vec3(pose.t0, pose.t1, pose.t2);
+            let pz = p.extract(2usize);
+            if pz > 0.0f32 {
+                // The nearest target pixel. Compared as floats: the conversion
+                // of a negative position gives column or row 0.
+                let u = p.extract(0usize) * camera.fx / pz + camera.cx + 0.5f32;
+                let v = p.extract(1usize) * camera.fy / pz + camera.cy + 0.5f32;
+                if u >= 0.0f32 && v >= 0.0f32 && u < target_width as f32 && v < target_height as f32
+                {
+                    let tx = u as u32;
+                    let ty = v as u32;
+                    let at = (ty * target_width + tx) as usize;
+                    let target_depth = target[at];
+                    if is_positive(target_depth) {
+                        let gap = p - unproject(camera, tx, ty, target_depth);
+                        if dot(gap, gap) <= max_dist_sq {
+                            let n = if has_normals {
+                                let plane = (target_width * target_height) as usize;
+                                unit(vec3(
+                                    target[plane + at],
+                                    target[2 * plane + at],
+                                    target[3 * plane + at],
+                                ))
+                            } else {
+                                normal(target, camera, tx, ty, target_width, target_height)
+                            };
+                            let m = rotate(
+                                pose,
+                                normal(source, camera, x, y, source_width, source_height),
+                            );
+                            // A missing normal is zero. The sign says which side
+                            // a surface was seen from, and a raycast and a depth
+                            // difference do not agree on it.
+                            if dot(n, n) > 0.0f32
+                                && dot(m, m) > 0.0f32
+                                && dot(n, m).abs() >= cos_max_angle
+                            {
+                                let lever = cross(p, n);
+                                row[0] = n.extract(0usize);
+                                row[1] = n.extract(1usize);
+                                row[2] = n.extract(2usize);
+                                row[3] = lever.extract(0usize);
+                                row[4] = lever.extract(1usize);
+                                row[5] = lever.extract(2usize);
+                                row[6] = dot(gap, n);
+                                found = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The sums over an equal share of the source pixels, as row `cube` of
+    /// `partials`: the products of the upper triangle of `u u^T` with
+    /// `u = [n, p x n, r]`, and the number of correspondences.
+    ///
+    /// Units take every `units`-th pixel. Each sums into registers, and the cube
+    /// adds those up in shared memory.
+    #[cube(launch_unchecked)]
+    pub fn sums_kernel(
+        grid: Grid,
+        source: &Tensor<f32>,
+        target: &Tensor<f32>,
+        partials: &mut Tensor<f32>,
+        pose: Rigid,
+        camera: Pinhole,
+        source_width: u32,
+        source_height: u32,
+        target_width: u32,
+        target_height: u32,
+        max_dist_sq: f32,
+        cos_max_angle: f32,
+        units: u32,
+        #[comptime] has_normals: bool,
+    ) {
+        let mut sums = Array::<f32>::new(SUMS);
+        #[unroll]
+        for c in 0..SUMS {
+            sums[c] = 0.0f32;
+        }
+        let mut row = Array::<f32>::new(7usize);
+        let mut i = grid.unit() as u32;
+        while i < source_width * source_height {
+            let found = row_of(
+                source,
+                target,
+                &pose,
+                &camera,
+                i,
+                source_width,
+                source_height,
+                target_width,
+                target_height,
+                max_dist_sq,
+                cos_max_angle,
+                &mut row,
+                has_normals,
+            );
+            if found {
+                #[unroll]
+                for a in 0usize..7 {
+                    #[unroll]
+                    for b in a..7 {
+                        sums[a * 7 - a * (a + 1) / 2 + b] += row[a] * row[b];
+                    }
+                }
+                sums[SUMS - 1] += 1.0f32;
+            }
+            i += units;
+        }
+
+        let mut shared = Shared::<[f32]>::new_slice(SHARED);
+        let unit = UNIT_POS as usize;
+        #[unroll]
+        for c in 0..SUMS {
+            shared[c * UNITS + unit] = sums[c];
+        }
+        sync_cube();
+        // One unit per column.
+        if unit < SUMS {
+            let mut total = 0.0f32;
+            for u in 0..UNITS {
+                total += shared[unit * UNITS + u];
+            }
+            partials[grid.cube() * SUMS + unit] = total;
+        }
+    }
+}
+
+/// The normal equations of one dense point-to-plane ICP step, as the CPU
+/// backend's [`dense_icp_step`](crate::context::ComputeContext::dense_icp_step).
+///
+/// * `source_depth`: `[height, width]`
+/// * `target`: a depth of the same layout, or `[4, height, width]` with the
+///   planes of its normals, which is what [`tsdf_raycast`] returns
+/// * `intrinsics`: `[fx, fy, cx, cy]` of both images
+/// * `initial_guess`: the transform from the source to the target camera
+/// * `max_dist`, `max_angle`: a pair whose points are further apart, or whose
+///   normals have a larger angle in radians between them, is dropped
+///
+/// Images without pixels give a zero system.
+///
+/// # Errors
+///
+/// Other shapes, a pose or intrinsics that are not finite, a focal length of 0,
+/// or limits that are negative or NaN.
+pub fn dense_icp_step(
+    ctx: &AdvancedContext,
+    source_depth: &TensorHandle,
+    target: &TensorHandle,
+    intrinsics: &[f32; 4],
+    initial_guess: &nalgebra::Matrix4<f32>,
+    max_dist: f32,
+    max_angle: f32,
+) -> crate::Result<IcpNormalEquations> {
+    let client = ctx.client();
+    let shape = |t: &TensorHandle, name: &str| match t.shape()[..] {
+        _ if t.dtype != f32_storage() => invalid(format!("dense_icp_step: {name} must be f32")),
+        [h, w] => Ok(TensorShape::new(1, h, w)),
+        [c, h, w] => Ok(TensorShape::new(c, h, w)),
+        ref other => invalid(format!("dense_icp_step: {name} has shape {other:?}")),
+    };
+    let Some(step) = DenseIcp::new(
+        shape(source_depth, "the source")?,
+        shape(target, "the target")?,
+        *intrinsics,
+        *initial_guess,
+        max_dist,
+        max_angle,
+    )?
+    else {
+        return Ok(sum_partials([]));
+    };
+
+    let (source_w, source_h) = step.source_size;
+    let (target_w, target_h) = step.target_size;
+    let pixels = source_w * source_h;
+    let units = proto::CUBE_DIM as usize;
+    let cubes = pixels.div_ceil(units).min(DENSE_ICP_CUBES);
+    if pixels + cubes * units > u32::MAX as usize || 4 * target_w * target_h > u32::MAX as usize {
+        return invalid("dense_icp_step: the images are too large".into());
+    }
+    let source = proto::packed(client, source_depth);
+    let target = proto::packed(client, target);
+    let partials = proto::empty(client, vec![cubes, DENSE_PARTIAL_LEN], f32_storage());
+    let pose = std::array::from_fn(|r| std::array::from_fn(|c| initial_guess[(r, c)]));
+    launch::run(
+        client,
+        Kernel::new("dense_icp::sums_kernel").variant(step.has_normals.into()),
+        pixels.div_ceil(cubes * units),
+        CubeCount::new_1d(cubes as u32),
+        |count, grid| unsafe {
+            dense_icp::sums_kernel::launch_unchecked(
+                client,
+                count,
+                CubeDim::new_1d(proto::CUBE_DIM),
+                grid,
+                source.clone().into_arg(),
+                target.clone().into_arg(),
+                partials.clone().into_arg(),
+                rigid_arg(&pose),
+                pinhole_arg(step.intrinsics),
+                source_w as u32,
+                source_h as u32,
+                target_w as u32,
+                target_h as u32,
+                // A shader has no infinity to compare with.
+                (step.max_dist * step.max_dist).min(f32::MAX),
+                step.cos_max_angle,
+                (cubes * units) as u32,
+                step.has_normals,
+            )
+        },
+    );
+    let sums = proto::tensor_to_slice(client, &partials)?;
+    let partials = sums.as_chunks::<DENSE_PARTIAL_LEN>().0;
+    Ok(sum_partials(partials.iter().map(|p| p.map(f64::from))))
 }
 
 // ============================================================================
