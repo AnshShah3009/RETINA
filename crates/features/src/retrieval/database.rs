@@ -34,9 +34,26 @@ impl BowDatabase {
     /// previously built index is invalidated until [`BowDatabase::build`] is
     /// called again.
     pub fn add<D: AsRef<[u8]>>(&mut self, image_id: usize, descriptors: &[D]) {
-        let bow = BowVector::from_descriptors(&self.vocabulary, descriptors);
-        self.entries.push((image_id, bow));
+        self.add_vector(
+            image_id,
+            BowVector::from_descriptors(&self.vocabulary, descriptors),
+        );
+    }
+
+    /// Add an image whose bag-of-words vector, over
+    /// [`BowDatabase::vocabulary`], is already known.
+    ///
+    /// Assigning descriptors to words is nearly all of the cost of
+    /// [`BowDatabase::add`]; this is for callers that need the vector
+    /// themselves as well.
+    pub fn add_vector(&mut self, image_id: usize, vector: BowVector) {
+        self.entries.push((image_id, vector));
         self.built = false;
+    }
+
+    /// Every image with its bag-of-words vector, in the order they were added.
+    pub fn entries(&self) -> &[(usize, BowVector)] {
+        &self.entries
     }
 
     /// Build the inverted lists from every image added so far.
@@ -147,6 +164,24 @@ mod tests {
         }
         db.build();
         (db, images)
+    }
+
+    /// A vector made beforehand stands for the descriptors it was made from.
+    #[test]
+    fn an_added_vector_is_an_added_image() {
+        let (db, images) = build_database(11);
+        let mut same = BowDatabase::new(db.vocabulary().clone());
+        for (id, descriptors) in images.iter().enumerate() {
+            let vector = BowVector::from_descriptors(db.vocabulary(), descriptors);
+            assert_eq!(db.entries()[id].0, id);
+            assert_eq!(db.entries()[id].1.entries, vector.entries);
+            same.add_vector(id, vector);
+        }
+        assert!(!same.is_built());
+        same.build();
+        for (_, query) in db.entries() {
+            assert_eq!(same.query(query, IMAGES), db.query(query, IMAGES));
+        }
     }
 
     #[test]

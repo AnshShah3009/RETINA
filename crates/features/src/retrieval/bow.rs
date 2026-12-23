@@ -32,8 +32,7 @@ impl BowVector {
         }
 
         let mut counts: HashMap<u32, u32> = HashMap::new();
-        for d in descriptors {
-            let (word, _) = vocabulary.nearest_word(d.as_ref());
+        for word in vocabulary.nearest_words(descriptors) {
             *counts.entry(word).or_insert(0) += 1;
         }
 

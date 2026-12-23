@@ -33,14 +33,6 @@ pub(crate) fn has_9_contiguous_generic<T: Float>(vals: &[T; 16], high: T, low: T
     false
 }
 
-pub(crate) fn hamming_dist(a: &[u8], b: &[u8]) -> u32 {
-    let mut dist = 0;
-    for i in 0..a.len() {
-        dist += (a[i] ^ b[i]).count_ones();
-    }
-    dist
-}
-
 /// `(index, score)` of every candidate of a greedy NMS, strongest first; equal
 /// scores keep their input order.
 ///
