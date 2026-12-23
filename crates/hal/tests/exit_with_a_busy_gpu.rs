@@ -20,25 +20,42 @@ const CHILD: &str = "CV_TEST_EXIT_CHILD";
 /// The driver starts to compile 2.5 to 7.5 seconds after the first launch.
 const LONGEST: Duration = Duration::from_secs(12);
 
-/// Whether this is a child, or else runs `count` of them for the test `name`.
-fn is_child(name: &str, count: usize) -> bool {
+/// Whether this is a child, or else runs children for the test `name`.
+///
+/// Without the shader cache of the driver, every child compiles everything, and
+/// the driver sets up its compiler before there is an exit handler of ours. With
+/// the cache filled, nothing is compiled until the driver does it in the
+/// background, and what it sets up then it frees first.
+fn is_child(name: &str) -> bool {
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
-    let spawn = |_| {
-        Command::new(std::env::current_exe().unwrap())
-            .args([name, "--exact", "--nocapture"])
-            .env(CHILD, "1")
-            // With it, the second run would find everything compiled.
-            .env("__GL_SHADER_DISK_CACHE", "0")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+    let cache = std::env::temp_dir().join(format!("cv-exit-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let run = |count: usize, cached: &str| {
+        let spawn = |_| {
+            Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--nocapture"])
+                .env(CHILD, std::process::id().to_string())
+                .env("__GL_SHADER_DISK_CACHE", cached)
+                .env("__GL_SHADER_DISK_CACHE_PATH", &cache)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let children: Vec<_> = (0..count).map(spawn).collect();
+        children
+            .into_iter()
+            .map(|child| child.wait_with_output().unwrap())
+            .collect::<Vec<_>>()
     };
-    let children: Vec<_> = (0..count).map(spawn).collect();
-    for child in children {
-        let output = child.wait_with_output().unwrap();
+    let mut outputs = run(4, "0");
+    // The first one fills the cache.
+    outputs.extend(run(1, "1"));
+    outputs.extend(run(8, "1"));
+    let _ = std::fs::remove_dir_all(&cache);
+    for output in outputs {
         let errors = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{}: {errors}", output.status);
         assert!(!errors.contains("NVVM"), "{errors}");
@@ -48,6 +65,7 @@ fn is_child(name: &str, count: usize) -> bool {
 }
 
 /// A kernel that takes the driver a while to compile, and no other like it.
+/// Children of one test share theirs.
 fn source(seed: u32) -> String {
     let steps: String = (0..150)
         .map(|i| {
@@ -77,8 +95,9 @@ fn launch(ctx: &GpuContext, mut done: impl FnMut() -> bool) {
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
+    let seed: u32 = std::env::var(CHILD).unwrap().parse().unwrap();
     let kernels: Vec<_> = (0..6)
-        .map(|k| ctx.create_compute_pipeline(&source(std::process::id() * 8 + k), "main"))
+        .map(|k| ctx.create_compute_pipeline(&source(seed * 8 + k), "main"))
         .collect();
     while !done() {
         for kernel in &kernels {
@@ -138,7 +157,7 @@ impl Watch {
 
 #[test]
 fn a_process_can_end_while_the_driver_compiles() {
-    if !is_child("a_process_can_end_while_the_driver_compiles", 4) {
+    if !is_child("a_process_can_end_while_the_driver_compiles") {
         return;
     }
     let Ok(ctx) = pollster::block_on(GpuContext::init_global()) else {
@@ -153,14 +172,19 @@ fn a_process_can_end_while_the_driver_compiles() {
 #[cfg(feature = "cubecl")]
 #[test]
 fn a_process_can_end_while_the_driver_compiles_for_cubecl() {
+    if is_child("a_process_can_end_while_the_driver_compiles_for_cubecl") {
+        launch_cubecl();
+    }
+}
+
+/// Launches kernels until the driver compiles one of them again.
+#[cfg(feature = "cubecl")]
+fn launch_cubecl() {
     use std::hint::black_box;
 
     use cv_hal::gpu_kernels::cubecl_advanced as kernels;
     use cv_hal::gpu_kernels::cubecl_proto::{tensor_from_slice, tensor_to_slice};
 
-    if !is_child("a_process_can_end_while_the_driver_compiles_for_cubecl", 4) {
-        return;
-    }
     let device = cubecl::Device::Wgpu(Default::default());
     let ctx = kernels::AdvancedContext::from_device(&device);
     let pixels: Vec<f32> = (0..64 * 64).map(|i| (i % 97) as f32 + 1.0).collect();

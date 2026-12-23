@@ -165,7 +165,8 @@ off, which is only sensible on a GPU that nothing else uses.
 
 NVIDIA's Vulkan driver compiles busy kernels a second time in the background, and
 crashes if the process ends meanwhile. `crates/hal/src/gpu/exit.rs` therefore
-destroys the devices in an exit handler, which waits for the compiler. CubeCL
+destroys the devices when the process exits, before any exit handler runs, and that
+waits for the compiler. CubeCL
 devices are covered when their client comes from `cubecl_proto::client_of` or a
 context's `from_device`, not from `device.client()`.
 

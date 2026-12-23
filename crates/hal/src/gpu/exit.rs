@@ -6,9 +6,16 @@
 //! ends at that moment dies with a segmentation fault after its work is done.
 //! Destroying the device does wait. Rust drops no statics, though, and the
 //! device of [`GpuContext::global`](super::GpuContext::global) is in one, so
-//! this has to be done in an exit handler. Handlers run in the reverse order of
-//! their registration, and the driver has registered its own by the time there
-//! is a device: this one runs first.
+//! this has to be done while the process exits, before the driver cleans up.
+//!
+//! Exit handlers run in the reverse order of their registration. The driver has
+//! registered most of its own by the time there is a device, but not all: its
+//! compiler sets up some tables when it is first used. If every kernel came from
+//! the shader cache, that is in the background, long after the device was made,
+//! and a handler of ours would run too late. What `exit` runs before any handler
+//! are the destructors of thread-local variables of the thread that calls it, so
+//! the main thread gets one when this library is loaded. A handler is registered
+//! too, for a program that calls `exit` on another thread.
 //!
 //! This does not help a program that ends while a thread of its own still uses
 //! the GPU. The driver frees everything under that thread too, and the program
@@ -62,6 +69,57 @@ pub(crate) fn destroy_shared_at_exit(device: wgpu::Device) {
     std::mem::forget(device);
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod before_all_handlers {
+    use std::ffi::{c_int, c_void};
+    use std::ptr::null_mut;
+
+    /// `__cxa_thread_atexit_impl(destructor, object, library)` has `destructor`
+    /// run when the calling thread ends or calls `exit`.
+    type AtThreadExit =
+        unsafe extern "C" fn(extern "C" fn(*mut c_void), *mut c_void, *mut c_void) -> c_int;
+
+    unsafe extern "C" {
+        static __dso_handle: u8;
+    }
+
+    /// Run by the loader on the thread that loads the program or library.
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static REGISTER: extern "C" fn() = register;
+
+    extern "C" fn register() {
+        if !is_main_thread() {
+            return;
+        }
+        // SAFETY: the function has this type in every glibc from 2.18, and older
+        // ones do not have it. It takes any object pointer, and keeps the library
+        // that the handle stands for loaded until then. If it fails, the exit
+        // handler is left.
+        unsafe {
+            let function = libc::dlsym(libc::RTLD_DEFAULT, c"__cxa_thread_atexit_impl".as_ptr());
+            if function.is_null() {
+                return;
+            }
+            let at_thread_exit: AtThreadExit = std::mem::transmute(function);
+            let library = (&raw const __dso_handle).cast_mut().cast();
+            at_thread_exit(destroy, null_mut(), library);
+        }
+    }
+
+    extern "C" fn destroy(_: *mut c_void) {
+        super::destroy_all();
+    }
+
+    /// A child forked from another thread has that one as its main thread, but
+    /// none of the devices.
+    fn is_main_thread() -> bool {
+        // SAFETY: neither call has any preconditions.
+        unsafe { libc::gettid() == libc::getpid() }
+    }
+}
+
+/// Does nothing the second time.
 extern "C" fn destroy_all() {
     if PROCESS.load(Ordering::Relaxed) != std::process::id() {
         return;

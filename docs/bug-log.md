@@ -1531,9 +1531,15 @@ of this workspace is on either stack. It shows up more when the machine is busy,
 because the compile then takes longer, and in programs that end shortly after they
 create a pipeline. Results written before the exit are complete.
 
-There is no workaround in the code. The tests are not retried for it either, since
-a retry would also hide a crash of our own: read the dump
-(`coredumpctl info <pid>`) before blaming the driver.
+Since December 2026 the devices are destroyed at exit, which waits for the compiler
+(`crates/hal/src/gpu/exit.rs`). The first version did so in an `atexit` handler, and
+11 of 16 exits still crashed or hung when every kernel came from the driver's shader
+cache: then the driver sets up its compiler in the background, after our handler was
+registered, and frees those tables before it. Its test ran without the cache and
+passed. Now a thread-local destructor of the main thread does it, which `exit` runs
+before every handler: 0 of 84. The tests are not retried, since a retry would also
+hide a crash of our own: read the dump (`coredumpctl info <pid>`) before blaming the
+driver.
 
 ## Counted
 
