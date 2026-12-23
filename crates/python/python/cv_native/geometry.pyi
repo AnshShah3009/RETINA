@@ -34,6 +34,7 @@ __all__ = [
     "registration_icp",
     "registration_information",
     "registration_multi_scale_icp",
+    "registration_ransac",
     "remove_radius_outliers",
     "remove_statistical_outliers",
     "segment_plane",
@@ -188,8 +189,21 @@ def registration_gnc(
     target: _F32,
     correspondences: _I64,
     max_correspondence_distance: float,
+    loss: Literal["geman_mcclure", "truncated", "welsch"] = "geman_mcclure",
 ) -> RegistrationResult: ...
 def compute_fpfh(cloud: _Cloud, radius: float) -> _F32: ...
+def registration_ransac(
+    source: _Cloud,
+    target: _Cloud,
+    source_features: _F32,
+    target_features: _F32,
+    max_correspondence_distance: float,
+    max_iterations: int = 100_000,
+    confidence: float = 0.999,
+    mutual_filter: bool = True,
+    edge_length_similarity: float = 0.9,
+    seed: int = 0,
+) -> RegistrationResult: ...
 def registration_fgr(
     source: _Cloud,
     target: _Cloud,

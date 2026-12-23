@@ -341,13 +341,15 @@ def test_evaluation_equals_open3d(o3d):
     np.testing.assert_allclose(got, want, atol=1e-5 * np.abs(want).max())
 
 
-def test_gnc_ignores_wrong_pairs():
+@pytest.mark.parametrize("loss", ["geman_mcclure", "truncated", "welsch"])
+@pytest.mark.parametrize("distance", [1, 50])
+def test_gnc_ignores_wrong_pairs(loss, distance):
     rng = np.random.default_rng(6)
     source = rng.random((100, 3), np.float32)
-    truth = rigid([1, 0, 1], 0.8, [1, 2, 3])
+    truth = rigid([1, 0, 1], 0.8, np.array([1, 2, 3]) * distance)
     pairs = np.column_stack([np.arange(100), np.arange(100)])
     pairs[:30, 1] = rng.permutation(100)[:30]
-    result = geometry.registration_gnc(source, move(truth, source), pairs, 0.05)
+    result = geometry.registration_gnc(source, move(truth, source), pairs, 0.05, loss)
     np.testing.assert_allclose(result.transformation, truth, atol=1e-3)
     assert 0.699 < result.fitness < 0.75
     with pytest.raises(ValueError, match=r"^correspondences: the pair \(0, 100\) is out of range"):
@@ -371,6 +373,14 @@ def test_global_registration_from_a_far_start(o3d):
     rough = geometry.registration_fgr(*clouds, *features, 0.1)
     assert np.abs(rough.transformation - truth).max() < 0.2
     assert rough.correspondences.shape[1] == 2 and len(rough.correspondences) >= 3
+    sampled = geometry.registration_ransac(*clouds, *features, 0.15)
+    assert np.abs(sampled.transformation - truth).max() < 0.2
+    pipeline = o3d.pipelines.registration
+    moved = [to_open3d(o3d, cloud.points) for cloud in clouds]
+    want = pipeline.evaluate_registration(*moved, 0.15, truth).fitness
+    assert sampled.fitness > 0.95 * want
+    again = geometry.registration_ransac(*clouds, *features, 0.15)
+    np.testing.assert_array_equal(sampled.transformation, again.transformation)
     fine = geometry.registration_icp(*clouds, 0.1, init=rough.transformation)
     np.testing.assert_allclose(fine.transformation, truth, atol=0.01)
 
@@ -604,6 +614,9 @@ BAD_ARGUMENTS = [
     ("registration_icp", (GAUSS * NAN, TARGET, 0.1), "source: expected finite coordinates"),
     ("registration_colored_icp", (GAUSS, TARGET, 0.1), "source: expected a PointCloud with col"),
     ("registration_gnc", (GAUSS, GAUSS, np.zeros((3, 3), np.int64), 0.1), "correspondences: "),
+    ("registration_gnc", (GAUSS, GAUSS, np.zeros((3, 2), np.int64), 0.1, "l2"), "loss: "),
+    ("registration_ransac", (GAUSS[:10], GAUSS[:9], FPFH, FPFH, 0.1), "target_features: "),
+    ("registration_ransac", (GAUSS[:10], GAUSS[:10], FPFH, FPFH, 0.1, 9, 1.5), "confidence: "),
     ("compute_fpfh", (GAUSS, 0.0), "radius: "),
     ("registration_fgr", (GAUSS[:10], GAUSS[:9], FPFH, FPFH, 0.1), "target_features: "),
     ("evaluate_registration", (GAUSS, GAUSS, np.eye(4) * NAN, 0.1), "transformation: "),
