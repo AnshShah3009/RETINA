@@ -97,8 +97,12 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   `cv_native.geometry.registration_ransac`; `registration_gnc` in Python takes the loss.
 - `cv-3d`: `KDTree::nearest_within`.
 
+- `cv-slam`: a camera that is lost for a third of a second goes on in a new part of
+  the map, which is joined to the old one when it recognises a place
+  (`Tracker::restart_after`, `KeyFrame::part`, `LoopClosure::joined`). It used to stay
+  lost until it was back.
 - `cv-slam`: `Slam::trajectory` returns the pose of every frame, corrected by the
-  adjustments and loops that came after it; `Tracker::depth_noise`; the example
+  adjustments and loops that came after it, and the part of the map it is in; `Tracker::depth_noise`; the example
   `tum_slam` runs and scores TUM RGB-D sequences.
 - `cv_native.slam.Slam`: `process_stereo`, `trajectory` and `num_loops`.
 - `cv-features`: `Orb::with_even_spread` spreads keypoints over the image and the
@@ -113,7 +117,7 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   evenly spread keypoints, weights reprojection errors by pyramid level and depth by its
   noise. See [docs/performance.md](docs/performance.md#slam-on-tum-rgb-d).
 - ORB takes about a third of the time per frame on one thread, with the same result.
-- **Breaking:** `cv_slam::KeyFrame` has a new field, `depths`, and `Slam` can no longer
+- **Breaking:** `cv_slam::KeyFrame` has new fields, `depths` and `part`, and `Slam` can no longer
   be written as a struct literal.
 - **Breaking:** `GNCOptimizer` loses `geometric_cost_threshold`, takes 100
   `gnc_iterations` by default, and `solve_registration` takes `&self`.

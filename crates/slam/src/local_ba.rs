@@ -258,13 +258,16 @@ pub fn local_bundle_adjust(
     if n_kf < 2 {
         return None;
     }
-    let first_local = n_kf.saturating_sub(window);
+    // Another part of the map says nothing about this one.
+    let of_part = map.keyframes_of(map.part_of(n_kf - 1));
+    let local = &of_part[of_part.len().saturating_sub(window)..];
+    let first_local = local.first().copied().unwrap_or(0);
 
     // Points observed by the window keyframes.
     let mut point_slot: HashMap<usize, usize> = HashMap::new();
     let mut point_ids: Vec<usize> = Vec::new();
-    for kf in &map.keyframes[first_local..] {
-        let kf = kf.read().unwrap_or_else(|e| e.into_inner());
+    for &i in local {
+        let kf = map.keyframes[i].read().unwrap_or_else(|e| e.into_inner());
         for id in kf.map_points.iter().flatten() {
             let id = *id as usize;
             if id >= map.points.len() || point_slot.contains_key(&id) {

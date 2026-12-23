@@ -63,6 +63,8 @@ pub struct FeatureDepth {
 #[derive(Debug)]
 pub struct KeyFrame {
     pub id: u64,
+    /// The part of the map it belongs to, see [`WorldMap`].
+    pub part: usize,
     pub pose: TypedPose,
     pub keypoints: KeyPoints,
     pub descriptors: Descriptors,
@@ -79,6 +81,7 @@ impl KeyFrame {
         let num_kps = keypoints.len();
         Self {
             id,
+            part: 0,
             pose,
             keypoints,
             descriptors,
@@ -89,6 +92,12 @@ impl KeyFrame {
 }
 
 /// A shared map containing points and keyframes.
+///
+/// It is in several parts if tracking was lost and began anew (see
+/// [`crate::tracking::Tracker::restart_after`]). How the parts lie to each other,
+/// and for a monocular map how their units compare, is not known, so positions can
+/// only be compared within one. [`crate::LoopCloser`] joins two parts when it
+/// recognises a place of one in the other.
 #[derive(Debug, Default)]
 pub struct WorldMap {
     pub points: Vec<Arc<RwLock<MapPoint>>>,
@@ -118,5 +127,38 @@ impl WorldMap {
     /// removed.
     pub fn points_created(&self) -> u64 {
         self.next_point_id
+    }
+
+    /// The part of the map a keyframe belongs to.
+    pub(crate) fn part_of(&self, keyframe: usize) -> usize {
+        let kf = self.keyframes[keyframe].read();
+        kf.unwrap_or_else(|e| e.into_inner()).part
+    }
+
+    /// The part a point belongs to: that of the keyframe it was made in.
+    pub(crate) fn part_of_point(&self, point: usize) -> usize {
+        let p = self.points[point].read();
+        let born = p.unwrap_or_else(|e| e.into_inner()).born_kf as usize;
+        self.keyframes.get(born).map_or(0, |_| self.part_of(born))
+    }
+
+    /// The keyframes of a part, oldest first.
+    pub(crate) fn keyframes_of(&self, part: usize) -> Vec<usize> {
+        (0..self.keyframes.len())
+            .filter(|&i| self.part_of(i) == part)
+            .collect()
+    }
+
+    /// The points of a part, or `None` if there is only one part.
+    pub(crate) fn points_of(&self, part: usize) -> Option<Vec<usize>> {
+        let parts: Vec<usize> = (0..self.keyframes.len()).map(|i| self.part_of(i)).collect();
+        if parts.iter().all(|p| *p == part) {
+            return None;
+        }
+        let born_in = |i: &usize| {
+            let p = self.points[*i].read().unwrap_or_else(|e| e.into_inner());
+            parts.get(p.born_kf as usize) == Some(&part)
+        };
+        Some((0..self.points.len()).filter(born_in).collect())
     }
 }

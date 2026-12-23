@@ -120,16 +120,32 @@ not a measurement of ours.
 | images only | frames tracked before | ATE before | frames tracked | ATE |
 | --- | ---: | ---: | ---: | ---: |
 | fr1/xyz | 790 of 798 | 1.3 cm | 99 % | 1.0 cm |
-| fr1/desk | 42 of 613 | - | 76 to 99 % | 2.6, 3.4, 4.7 and 48 cm |
-| fr1/room | 340 of 1362 | - | 40 to 99 % | 8 to 54 cm |
-| fr3/long_office_household | not measured | not measured | 2564 of 2585 | 2.1 cm (one run) |
+| fr1/desk | 42 of 613 | - | 99 to 100 % | 2.9 cm (1.9 to 5.5) |
+| fr1/room | 340 of 1362 | - | 99 to 100 % | 42 cm (33 to 63) |
+| fr3/long_office_household | not measured | not measured | 2564 of 2585 | 2.3 cm (one run) |
 
 With depth, the two office scenes are on a par with ORB-SLAM2 and fr1/room is not
-yet. Without depth, fast turns in fr1 still lose the camera or its scale: a lost
-tracker only looks for its pose in the map it has, and cannot start a second one.
+yet. Without depth, fr1/room is followed to the end, but the scale drifts in its fast
+turns by more than the loops can take out again.
 
-With 12 threads a frame of fr1/room takes 12 ms (median), 20 ms on average with the keyframes, and
-208 ms at worst, when a loop is closed. The images are 30 ms apart.
+With 12 threads a frame of fr1/room takes 12 ms (median), 20 ms on average with the
+keyframes, and 208 ms at worst, when a loop is closed. The images are 30 ms apart.
+Without depth, closing a loop adjusts the whole map and holds one frame up for as
+long as 3 s in the same sequence.
+
+### When the camera is covered
+
+`--cut 200` leaves out 100 frames after every 200, about three seconds in which the
+camera moves on. It used to stay lost until it came back to a place it knew, which in
+fr3/long_office_household is hardly ever: 538 of the 1688 remaining frames got a
+pose. Now it goes on in a new part of the map, and the parts are joined
+where they meet (`Tracker::restart_after`). The error is that of the largest part.
+
+| `--cut 200`, RGB-D | frames tracked | parts left | largest part | ATE there |
+| --- | ---: | ---: | ---: | ---: |
+| fr1/desk | 394 of 400 | 1 | all | 1.8 cm |
+| fr1/room | 912 of 952 | 4 | 390 | 2.3 cm |
+| fr3/long_office_household | 1628 of 1688 | 6 | 678 | 0.9 cm |
 
 What brought this about, in the order of what it was worth:
 
@@ -142,6 +158,9 @@ What brought this about, in the order of what it was worth:
 - **Reprojection errors counted in units of the pyramid level** they were seen on.
 - **Rotations that stay rotations** (`Pose::new`, see the bug log): in long
   sequences single keyframes flew off by metres.
+- **More partners to triangulate with** for a monocular camera: eight earlier
+  keyframes instead of three, and a keyframe whenever 40 % of the points are gone,
+  even without parallax. On fr1/desk the mean error fell from 15 to 3 cm.
 - **Speed**: ORB on one thread went from 27 to 10 ms per frame (vector instructions
   for FAST, the pyramid and the descriptor, all bit-identical to before). The longest
   frame went from 950 to 208 ms, since the loop search assigns each keyframe to its

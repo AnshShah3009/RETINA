@@ -7,7 +7,8 @@
 //!
 //! One line per sequence:
 //!
-//! * **tracked**: frames that got a pose, of all frames;
+//! * **tracked**: frames that got a pose, of all frames. If the map ended up in
+//!   parts that could not be joined, the scores are those of the largest;
 //! * **ATE**: root mean square distance of the camera from the ground truth
 //!   after a rigid alignment (a similarity for `--mono`), as the tools of the
 //!   benchmark compute it. `final` places each frame by its keyframe once the
@@ -36,6 +37,8 @@ USAGE: tum_slam <sequence folder>... [options]
     --features <n>       ORB features per frame (default: the tracker's own)
     --frames <n>         stop after n frames
     --skip <n>           leave out the first n frames
+    --cut <n>            leave out 100 frames after every n, as if the camera had
+                         been covered for three seconds
     --no-loops           turn loop closure off
     --no-undistort       feed the images as they are
     --save <folder>      write <sequence>.txt files in the TUM format
@@ -48,6 +51,7 @@ struct Options {
     features: Option<usize>,
     frames: usize,
     skip: usize,
+    cut: Option<usize>,
     loops: bool,
     undistort: bool,
     save: Option<PathBuf>,
@@ -61,6 +65,7 @@ fn main() {
         features: None,
         frames: usize::MAX,
         skip: 0,
+        cut: None,
         loops: true,
         undistort: true,
         save: None,
@@ -77,6 +82,7 @@ fn main() {
         match arg.as_str() {
             "--mono" => options.mono = true,
             "--gpu" => options.gpu = true,
+            "--cut" => options.cut = Some(number()),
             "--features" => options.features = Some(number()),
             "--frames" => options.frames = number(),
             "--skip" => options.skip = number(),
@@ -199,6 +205,8 @@ struct Tracked {
     live: Pose,
     /// As the map has it in the end.
     last: Pose,
+    /// The part of the map it is in. Only poses of one part can be compared.
+    part: usize,
 }
 
 fn run(dir: &Path, options: &Options) -> Result<(), String> {
@@ -233,6 +241,9 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
         .into_iter()
         .skip(options.skip)
         .take(options.frames)
+        .enumerate()
+        .filter(|(i, _)| options.cut.is_none_or(|n| i % (n + 100) < n))
+        .map(|(_, frame)| frame)
         .collect();
 
     let (k, lens) = camera(&name);
@@ -288,6 +299,7 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
                     time: *time,
                     live,
                     last: live,
+                    part: 0,
                 });
             }
             Err(e) if options.verbose => println!("  frame {i} at {time:.3}: {e}"),
@@ -296,8 +308,16 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
     }
 
     for (t, last) in tracked.iter_mut().zip(slam.trajectory().iter().flatten()) {
-        t.last = last.inverse();
+        t.last = last.world_to_camera.inverse();
+        t.part = last.part;
     }
+    let mut sizes = std::collections::BTreeMap::new();
+    for t in &tracked {
+        *sizes.entry(t.part).or_insert(0) += 1;
+    }
+    let all = tracked.len();
+    let largest = sizes.iter().max_by_key(|(_, n)| **n).map(|(part, _)| *part);
+    tracked.retain(|t| Some(t.part) == largest);
 
     // Each tracked frame with the true pose nearest in time.
     let at_time = |timestamp| tum::IndexEntry {
@@ -331,10 +351,18 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
     let mean = milliseconds.iter().sum::<f64>() / milliseconds.len().max(1) as f64;
     let closures = slam.loop_closer.as_ref().map_or(0, |c| c.closures.len());
     println!(
-        "{name:32} tracked {}/{}  ATE final {:.4} live {:.4} max {:.3} m{}  keyframes {} \
+        "{name:32} tracked {all}/{}{}  ATE final {:.4} live {:.4} max {:.3} m{}  keyframes {} \
          points {} loops {closures}  ms mean {mean:.1} median {:.1} p95 {:.1} max {:.0}",
-        tracked.len(),
         frames.len(),
+        if sizes.len() > 1 {
+            format!(
+                " in {} parts, {} in the largest",
+                sizes.len(),
+                tracked.len()
+            )
+        } else {
+            String::new()
+        },
         last_ate.rmse,
         live.rmse,
         last_ate.max,

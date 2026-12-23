@@ -11,6 +11,7 @@ use cv_hal::compute::ComputeDevice;
 use cv_hal::cpu::CpuBackend;
 use cv_runtime::orchestrator::ResourceGroup;
 use nalgebra::{Matrix3x4, Point2, Point3, Vector3};
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 pub struct TrackingFrame<S: Storage<u8> + 'static> {
@@ -81,17 +82,21 @@ const KEYFRAME_TRACKED_RATIO: f64 = 0.6;
 const KEYFRAME_BASELINE_RATIO: f64 = 0.1;
 /// ...or has turned more than this many degrees away from it.
 const KEYFRAME_ROTATION_DEG: f64 = 10.0;
-/// Monocular keyframes need parallax to triangulate from, so none is inserted
-/// closer than this fraction of the median depth to the last one...
-const MONO_KEYFRAME_MIN_BASELINE_RATIO: f64 = 0.02;
-/// ...and one is inserted when the tracked set falls below this fraction of
-/// the last keyframe's map points, or the baseline exceeds
-/// [`MONO_KEYFRAME_BASELINE_RATIO`], whichever comes first.
-const MONO_KEYFRAME_TRACKED_RATIO: f64 = 0.8;
+/// A monocular keyframe is inserted when the camera has moved more than this
+/// fraction of the median depth...
 const MONO_KEYFRAME_BASELINE_RATIO: f64 = 0.08;
+/// ...or when the tracked set falls below this fraction of the last keyframe's map
+/// points. That needs parallax to triangulate from, and so this baseline at least...
+const MONO_KEYFRAME_TRACKED_RATIO: f64 = 0.8;
+const MONO_KEYFRAME_MIN_BASELINE_RATIO: f64 = 0.02;
+/// ...unless it falls below this one. In a fast turn the old points leave the view
+/// before there is any parallax to the last keyframe, but there may be to an older
+/// one, and the next keyframe can use the corners of this one.
+const MONO_KEYFRAME_FEW_TRACKED_RATIO: f64 = 0.6;
 /// Keyframes before the newest one that a monocular keyframe is triangulated
-/// against.
-const MONO_TRIANGULATION_NEIGHBOURS: usize = 3;
+/// against. With 3 the map thins out in fast turns: on TUM fr1/desk the camera got
+/// lost in one of four runs, and the mean error was 15 cm instead of 3.
+const MONO_TRIANGULATION_NEIGHBOURS: usize = 8;
 /// Search radius (pixels) around a map point projected with the
 /// constant-velocity prediction.
 const PREDICTED_SEARCH_RADIUS: f64 = 20.0;
@@ -149,6 +154,16 @@ pub struct Tracker {
     /// projector is 7.5 cm from the camera), more than its nominal noise but what
     /// tracks best: the depth is also a little beside and before the colour image.
     pub depth_noise: f64,
+    /// Start another part of the map (see [`WorldMap`]) when this many frames in a row
+    /// have no pose. Without depth it may take a few more until there is enough
+    /// parallax. The default, `None`, waits until the camera is back in the map:
+    /// nothing in the tracker can join the parts, that is up to
+    /// [`crate::LoopCloser`].
+    ///
+    /// A new part starts at the last known pose, which is the best guess there is.
+    pub restart_after: Option<usize>,
+    /// Frames without a pose since the last one with.
+    lost_frames: usize,
     /// The map points of the last tracked frame.
     tracked_points: Vec<Arc<RwLock<MapPoint>>>,
 }
@@ -156,6 +171,8 @@ pub struct Tracker {
 /// Result of matching a frame against the map.
 struct MapTrack {
     pose: Pose,
+    /// The part of the map the frame is in.
+    part: usize,
     /// Map-point index of every PnP inlier.
     map_indices: Vec<usize>,
     /// Query descriptor index of every PnP inlier, parallel to `map_indices`.
@@ -178,6 +195,8 @@ impl Tracker {
             local_ba_window: LOCAL_BA_WINDOW,
             track_local_map: false,
             depth_noise: 0.025,
+            restart_after: None,
+            lost_frames: 0,
             tracked_points: Vec::new(),
         }
     }
@@ -242,10 +261,7 @@ impl Tracker {
         }
 
         if map.points.is_empty() {
-            return match depth {
-                Some(_) => self.bootstrap_from_depth(frame, map),
-                None => self.initialize_monocular(&device, frame, map),
-            };
+            return self.start_map(&device, frame, depth.is_some(), map);
         }
 
         let tracked = match self.track_against_map(&device, &frame, map) {
@@ -256,12 +272,24 @@ impl Tracker {
                 // The previous good frame stays in `current_frame`.
                 self.state = TrackingState::Lost;
                 self.velocity = None;
+                self.lost_frames += 1;
+                let mut then = String::new();
+                if self.restart_after.is_some_and(|n| self.lost_frames > n) {
+                    match self.start_map(&device, frame, depth.is_some(), map) {
+                        Ok(started) => return Ok(started),
+                        Err(e) => then = format!(" No new map either: {e}"),
+                    }
+                    // The old map is still tried first.
+                    self.state = TrackingState::Lost;
+                }
                 return Err(format!(
                     "Tracking lost: {reason}. The map is kept and the next frame is \
-                     matched against all of it again."
+                     matched against all of it again.{then}"
                 ));
             }
         };
+        self.lost_frames = 0;
+        self.init_reference = None;
         frame.pose = tracked.pose;
         let was_tracking = self.state == TrackingState::Tracking;
         self.state = TrackingState::Tracking;
@@ -270,7 +298,7 @@ impl Tracker {
             _ => None,
         };
 
-        if needs_keyframe(&frame.pose, tracked.map_indices.len(), map, depth.is_none()) {
+        if needs_keyframe(&tracked, map, depth.is_none()) {
             match depth {
                 Some(_) => {
                     let fresh = depth_points(&self.intrinsics, &frame, &tracked.query_indices);
@@ -322,6 +350,7 @@ impl Tracker {
                         .collect();
                     local_map::local_points(map, &seen)
                 });
+                let nearby = nearby.or_else(|| map.points_of(tracked.part));
                 maintain_map(&self.intrinsics, map, nearby.as_deref());
             }
             let result = (frame.pose, live_indices(map, &births));
@@ -334,6 +363,33 @@ impl Tracker {
         let result = (frame.pose, tracked.map_indices);
         self.push_frame(frame);
         Ok(result)
+    }
+
+    /// Start a map, or another part of one.
+    fn start_map(
+        &mut self,
+        device: &ComputeDevice,
+        frame: TrackingFrame<CpuStorage<u8>>,
+        with_depth: bool,
+        map: &mut WorldMap,
+    ) -> Result<(Pose, Vec<usize>), String> {
+        let started = if with_depth {
+            self.bootstrap_from_depth(frame, map)
+        } else {
+            self.initialize_monocular(device, frame, map)
+        };
+        if started.is_ok() {
+            self.lost_frames = 0;
+        }
+        started
+    }
+
+    /// The pose a map starts at: the origin, or where the camera was seen last.
+    fn start_pose(&self, map: &WorldMap) -> Pose {
+        match &self.current_frame {
+            Some(last) if !map.keyframes.is_empty() => last.pose,
+            _ => Pose::identity(),
+        }
     }
 
     /// Constant-velocity prediction of the next frame's pose, while tracking.
@@ -417,7 +473,12 @@ impl Tracker {
             return Err("no features detected in the frame".to_string());
         }
         let k = &self.intrinsics;
-        let mut local = self.local_points(map);
+        let mut part = map
+            .keyframes
+            .len()
+            .checked_sub(1)
+            .map_or(0, |i| map.part_of(i));
+        let mut local = self.local_points(map).or_else(|| map.points_of(part));
         let coarse = match self.predicted_pose().and_then(|p| {
             [PREDICTED_SEARCH_RADIUS, WIDE_SEARCH_RADIUS]
                 .into_iter()
@@ -427,8 +488,10 @@ impl Tracker {
             Some(pose) => pose,
             None => {
                 // This pose can be anywhere in the map.
-                local = None;
-                self.coarse_by_descriptors(device, frame, map)?
+                let (pose, found) = self.coarse_by_descriptors(device, frame, map)?;
+                part = found;
+                local = map.points_of(part);
+                pose
             }
         };
 
@@ -463,6 +526,7 @@ impl Tracker {
         }
         Ok(MapTrack {
             pose,
+            part,
             map_indices,
             query_indices,
         })
@@ -530,13 +594,14 @@ impl Tracker {
     }
 
     /// Coarse pose from every map point matched by descriptor alone (no pose
-    /// prior): relocalisation, and the first frame after initialisation.
+    /// prior): relocalisation, and the first frame after initialisation. Also returns
+    /// the part of the map it is in.
     fn coarse_by_descriptors(
         &self,
         device: &ComputeDevice,
         frame: &TrackingFrame<CpuStorage<u8>>,
         map: &mut WorldMap,
-    ) -> Result<Pose, String> {
+    ) -> Result<(Pose, usize), String> {
         // Cached on the map. This used to rebuild the whole map's descriptor
         // tensor on every frame - a `flat_map` clone of every descriptor in
         // the map, O(total map points) per frame - and the map only ever
@@ -564,9 +629,11 @@ impl Tracker {
         }
 
         let mut object_pts = Vec::new();
+        let mut points = Vec::new();
         let mut image_pts = Vec::new();
         for m in &matches.matches {
             if let Ok(p) = map.points[m.train_idx as usize].read() {
+                points.push(m.train_idx as usize);
                 object_pts.push(Point3::new(
                     p.world_pos.x as f64,
                     p.world_pos.y as f64,
@@ -595,19 +662,25 @@ impl Tracker {
                 MIN_TRACKED_INLIERS
             ));
         }
-        Ok(pose)
+        // Points of two parts agree on a pose only by accident.
+        let mut votes: BTreeMap<usize, usize> = BTreeMap::new();
+        for (&point, _) in points.iter().zip(&inliers).filter(|(_, ok)| **ok) {
+            *votes.entry(map.part_of_point(point)).or_insert(0) += 1;
+        }
+        let part = votes.into_iter().max_by_key(|(_, n)| *n);
+        Ok((pose, part.map_or(0, |(part, _)| part)))
     }
 
-    /// Bootstrap from depth: the first frame defines the world (identity pose), and
-    /// every keypoint with valid depth is back-projected into a map point.
+    /// Bootstrap from depth: the first frame defines the world, and every keypoint with valid depth is back-projected into a map point.
     fn bootstrap_from_depth(
         &mut self,
         mut frame: TrackingFrame<CpuStorage<u8>>,
         map: &mut WorldMap,
     ) -> Result<(Pose, Vec<usize>), String> {
-        frame.pose = Pose::identity();
+        frame.pose = self.start_pose(map);
         let empty = MapTrack {
             pose: frame.pose,
+            part: next_part(map),
             map_indices: Vec::new(),
             query_indices: Vec::new(),
         };
@@ -616,7 +689,7 @@ impl Tracker {
             self.state = TrackingState::NotInitialized;
             return Err(format!(
                 "Bootstrap from depth failed: only {} keypoints (of {} descriptors) have valid \
-                 depth, need {}. The map is still empty.",
+                 depth, need {}.",
                 candidates.len(),
                 frame.descriptors.len(),
                 MIN_BOOTSTRAP_POINTS
@@ -638,7 +711,8 @@ impl Tracker {
         mut frame: TrackingFrame<CpuStorage<u8>>,
         map: &mut WorldMap,
     ) -> Result<(Pose, Vec<usize>), String> {
-        let Some(reference) = self.init_reference.take() else {
+        let start = self.start_pose(map);
+        let Some(mut reference) = self.init_reference.take() else {
             let n = frame.descriptors.len();
             self.init_reference = Some(frame);
             self.state = TrackingState::Initializing;
@@ -652,26 +726,29 @@ impl Tracker {
 
         match two_view_init(device, &self.intrinsics, &reference, &frame) {
             Ok(init) => {
-                frame.pose = init.pose;
+                reference.pose = start;
+                frame.pose = init.pose.compose(&start);
+                let second = map.keyframes.len() + 1;
                 let mut created = insert_two_view_map(&reference, &frame, &init, map);
                 // The init matched features by descriptor alone; with both
                 // poses known, an epipolar-guided search finds more.
                 created.extend(local_map::triangulate_new_points(&self.intrinsics, map, 1));
                 if self.local_ba_window > 0 {
                     local_ba::local_bundle_adjust(&self.intrinsics, map, 2, 1, LOCAL_BA_ITERATIONS);
-                    let kf = map.keyframes[1].read().unwrap_or_else(|e| e.into_inner());
+                    let kf = map.keyframes[second]
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
                     frame.pose = local_map::keyframe_world_to_camera(&kf.pose);
                 }
                 // Two keyframes is not old enough to cull a point for lack of
                 // reobservation; this removes points fusion emptied.
                 let births = birth_ids(map, &created);
-                maintain_map(&self.intrinsics, map, None);
+                let part = map.points_of(map.part_of(second));
+                maintain_map(&self.intrinsics, map, part.as_deref());
                 created = live_indices(map, &births);
                 self.state = TrackingState::Tracking;
                 let pose = frame.pose;
-                // The reference is the world origin, so the motion from it is
-                // the pose itself.
-                self.velocity = Some(pose);
+                self.velocity = Some(pose.compose(&start.inverse()));
                 self.current_frame = Some(reference);
                 self.remember_points(map, &created);
                 self.push_frame(frame);
@@ -989,18 +1066,26 @@ fn maintain_map(k: &CameraIntrinsics, map: &mut WorldMap, nearby: Option<&[usize
 ///
 /// Monocular: the same idea with a stricter ratio and baseline (a keyframe is
 /// also where the map grows, so it must come before the tracked set thins
-/// out), but never closer than [`MONO_KEYFRAME_MIN_BASELINE_RATIO`]: without
-/// parallax nothing can be triangulated.
-fn needs_keyframe(pose: &Pose, n_tracked: usize, map: &WorldMap, monocular: bool) -> bool {
+/// out). Closer than [`MONO_KEYFRAME_MIN_BASELINE_RATIO`] only if most points are
+/// gone: without parallax nothing can be triangulated against the last keyframe.
+///
+/// Always when the camera was found in another part of the map than the last
+/// keyframe is in.
+fn needs_keyframe(tracked: &MapTrack, map: &WorldMap, monocular: bool) -> bool {
+    let (pose, n_tracked) = (&tracked.pose, tracked.map_indices.len());
+    if (map.keyframes.len().checked_sub(1)).is_some_and(|last| map.part_of(last) != tracked.part) {
+        return true;
+    }
     let Some(d) = local_map::distance_to_last_keyframe(map, pose) else {
         return !monocular;
     };
     let tracked = n_tracked as f64;
     let reference = d.reference as f64;
     if monocular {
-        d.baseline_ratio >= MONO_KEYFRAME_MIN_BASELINE_RATIO
-            && (tracked < MONO_KEYFRAME_TRACKED_RATIO * reference
-                || d.baseline_ratio > MONO_KEYFRAME_BASELINE_RATIO)
+        d.baseline_ratio > MONO_KEYFRAME_BASELINE_RATIO
+            || tracked < MONO_KEYFRAME_FEW_TRACKED_RATIO * reference
+            || (d.baseline_ratio >= MONO_KEYFRAME_MIN_BASELINE_RATIO
+                && tracked < MONO_KEYFRAME_TRACKED_RATIO * reference)
     } else {
         tracked < KEYFRAME_TRACKED_RATIO * reference
             || d.baseline_ratio > KEYFRAME_BASELINE_RATIO
@@ -1142,6 +1227,12 @@ fn depth_points(
 /// initialisation also passes points here, but those are triangulated in the
 /// reference camera and their z is not a measurement: the scale is arbitrary,
 /// and stamping it made local bundle adjustment pin that gauge.
+/// Not used by any keyframe yet.
+fn next_part(map: &WorldMap) -> usize {
+    let parts = (0..map.keyframes.len()).map(|i| map.part_of(i) + 1);
+    parts.max().unwrap_or(0)
+}
+
 fn add_keyframe(
     frame: &TrackingFrame<CpuStorage<u8>>,
     tracked: &MapTrack,
@@ -1165,6 +1256,7 @@ fn add_keyframe(
         keypoints,
         frame.descriptors.clone(),
     );
+    kf.part = tracked.part;
     kf.depths = frame.depths.clone();
 
     for (&mi, &qi) in tracked.map_indices.iter().zip(&tracked.query_indices) {
@@ -1431,11 +1523,12 @@ fn insert_two_view_map(
     map: &mut WorldMap,
 ) -> Vec<usize> {
     let none = MapTrack {
-        pose: Pose::identity(),
+        pose: reference.pose,
+        part: next_part(map),
         map_indices: Vec::new(),
         query_indices: Vec::new(),
     };
-    // Reference keyframe at the origin: points are in its camera frame.
+    // Points are in the camera frame of the reference keyframe.
     //
     // The descriptor matcher works query by query, so two current-frame
     // features can both name the same reference feature. A feature is one 3D
@@ -1459,6 +1552,7 @@ fn insert_two_view_map(
     // Current keyframe observes the same points.
     let tracked = MapTrack {
         pose: frame.pose,
+        part: none.part,
         map_indices: created.clone(),
         query_indices,
     };
