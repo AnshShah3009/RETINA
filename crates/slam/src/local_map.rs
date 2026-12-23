@@ -558,7 +558,8 @@ pub(crate) fn triangulate_new_points(
 
     let new_kf = std::sync::Arc::clone(&map.keyframes[new_idx]);
     let mut created = Vec::new();
-    for old_idx in (new_idx.saturating_sub(neighbours)..new_idx).rev() {
+    let same_part = map.keyframes_of(map.part_of(new_idx));
+    for old_idx in same_part.into_iter().rev().skip(1).take(neighbours) {
         let old_kf = std::sync::Arc::clone(&map.keyframes[old_idx]);
         let Some(old_depth) = keyframe_median_depth(map, old_idx) else {
             continue;

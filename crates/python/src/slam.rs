@@ -140,23 +140,40 @@ impl Slam {
     /// it. `process_frame` returns what was known at the time; this is the better record of
     /// the path.
     ///
+    /// A camera that finds no way back into the map goes on in a new part of it, until it
+    /// recognises a place of the old one. Poses can only be compared within a part.
+    ///
     /// Returns:
-    ///     World-to-camera transforms, (N, 4, 4) float64, one for each call of `process_frame`
-    ///     and `process_stereo`. A frame that got no pose is all NaN.
-    fn trajectory<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
-        let poses = self.inner.trajectory();
-        let mut out = Vec::with_capacity(16 * poses.len());
-        for pose in &poses {
-            match pose {
-                // nalgebra stores columns first; iterate the transpose to emit rows.
-                Some(pose) => out.extend(pose.matrix().transpose().iter().copied()),
-                None => out.extend([f64::NAN; 16]),
+    ///     (poses, parts), one entry for each call of `process_frame` and `process_stereo`:
+    ///     world-to-camera transforms, (N, 4, 4) float64, and the part of the map each is in,
+    ///     (N,) int64. A frame that got no pose is all NaN, in part -1.
+    #[allow(clippy::type_complexity)]
+    fn trajectory<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyArray3<f64>>, Bound<'py, PyArray1<i64>>)> {
+        let places = self.inner.trajectory();
+        let mut poses = Vec::with_capacity(16 * places.len());
+        let mut parts = Vec::with_capacity(places.len());
+        for place in &places {
+            match place {
+                Some(place) => {
+                    let pose = place.world_to_camera.matrix();
+                    // nalgebra stores columns first; iterate the transpose to emit rows.
+                    poses.extend(pose.transpose().iter().copied());
+                    parts.push(place.part as i64);
+                }
+                None => {
+                    poses.extend([f64::NAN; 16]);
+                    parts.push(-1);
+                }
             }
         }
-        PyArray1::from_vec(py, out).reshape([poses.len(), 4, 4])
+        let poses = PyArray1::from_vec(py, poses).reshape([places.len(), 4, 4])?;
+        Ok((poses, PyArray1::from_vec(py, parts)))
     }
 
-    /// Number of loops closed so far.
+    /// Number of loops closed and parts of the map joined so far.
     #[getter]
     fn num_loops(&self) -> usize {
         let closer = self.inner.loop_closer.as_ref();

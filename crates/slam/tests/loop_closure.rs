@@ -103,6 +103,8 @@ struct Run {
     keyframe_of: Vec<usize>,
     /// The returned poses, camera to world.
     poses: Vec<Option<Pose>>,
+    /// The part of the map each frame was in when it was tracked.
+    parts_then: Vec<Option<usize>>,
     /// Frame at which each loop was closed.
     closed_at: Vec<usize>,
 }
@@ -119,6 +121,7 @@ impl Run {
             slam,
             keyframe_of: Vec::new(),
             poses: Vec::new(),
+            parts_then: Vec::new(),
             closed_at: Vec::new(),
         };
         for (i, (img, depth)) in seq.frames.iter().enumerate() {
@@ -136,6 +139,8 @@ impl Run {
             if let Ok((_, points)) = &tracked {
                 assert!(points.iter().all(|p| *p < run.slam.map.points.len()));
             }
+            let place = run.slam.trajectory().pop().flatten();
+            run.parts_then.push(place.map(|p| p.part));
             run.poses.push(tracked.ok().map(|(p, _)| p.inverse()));
             let closed = run.closures().len();
             run.closed_at.resize(closed, i);
@@ -240,8 +245,10 @@ fn a_loop_in_a_room_takes_out_the_drift_of_an_rgbd_camera() {
     // has every one of them corrected along with its keyframe.
     let trajectory = closed.slam.trajectory();
     assert_eq!(trajectory.len(), seq.truth.len());
-    let to_world = |p: Option<Pose>| p.expect("tracked").inverse();
-    let last: Vec<Pose> = trajectory.into_iter().map(to_world).collect();
+    let last: Vec<Pose> = trajectory
+        .into_iter()
+        .map(|p| p.expect("tracked").world_to_camera.inverse())
+        .collect();
     let live: Vec<Pose> = closed.poses.iter().map(|p| p.expect("tracked")).collect();
     let returned = error(&live, &seq.truth, Alignment::None);
     let corrected = error(&last, &seq.truth, Alignment::None);
@@ -300,12 +307,98 @@ fn a_loop_along_a_wall_takes_out_the_drift_of_a_monocular_camera() {
     assert!(found.matched <= 5, "{found:?}");
     assert_ne!(found.correction.scaling(), 1.0);
 
-    // In metres, by the similarity that fits the truth best: 0.096 and 0.015
+    // In metres, by the similarity that fits the truth best: 0.021 and 0.012
     // when this was written, on a lap of 15.7 m.
     let before = open.keyframe_error(&seq, Alignment::Sim3);
     let after = closed.keyframe_error(&seq, Alignment::Sim3);
-    assert!(after < 0.5 * before, "{before} m, after closing {after} m");
-    assert!(after < 0.04, "{after} m");
+    assert!(after < 0.8 * before, "{before} m, after closing {after} m");
+    assert!(after < 0.03, "{after} m");
+}
+
+/// A camera walks along a wall, sees nothing for a while, finds itself in a part
+/// of the scene it does not know, and walks back.
+fn interrupted_walk() -> (Sequence, std::ops::Range<usize>) {
+    let mut scene = vec![([-2.5, -2.0, 2.5], [7.0, 2.0, 2.8])];
+    for i in 0..14 {
+        let (x, y) = (0.6 * i as f64 - 1.8, 0.7 * (1.9 * i as f64).sin());
+        let front = 2.2 - 0.1 * (i % 4) as f64;
+        scene.push(([x - 0.2, y - 0.3, front], [x + 0.2, y + 0.3, 2.5]));
+    }
+    let dark = 30..42;
+    let path = |i: usize| {
+        let x = match i {
+            0..36 => 0.03 * i as f64,
+            _ => 4.5 - 0.05 * (i - 36) as f64,
+        };
+        camera_pose(Vector3::new(x, 0.1 * (0.1 * i as f64).sin(), 0.0), 0.0, 0.0)
+    };
+    let mut seq = sequence(&boxes(&scene), path, 130);
+    for (image, depth) in &mut seq.frames[dark.clone()] {
+        image.fill(0);
+        depth.fill(0.0);
+    }
+    (seq, dark)
+}
+
+fn a_second_map_is_joined_to_the_first(with_depth: bool, align: Alignment, tolerance: f64) {
+    let (seq, dark) = interrupted_walk();
+    // Without another map, the camera is lost until it is back.
+    let run = Run::new(&seq, with_depth, true);
+    let tracked = |range: std::ops::Range<usize>| {
+        let n = range.len();
+        (run.poses[range].iter().flatten().count(), n)
+    };
+    assert_eq!(tracked(dark.clone()).0, 0);
+    let (n, of) = tracked(dark.end + 5..seq.frames.len());
+    assert_eq!(n, of, "the new map does not follow the camera");
+    let places = |at: usize| run.parts_then[at];
+    assert_eq!(places(dark.start - 1), Some(0));
+    assert_eq!(places(dark.end + 6), Some(1), "not a map of its own");
+
+    // The way back leads into the first map.
+    let joined = run
+        .closures()
+        .iter()
+        .find(|c| c.joined)
+        .expect("not joined");
+    assert!(joined.keyframe > joined.matched);
+    let trajectory = run.slam.trajectory();
+    assert!(trajectory.iter().flatten().all(|p| p.part == 0));
+    let (last, truth): (Vec<Pose>, Vec<Pose>) = trajectory
+        .iter()
+        .zip(&seq.truth)
+        .filter_map(|(p, truth)| Some((p.as_ref()?.world_to_camera.inverse(), *truth)))
+        .unzip();
+    let off = error(&last, &truth, align);
+    assert!(off < tolerance, "{off} m");
+}
+
+#[test]
+fn a_map_made_after_a_loss_is_joined_to_the_first_one() {
+    a_second_map_is_joined_to_the_first(true, Alignment::None, 0.05);
+}
+
+/// Here the second map also has a unit of its own. 0.078 m when this was written:
+/// the scale comes from the one place where the maps meet.
+#[test]
+fn a_monocular_map_made_after_a_loss_is_joined_in_scale() {
+    a_second_map_is_joined_to_the_first(false, Alignment::Sim3, 0.12);
+}
+
+/// A tracker that has to find its way back into the map can be had too.
+#[test]
+fn no_new_map_is_made_if_that_is_turned_off() {
+    let (mut seq, dark) = interrupted_walk();
+    seq.frames.truncate(dark.end + 10);
+    seq.truth.truncate(dark.end + 10);
+    let mut slam = Slam::new(tracker().group, intrinsics());
+    slam.tracker.restart_after = None;
+    for (image, depth) in &seq.frames {
+        let _ = slam.process_image_with_depth(image, depth);
+    }
+    let tracked: Vec<bool> = slam.trajectory().iter().map(Option::is_some).collect();
+    assert!(tracked[..dark.start].iter().all(|t| *t));
+    assert!(!tracked[dark.start..].iter().any(|t| *t));
 }
 
 // ------------------------------------------------------------- made by hand

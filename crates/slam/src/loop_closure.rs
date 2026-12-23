@@ -19,6 +19,10 @@
 //!    the local bundle adjustment see one surface where there were two. A
 //!    monocular map then gets a bundle adjustment over all of it.
 //!
+//! If the place is in another part of the map, one that was made before tracking was
+//! lost (see [`WorldMap`]), there is no drift to spread: the later part moves as a
+//! whole to where the place says it is.
+//!
 //! The candidate search with an inverted file and the grouping by shared points
 //! follow Gálvez-López and Tardós, "Bags of Binary Words for Fast Place
 //! Recognition in Image Sequences" (2012); the scale-aware pose graph follows
@@ -100,6 +104,10 @@ pub struct LoopClosure {
     pub correction: Similarity3<f64>,
     /// Points of the newer part of the map that were merged into the older.
     pub merged_points: usize,
+    /// Whether the two keyframes were in different parts of the map (see
+    /// [`WorldMap`]), which are one now. Then there was no drift to correct, and the
+    /// later part has moved as a whole.
+    pub joined: bool,
 }
 
 impl LoopClosure {
@@ -243,11 +251,16 @@ impl LoopCloser {
             .find_map(|c| verify(&k, map, &covisible, query, c, monocular, self.min_inliers))?;
 
         let before = to_node(&world_to_camera(map, query));
-        let (correction, link) = correct_map(&k, map, &self.links, &found, query, monocular)?;
+        let joined = map.part_of(query) != map.part_of(found.matched);
+        let (correction, link) = if joined {
+            join_parts(&k, map, &found, query)
+        } else {
+            correct_map(&k, map, &self.links, &found, query, monocular)?
+        };
         self.links.push(link);
         let merged_points = merge_sides(&k, map, &covisible, &found, query);
 
-        let correction = if monocular && refine_map(&k, map, self.refine_iterations) {
+        let correction = if monocular && refine_map(&k, map, query, self.refine_iterations) {
             let refined = to_node(&world_to_camera(map, query)).isometry;
             Similarity3::from_isometry(refined, correction.scaling()) * before.inverse()
         } else {
@@ -260,6 +273,7 @@ impl LoopCloser {
             inliers: found.pairs.len(),
             correction,
             merged_points,
+            joined,
         };
         tracker.apply_correction(&closure, map);
         self.closures.push(closure.clone());
@@ -591,6 +605,72 @@ fn edge_information(
     info
 }
 
+/// What the recognised points say about how `query` lies to the old keyframe.
+fn closing_link(k: &CameraIntrinsics, map: &WorldMap, found: &Verified, query: usize) -> Link {
+    let located = from_node(&found.pose);
+    let sum = found
+        .pairs
+        .iter()
+        .map(|&(point, _)| {
+            let p = located.transform_point(&read(&map.points[point]).world_pos.cast());
+            observation_information(k, &p.coords)
+        })
+        .sum();
+    let depth = local_map::keyframe_median_depth(map, found.matched).unwrap_or(1.0);
+    Link {
+        from: found.matched,
+        to: query,
+        information: edge_information(k, &sum, found.pairs.len(), depth),
+    }
+}
+
+/// Move the later of two parts of the map to where `found` says it is, and make
+/// them one. Returns the motion of `query`.
+fn join_parts(
+    k: &CameraIntrinsics,
+    map: &WorldMap,
+    found: &Verified,
+    query: usize,
+) -> (Similarity3<f64>, Link) {
+    let link = closing_link(k, map, found, query);
+    let onto = found.pose * to_node(&world_to_camera(map, query)).inverse();
+    let (here, there) = (map.part_of(query), map.part_of(found.matched));
+    let (stays, moves, motion) = if there < here {
+        (there, here, onto)
+    } else {
+        (here, there, onto.inverse())
+    };
+    let moving = map.keyframes_of(moves);
+    for p in &map.points {
+        let mut p = write(p);
+        if moving.binary_search(&(p.born_kf as usize)).is_ok() {
+            p.world_pos = (motion * p.world_pos.cast::<f64>()).cast();
+        }
+    }
+    for i in moving {
+        let node = motion * to_node(&world_to_camera(map, i));
+        let mut kf = write(&map.keyframes[i]);
+        kf.pose = crate::tracking::keyframe_pose(&from_node(&node));
+        kf.part = stays;
+    }
+    let of_query = if stays == here {
+        Similarity3::identity()
+    } else {
+        motion
+    };
+    (of_query, link)
+}
+
+/// The keyframes that a correction in the part of `query` must not move: the first
+/// one of that part, and all of the others.
+fn held(map: &WorldMap, query: usize) -> Vec<bool> {
+    let part = map.part_of(query);
+    let mut first = true;
+    (0..map.keyframes.len())
+        .map(|i| map.part_of(i) != part || std::mem::take(&mut first))
+        .collect()
+}
+
 /// Spread the disagreement over the keyframes, and move every point with the
 /// keyframe that created it. Returns the motion of `query`.
 ///
@@ -652,29 +732,18 @@ fn correct_map(
         .map(|e| (e, between(e.from, e.to)))
         .collect();
 
-    let located = from_node(&found.pose);
-    let sum = found
-        .pairs
-        .iter()
-        .map(|&(point, _)| {
-            let p = located.transform_point(&read(&map.points[point]).world_pos.cast());
-            observation_information(k, &p.coords)
-        })
-        .sum();
-    let depth = local_map::keyframe_median_depth(map, found.matched).unwrap_or(1.0);
-    let closing = Link {
-        from: found.matched,
-        to: query,
-        information: edge_information(k, &sum, found.pairs.len(), depth),
-    };
+    let closing = closing_link(k, map, found, query);
     edges.push((closing, nodes[found.matched].inverse() * found.pose));
 
+    let held = held(map, query);
     let corrected: Vec<Similarity3<f64>> = if monocular {
         let mut graph = SimilarityGraph::new();
         for (i, node) in nodes.iter().enumerate() {
             graph.add_node(i, *node);
         }
-        graph.set_fixed(0);
+        for i in (0..nodes.len()).filter(|i| held[*i]) {
+            graph.set_fixed(i);
+        }
         for (e, z) in edges {
             graph.add_edge(e.from, e.to, z, e.information, RobustKernel::None);
         }
@@ -685,7 +754,9 @@ fn correct_map(
         for (i, node) in nodes.iter().enumerate() {
             graph.add_node(i, node.isometry);
         }
-        graph.set_fixed(0);
+        for i in (0..nodes.len()).filter(|i| held[*i]) {
+            graph.set_fixed(i);
+        }
         for (e, z) in edges {
             let info = e.information.fixed_view::<6, 6>(0, 0).into_owned();
             graph.add_edge(e.from, e.to, z.isometry, info);
@@ -748,8 +819,8 @@ fn merge_sides(
     before - map.points.len()
 }
 
-/// Adjust all keyframes and points to all observations, with the first keyframe
-/// held in place. Returns whether anything changed.
+/// Adjust all keyframes and points in the part of the map around `query` to all
+/// observations, with the first keyframe held in place. Returns whether anything changed.
 ///
 /// The pose graph has only one measurement of the loop, from the first overlap;
 /// here every corner that the two sides share now counts.
@@ -757,7 +828,7 @@ fn merge_sides(
 /// For monocular maps only. The points of an RGB-D map have their place from the
 /// depth image already, and adjusting them as well (with the depths as
 /// measurements) made five of six test sequences worse and one better.
-fn refine_map(k: &CameraIntrinsics, map: &WorldMap, iterations: usize) -> bool {
+fn refine_map(k: &CameraIntrinsics, map: &WorldMap, query: usize, iterations: usize) -> bool {
     if iterations == 0 {
         return false;
     }
@@ -765,14 +836,16 @@ fn refine_map(k: &CameraIntrinsics, map: &WorldMap, iterations: usize) -> bool {
     let before: Vec<Pose> = (0..map.keyframes.len())
         .map(|i| world_to_camera(map, i))
         .collect();
-    for (i, pose) in before.iter().enumerate() {
-        problem.add_camera(*pose, i == 0);
+    let held = held(map, query);
+    for (pose, held) in before.iter().zip(&held) {
+        problem.add_camera(*pose, *held);
     }
     // A point seen once says nothing about the poses. It follows its keyframe.
     let mut adjusted = Vec::new();
     let mut following = Vec::new();
-    for (i, p) in map.points.iter().enumerate() {
-        let p = read(p);
+    let part = map.points_of(map.part_of(query));
+    for i in part.unwrap_or_else(|| (0..map.points.len()).collect()) {
+        let p = read(&map.points[i]);
         if p.observations.len() < 2 {
             following.push(i);
             continue;
@@ -801,8 +874,10 @@ fn refine_map(k: &CameraIntrinsics, map: &WorldMap, iterations: usize) -> bool {
         _ => return false,
     }
 
-    for (kf, camera) in map.keyframes.iter().zip(&problem.cameras).skip(1) {
-        write(kf).pose = crate::tracking::keyframe_pose(&camera.pose);
+    for ((kf, camera), held) in map.keyframes.iter().zip(&problem.cameras).zip(&held) {
+        if !held {
+            write(kf).pose = crate::tracking::keyframe_pose(&camera.pose);
+        }
     }
     for (&i, x) in adjusted.iter().zip(&problem.points) {
         write(&map.points[i]).world_pos = x.cast();

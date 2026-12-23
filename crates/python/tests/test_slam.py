@@ -65,7 +65,7 @@ def test_rgbd_tracking_follows_the_camera(device):
 
 def test_stereo_tracking_and_the_trajectory():
     tracker = slam.Slam((320, 240), CAMERA)
-    assert tracker.trajectory().shape == (0, 4, 4)
+    assert tracker.trajectory()[0].shape == (0, 4, 4)
     returned = []
     for i in range(12):
         center = np.array([0.02 * i, 0, 0.01 * i])
@@ -77,11 +77,24 @@ def test_stereo_tracking_and_the_trajectory():
         returned.append(pose)
     with pytest.raises(RuntimeError):
         tracker.process_frame(np.zeros_like(left))
-    poses = tracker.trajectory()
+    poses, parts = tracker.trajectory()
     assert poses.shape == (13, 4, 4) and poses.dtype == np.float64
     np.testing.assert_allclose(poses[:12], returned, atol=0.03)
     assert np.isnan(poses[12]).all()
+    assert parts.dtype == np.int64 and parts.tolist() == [0] * 12 + [-1]
     assert tracker.num_loops == 0
+
+
+def test_a_camera_that_was_covered_goes_on_in_a_new_part():
+    tracker = slam.Slam((320, 240), CAMERA)
+    image, depth, _ = render(np.array([-1.0, 0, 0]), 0)
+    tracker.process_frame(image, depth)
+    for _ in range(11):
+        with pytest.raises(RuntimeError):
+            tracker.process_frame(np.zeros_like(image), np.zeros_like(depth))
+    image, depth, _ = render(np.array([1.0, 0, 0]), 0)  # sees nothing of the first image
+    tracker.process_frame(image, depth)
+    assert tracker.trajectory()[1].tolist() == [0] + [-1] * 11 + [1]
 
 
 def test_the_first_frame_without_depth_has_no_pose():

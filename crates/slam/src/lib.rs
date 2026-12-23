@@ -21,6 +21,10 @@ use crate::tracking::Tracker;
 use cv_core::{CameraIntrinsics, Pose, Tensor, storage::CpuStorage};
 use std::sync::{Arc, RwLock, Weak};
 
+/// Frames without a pose after which [`Slam`] starts another part of the map: a third
+/// of a second. A blurred turn is over by then.
+const RESTART_AFTER: usize = 10;
+
 /// Tracking, mapping and loop closure in one: feed it frames, and it returns
 /// the pose of each and keeps the map.
 ///
@@ -28,6 +32,11 @@ use std::sync::{Arc, RwLock, Weak};
 /// taken out of the map and out of the pose that is returned. Earlier poses are
 /// not sent again: [`Slam::trajectory`] has all of them as the map now has them,
 /// and [`LoopCloser::closures`] tells what has been closed.
+///
+/// A camera that loses its way for more than a moment goes on in a new part of the
+/// map, which is joined to the old one as soon as it sees a place of that again.
+/// Until then their positions have nothing to do with each other: see
+/// [`Place::part`] and [`Tracker::restart_after`].
 pub struct Slam {
     pub map: WorldMap,
     pub tracker: Tracker,
@@ -38,6 +47,15 @@ pub struct Slam {
     pub loop_closer: Option<LoopCloser>,
     /// Every frame so far, `None` if it got no pose.
     frames: Vec<Option<FramePlace>>,
+}
+
+/// Where a frame of [`Slam::trajectory`] was.
+#[derive(Debug, Clone, Copy)]
+pub struct Place {
+    pub world_to_camera: Pose,
+    /// Poses can only be compared if they are in the same part of the map, see
+    /// [`WorldMap`]. It is 0 throughout if the camera was never lost for long.
+    pub part: usize,
 }
 
 /// Where a frame was, seen from the newest keyframe of its time. The keyframe
@@ -60,6 +78,7 @@ impl Slam {
     ) -> Self {
         let mut tracker = Tracker::new(group, intrinsics);
         tracker.track_local_map = true;
+        tracker.restart_after = Some(RESTART_AFTER);
         Self {
             map: WorldMap::default(),
             tracker,
@@ -69,21 +88,24 @@ impl Slam {
         }
     }
 
-    /// World-to-camera pose of every frame so far, in order, with all that has
-    /// been learned since: the adjustment of the keyframes and the loops closed
-    /// after it. A frame without a pose is `None`, and so are the frames of a map
-    /// that has been cleared.
+    /// Where every frame so far was, in order, with all that has been learned
+    /// since: the adjustment of the keyframes and the loops closed after it. A
+    /// frame without a pose is `None`, and so are the frames of a map that has been
+    /// cleared.
     ///
     /// The poses returned at the time are what a robot can act on; this is the
     /// better record of the path, and what trajectory benchmarks score.
-    pub fn trajectory(&self) -> Vec<Option<Pose>> {
-        let pose = |place: &FramePlace| {
-            let keyframe = keyframe_pose(&*place.keyframe.upgrade()?);
-            Some(place.from_keyframe.compose(&keyframe))
+    pub fn trajectory(&self) -> Vec<Option<Place>> {
+        let pose = |frame: &FramePlace| {
+            let keyframe = frame.keyframe.upgrade()?;
+            Some(Place {
+                world_to_camera: frame.from_keyframe.compose(&keyframe_pose(&keyframe)),
+                part: keyframe.read().unwrap_or_else(|e| e.into_inner()).part,
+            })
         };
         self.frames
             .iter()
-            .map(|place| place.as_ref().and_then(pose))
+            .map(|frame| frame.as_ref().and_then(pose))
             .collect()
     }
 
