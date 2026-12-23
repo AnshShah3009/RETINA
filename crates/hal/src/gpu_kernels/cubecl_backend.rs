@@ -77,7 +77,7 @@ impl CubeCLContext {
     /// Build a context from a device.
     pub fn from_device(device: &cubecl::Device) -> Self {
         Self {
-            client: device.client(),
+            client: proto::client_of(device),
         }
     }
 

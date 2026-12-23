@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use wgpu::util::DeviceExt;
 use wgpu::{Backends, Device, Instance, PowerPreference, Queue, RequestAdapterOptions};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod exit;
 mod launch;
 pub(crate) mod pacing;
 mod slice_shader;
@@ -475,8 +477,12 @@ impl GpuContext {
 
         let gpu_index = NEXT_GPU_ID.fetch_add(1, Ordering::Relaxed);
 
+        let device = Arc::new(device);
+        #[cfg(target_os = "linux")]
+        exit::destroy_at_exit(&device);
+
         Ok(Self {
-            device: Arc::new(device),
+            device,
             queue: Arc::new(queue),
             gpu_index,
             is_unified,

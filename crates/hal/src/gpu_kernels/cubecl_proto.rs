@@ -13,6 +13,34 @@ use cubecl::zspace::Shape;
 
 use crate::gpu_kernels::cubecl_launch::{self as launch, Grid, Kernel};
 
+/// The compute client of a device, like `device.client()`.
+///
+/// Prefer it for wgpu devices: the first call for one also makes sure that a
+/// process can end while the driver compiles kernels, see `gpu/exit.rs`. That
+/// needs the device before CubeCL has opened it, so it does nothing for one whose
+/// client was made in another way first.
+pub fn client_of(device: &cubecl::Device) -> Client {
+    #[cfg(target_os = "linux")]
+    if let cubecl::Device::Wgpu(wgpu) = device {
+        use std::collections::HashSet;
+        use std::sync::{Mutex, PoisonError};
+        static SEEN: Mutex<Option<HashSet<cubecl::Device>>> = Mutex::new(None);
+        // Held throughout, so that no second caller gets ahead of the first.
+        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.get_or_insert_default().insert(device.clone()) {
+            let options = cubecl_wgpu::RuntimeOptions::default();
+            // An error is one that `client` below reports, or that there is a
+            // client already.
+            if let Ok(setup) =
+                cubecl_wgpu::try_init_setup::<cubecl_wgpu::AutoGraphicsApi>(wgpu, options)
+            {
+                crate::gpu::exit::destroy_shared_at_exit(setup.device);
+            }
+        }
+    }
+    device.client()
+}
+
 /// Storage type for `f32` tensors.
 #[inline]
 pub fn f32_storage() -> ElemType {
@@ -124,7 +152,7 @@ pub fn device_on(runtime: RuntimeId) -> Result<cubecl::Device, String> {
     // compiled kernel only says so at the first read-back. Run one element
     // through to find out here.
     let probe = || {
-        let client = device.client();
+        let client = client_of(&device);
         let two = tensor_from_slice(&client, &[2.0], vec![1])?;
         let sum = binary_elemwise(&client, &two, &two, BinOp::Add)?;
         tensor_to_slice(&client, &sum)

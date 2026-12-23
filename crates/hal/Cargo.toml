@@ -49,6 +49,9 @@ cubecl-environment = { version = "0.11.3", optional = true, default-features = f
 # regardless, so nothing above it compiles. Drop this once either is fixed.
 llvm-sys = { version = ">=231, <231.0.6", optional = true, default-features = false }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
 [features]
 default = ["full-precision"]
 cpu = []
