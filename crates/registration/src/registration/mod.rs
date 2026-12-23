@@ -22,8 +22,9 @@ pub type RegistrationResult<T> = cv_core::Result<T>;
 pub use colored::{ColoredICPResult, registration_colored_icp};
 pub use cv_core::{Error, Result, RobustLoss};
 pub use global::{
-    FPFHFeature, FastGlobalRegistrationOption, GlobalRegistrationResult,
-    registration_fgr_based_on_feature_matching, registration_ransac_based_on_feature_matching,
+    FPFHFeature, FastGlobalRegistrationOption, GlobalRegistrationResult, RansacRegistrationOption,
+    registration_fgr_based_on_feature_matching, registration_ransac,
+    registration_ransac_based_on_feature_matching,
 };
 pub use gnc::{GNCOptimizer, GNCResult, RobustLossType, registration_gnc};
 
@@ -46,6 +47,19 @@ impl SimpleNN {
 
     pub(crate) fn nearest(&self, query: &Point3<f32>) -> Option<(Point3<f32>, usize, f32)> {
         self.tree.nearest_neighbor(query)
+    }
+
+    /// The nearest point closer than `distance`, as `(index, dist_sq)`.
+    pub(crate) fn nearest_within(
+        &self,
+        query: &Point3<f32>,
+        distance: f32,
+    ) -> Option<(usize, f32)> {
+        // The square of the distance is rounded, so the limit leaves room for it
+        // and the comparison is the one of the distances.
+        let limit = distance * distance * 1.000_001;
+        let (_, index, d2) = self.tree.nearest_within(query, limit)?;
+        (d2.sqrt() < distance).then_some((index, d2))
     }
 
     /// Up to `k` nearest neighbours, closest first, as `(point, index, dist_sq)`.
@@ -290,8 +304,50 @@ pub(crate) fn pack_points_xyz1(points: &[Point3<f32>], pose: &Matrix4<f32>) -> V
     packed
 }
 
+/// The rigid motion that brings the first points of weighted pairs closest to
+/// the second ones, in the least-squares sense (Arun et al. 1987).
+///
+/// `None` if the pairs do not determine one: fewer than three with a weight, or
+/// all on a line, or values that are not finite.
+pub(crate) fn fit_rigid(
+    pairs: impl Iterator<Item = (Point3<f32>, Point3<f32>, f64)> + Clone,
+) -> Option<Matrix4<f64>> {
+    use nalgebra::{Matrix3, Vector3};
+    let pairs = pairs.map(|(s, t, w)| (s.coords.cast::<f64>(), t.coords.cast::<f64>(), w));
+    let mut total = 0.0;
+    let mut centres = [Vector3::<f64>::zeros(); 2];
+    for (s, t, w) in pairs.clone() {
+        total += w;
+        centres[0] += s * w;
+        centres[1] += t * w;
+    }
+    let [from, to] = centres.map(|c| c / total);
+    let mut covariance = Matrix3::<f64>::zeros();
+    for (s, t, w) in pairs {
+        covariance += (t - to) * (s - from).transpose() * w;
+    }
+    if !covariance.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let svd = covariance.svd(true, true);
+    // Points on a line leave the turn about it open.
+    if svd.singular_values[1] <= RCOND * svd.singular_values[0] {
+        return None;
+    }
+    let (mut u, v_t) = (svd.u?, svd.v_t?);
+    if (u * v_t).determinant() < 0.0 {
+        u.column_mut(2).neg_mut();
+    }
+    let rotation = u * v_t;
+    let mut motion = rotation.to_homogeneous();
+    motion
+        .fixed_view_mut::<3, 1>(0, 3)
+        .copy_from(&(to - rotation * from));
+    Some(motion)
+}
+
 /// Eigenvalues below this fraction of the largest count as zero in
-/// [`SolveFrame::step`]. The inputs are f32, so a direction that is truly
+/// [`SolveFrame::step`] and [`fit_rigid`]. The inputs are f32, so a direction that is truly
 /// undetermined (the spin of a plane) shows up as the square of f32 rounding,
 /// about 1e-14.
 const RCOND: f64 = 1e-10;
@@ -449,9 +505,8 @@ pub(crate) fn find_correspondences(
     let find = |(i, p): (usize, &Point3<f32>)| {
         let moved = transformation.transform_point(p);
         target_nn
-            .nearest(&moved)
-            .filter(|&(_, _, d2)| d2.sqrt() < max_correspondence_distance)
-            .map(|(_, j, d2)| (i, j, d2))
+            .nearest_within(&moved, max_correspondence_distance)
+            .map(|(j, d2)| (i, j, d2))
     };
     if source.points.len() > 5000 {
         source

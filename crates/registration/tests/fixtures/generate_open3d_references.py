@@ -76,6 +76,7 @@ SCENES = {
     "outliers": (ROOM, ROOM, ALL, ALL, 0.005, 0.3, (0.2, 0.5, -0.6), (-1.0, 0.5, 2.0)),
     "flat": (FLAT, FLAT, ALL, ALL, 0.005, 0.0, (0.1, -0.2, 0.7), (1.0, -0.5, 0.3)),
     "turned": (ROOM, ROOM, (-9.0, 3.2), (0.4, 9.0), 0.01, 0.1, (1.9, -1.2, 2.0), (40.0, -30.0, 20.0)),
+    "halves": (ROOM, ROOM, (-9.0, 1.8), (2.2, 9.0), 0.0, 0.0, (0.2, -0.3, 0.6), (1.0, -0.5, 0.3)),
     "none": (SPHERE, WALLS, ALL, ALL, 0.0, 0.0, (0.2, -0.3, 0.6), (1.0, -0.5, 0.3)),
 }
 
@@ -147,6 +148,8 @@ def gap(count):
 
 
 def ransac():
+    """With several threads Open3D gives other results in every run, seed or not."""
+    o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
     print("# scene, points; medians of", SEEDS, "seeds: fitness, inlier RMSE, degrees, metres; lowest fitness; ms")
     for count in (3000, 12000):
         distance = gap(count)
@@ -175,7 +178,7 @@ def ransac():
 def icp():
     print("# scene, method, fitness, inlier RMSE, the first three rows of the pose")
     for name in SCENES:
-        if name == "none":
+        if name in ("halves", "none"):
             continue
         source, target, truth = scene(name)
         # 4 degrees and 0.12 m away

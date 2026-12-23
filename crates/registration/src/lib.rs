@@ -82,7 +82,8 @@ pub use registration::{
 pub use cv_core::RobustLoss;
 pub use registration::colored::{ColoredICPResult, registration_colored_icp};
 pub use registration::global::{
-    FPFHFeature, FastGlobalRegistrationOption, GlobalRegistrationResult, compute_fpfh_features,
-    registration_fgr_based_on_feature_matching, registration_ransac_based_on_feature_matching,
+    FPFHFeature, FastGlobalRegistrationOption, GlobalRegistrationResult, RansacRegistrationOption,
+    compute_fpfh_features, registration_fgr_based_on_feature_matching, registration_ransac,
+    registration_ransac_based_on_feature_matching,
 };
 pub use registration::gnc::{GNCOptimizer, GNCResult, registration_gnc};

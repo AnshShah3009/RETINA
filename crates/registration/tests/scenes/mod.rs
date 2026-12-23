@@ -110,6 +110,9 @@ fn recipe(name: &str) -> Recipe {
             0.1,
             ([1.9, -1.2, 2.0], [40.0, -30.0, 20.0]),
         ),
+        // The two ends of the room, which share nothing. The floors still fit
+        // each other.
+        "halves" => ([ROOM; 2], [(-9.0, 1.8), (2.2, 9.0)], 0.0, 0.0, near),
         // Two different objects.
         "none" => ([SPHERE, WALLS], [ALL; 2], 0.0, 0.0, near),
         _ => panic!("no scene {name}"),

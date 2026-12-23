@@ -188,8 +188,10 @@ fn a_below_threshold_offset_reports_metrics_for_the_pose_returned() {
             .unwrap_or_else(|| panic!("{loss:?} must return a result"));
         let mut total = 0.0f64;
         for (s, t) in src.iter().zip(tgt.iter()) {
-            let d = r.transformation.transform_point(s) - t;
-            total += f64::from(d.norm_squared());
+            // In f64: the residuals are smaller than the rounding of f32.
+            let pose = r.transformation.cast::<f64>();
+            let d = pose.transform_point(&s.cast()) - t.cast::<f64>();
+            total += d.norm_squared();
         }
         let actual = (total / 60.0).sqrt();
         assert!(

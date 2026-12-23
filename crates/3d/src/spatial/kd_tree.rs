@@ -169,6 +169,22 @@ impl<T: Clone> KDTree<T> {
         })
     }
 
+    /// The nearest point closer than the square root of `max_distance_sq`.
+    ///
+    /// Much faster than [`nearest_neighbor`](Self::nearest_neighbor) for a query
+    /// far from every point, which that one can only answer by looking at most
+    /// of the tree.
+    pub fn nearest_within(
+        &self,
+        query: &Point3<f32>,
+        max_distance_sq: f32,
+    ) -> Option<(Point3<f32>, T, f32)> {
+        let root = self.root.as_ref()?;
+        let mut best = (root.point, root.data.clone(), max_distance_sq);
+        Self::nearest_recursive(root, query, &mut best);
+        (best.2 < max_distance_sq).then_some(best)
+    }
+
     fn nearest_recursive(node: &KDNode<T>, query: &Point3<f32>, best: &mut (Point3<f32>, T, f32)) {
         let dist = squared_distance(&node.point, query);
         if dist < best.2 {
@@ -321,5 +337,27 @@ mod tests {
             tree.k_nearest_neighbors(&Point3::new(0.5, 0.0, 0.0), 0)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn nearest_within_is_the_nearest_neighbor_or_nothing() {
+        let coordinate = |i: usize| (i * 7919 % 1009) as f32 / 1009.0;
+        let point = |i: usize| Point3::new(coordinate(i), coordinate(i + 335), coordinate(i + 671));
+        let mut items: Vec<_> = (0..300).map(|i| (point(i), i)).collect();
+        let tree = KDTree::build(&mut items);
+        let (mut near, mut far) = (0, 0);
+        for i in 300..500 {
+            let query = point(i);
+            let (_, index, d2) = tree.nearest_neighbor(&query).unwrap();
+            // The distance itself is outside.
+            for limit in [0.0, 0.5 * d2, d2, 1.01 * d2, f32::INFINITY] {
+                let found = tree.nearest_within(&query, limit).map(|(_, i, d)| (i, d));
+                assert_eq!(found, (d2 < limit).then_some((index, d2)));
+                *if found.is_some() { &mut near } else { &mut far } += 1;
+            }
+        }
+        assert_eq!((near, far), (400, 600));
+        let empty = KDTree::<usize>::build(&mut []);
+        assert!(empty.nearest_within(&point(0), 1.0).is_none());
     }
 }
