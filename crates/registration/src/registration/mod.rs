@@ -22,8 +22,9 @@ pub type RegistrationResult<T> = cv_core::Result<T>;
 pub use colored::{ColoredICPResult, registration_colored_icp};
 pub use cv_core::{Error, Result, RobustLoss};
 pub use global::{
-    FPFHFeature, FastGlobalRegistrationOption, GlobalRegistrationResult,
-    registration_fgr_based_on_feature_matching, registration_ransac_based_on_feature_matching,
+    FPFHFeature, FastGlobalRegistrationOption, GlobalRegistrationResult, RansacRegistrationOption,
+    registration_fgr_based_on_feature_matching, registration_ransac,
+    registration_ransac_based_on_feature_matching,
 };
 pub use gnc::{GNCOptimizer, GNCResult, RobustLossType, registration_gnc};
 
@@ -48,6 +49,19 @@ impl SimpleNN {
         self.tree.nearest_neighbor(query)
     }
 
+    /// The nearest point closer than `distance`, as `(index, dist_sq)`.
+    pub(crate) fn nearest_within(
+        &self,
+        query: &Point3<f32>,
+        distance: f32,
+    ) -> Option<(usize, f32)> {
+        // The square of the distance is rounded, so the limit leaves room for it
+        // and the comparison is the one of the distances.
+        let limit = distance * distance * 1.000_001;
+        let (_, index, d2) = self.tree.nearest_within(query, limit)?;
+        (d2.sqrt() < distance).then_some((index, d2))
+    }
+
     /// Up to `k` nearest neighbours, closest first, as `(point, index, dist_sq)`.
     pub(crate) fn k_nearest(
         &self,
@@ -69,7 +83,7 @@ impl SimpleNN {
 /// * `fitness` - Fraction of inlier correspondences (0-1 range)
 /// * `inlier_rmse` - Point-to-point RMSE over the inlier correspondences, as
 ///   Open3D reports it (equal to [`evaluate_registration`] on `transformation`)
-/// * `num_iterations` - Number of iterations performed before convergence
+/// * `num_iterations` - Number of steps from the initial pose to `transformation`
 #[derive(Debug, Clone)]
 pub struct ICPResult {
     /// Optimized 4×4 homogeneous transformation matrix (SE(3))
@@ -78,7 +92,7 @@ pub struct ICPResult {
     pub fitness: f32,
     /// Point-to-point RMSE of the inlier correspondences at `transformation`
     pub inlier_rmse: f32,
-    /// Iterations until convergence
+    /// Steps from the initial pose to `transformation`
     pub num_iterations: usize,
 }
 
@@ -106,8 +120,9 @@ pub struct ICPResult {
 ///
 /// # Returns
 ///
-/// * `Some(ICPResult)` - Registration succeeded with transformation and metrics
-/// * `None` - Registration failed (too few correspondences, no convergence, etc.)
+/// * `Some(ICPResult)` - The pose after the last step, as Open3D returns it, and
+///   its metrics. Low `fitness` or high `inlier_rmse` means a poor registration.
+/// * `None` - Registration failed (too few correspondences, no target normals, etc.)
 ///
 /// # Performance
 ///
@@ -145,104 +160,115 @@ pub fn registration_icp_point_to_plane(
     if source.points.is_empty() || target.points.is_empty() {
         return None;
     }
+    // A target without normals gives no geometry at all: the normal equations
+    // would stay zero, and the solve would leave the pose untouched while the
+    // metrics reported a perfect fit. A target cloud with no normals is the
+    // *normal* case, since `PointCloud` makes the field optional, so it is
+    // reported as a failure.
+    let normals = target
+        .normals
+        .as_ref()
+        .filter(|n| n.len() == target.points.len())?;
     let target_nn = SimpleNN::new(target.points.clone());
-    let source_len = source.points.len();
-
-    // The loop follows Open3D's `RegistrationICP`: evaluate at the current pose,
-    // estimate an update from *those* correspondences, apply it, re-evaluate at
-    // the new pose, and stop once fitness and RMSE both change by less than
-    // `RELATIVE_FITNESS` / `RELATIVE_RMSE`.
-    //
-    // Previously fitness and rmse were accumulated while linearising - at the
-    // pose *before* the update - but stored next to the pose *after* it, and the
-    // rmse was the point-to-plane residual. Neither matched
-    // `evaluate_registration` on the returned transform (measured on a wavy
-    // surface after one iteration: reported 1.43e-2, actual 1.03e-6), and the only stop
-    // was `rmse < 1e-6`, which noisy data never reaches.
-    let mut transformation = *init_transformation;
-    let mut frame = SolveFrame::new(source, init_transformation);
-    let mut correspondences = find_correspondences(
+    iterate(
         source,
-        &target_nn,
-        &transformation,
-        max_correspondence_distance,
-    );
+        init_transformation,
+        max_iterations,
+        |pose| {
+            Ok(find_correspondences(
+                source,
+                &target_nn,
+                pose,
+                max_correspondence_distance,
+            ))
+        },
+        |frame, correspondences| {
+            frame.normal_equations(correspondences, |&(s, t, _)| {
+                (source.points[s], target.points[t], normals[t])
+            })
+        },
+    )
+    .ok()
+}
 
-    // Too few correspondences to constrain a rigid transform. Returning `None`
-    // is what this function's documentation promises for "too few
-    // correspondences"; a result with `fitness 0.0` and the input transform
-    // unchanged reads as a successful registration that found nothing.
+/// The loop of every ICP variant, after Open3D's `RegistrationICP`: evaluate at
+/// the current pose, estimate an update from *those* correspondences, apply it,
+/// re-evaluate at the new pose, and stop once fitness and RMSE both change by
+/// less than [`RELATIVE_FITNESS`] / [`RELATIVE_RMSE`].
+///
+/// `find` gives the correspondences at a pose, `equations` the normal equations
+/// `J^T J` and `J^T r` in the coordinates of the frame.
+///
+/// The result is the pose after the *last* step with the metrics measured at
+/// that pose. It used to be the step with the highest fitness. ICP reduces the
+/// error of the pairs and does not maximise their number, so with noise or
+/// partial overlap a pose near the start can have a few pairs more than the
+/// converged one, which was then thrown away.
+///
+/// The one step that is not returned is one after which fewer than three pairs
+/// are left within the distance: it cannot be measured or continued from.
+///
+/// # Errors
+///
+/// Fewer than three correspondences at `init`, or equations that determine no
+/// motion. Neither may pass for a registration that found nothing to improve.
+pub(crate) fn iterate(
+    source: &PointCloud,
+    init: &Matrix4<f32>,
+    max_iterations: usize,
+    mut find: impl FnMut(&Matrix4<f32>) -> Result<Vec<(usize, usize, f32)>>,
+    equations: impl Fn(
+        &SolveFrame,
+        &[(usize, usize, f32)],
+    ) -> (nalgebra::Matrix6<f64>, nalgebra::Vector6<f64>),
+) -> Result<ICPResult> {
+    let mut frame = SolveFrame::new(source, init);
+    let mut correspondences = find(init)?;
     if correspondences.len() < 3 {
-        return None;
+        return Err(Error::AlgorithmError(format!(
+            "ICP: {} correspondences found, at least 3 are required to determine \
+             a rigid motion",
+            correspondences.len()
+        )));
     }
-    let (mut fitness, mut rmse) = fitness_and_rmse(&correspondences, source_len);
-
-    // Every candidate below is a pose together with the metrics measured *at
-    // that pose*, so whichever is returned, its numbers describe it.
-    //
-    // The best rather than the last is kept as a guard: a pseudo-inverse step
-    // on a rank-deficient system can overshoot (see the `_ctx` sibling), and
-    // that must not discard a better pose that was already measured. Ties in
-    // fitness go to the lower rmse, since fitness saturates at 1.0.
-    let mut best = (transformation, fitness, rmse);
-    let mut iterations = 0;
-
-    for iter in 0..max_iterations {
-        // Point-to-plane normal equations at the current pose.
-        //
-        // A target without normals gives no geometry at all: `ata` would stay
-        // zero, and the solve would leave the pose untouched while the metrics
-        // reported a perfect fit. A target cloud with no normals is the
-        // *normal* case, since `PointCloud` makes the field optional, so it is
-        // reported as a failure.
-        let normals = target
-            .normals
-            .as_ref()
-            .filter(|n| n.len() == target.points.len())?;
-        let (ata, atb) = frame.normal_equations(&correspondences, |&(s, t, _)| {
-            (source.points[s], target.points[t], normals[t])
-        });
-
+    let (fitness, inlier_rmse) = fitness_and_rmse(&correspondences, source.points.len());
+    let mut result = ICPResult {
+        transformation: *init,
+        fitness,
+        inlier_rmse,
+        num_iterations: 0,
+    };
+    while result.num_iterations < max_iterations {
         // A singular `A` means the correspondences cannot determine a rigid
         // motion - a collinear target, a planar one with identical normals.
         // `SolveFrame::step` recovers the solvable subspace; if even that fails,
-        // `None` - never a perfect score for a transform that never moved.
-        transformation = frame.step(&ata, &atb)?;
-        iterations = iter + 1;
-
-        // Re-evaluate at the pose just reached.
-        let next = find_correspondences(
-            source,
-            &target_nn,
-            &transformation,
-            max_correspondence_distance,
-        );
-        if next.len() < 3 {
-            // The step overshot the gate: nothing left to step from. Keep the
-            // best pose that was measured rather than inventing a score.
+        // an error - never a perfect score for a transform that never moved.
+        let (ata, atb) = equations(&frame, &correspondences);
+        let transformation = frame.step(&ata, &atb).ok_or_else(|| {
+            Error::AlgorithmError(
+                "ICP: the normal equations are zero or not finite, so no motion can be \
+                 determined from these correspondences"
+                    .to_string(),
+            )
+        })?;
+        correspondences = find(&transformation)?;
+        if correspondences.len() < 3 {
             break;
         }
-        let (next_fitness, next_rmse) = fitness_and_rmse(&next, source_len);
-        let converged = (next_fitness - fitness).abs() < RELATIVE_FITNESS
-            && (next_rmse - rmse).abs() < RELATIVE_RMSE;
-        correspondences = next;
-        fitness = next_fitness;
-        rmse = next_rmse;
-
-        if fitness > best.1 || (fitness == best.1 && rmse < best.2) {
-            best = (transformation, fitness, rmse);
-        }
+        let (fitness, inlier_rmse) = fitness_and_rmse(&correspondences, source.points.len());
+        let converged = (fitness - result.fitness).abs() < RELATIVE_FITNESS
+            && (inlier_rmse - result.inlier_rmse).abs() < RELATIVE_RMSE;
+        result = ICPResult {
+            transformation,
+            fitness,
+            inlier_rmse,
+            num_iterations: result.num_iterations + 1,
+        };
         if converged {
             break;
         }
     }
-
-    Some(ICPResult {
-        transformation: best.0,
-        fitness: best.1,
-        inlier_rmse: best.2,
-        num_iterations: iterations,
-    })
+    Ok(result)
 }
 
 /// Open3D's default `ICPConvergenceCriteria::relative_fitness`.
@@ -278,8 +304,50 @@ pub(crate) fn pack_points_xyz1(points: &[Point3<f32>], pose: &Matrix4<f32>) -> V
     packed
 }
 
+/// The rigid motion that brings the first points of weighted pairs closest to
+/// the second ones, in the least-squares sense (Arun et al. 1987).
+///
+/// `None` if the pairs do not determine one: fewer than three with a weight, or
+/// all on a line, or values that are not finite.
+pub(crate) fn fit_rigid(
+    pairs: impl Iterator<Item = (Point3<f32>, Point3<f32>, f64)> + Clone,
+) -> Option<Matrix4<f64>> {
+    use nalgebra::{Matrix3, Vector3};
+    let pairs = pairs.map(|(s, t, w)| (s.coords.cast::<f64>(), t.coords.cast::<f64>(), w));
+    let mut total = 0.0;
+    let mut centres = [Vector3::<f64>::zeros(); 2];
+    for (s, t, w) in pairs.clone() {
+        total += w;
+        centres[0] += s * w;
+        centres[1] += t * w;
+    }
+    let [from, to] = centres.map(|c| c / total);
+    let mut covariance = Matrix3::<f64>::zeros();
+    for (s, t, w) in pairs {
+        covariance += (t - to) * (s - from).transpose() * w;
+    }
+    if !covariance.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let svd = covariance.svd(true, true);
+    // Points on a line leave the turn about it open.
+    if svd.singular_values[1] <= RCOND * svd.singular_values[0] {
+        return None;
+    }
+    let (mut u, v_t) = (svd.u?, svd.v_t?);
+    if (u * v_t).determinant() < 0.0 {
+        u.column_mut(2).neg_mut();
+    }
+    let rotation = u * v_t;
+    let mut motion = rotation.to_homogeneous();
+    motion
+        .fixed_view_mut::<3, 1>(0, 3)
+        .copy_from(&(to - rotation * from));
+    Some(motion)
+}
+
 /// Eigenvalues below this fraction of the largest count as zero in
-/// [`SolveFrame::step`]. The inputs are f32, so a direction that is truly
+/// [`SolveFrame::step`] and [`fit_rigid`]. The inputs are f32, so a direction that is truly
 /// undetermined (the spin of a plane) shows up as the square of f32 rounding,
 /// about 1e-14.
 const RCOND: f64 = 1e-10;
@@ -437,9 +505,8 @@ pub(crate) fn find_correspondences(
     let find = |(i, p): (usize, &Point3<f32>)| {
         let moved = transformation.transform_point(p);
         target_nn
-            .nearest(&moved)
-            .filter(|&(_, _, d2)| d2.sqrt() < max_correspondence_distance)
-            .map(|(_, j, d2)| (i, j, d2))
+            .nearest_within(&moved, max_correspondence_distance)
+            .map(|(j, d2)| (i, j, d2))
     };
     if source.points.len() > 5000 {
         source
@@ -484,17 +551,6 @@ pub fn registration_icp_point_to_plane_ctx(
     use cv_core::Tensor;
     use cv_hal::tensor_ext::TensorToGpu;
 
-    let mut transformation = *init_transformation;
-    let mut frame = SolveFrame::new(source, init_transformation);
-    let mut best_fitness = 0.0;
-    let mut best_rmse = f32::MAX;
-    // The transform / were measured at. Returning the
-    // live  instead made every reported metric describe a
-    // different pose than the one returned.
-    let mut best_transformation = *init_transformation;
-    let mut final_iterations = 0;
-    let mut prev_metrics: Option<(f32, f32)> = None;
-
     // Target stays fixed. The source is packed at the pose of each iteration,
     // including the first: the shader reads `(x, y, z, 1)` and the count is
     // `len/4`, and the residual is linearised at that pose.
@@ -534,127 +590,47 @@ pub fn registration_icp_point_to_plane_ctx(
         Error::RuntimeError(format!("Failed to upload target tensor to GPU: {:?}", e))
     })?;
 
-    for iter in 0..max_iterations {
+    let find = |pose: &Matrix4<f32>| {
         // Move the source by the pose this iteration linearises at — the
         // initial pose on the way in, not the identity — and pack `(x, y, z, 1)`.
         // An xyz `(3, N, 1)` buffer is what the shader used to see from
         // iteration 1 on: `len/4` scrambled points.
-        let packed = pack_points_xyz1(&source.points, &transformation);
+        let packed = pack_points_xyz1(&source.points, pose);
         let moved_tensor: cv_core::CpuTensor<f32> =
             Tensor::from_vec(packed, cv_core::TensorShape::new(1, source.points.len(), 4))
                 .map_err(|e| Error::RuntimeError(format!("Failed to build moved source: {e:?}")))?;
         let s_gpu = moved_tensor
             .to_gpu_ctx(gpu)
             .map_err(|e| Error::RuntimeError(format!("Failed to upload source: {e:?}")))?;
-
-        // Find correspondences on device
-        let correspondences_raw = ctx
+        let mut correspondences = ctx
             .icp_correspondences(&s_gpu, &t_gpu, max_correspondence_distance)
             .map_err(|e| {
                 Error::RuntimeError(format!("Failed to compute correspondences: {:?}", e))
             })?;
-
-        // Too few correspondences to determine a rigid motion.
-        //
-        // At iteration 0 this used to `break`, falling through to the
-        // unconditional `Ok(ICPResult { .. })` below with `fitness` at its 0.0
-        // initialiser and `inlier_rmse` at f32::MAX - a successful registration
-        // that never happened. Verified with `max_correspondence_distance = 0.0`,
-        // which matches nothing.
-        //
-        // Later on it is a *termination* condition, not a failure. Correspondences
-        // are the only thing an ICP iteration consumes: once none are within the
-        // gate, the next step has nothing to step from and the pose can only stay
-        // put, so continuing would spin to `max_iterations` and then report a
-        // stale pose. The way to get there is a pseudo-inverse step on a
-        // rank-deficient `ata` overshooting the gate - reachable, and measured:
-        // on the rank-1 input of the `a_singular_normal_matrix` regression test
-        // (24 identical target points, normals +y, source offset 0.03) the
-        // recovered pose sits 0.33 from the target, and a further step puts it
-        // beyond 0.5, where nothing matches.
-        //
-        // Previously this was invisible: `evaluate_registration` returned
-        // `rmse 0.0` when there were zero inliers, so `rmse < 1e-6` fired and
-        // the loop "converged" on a pose it had not evaluated at all. Now that
-        // the zero-inlier case reports `INFINITY`, the overshoot is visible, and
-        // the honest response is to stop and hand back the best pose that *was*
-        // measured rather than to discard it or fabricate a score for it.
-        //
-        // Nothing recorded yet means nothing was ever evaluated, which is the
-        // failure case above.
-        if correspondences_raw.len() < 3 {
-            if final_iterations == 0 {
-                return Err(Error::AlgorithmError(format!(
-                    "registration_icp_point_to_plane_ctx: {} correspondences found, \
-                     at least 3 are required to determine a rigid motion",
-                    correspondences_raw.len()
-                )));
-            }
-            break;
+        // The device gives distances, the metrics are made of squared ones.
+        for (_, _, distance) in &mut correspondences {
+            *distance *= *distance;
         }
-
+        Ok(correspondences)
+    };
+    iterate(
+        source,
+        init_transformation,
+        max_iterations,
+        find,
         // Accumulated here in f64 rather than by the `icp_accumulate` kernel.
         // That one sums in f32, and over 90000 points the matrix came out wrong
         // in the fourth digit, with an eigenvalue of -33 where it has none.
-        let (ata, atb) = frame.normal_equations(&correspondences_raw, |&(s, t, _)| {
-            (source.points[s], target.points[t], target_normals[t])
-        });
-
-        // Solve for update on CPU (Matrix6 is small).
-        //
-        // A singular `ata` used to be detected by `if let Some(..)` with no
-        // `else`, so the pose simply stayed where it was, the loop kept going,
-        // and the tail reported that pose as a registration. Reached by a
-        // collinear target, or a planar one whose normals are all identical.
-        // Now: the solvable subspace, else an error - the same solve the CPU
-        // function uses.
-        transformation = frame.step(&ata, &atb).ok_or_else(|| {
-            Error::AlgorithmError(
-                "registration_icp_point_to_plane_ctx: the normal equations are \
-                     zero or not finite, so no motion can be determined from these \
-                     correspondences"
-                    .to_string(),
-            )
-        })?;
-
-        // Evaluation (could be optimized on GPU too)
-        let (fitness, rmse) =
-            evaluate_registration(source, target, &transformation, max_correspondence_distance);
-
-        // Track the *best fit*, not the best fitness.
-        //
-        // `fitness` is a correspondence-count ratio, so it saturates at 1.0 and
-        // `fitness > best_fitness` was false from iteration 1 onward: the record
-        // froze at the first iterate while the transform kept moving, so the
-        // reported rmse described a different pose than the one returned. Same
-        // rule as the CPU function at ~290-306.
-        let better = fitness > best_fitness || (fitness == best_fitness && rmse < best_rmse);
-        if better {
-            best_fitness = fitness;
-            best_rmse = rmse;
-            best_transformation = transformation;
-            final_iterations = iter + 1;
-        }
-
-        // Open3D's relative criteria, as in the CPU function.
-        let converged = prev_metrics.is_some_and(|(f, r): (f32, f32)| {
-            (fitness - f).abs() < RELATIVE_FITNESS && (rmse - r).abs() < RELATIVE_RMSE
-        });
-        prev_metrics = Some((fitness, rmse));
-        if converged || rmse < 1e-6 {
-            break;
-        }
-    }
-
-    Ok(ICPResult {
-        transformation: best_transformation,
-        fitness: best_fitness,
-        inlier_rmse: best_rmse,
-        num_iterations: final_iterations,
-    })
+        |frame, correspondences| {
+            frame.normal_equations(correspondences, |&(s, t, _)| {
+                (source.points[s], target.points[t], target_normals[t])
+            })
+        },
+    )
 }
 
-/// Multi-scale ICP
+/// Multi-scale ICP: the result of the last distance that had correspondences,
+/// each one starting from the pose of the one before.
 pub fn registration_multi_scale_icp(
     source: &PointCloud,
     target: &PointCloud,
@@ -663,7 +639,7 @@ pub fn registration_multi_scale_icp(
     max_iterations_per_scale: usize,
 ) -> Option<ICPResult> {
     let mut transformation = *init_transformation;
-    let mut best_result = None;
+    let mut last_result = None;
 
     for &max_dist in max_correspondence_distances {
         if let Some(result) = registration_icp_point_to_plane(
@@ -674,11 +650,11 @@ pub fn registration_multi_scale_icp(
             max_iterations_per_scale,
         ) {
             transformation = result.transformation;
-            best_result = Some(result);
+            last_result = Some(result);
         }
     }
 
-    best_result
+    last_result
 }
 
 /// Exponential map from se(3) to SE(3)

@@ -7,60 +7,26 @@
 #![allow(deprecated)]
 
 use cv_core::point_cloud::PointCloud;
-use cv_core::{Error, Ransac, Result, RobustConfig, RobustModel};
+use cv_core::{Error, Result};
 use nalgebra::{Matrix4, Point3, Vector3};
 use rayon::prelude::*;
+use std::collections::HashSet;
 
 use super::fpfh::FPFHFeature;
-
-/// KDTree-backed nearest neighbor for O(log N) queries.
-struct SimpleNN {
-    tree: cv_3d::spatial::KDTree<usize>,
-}
-
-impl SimpleNN {
-    fn new(points: Vec<Point3<f32>>) -> Self {
-        let mut items: Vec<_> = points.iter().enumerate().map(|(i, &p)| (p, i)).collect();
-        let tree = cv_3d::spatial::KDTree::build(&mut items);
-        Self { tree }
-    }
-
-    fn nearest(&self, query: &Point3<f32>) -> Option<(Point3<f32>, usize, f32)> {
-        self.tree.nearest_neighbor(query)
-    }
-}
+use crate::registration::{SimpleNN, evaluate_registration, fit_rigid};
 
 /// Registration result
 #[derive(Debug, Clone)]
 pub struct GlobalRegistrationResult {
     pub transformation: Matrix4<f32>,
+    /// Fraction of all source points with a target point within the maximum
+    /// distance. Low for clouds that do not overlap.
     pub fitness: f32,
+    /// Root mean square distance of those pairs.
     pub inlier_rmse: f32,
+    /// Feature matches, `(source index, target index)`, that agree with
+    /// `transformation`.
     pub correspondences: Vec<(usize, usize)>,
-}
-
-pub struct GlobalRegistrationEstimator<'a> {
-    source: &'a PointCloud,
-    target: &'a PointCloud,
-    /// Correspondences per hypothesis (Open3D's `ransac_n`, at least 3).
-    sample_size: usize,
-}
-
-impl<'a> RobustModel<(usize, usize, f32)> for GlobalRegistrationEstimator<'a> {
-    type Model = Matrix4<f32>;
-    fn min_sample_size(&self) -> usize {
-        self.sample_size
-    }
-    fn estimate(&self, data: &[&(usize, usize, f32)]) -> Option<Self::Model> {
-        let correspondences: Vec<(usize, usize, f32)> = data.iter().map(|&&c| c).collect();
-        compute_transformation_from_correspondences(self.source, self.target, &correspondences)
-    }
-    fn compute_error(&self, model: &Self::Model, data: &(usize, usize, f32)) -> f64 {
-        let src_point = self.source.points[data.0];
-        let tgt_point = self.target.points[data.1];
-        let transformed = model.transform_point(&src_point);
-        (transformed - tgt_point).norm() as f64
-    }
 }
 
 /// Squared L2 between two FPFH histograms, summed in bin order. The same
@@ -69,104 +35,148 @@ fn histogram_dist2(a: &[f32; 33], b: &[f32; 33]) -> f32 {
     a.iter().zip(b.iter()).map(|(a, b)| (a - b).powi(2)).sum()
 }
 
-/// Exact nearest neighbour over 33-D FPFH histograms.
+/// Exact nearest neighbour over 33-D FPFH histograms, in a tree of boxes.
 ///
 /// The scan kept the first strict minimum (`dist < best`), which is the lower
-/// index on a tie. A candidate replaces the incumbent only when its squared
-/// distance is strictly smaller, or equal and its index is lower. The far
-/// child is skipped only when the split plane is *strictly* farther than the
-/// current worst accepted distance, so an equal-distance point with a lower
-/// index on the other side of the split is still visited.
+/// index on a tie. A candidate replaces the incumbent only when its distance is
+/// strictly smaller, or equal and its index is lower. A node is skipped only
+/// when it is *strictly* farther than the current worst accepted distance, or
+/// as far and without a lower index.
 struct FpfhNn {
-    hist: Vec<[f32; 33]>,
+    /// The histograms in the order of the leaves, with their index.
+    entries: Vec<([f32; 33], usize)>,
+    /// Depth first, so that the left child is the next node.
     nodes: Vec<FpfhNode>,
-    order: Vec<usize>,
 }
 
-enum FpfhNode {
-    Leaf {
-        start: usize,
-        count: usize,
-    },
-    Split {
-        axis: u8,
-        split: f32,
-        left: usize,
-        right: usize,
-    },
+struct FpfhNode {
+    low: [f32; 33],
+    high: [f32; 33],
+    /// The lowest index in the node.
+    first: usize,
+    /// The histograms of the node.
+    entries: std::ops::Range<usize>,
+    /// The right child. `None` for a leaf.
+    right: Option<usize>,
 }
 
-const FPFH_LEAF: usize = 8;
+impl FpfhNode {
+    /// Distance to the box. Every term and the order of the sum are those of
+    /// [`histogram_dist2`], and rounding keeps the order of two numbers, so this
+    /// is never larger than the computed distance to a histogram in the box.
+    fn distance(&self, query: &[f32; 33]) -> f32 {
+        let sum: f32 = (0..33)
+            .map(|bin| {
+                let q = query[bin];
+                (q - q.clamp(self.low[bin], self.high[bin])).powi(2)
+            })
+            .sum();
+        sum.sqrt()
+    }
+}
+
+const FPFH_LEAF: usize = 12;
+
+/// The best two of a search, as Euclidean distances.
+struct FpfhMatch {
+    best: f32,
+    index: usize,
+    second: f32,
+    /// Whether the runner-up is wanted, or only the best.
+    two: bool,
+}
+
+impl FpfhMatch {
+    fn consider(&mut self, idx: usize, dist: f32) {
+        if dist < self.best || (dist == self.best && idx < self.index) {
+            // On a tie the displaced point is still a neighbour at this
+            // distance, so the runner-up collapses onto it.
+            if self.index != usize::MAX {
+                self.second = self.best;
+            }
+            self.best = dist;
+            self.index = idx;
+        } else if dist < self.second {
+            self.second = dist;
+        }
+    }
+
+    /// Whether nothing in `node`, at `distance`, can change the result.
+    fn rules_out(&self, node: &FpfhNode, distance: f32) -> bool {
+        // The runner-up is the prune threshold if it is wanted.
+        let worst = if self.two { self.second } else { self.best };
+        distance > worst || (distance == worst && node.first > self.index)
+    }
+}
 
 impl FpfhNn {
     fn build(features: &[FPFHFeature]) -> Self {
-        let hist: Vec<[f32; 33]> = features.iter().map(|f| f.histogram).collect();
-        let n = hist.len();
-        let mut order: Vec<usize> = (0..n).collect();
+        // A histogram that is not finite is at no distance from anything.
+        let mut entries: Vec<_> = features
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.histogram.iter().all(|v| v.is_finite()))
+            .map(|(i, f)| (f.histogram, i))
+            .collect();
         let mut nodes = Vec::new();
-        if n > 0 {
-            Self::build_range(&hist, &mut order, &mut nodes, 0, n, 0);
+        if !entries.is_empty() {
+            let all = 0..entries.len();
+            Self::build_range(&mut entries, &mut nodes, all);
         }
-        Self { hist, nodes, order }
+        Self { entries, nodes }
     }
 
     fn build_range(
-        hist: &[[f32; 33]],
-        order: &mut [usize],
+        entries: &mut [([f32; 33], usize)],
         nodes: &mut Vec<FpfhNode>,
-        start: usize,
-        end: usize,
-        depth: usize,
-    ) -> usize {
-        let count = end - start;
+        range: std::ops::Range<usize>,
+    ) {
+        let part = &mut entries[range.clone()];
+        let (mut low, mut first) = part[0];
+        let mut high = low;
+        for (hist, index) in part.iter() {
+            first = first.min(*index);
+            for bin in 0..33 {
+                low[bin] = low[bin].min(hist[bin]);
+                high[bin] = high[bin].max(hist[bin]);
+            }
+        }
         let id = nodes.len();
-        if count <= FPFH_LEAF {
-            nodes.push(FpfhNode::Leaf { start, count });
-            return id;
-        }
-        let axis = (depth % 33) as u8;
-        let axis_us = axis as usize;
-        order[start..end].sort_by(|&a, &b| {
-            hist[a][axis_us]
-                .partial_cmp(&hist[b][axis_us])
-                .unwrap_or(std::cmp::Ordering::Equal)
+        nodes.push(FpfhNode {
+            low,
+            high,
+            first,
+            entries: range.clone(),
+            right: None,
         });
-        let mid = start + count / 2;
-        let split = hist[order[mid]][axis_us];
-        nodes.push(FpfhNode::Split {
-            axis,
-            split,
-            left: 0,
-            right: 0,
-        });
-        let left = Self::build_range(hist, order, nodes, start, mid, depth + 1);
-        let right = Self::build_range(hist, order, nodes, mid, end, depth + 1);
-        if let FpfhNode::Split {
-            left: slot_l,
-            right: slot_r,
-            ..
-        } = &mut nodes[id]
-        {
-            *slot_l = left;
-            *slot_r = right;
+        if part.len() <= FPFH_LEAF {
+            return;
         }
-        id
+        // Split the widest axis. Taking the axes in turn wasted most levels:
+        // many bins of an FPFH histogram are close to empty in every point.
+        let width = |bin: &usize| high[*bin] - low[*bin];
+        let axis = (0..33)
+            .max_by(|a, b| width(a).total_cmp(&width(b)))
+            .unwrap_or(0);
+        let half = part.len() / 2;
+        part.select_nth_unstable_by(half, |a, b| {
+            a.0[axis].total_cmp(&b.0[axis]).then(a.1.cmp(&b.1))
+        });
+        let middle = range.start + half;
+        Self::build_range(entries, nodes, range.start..middle);
+        nodes[id].right = Some(nodes.len());
+        Self::build_range(entries, nodes, middle..range.end);
     }
 
     /// `(index, Euclidean distance)`. Empty or entirely non-finite input
     /// returns `(0, f32::MAX)`, which is what the scan left in its
-    /// initialisers (and `f32::MAX` is finite, so the RANSAC filter kept it).
+    /// initialisers.
     fn nearest(&self, query: &[f32; 33]) -> (usize, f32) {
-        if self.nodes.is_empty() {
-            return (0, f32::MAX);
-        }
-        let mut best = f32::INFINITY;
-        let mut best_idx = usize::MAX;
-        self.search_one(0, query, &mut best, &mut best_idx);
-        if best_idx == usize::MAX {
+        let found = self.search(query, false);
+        if found.index == usize::MAX {
             (0, f32::MAX)
         } else {
-            (best_idx, best)
+            (found.index, found.best)
         }
     }
 
@@ -174,116 +184,87 @@ impl FpfhNn {
     /// when only one finite histogram exists, matching the scan's sentinel.
     /// `None` when nothing finite was seen.
     fn nearest_two(&self, query: &[f32; 33]) -> Option<(usize, f32, f32)> {
-        if self.nodes.is_empty() {
-            return None;
-        }
-        let mut best = f32::INFINITY;
-        let mut best_idx = usize::MAX;
-        let mut second = f32::INFINITY;
-        self.search_two(0, query, &mut best, &mut best_idx, &mut second);
-        if best_idx == usize::MAX {
-            return None;
-        }
+        let found = self.search(query, true);
         // The scan's runner-up sentinel is `f32::MAX`, which is finite, so a
         // lone target still enters the ratio test.
-        let second = if second.is_finite() { second } else { f32::MAX };
-        Some((best_idx, best, second))
+        (found.index != usize::MAX).then_some((found.index, found.best, found.second.min(f32::MAX)))
     }
 
-    fn search_one(&self, node: usize, query: &[f32; 33], best: &mut f32, best_idx: &mut usize) {
-        match self.nodes[node] {
-            FpfhNode::Leaf { start, count } => {
-                for &idx in &self.order[start..start + count] {
-                    // Euclidean, not squared: two sums of squares can share a
-                    // sqrt, and the scan's strict `<` is on the sqrt.
-                    let dist = histogram_dist2(query, &self.hist[idx]).sqrt();
-                    if dist < *best || (dist == *best && idx < *best_idx) {
-                        *best = dist;
-                        *best_idx = idx;
-                    }
-                }
-            }
-            FpfhNode::Split {
-                axis,
-                split,
-                left,
-                right,
-            } => {
-                let delta = query[axis as usize] - split;
-                let (near, far) = if delta <= 0.0 {
-                    (left, right)
-                } else {
-                    (right, left)
-                };
-                self.search_one(near, query, best, best_idx);
-                // `|delta|` lower-bounds the Euclidean distance. `>` rather
-                // than `>=`: an equal plane distance can hide a tie with a
-                // lower index.
-                if !(delta.abs() > *best) {
-                    self.search_one(far, query, best, best_idx);
-                }
-            }
+    fn search(&self, query: &[f32; 33], two: bool) -> FpfhMatch {
+        let mut found = FpfhMatch {
+            best: f32::INFINITY,
+            index: usize::MAX,
+            second: f32::INFINITY,
+            two,
+        };
+        if !self.nodes.is_empty() && query.iter().all(|v| v.is_finite()) {
+            self.visit(0, query, &mut found);
         }
+        found
     }
 
-    fn consider_two(idx: usize, dist: f32, best: &mut f32, best_idx: &mut usize, second: &mut f32) {
-        if dist < *best || (dist == *best && idx < *best_idx) {
-            if dist < *best {
-                if *best_idx != usize::MAX {
-                    *second = *best;
-                }
-                *best = dist;
-                *best_idx = idx;
-            } else {
-                // Same distance, lower index. The displaced point is still a
-                // neighbour at this distance, so the runner-up collapses onto it.
-                *second = *best;
-                *best_idx = idx;
+    fn visit(&self, id: usize, query: &[f32; 33], found: &mut FpfhMatch) {
+        let node = &self.nodes[id];
+        let Some(right) = node.right else {
+            for (hist, idx) in &self.entries[node.entries.clone()] {
+                // Euclidean, not squared: two sums of squares can share a
+                // sqrt, and the scan's strict `<` is on the sqrt.
+                found.consider(*idx, histogram_dist2(query, hist).sqrt());
             }
-        } else if dist < *second {
-            *second = dist;
+            return;
+        };
+        let mut children = [id + 1, right].map(|child| (self.nodes[child].distance(query), child));
+        if children[1].0 < children[0].0 {
+            children.swap(0, 1);
         }
-    }
-
-    fn search_two(
-        &self,
-        node: usize,
-        query: &[f32; 33],
-        best: &mut f32,
-        best_idx: &mut usize,
-        second: &mut f32,
-    ) {
-        match self.nodes[node] {
-            FpfhNode::Leaf { start, count } => {
-                for &idx in &self.order[start..start + count] {
-                    let dist = histogram_dist2(query, &self.hist[idx]).sqrt();
-                    Self::consider_two(idx, dist, best, best_idx, second);
-                }
-            }
-            FpfhNode::Split {
-                axis,
-                split,
-                left,
-                right,
-            } => {
-                let delta = query[axis as usize] - split;
-                let (near, far) = if delta <= 0.0 {
-                    (left, right)
-                } else {
-                    (right, left)
-                };
-                self.search_two(near, query, best, best_idx, second);
-                // The runner-up is the prune threshold. Equality is not pruned:
-                // the other side may hold a lower index at the same best distance.
-                if !(delta.abs() > *second) {
-                    self.search_two(far, query, best, best_idx, second);
-                }
+        for (distance, child) in children {
+            if !found.rules_out(&self.nodes[child], distance) {
+                self.visit(child, query, found);
             }
         }
     }
 }
 
-/// Global registration using RANSAC
+/// Options for [`registration_ransac`]. The defaults are those of Open3D's
+/// global registration tutorial.
+#[derive(Debug, Clone)]
+pub struct RansacRegistrationOption {
+    /// Points closer than this match, in the units of the clouds. About 1.5
+    /// times the distance between points.
+    pub max_correspondence_distance: f32,
+    /// Feature matches per hypothesis. Fewer than 3 count as 3.
+    pub sample_size: usize,
+    /// The most hypotheses to try.
+    pub max_iterations: usize,
+    /// Stop when a better hypothesis would have been found with this
+    /// probability; 1 tries all of `max_iterations`.
+    pub confidence: f64,
+    /// Use only the matches where each point is the best match of the other.
+    /// All matches are used when fewer than a tenth of them are left.
+    pub mutual_filter: bool,
+    /// Skip a hypothesis when an edge between two of its points is shorter in
+    /// one cloud than this fraction of the edge in the other. 0 to 1.
+    pub edge_length_similarity: f32,
+    /// Equal seeds give equal results, whatever the number of threads.
+    pub seed: u64,
+}
+
+impl Default for RansacRegistrationOption {
+    fn default() -> Self {
+        Self {
+            max_correspondence_distance: 0.075,
+            sample_size: 3,
+            max_iterations: 100_000,
+            confidence: 0.999,
+            mutual_filter: true,
+            edge_length_similarity: 0.9,
+            seed: 0,
+        }
+    }
+}
+
+/// Global registration using RANSAC: [`registration_ransac`] with the default
+/// options except for the ones given here.
 pub fn registration_ransac_based_on_feature_matching(
     source: &PointCloud,
     target: &PointCloud,
@@ -293,75 +274,364 @@ pub fn registration_ransac_based_on_feature_matching(
     ransac_n: usize,
     max_iterations: usize,
 ) -> Result<GlobalRegistrationResult> {
-    // Exact nearest neighbour in FPFH space. The distance compared is the same
-    // Euclidean value the linear scan used, so the argmin matches its strict
-    // `<` and a tie still names the lower index.
-    let target_nn = FpfhNn::build(target_features);
-    let mut correspondences: Vec<(usize, usize, f32)> = source_features
-        .par_iter()
-        .enumerate()
-        .filter_map(|(i, source_feature)| {
-            let (min_idx, min_dist) = target_nn.nearest(&source_feature.histogram);
-            // Every source feature gets its nearest target feature, as in
-            // Open3D. The match used to be gated by `max_correspondence_
-            // distance` - a *metric* distance in the point cloud's units,
-            // applied to a distance between 33-D FPFH histograms (which sum
-            // to ~100 per sub-histogram). The two scales are unrelated, so the
-            // gate kept or dropped matches arbitrarily. Geometric consistency
-            // is RANSAC's job, using that distance as its inlier threshold.
-            (min_dist.is_finite()).then_some((i, min_idx, min_dist))
-        })
-        .collect();
+    registration_ransac(
+        source,
+        target,
+        source_features,
+        target_features,
+        &RansacRegistrationOption {
+            max_correspondence_distance,
+            sample_size: ransac_n,
+            max_iterations,
+            ..Default::default()
+        },
+    )
+}
 
-    correspondences.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
-    let top_correspondences: Vec<_> = correspondences.into_iter().take(1000).collect();
+/// Global registration using RANSAC on matches of FPFH features, for clouds in
+/// any position. Refine the result with ICP.
+///
+/// Follows Open3D's `RegistrationRANSACBasedOnFeatureMatching`:
+///
+/// 1. Match every source feature with the nearest target feature.
+/// 2. Fit a rigid motion to a few random matches. Drop it if the edges between
+///    the points differ in length, or if it does not bring them together.
+/// 3. Fit it again to all matches that agree with it. Open3D has no such step;
+///    without it the result carries the noise of a few points.
+/// 4. Score it by the whole clouds: the share of source points with a target
+///    point within the distance, then the smaller error. The matches cannot be
+///    trusted with this, since most of them are wrong.
+/// 5. Stop when enough hypotheses were tried for the share of matches that
+///    agree with the best one.
+///
+/// A result is not a success by itself. Clouds without overlap give an error or a
+/// low `fitness`, but not one near 0 when both hold large planes, because planes
+/// fit each other anywhere: 0.2 to 0.55 for the two ends of a room.
+///
+/// # Errors
+///
+/// `InvalidInput` for options out of range or a feature count that differs from
+/// the point count, `RuntimeError` when there are too few matches or no
+/// hypothesis passes the checks.
+pub fn registration_ransac(
+    source: &PointCloud,
+    target: &PointCloud,
+    source_features: &[FPFHFeature],
+    target_features: &[FPFHFeature],
+    option: &RansacRegistrationOption,
+) -> Result<GlobalRegistrationResult> {
+    let distance = option.max_correspondence_distance;
+    if !(distance > 0.0
+        && (0.0..=1.0).contains(&option.confidence)
+        && (0.0..=1.0).contains(&option.edge_length_similarity))
+    {
+        return Err(Error::InvalidInput(format!(
+            "RANSAC registration: the distance must be positive, the confidence and the \
+             edge length similarity 0 to 1, got {option:?}"
+        )));
+    }
+    if source_features.len() != source.points.len() || target_features.len() != target.points.len()
+    {
+        return Err(Error::InvalidInput(format!(
+            "RANSAC registration: {} and {} features for {} and {} points",
+            source_features.len(),
+            target_features.len(),
+            source.points.len(),
+            target.points.len()
+        )));
+    }
 
-    if top_correspondences.len() < ransac_n {
+    // All matches count. Only the 1000 with the closest features used to be
+    // kept, but close features are not good matches: on a plane they are all
+    // alike. Of 12000 points in a room, 1 to 6 of the closest 1000 were right,
+    // and 279 to 785 of them all. The clouds were then aligned floor on wall,
+    // with a fitness of 0.02 to 0.25.
+    let mut matches = match_features(source_features, target_features, option.mutual_filter);
+    let finite = |p: &Point3<f32>| p.coords.iter().all(|v| v.is_finite());
+    matches.retain(|&(s, t)| finite(&source.points[s]) && finite(&target.points[t]));
+    let sample_size = option.sample_size.max(3);
+    if matches.len() < sample_size {
         return Err(Error::RuntimeError(
             "Insufficient correspondences".to_string(),
         ));
     }
 
-    let config = RobustConfig {
-        threshold: max_correspondence_distance as f64,
-        max_iterations,
-        confidence: 0.99,
-    };
+    let target_nn = SimpleNN::new(target.points.iter().copied().filter(finite).collect());
+    let mut best: Option<(Hypothesis, Score)> = None;
+    let mut scored = HashSet::new();
+    let mut limit = option.max_iterations;
+    let mut start = 0;
+    while start < limit {
+        let end = limit.min(start + BATCH);
+        let hypotheses: Vec<(usize, Hypothesis)> = (start..end)
+            .into_par_iter()
+            .filter_map(|i| {
+                let sample = draw(option.seed, i, matches.len(), sample_size);
+                let sample: Vec<_> = sample.into_iter().map(|m| matches[m]).collect();
+                let pose = fit_sample(source, target, &sample, option)?;
+                Some((
+                    i,
+                    Hypothesis::refined(source, target, &matches, pose, distance),
+                ))
+            })
+            .collect();
+        // Right samples end at the same few poses, which need one score.
+        let mut hypotheses = hypotheses
+            .into_iter()
+            .filter(|(_, h)| scored.insert(h.pose.map(f32::to_bits)))
+            .peekable();
+        while hypotheses.peek().is_some_and(|&(i, _)| i < limit) {
+            let group: Vec<_> = hypotheses.by_ref().take(GROUP).collect();
+            let to_beat = best.as_ref().map_or(0, |(_, score)| score.pairs);
+            let scores: Vec<Option<Score>> = group
+                .par_iter()
+                .map(|(_, h)| Score::of(source, &target_nn, &h.pose, distance, to_beat))
+                .collect();
+            // In the order of the hypotheses, so that the threads have no say.
+            for ((i, hypothesis), score) in group.into_iter().zip(scores) {
+                if i >= limit {
+                    break;
+                }
+                let Some(score) = score else { continue };
+                if best.as_ref().is_some_and(|(_, best)| !score.better(best)) {
+                    continue;
+                }
+                let right = hypothesis.agree.len() as f64 / matches.len() as f64;
+                let right = right.powi(sample_size as i32);
+                best = Some((hypothesis, score));
+                if right > 0.0 && option.confidence < 1.0 {
+                    let needed = (1.0 - option.confidence).ln() / (-right).ln_1p();
+                    limit = limit.min(needed.ceil() as usize);
+                }
+            }
+        }
+        start = end;
+    }
 
-    let estimator = GlobalRegistrationEstimator {
-        source,
-        target,
-        // `ransac_n` was accepted and then ignored (always 3).
-        sample_size: ransac_n.max(3),
-    };
-    let ransac = Ransac::new(config);
-    let res = ransac.run(&estimator, &top_correspondences);
-
-    let final_transformation = res
-        .model
-        .ok_or_else(|| Error::RuntimeError("RANSAC failed to find model".to_string()))?;
-
-    // Compute fitness and RMSE
-    let (fitness, rmse) = evaluate_registration(
-        source,
-        target,
-        &final_transformation,
-        max_correspondence_distance,
-    );
-
-    let inlier_correspondences = top_correspondences
-        .iter()
-        .zip(res.inliers.iter())
-        .filter(|&(_, &inlier)| inlier)
-        .map(|(c, _)| (c.0, c.1))
-        .collect();
-
+    let (hypothesis, score) =
+        best.ok_or_else(|| Error::RuntimeError("RANSAC failed to find model".to_string()))?;
     Ok(GlobalRegistrationResult {
-        transformation: final_transformation,
-        fitness,
-        inlier_rmse: rmse,
-        correspondences: inlier_correspondences,
+        transformation: hypothesis.pose,
+        fitness: score.pairs as f32 / source.points.len() as f32,
+        inlier_rmse: if score.pairs > 0 {
+            (score.error / score.pairs as f64).sqrt() as f32
+        } else {
+            f32::INFINITY
+        },
+        correspondences: hypothesis.agree,
     })
+}
+
+/// Hypotheses drawn at once.
+const BATCH: usize = 1024;
+/// Hypotheses scored at once. More of them use more threads, but are scored
+/// without knowing the best one among them.
+const GROUP: usize = 8;
+/// Rounds of fitting to the matches that agree. It settles after a few.
+const MAX_REFITS: usize = 20;
+/// Below this share of mutual matches all are used, as in Open3D.
+const MUTUAL_RATIO: f32 = 0.1;
+
+/// The nearest target feature of every source feature, `(source, target)` in
+/// the order of the source. A feature that is not finite has no match.
+///
+/// The match used to be gated by `max_correspondence_distance` - a *metric*
+/// distance in the point cloud's units, applied to a distance between 33-D FPFH
+/// histograms (which sum to ~100 per sub-histogram). The two scales are
+/// unrelated, so the gate kept or dropped matches arbitrarily. Geometric
+/// consistency is RANSAC's job, using that distance as its inlier threshold.
+fn match_features(
+    source: &[FPFHFeature],
+    target: &[FPFHFeature],
+    mutual: bool,
+) -> Vec<(usize, usize)> {
+    // Exact nearest neighbour in FPFH space; a tie names the lower index.
+    let nearest = |features: &[FPFHFeature], queries: &[Option<&FPFHFeature>]| {
+        let tree = FpfhNn::build(features);
+        queries
+            .par_iter()
+            .map(|query| {
+                let (index, distance) = tree.nearest(&(*query)?.histogram);
+                (distance < f32::MAX).then_some(index)
+            })
+            .collect::<Vec<Option<usize>>>()
+    };
+    let to_target = nearest(target, &source.iter().map(Some).collect::<Vec<_>>());
+    let all: Vec<(usize, usize)> = to_target
+        .iter()
+        .enumerate()
+        .filter_map(|(s, t)| Some((s, (*t)?)))
+        .collect();
+    if !mutual {
+        return all;
+    }
+    // Only a target feature that was matched can be matched mutually.
+    let mut asked = vec![None; target.len()];
+    for &(_, t) in &all {
+        asked[t] = Some(&target[t]);
+    }
+    let to_source = nearest(source, &asked);
+    let both: Vec<_> = all
+        .iter()
+        .copied()
+        .filter(|&(s, t)| to_source[t] == Some(s))
+        .collect();
+    if (both.len() as f32) < MUTUAL_RATIO * all.len() as f32 {
+        all
+    } else {
+        both
+    }
+}
+
+/// `count` different numbers below `len`, chosen by the seed and the number of
+/// the hypothesis alone. splitmix64 (Vigna 2015).
+fn draw(seed: u64, iteration: usize, len: usize, count: usize) -> Vec<usize> {
+    const STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mix = |mut z: u64| {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let mut state = mix(mix(seed.wrapping_add(STEP)) ^ iteration as u64);
+    let mut chosen = Vec::with_capacity(count);
+    while chosen.len() < count {
+        state = state.wrapping_add(STEP);
+        let index = ((u128::from(mix(state)) * len as u128) >> 64) as usize;
+        if !chosen.contains(&index) {
+            chosen.push(index);
+        }
+    }
+    chosen
+}
+
+/// The motion of a sample of matched points, if they can belong together.
+fn fit_sample(
+    source: &PointCloud,
+    target: &PointCloud,
+    sample: &[(usize, usize)],
+    option: &RansacRegistrationOption,
+) -> Option<Matrix4<f32>> {
+    let points = |&(s, t): &(usize, usize)| (source.points[s], target.points[t]);
+    // Cheap, and it drops most of the wrong samples: a rigid motion keeps
+    // lengths.
+    let similar = |a: f32, b: f32| {
+        a >= option.edge_length_similarity * b && b >= option.edge_length_similarity * a
+    };
+    for (i, (s, t)) in sample.iter().map(points).enumerate() {
+        for (other_s, other_t) in sample[..i].iter().map(points) {
+            if !similar((s - other_s).norm(), (t - other_t).norm()) {
+                return None;
+            }
+        }
+    }
+    let pose = fit_rigid(sample.iter().map(points).map(|(s, t)| (s, t, 1.0)))?.cast();
+    let agree = agreeing(
+        source,
+        target,
+        sample,
+        &pose,
+        option.max_correspondence_distance,
+    );
+    (agree.len() == sample.len()).then_some(pose)
+}
+
+/// A pose and the matches that agree with it.
+struct Hypothesis {
+    pose: Matrix4<f32>,
+    agree: Vec<(usize, usize)>,
+}
+
+impl Hypothesis {
+    /// Fit the pose of a sample again to all matches that agree with it (Chum et
+    /// al. 2003), until they stay the same.
+    ///
+    /// The pose of a sample carries the noise of its few matches. Each round
+    /// lowers the sum of the squared distances of the matches, cut off at
+    /// `distance`: the fit is the best one for the matches that agree, and
+    /// choosing them again cannot raise it.
+    fn refined(
+        source: &PointCloud,
+        target: &PointCloud,
+        matches: &[(usize, usize)],
+        mut pose: Matrix4<f32>,
+        distance: f32,
+    ) -> Self {
+        let mut agree = agreeing(source, target, matches, &pose, distance);
+        for _ in 0..MAX_REFITS {
+            let pairs = agree
+                .iter()
+                .map(|&(s, t)| (source.points[s], target.points[t], 1.0));
+            let Some(refit) = fit_rigid(pairs) else {
+                break;
+            };
+            pose = refit.cast();
+            let next = agreeing(source, target, matches, &pose, distance);
+            let settled = next == agree;
+            agree = next;
+            if settled {
+                break;
+            }
+        }
+        Self { pose, agree }
+    }
+}
+
+/// The matches that `pose` brings within `distance`.
+fn agreeing(
+    source: &PointCloud,
+    target: &PointCloud,
+    matches: &[(usize, usize)],
+    pose: &Matrix4<f32>,
+    distance: f32,
+) -> Vec<(usize, usize)> {
+    matches
+        .iter()
+        .copied()
+        .filter(|&(s, t)| {
+            (pose.transform_point(&source.points[s]) - target.points[t]).norm() < distance
+        })
+        .collect()
+}
+
+/// How well a pose aligns the whole clouds.
+struct Score {
+    /// Source points with a target point within the distance.
+    pairs: usize,
+    /// Sum of the squared distances of these pairs.
+    error: f64,
+}
+
+impl Score {
+    /// `None` as soon as there cannot be `to_beat` pairs any more, which is
+    /// early for most wrong poses.
+    fn of(
+        source: &PointCloud,
+        target_nn: &SimpleNN,
+        pose: &Matrix4<f32>,
+        distance: f32,
+        to_beat: usize,
+    ) -> Option<Self> {
+        let mut score = Self {
+            pairs: 0,
+            error: 0.0,
+        };
+        let mut misses_left = source.points.len().checked_sub(to_beat)?;
+        for p in &source.points {
+            match target_nn.nearest_within(&pose.transform_point(p), distance) {
+                Some((_, d2)) => {
+                    score.pairs += 1;
+                    score.error += f64::from(d2);
+                }
+                None => misses_left = misses_left.checked_sub(1)?,
+            }
+        }
+        Some(score)
+    }
+
+    /// More pairs, or as many with a smaller error.
+    fn better(&self, other: &Self) -> bool {
+        self.pairs > other.pairs || (self.pairs == other.pairs && self.error < other.error)
+    }
 }
 
 /// Fast Global Registration (FGR) using graduated non-convexity.
@@ -629,116 +899,6 @@ impl Default for FastGlobalRegistrationOption {
     }
 }
 
-/// Compute rigid transformation from correspondences using SVD
-fn compute_transformation_from_correspondences(
-    source: &PointCloud,
-    target: &PointCloud,
-    correspondences: &[(usize, usize, f32)],
-) -> Option<Matrix4<f32>> {
-    if correspondences.len() < 3 {
-        return None;
-    }
-
-    // Compute centroids
-    let mut source_centroid = Point3::origin();
-    let mut target_centroid = Point3::origin();
-
-    for &(src_idx, tgt_idx, _) in correspondences {
-        source_centroid += source.points[src_idx].coords;
-        target_centroid += target.points[tgt_idx].coords;
-    }
-
-    let n = correspondences.len() as f32;
-    source_centroid /= n;
-    target_centroid /= n;
-
-    // Compute covariance matrix
-    let mut covariance = nalgebra::Matrix3::<f32>::zeros();
-
-    for &(src_idx, tgt_idx, _) in correspondences {
-        let src = (source.points[src_idx] - source_centroid.coords).coords;
-        let tgt = (target.points[tgt_idx] - target_centroid.coords).coords;
-        covariance += tgt * src.transpose();
-    }
-
-    // SVD to find rotation
-    let svd = covariance.svd(true, true);
-    let u = svd.u?;
-    let vt = svd.v_t?;
-
-    let mut rotation = u * vt;
-
-    // Ensure proper rotation (det = 1)
-    if rotation.determinant() < 0.0 {
-        let mut u_corrected = u;
-        u_corrected.set_column(2, &(u.column(2) * -1.0));
-        rotation = u_corrected * vt;
-    }
-
-    // Compute translation
-    let translation = target_centroid.coords - rotation * source_centroid.coords;
-
-    // Build transformation matrix
-    let mut transformation = Matrix4::identity();
-    transformation
-        .fixed_view_mut::<3, 3>(0, 0)
-        .copy_from(&rotation);
-    transformation
-        .fixed_view_mut::<3, 1>(0, 3)
-        .copy_from(&translation);
-
-    Some(transformation)
-}
-
-/// Evaluate registration quality
-fn evaluate_registration(
-    source: &PointCloud,
-    target: &PointCloud,
-    transformation: &Matrix4<f32>,
-    max_correspondence_distance: f32,
-) -> (f32, f32) {
-    // Build simple NN for target
-    let target_nn = SimpleNN::new(target.points.clone());
-
-    let mut inlier_count = 0;
-    let mut total_error = 0.0;
-
-    if source.points.is_empty() {
-        // A registration that was never attempted, so it is not a perfect one.
-        return (0.0, f32::INFINITY);
-    }
-
-    for point in &source.points {
-        let transformed = transformation.transform_point(point);
-        if let Some((_, _, dist_sq)) = target_nn.nearest(&transformed)
-            && dist_sq.sqrt() < max_correspondence_distance
-        {
-            inlier_count += 1;
-            // `dist_sq` is already the SQUARED Euclidean distance. Summing it
-            // and taking one sqrt at the end gives sqrt(mean(d^4)), not an
-            // RMSE - which is sqrt(mean(d^2)).
-            //
-            // Verified: 90 inliers at distance 1e-4 and 10 at 1e-2 reported
-            // inlier_rmse 1.0045e-4 where the true RMSE is 3.302e-3,
-            // understated 33x. The error scales with the *spread* of the
-            // inlier distances, so it is invisible when they are all equal -
-            // which is why the uniform-distance case looked correct.
-            total_error += dist_sq;
-        }
-    }
-
-    let fitness = inlier_count as f32 / source.points.len() as f32;
-    let rmse = if inlier_count > 0 {
-        (total_error / inlier_count as f32).sqrt()
-    } else {
-        // Zero inliers is zero *support*, not zero error. Reporting 0.0 here is a
-        // perfect score for a registration that matched nothing.
-        f32::INFINITY
-    };
-
-    (fitness, rmse)
-}
-
 #[cfg(test)]
 mod fgr_rejects_degenerate_matching {
     use super::*;
@@ -875,6 +1035,14 @@ mod fpfh_nn_matches_the_scan {
                 (None, None) => {}
                 (a, b) => panic!("query {i}: tree {a:?} scan {b:?}"),
             }
+        }
+        // Queries that are none of the targets, one of them far from all.
+        for query in (100..160).map(hist).chain([FPFHFeature {
+            histogram: [100.0; 33],
+        }]) {
+            let query = query.histogram;
+            assert_eq!(tree.nearest(&query), scan_one(&query, &targets));
+            assert_eq!(tree.nearest_two(&query), scan_two(&query, &targets));
         }
         // A histogram that matches two targets exactly must name the lower index.
         let tied = targets[3].clone();

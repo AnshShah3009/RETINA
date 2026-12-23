@@ -21,7 +21,7 @@
 //! loads); intensity is the mean of the three channels. With 0-255 colours the
 //! photometric term is weighted ~65000x more heavily than `lambda` suggests.
 
-use super::{SimpleNN, SolveFrame, find_correspondences, fitness_and_rmse, point_to_plane_row};
+use super::{SimpleNN, find_correspondences, iterate, point_to_plane_row};
 use cv_core::point_cloud::PointCloud;
 use nalgebra::{Matrix3, Matrix4, Point3, Vector3, Vector6};
 use rayon::prelude::*;
@@ -29,6 +29,7 @@ use rayon::prelude::*;
 /// Colored ICP result
 #[derive(Debug, Clone)]
 pub struct ColoredICPResult {
+    /// The pose after the last step.
     pub transformation: Matrix4<f32>,
     /// Fraction of source points with a correspondence at `transformation`.
     pub fitness: f32,
@@ -39,9 +40,6 @@ pub struct ColoredICPResult {
 
 /// Neighbours used for each target point's colour gradient (Open3D: 30).
 const GRADIENT_MAX_NN: usize = 30;
-/// Open3D's default relative convergence criteria.
-const RELATIVE_FITNESS: f32 = 1e-6;
-const RELATIVE_RMSE: f32 = 1e-6;
 
 fn intensity(c: &Point3<f32>) -> f32 {
     (c.x + c.y + c.z) / 3.0
@@ -90,89 +88,63 @@ pub fn registration_colored_icp(
         &target_nn,
         2.0 * max_correspondence_distance,
     );
-    let source_len = source.points.len();
     let lambda_photometric = 1.0 - lambda_geometric;
 
-    let mut transformation = *init_transformation;
-    let mut frame = SolveFrame::new(source, init_transformation);
-    let mut correspondences = find_correspondences(
+    // Partially-constrained cases (a plane with a weak texture, lambda at
+    // either end) move only along the directions that are constrained;
+    // `None` if there are none.
+    let result = iterate(
         source,
-        &target_nn,
-        &transformation,
-        max_correspondence_distance,
-    );
-    if correspondences.len() < 3 {
-        return None;
-    }
-    let (mut fitness, mut rmse) = fitness_and_rmse(&correspondences, source_len);
-    // Pose and the metrics measured at it, kept together (see the
-    // point-to-plane ICP for why the best rather than the last).
-    let mut best = (transformation, fitness, rmse);
+        init_transformation,
+        max_iterations,
+        |pose| {
+            Ok(find_correspondences(
+                source,
+                &target_nn,
+                pose,
+                max_correspondence_distance,
+            ))
+        },
+        |frame, correspondences| {
+            let mut ata = nalgebra::Matrix6::<f64>::zeros();
+            let mut atb = Vector6::<f64>::zeros();
 
-    for _ in 0..max_iterations {
-        let mut ata = nalgebra::Matrix6::<f64>::zeros();
-        let mut atb = Vector6::<f64>::zeros();
+            for &(s, t, _) in correspondences {
+                let p = frame.source_point(&source.points[s]);
+                let q = frame.target_point(&target.points[t]);
+                let n = target_normals[t];
 
-        for &(s, t, _) in &correspondences {
-            let p = frame.source_point(&source.points[s]);
-            let q = frame.target_point(&target.points[t]);
-            let n = target_normals[t];
+                // Geometric term: shared with point-to-plane ICP.
+                let (j_g, r_g) = point_to_plane_row(&p, &q, &n);
 
-            // Geometric term: shared with point-to-plane ICP.
-            let (j_g, r_g) = point_to_plane_row(&p, &q, &n);
+                // Photometric term. The target intensity is extrapolated to the
+                // projection of `p` onto the target's tangent plane:
+                //   I_t(p) = I_t + d . M (p - q),  M = I - n n^T
+                // so r_I = I_s - I_t(p) and dr_I/dp = -M d. A perturbation moves `p`
+                // by `v + w x p`, giving J_I = [g; p x g] with g = -M d - the same
+                // structure as the geometric row.
+                let m = Matrix3::identity() - n * n.transpose();
+                let d = gradients[t];
+                let r_i = intensity(&source_colors[s])
+                    - (intensity(&target_colors[t]) + d.dot(&(m * (p - q))));
+                let g = -(m * d);
+                let pg = p.coords.cross(&g);
+                let j_i = Vector6::new(g.x, g.y, g.z, pg.x, pg.y, pg.z);
 
-            // Photometric term. The target intensity is extrapolated to the
-            // projection of `p` onto the target's tangent plane:
-            //   I_t(p) = I_t + d . M (p - q),  M = I - n n^T
-            // so r_I = I_s - I_t(p) and dr_I/dp = -M d. A perturbation moves `p`
-            // by `v + w x p`, giving J_I = [g; p x g] with g = -M d - the same
-            // structure as the geometric row.
-            let m = Matrix3::identity() - n * n.transpose();
-            let d = gradients[t];
-            let r_i = intensity(&source_colors[s])
-                - (intensity(&target_colors[t]) + d.dot(&(m * (p - q))));
-            let g = -(m * d);
-            let pg = p.coords.cross(&g);
-            let j_i = Vector6::new(g.x, g.y, g.z, pg.x, pg.y, pg.z);
+                let (j_g, j_i) = (j_g.cast::<f64>(), j_i.cast::<f64>());
+                let (lg, lp) = (f64::from(lambda_geometric), f64::from(lambda_photometric));
+                ata += j_g * j_g.transpose() * lg + j_i * j_i.transpose() * lp;
+                atb += j_g * (f64::from(r_g) * lg) + j_i * (f64::from(r_i) * lp);
+            }
 
-            let (j_g, j_i) = (j_g.cast::<f64>(), j_i.cast::<f64>());
-            let (lg, lp) = (f64::from(lambda_geometric), f64::from(lambda_photometric));
-            ata += j_g * j_g.transpose() * lg + j_i * j_i.transpose() * lp;
-            atb += j_g * (f64::from(r_g) * lg) + j_i * (f64::from(r_i) * lp);
-        }
-
-        // Partially-constrained cases (a plane with a weak texture, lambda at
-        // either end) move only along the directions that are constrained;
-        // `None` if there are none.
-        transformation = frame.step(&ata, &atb)?;
-
-        let next = find_correspondences(
-            source,
-            &target_nn,
-            &transformation,
-            max_correspondence_distance,
-        );
-        if next.len() < 3 {
-            break;
-        }
-        let (next_fitness, next_rmse) = fitness_and_rmse(&next, source_len);
-        let converged = (next_fitness - fitness).abs() < RELATIVE_FITNESS
-            && (next_rmse - rmse).abs() < RELATIVE_RMSE;
-        correspondences = next;
-        fitness = next_fitness;
-        rmse = next_rmse;
-        if fitness > best.1 || (fitness == best.1 && rmse < best.2) {
-            best = (transformation, fitness, rmse);
-        }
-        if converged {
-            break;
-        }
-    }
-
+            (ata, atb)
+        },
+    )
+    .ok()?;
     Some(ColoredICPResult {
-        transformation: best.0,
-        fitness: best.1,
-        inlier_rmse: best.2,
+        transformation: result.transformation,
+        fitness: result.fitness,
+        inlier_rmse: result.inlier_rmse,
     })
 }
 

@@ -54,7 +54,7 @@ fn pose_error(a: &Matrix4<f32>, b: &Matrix4<f32>) -> f32 {
 #[test]
 fn geman_mcclure_recovers_the_pose_under_forty_percent_outliers() {
     let (src, tgt, corr) = scene();
-    let mut gnc = GNCOptimizer::new_geman_mcclure(0.05);
+    let gnc = GNCOptimizer::new_geman_mcclure(0.05);
     let r = gnc
         .solve_registration(&src, &tgt, &corr, &Matrix4::identity())
         .expect("GNC must solve a well-posed problem");
@@ -73,7 +73,7 @@ fn geman_mcclure_recovers_the_pose_under_forty_percent_outliers() {
 #[test]
 fn the_loss_parameter_is_restored_after_a_solve() {
     let (src, tgt, corr) = scene();
-    for (mut gnc, p0) in [
+    for (gnc, p0) in [
         (GNCOptimizer::new_geman_mcclure(0.05), 0.0025f32),
         (GNCOptimizer::new_welsch(0.05), 0.0025),
         (GNCOptimizer::new_tls(0.05), 0.05),
@@ -92,7 +92,7 @@ fn the_loss_parameter_is_restored_after_a_solve() {
 #[test]
 fn repeated_calls_give_the_same_answer() {
     let (src, tgt, corr) = scene();
-    let mut gnc = GNCOptimizer::new_geman_mcclure(0.05);
+    let gnc = GNCOptimizer::new_geman_mcclure(0.05);
     let a = gnc
         .solve_registration(&src, &tgt, &corr, &Matrix4::identity())
         .expect("first solve");
@@ -112,7 +112,7 @@ fn the_parameter_stays_within_target_and_surrogate_across_calls() {
     // Before the fix the parameter left behind by one solve seeded the next,
     // so it compounded across calls (2.7e12 after one, ~3e27 after two).
     let (src, tgt, corr) = scene();
-    let mut gnc = GNCOptimizer::new_geman_mcclure(0.05);
+    let gnc = GNCOptimizer::new_geman_mcclure(0.05);
     for _ in 0..3 {
         gnc.solve_registration(&src, &tgt, &corr, &Matrix4::identity())
             .expect("solve");

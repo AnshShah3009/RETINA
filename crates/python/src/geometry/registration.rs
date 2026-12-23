@@ -3,7 +3,7 @@
 use cv_core::point_cloud::PointCloud;
 use cv_registration::registration::{RobustLossType, global::FPFHFeature};
 use cv_registration::{
-    FastGlobalRegistrationOption, GlobalRegistrationResult, ICPResult,
+    FastGlobalRegistrationOption, GlobalRegistrationResult, ICPResult, RansacRegistrationOption,
     registration as registration_functions,
 };
 use nalgebra::Matrix4;
@@ -116,8 +116,7 @@ fn no_overlap() -> Error {
 ///     max_iterations: the most iterations.
 ///
 /// Returns:
-///     A RegistrationResult for the step with the highest fitness. A distance so small that
-///     some points stay without a pair can make that the first step, and the result `init`.
+///     A RegistrationResult for the pose that the iterations end at.
 ///
 /// Raises:
 ///     RuntimeError: fewer than 3 points are within the distance at `init`.
@@ -273,13 +272,15 @@ fn registration_colored_icp(
     RegistrationResult::new(py, &r.transformation, r.fitness, r.inlier_rmse)
 }
 
-/// Align matched points when many of the matches are wrong, with graduated non-convexity
-/// and the Geman-McClure loss.
+/// Align matched points when many of the matches are wrong, with graduated non-convexity.
+///
+/// The points may be any distance apart.
 ///
 /// Args:
 ///     source, target: (N, 3) and (M, 3) float32, finite.
 ///     correspondences: (K, 2) int64, pairs of indices into source and target.
 ///     max_correspondence_distance: residual at which a pair counts as wrong.
+///     loss: "geman_mcclure", "truncated" (truncated least squares) or "welsch".
 ///
 /// Returns:
 ///     A RegistrationResult; its fitness is the fraction of the pairs that fit.
@@ -297,12 +298,16 @@ fn registration_colored_icp(
 ///     >>> result.transformation[:3, 3].round(3)
 ///     array([2., 2., 2.])
 #[pyfunction]
+#[pyo3(signature = (
+    source, target, correspondences, max_correspondence_distance, loss="geman_mcclure"
+))]
 fn registration_gnc(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
     target: &Bound<'_, PyAny>,
     correspondences: &Bound<'_, PyAny>,
     max_correspondence_distance: f32,
+    loss: &str,
 ) -> PyResult<RegistrationResult> {
     let source = points("source", source)?;
     let target = points("target", target)?;
@@ -329,17 +334,21 @@ fn registration_gnc(
         ));
     }
     let distance = positive("max_correspondence_distance", max_correspondence_distance)?;
+    let loss = match loss {
+        "geman_mcclure" => RobustLossType::GemanMcClure,
+        "truncated" => RobustLossType::TruncatedLeastSquares,
+        "welsch" => RobustLossType::Welsch,
+        _ => {
+            return Err(value_error(
+                "loss",
+                format!("expected \"geman_mcclure\", \"truncated\" or \"welsch\", got {loss:?}"),
+            ));
+        }
+    };
     let r = run(py, "registration_gnc", || {
-        cv_registration::registration_gnc(
-            &source,
-            &target,
-            &pairs,
-            distance,
-            RobustLossType::GemanMcClure,
+        cv_registration::registration_gnc(&source, &target, &pairs, distance, loss).ok_or_else(
+            || Error::Runtime("registration failed: the pairs do not determine a transform".into()),
         )
-        .ok_or_else(|| {
-            Error::Runtime("registration failed: the pairs do not determine a transform".into())
-        })
     })?;
     RegistrationResult::new(py, &r.transformation, r.fitness, r.inlier_rmse)
 }
@@ -388,6 +397,91 @@ fn read_features(
         .iter()
         .map(|&histogram| FPFHFeature { histogram })
         .collect())
+}
+
+/// Align two clouds from any starting position, with RANSAC on feature matches.
+///
+/// Refine the result with `registration_icp`. Look at the fitness: clouds that do not
+/// overlap raise an error or give a low one, but large planes fit each other anywhere.
+///
+/// Args:
+///     source, target: PointCloud or (N, 3) float32.
+///     source_features, target_features: (N, 33) float32 from `compute_fpfh`.
+///     max_correspondence_distance: distance within which a moved point counts as matched,
+///         about 1.5 times the distance between points.
+///     max_iterations: the most samples to try.
+///     confidence: stop when a better sample would have been found with this probability.
+///     mutual_filter: use only matches where each point is the best match of the other.
+///     edge_length_similarity: drop a sample when the distances between its points differ
+///         by more than this factor between the clouds, 0 to 1.
+///     seed: the same seed gives the same result.
+///
+/// Returns:
+///     A RegistrationResult with the feature matches that agree with it.
+///
+/// Raises:
+///     RuntimeError: no transform was found.
+///
+/// Example:
+///     >>> import numpy as np
+///     >>> from cv_native import geometry
+///     >>> points = np.random.default_rng(0).random((300, 3), np.float32)
+///     >>> features = geometry.compute_fpfh(points, radius=0.3)
+///     >>> moved = points + np.float32([5, 0, 0])
+///     >>> result = geometry.registration_ransac(points, moved, features, features, 0.05)
+///     >>> result.transformation[:3, 3].round(3) + 0.0
+///     array([5., 0., 0.])
+#[pyfunction]
+#[pyo3(signature = (
+    source, target, source_features, target_features, max_correspondence_distance,
+    max_iterations=100_000, confidence=0.999, mutual_filter=true, edge_length_similarity=0.9,
+    seed=0
+))]
+#[allow(clippy::too_many_arguments)]
+fn registration_ransac(
+    py: Python<'_>,
+    source: &Bound<'_, PyAny>,
+    target: &Bound<'_, PyAny>,
+    source_features: &Bound<'_, PyAny>,
+    target_features: &Bound<'_, PyAny>,
+    max_correspondence_distance: f32,
+    max_iterations: usize,
+    confidence: f64,
+    mutual_filter: bool,
+    edge_length_similarity: f32,
+    seed: u64,
+) -> PyResult<RegistrationResult> {
+    let (source, target) = pair(source, target, false)?;
+    let source_features = read_features("source_features", source_features, &source)?;
+    let target_features = read_features("target_features", target_features, &target)?;
+    let share = |v: f64| (0.0..=1.0).contains(&v);
+    let option = RansacRegistrationOption {
+        max_correspondence_distance: positive(
+            "max_correspondence_distance",
+            max_correspondence_distance,
+        )?,
+        max_iterations,
+        confidence: require("confidence", confidence, share(confidence), "0 to 1")?,
+        mutual_filter,
+        edge_length_similarity: require(
+            "edge_length_similarity",
+            edge_length_similarity,
+            share(edge_length_similarity.into()),
+            "0 to 1",
+        )?,
+        seed,
+        ..Default::default()
+    };
+    let result = run(py, "registration_ransac", || {
+        Ok(cv_registration::registration_ransac(
+            &source,
+            &target,
+            &source_features,
+            &target_features,
+            &option,
+        )?)
+    })?;
+    RegistrationResult::global(py, result)
 }
 
 /// Align two clouds from any starting position, with fast global registration.
@@ -546,6 +640,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         registration_multi_scale_icp,
         registration_colored_icp,
         registration_gnc,
+        registration_ransac,
         compute_fpfh,
         registration_fgr,
         evaluate_registration,

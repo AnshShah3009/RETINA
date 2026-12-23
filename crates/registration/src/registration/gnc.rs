@@ -6,16 +6,24 @@
 //!
 //! Based on "Graduated Non-Convexity for Robust Spatial Perception" by Yang et al.
 
+use super::fit_rigid;
 use cv_core::RobustLoss;
 use nalgebra::{Matrix4, Point3};
+
+/// How much narrower the loss gets with every step (Yang et al. 2020, remark 5).
+const NARROWING: f64 = 1.4;
 
 /// GNC optimizer for robust registration
 pub struct GNCOptimizer {
     pub loss: RobustLoss,
+    /// The most steps with `loss` itself, after the widened ones.
     pub max_iterations: usize,
+    /// The most steps with a widened loss. How wide the first one has to be
+    /// depends on the residuals; it narrows 1.4 times per step, or faster when
+    /// these steps would not suffice.
     pub gnc_iterations: usize,
+    /// Stop when a step lowers the cost by less than this fraction of it.
     pub convergence_threshold: f32,
-    pub geometric_cost_threshold: f32,
     /// The correspondence-distance budget the caller asked for.
     ///
     /// Kept separately because the robust-loss scale is a *squared* quantity
@@ -33,9 +41,8 @@ impl GNCOptimizer {
                 mu: max_residual * max_residual,
             },
             max_iterations: 50,
-            gnc_iterations: 10,
+            gnc_iterations: 100,
             convergence_threshold: 1e-6,
-            geometric_cost_threshold: 1e-4,
         }
     }
 
@@ -45,9 +52,8 @@ impl GNCOptimizer {
             max_correspondence_distance: max_residual,
             loss: RobustLoss::TruncatedLeastSquares { c: max_residual },
             max_iterations: 50,
-            gnc_iterations: 10,
+            gnc_iterations: 100,
             convergence_threshold: 1e-6,
-            geometric_cost_threshold: 1e-4,
         }
     }
 
@@ -59,134 +65,101 @@ impl GNCOptimizer {
                 mu: max_residual * max_residual,
             },
             max_iterations: 50,
-            gnc_iterations: 10,
+            gnc_iterations: 100,
             convergence_threshold: 1e-6,
-            geometric_cost_threshold: 1e-4,
         }
     }
 
     /// Solve robust registration using GNC
+    ///
+    /// The first pose is the least-squares fit of all pairs, so the clouds may
+    /// be any distance apart. The loss starts so wide that the largest residual
+    /// of that fit still counts, which makes the problem close to convex, and
+    /// narrows to `self.loss` with one weighted fit per step (algorithm 1 of
+    /// Yang et al.). `init_transform` is used when it has a lower cost than the
+    /// pose found in this way. Last, the fits go on with `self.loss` until the
+    /// cost settles.
+    ///
+    /// `None` if a pair is out of range or not finite, or if the pairs do not
+    /// determine a motion: fewer than three, or all on a line.
     pub fn solve_registration(
-        &mut self,
+        &self,
         source: &[Point3<f32>],
         target: &[Point3<f32>],
         correspondences: &[(usize, usize)],
         init_transform: &Matrix4<f32>,
     ) -> Option<GNCResult> {
-        if correspondences.len() < 3 {
+        let pairs: Vec<(Point3<f32>, Point3<f32>)> = correspondences
+            .iter()
+            .map(|&(s, t)| Some((*source.get(s)?, *target.get(t)?)))
+            .collect::<Option<_>>()?;
+        if pairs.len() < 3 {
             return None;
         }
+        let residuals = |pose: &Matrix4<f64>| -> Vec<f64> {
+            let distance = |(s, t): &(Point3<f32>, Point3<f32>)| {
+                (pose.transform_point(&s.cast()) - t.cast::<f64>()).norm()
+            };
+            pairs.iter().map(distance).collect()
+        };
+        let fit = |residuals: &[f64], widening: f64| {
+            let weights = residuals.iter().map(|&r| self.weight(r, widening));
+            fit_rigid(pairs.iter().zip(weights).map(|(&(s, t), w)| (s, t, w)))
+        };
+        // Always under the loss the caller asked for. The costs of two widths
+        // cannot be compared: a wide loss gives a higher one to the same pose.
+        let cost = |residuals: &[f64]| -> f64 {
+            let cost = |&r: &f64| f64::from(self.loss.evaluate(r as f32));
+            residuals.iter().map(cost).sum()
+        };
 
-        let mut transformation = *init_transform;
-        let mut best_cost = f32::MAX;
-        let mut best_transformation = transformation;
+        let mut pose = fit(&vec![0.0; pairs.len()], 1.0)?;
+        let mut errors = residuals(&pose);
+        let largest = errors.iter().copied().fold(0.0, f64::max);
+        let mut widening = (2.0 * largest * largest / self.scale_squared()).max(1.0);
+        let narrowing = NARROWING.max(widening.powf(1.0 / self.gnc_iterations as f64));
+        while widening > 1.0 {
+            let Some(next) = fit(&errors, widening) else {
+                break;
+            };
+            pose = next;
+            errors = residuals(&pose);
+            widening /= narrowing;
+        }
 
-        // A fixed reference loss, never mutated.
-        //
-        // `best_cost` is compared across the whole solve, so the costs have to
-        // be commensurable. They were not: `self.loss.evaluate` was evaluated
-        // under whatever parameter that outer iteration happened to set, and a
-        // Geman-McClure cost at `mu = 100 * mu0` is numerically about a hundred
-        // times the cost at `mu0` for the same residual. The first outer
-        // iteration therefore won on magnitude alone and `best_transformation`
-        // stayed frozen at the convex surrogate for the remaining schedule -
-        // discarding the graduated part, which is the entire point of GNC.
-        //
-        // The loss is `Copy`, so taking a snapshot costs nothing and gives every
-        // iteration the same yardstick.
-        //
-        // It is also the anchor of the annealing schedule. The schedule used to
-        // be computed from `self.loss`, which the previous outer iteration had
-        // already overwritten with `update_param`, so each step multiplied the
-        // last scheduled value by up to 100 instead of interpolating between
-        // `100 * mu0` and `mu0`. Measured (Geman-McClure, mu0 = 0.0025, 200
-        // correspondences, 40% outliers): mu ended at 2.7e12 - every weight ~2,
-        // i.e. plain least squares - and the mutation persisted, so a second
-        // call on the same optimizer started from there and reached ~3e27.
-        let reference_loss = self.loss;
-
-        // GNC outer loop - gradually reduce parameter
-        for gnc_iter in 0..self.gnc_iterations {
-            // Compute current parameter schedule
-            let alpha = gnc_iter as f32 / (self.gnc_iterations as f32 - 1.0).max(1.0);
-            let param = Self::compute_parameter_schedule(&reference_loss, alpha);
-            self.loss.update_param(param);
-
-            // Inner loop - weighted least squares
-            for _ in 0..self.max_iterations {
-                // Compute residuals and weights
-                let (residuals, weights): (Vec<f32>, Vec<f32>) = correspondences
-                    .iter()
-                    .map(|&(src_idx, tgt_idx)| {
-                        let src_point = source[src_idx];
-                        let tgt_point = target[tgt_idx];
-                        let transformed = transformation.transform_point(&src_point);
-                        let residual = (transformed - tgt_point).norm();
-                        let weight = self.loss.weight(residual);
-                        (residual, weight)
-                    })
-                    .unzip();
-
-                // Check convergence
-                // Scored with the fixed reference, not the annealing parameter.
-                let cost: f32 = residuals.iter().map(|&r| reference_loss.evaluate(r)).sum();
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_transformation = transformation;
-                }
-
-                // Check for convergence
-                if self.has_converged(&residuals, &weights) {
-                    break;
-                }
-
-                // Solve weighted least squares
-                if let Some(new_transform) =
-                    self.solve_weighted_ls(source, target, correspondences, &weights)
-                {
-                    transformation = new_transform;
-                } else {
-                    break;
-                }
+        let mut lowest = cost(&errors);
+        let start = init_transform.cast();
+        let start_errors = residuals(&start);
+        if cost(&start_errors) < lowest {
+            lowest = cost(&start_errors);
+            (pose, errors) = (start, start_errors);
+        }
+        for _ in 0..self.max_iterations {
+            // No step raises the cost, as every loss here is concave in the
+            // squared residual, except by rounding.
+            let Some(next) = fit(&errors, 1.0) else {
+                break;
+            };
+            let next_errors = residuals(&next);
+            let gain = lowest - cost(&next_errors);
+            if gain > 0.0 {
+                lowest -= gain;
+                (pose, errors) = (next, next_errors);
+            }
+            if gain <= f64::from(self.convergence_threshold) * lowest {
+                break;
             }
         }
 
-        // Hand the caller back the loss they configured. Leaving the last
-        // scheduled parameter in `self.loss` made the next call anneal from a
-        // different starting point and return a different answer.
-        self.loss = reference_loss;
-
-        // Final evaluation
-        let inliers: Vec<_> = correspondences
-            .iter()
-            .filter(|&&(src_idx, tgt_idx)| {
-                let src_point = source[src_idx];
-                let tgt_point = target[tgt_idx];
-                let transformed = best_transformation.transform_point(&src_point);
-                let residual = (transformed - tgt_point).norm();
-                // Compared against the reference parameter, matching the one
-                // `best_transformation` was selected under. Using the final
-                // parameter here described a different function than the one the
-                // returned pose was chosen for, so `inlier_count` and `fitness`
-                // were measured against a mixture of two parameterisations.
-                residual < self.max_correspondence_distance
-            })
-            .copied()
+        // Measured at the pose that is returned, which is rounded.
+        let transformation: Matrix4<f32> = pose.cast();
+        let inliers: Vec<f64> = residuals(&transformation.cast())
+            .into_iter()
+            .filter(|&r| r < f64::from(self.max_correspondence_distance))
             .collect();
-
-        let fitness = inliers.len() as f32 / correspondences.len() as f32;
         let rmse = if !inliers.is_empty() {
-            let squared_errors: f32 = inliers
-                .iter()
-                .map(|&(src_idx, tgt_idx)| {
-                    let src_point = source[src_idx];
-                    let tgt_point = target[tgt_idx];
-                    let transformed = best_transformation.transform_point(&src_point);
-                    let diff = transformed - tgt_point;
-                    diff.norm_squared()
-                })
-                .sum();
-            (squared_errors / inliers.len() as f32).sqrt()
+            let squared_errors: f64 = inliers.iter().map(|r| r * r).sum();
+            (squared_errors / inliers.len() as f64).sqrt() as f32
         } else {
             // An empty inlier set is zero *support*, not zero error: every
             // correspondence was found and every one of them fell outside the
@@ -209,153 +182,58 @@ impl GNCOptimizer {
         };
 
         Some(GNCResult {
-            transformation: best_transformation,
-            fitness,
+            transformation,
+            fitness: inliers.len() as f32 / pairs.len() as f32,
             inlier_rmse: rmse,
             inlier_count: inliers.len(),
-            total_correspondences: correspondences.len(),
-            cost: best_cost,
+            total_correspondences: pairs.len(),
+            cost: lowest as f32,
         })
     }
 
-    /// Compute parameter schedule for GNC
-    /// α ∈ [0, 1] where 0 = convex surrogate, 1 = target cost
-    ///
-    /// `reference` must be the *target* loss as configured by the caller, never
-    /// the annealed `self.loss`: the schedule interpolates between a multiple of
-    /// the target parameter and the target itself, so reading an already
-    /// annealed value compounds it every outer iteration.
-    fn compute_parameter_schedule(reference: &RobustLoss, alpha: f32) -> f32 {
-        match reference {
-            RobustLoss::GemanMcClure { mu } => {
-                // Start with large μ (convex), decrease to target
-                let max_mu = mu * 100.0;
-                let min_mu = *mu;
-                max_mu * (1.0 - alpha) + min_mu * alpha
-            }
-            RobustLoss::Welsch { mu } => {
-                // Similar schedule
-                let max_mu = mu * 100.0;
-                let min_mu = *mu;
-                max_mu * (1.0 - alpha) + min_mu * alpha
-            }
-            RobustLoss::TruncatedLeastSquares { c } => {
-                // Start with c = ∞ (quadratic), decrease to target
-                let max_c = c * 10.0;
-                let min_c = *c;
-                max_c * (1.0 - alpha) + min_c * alpha
-            }
-            RobustLoss::Huber { mu } => {
-                let max_mu = mu * 100.0;
-                let min_mu = *mu;
-                max_mu * (1.0 - alpha) + min_mu * alpha
-            }
-            RobustLoss::Cauchy { mu } => {
-                let max_mu = mu * 100.0;
-                let min_mu = *mu;
-                max_mu * (1.0 - alpha) + min_mu * alpha
-            }
-            RobustLoss::Tukey { mu } => {
-                let max_mu = mu * 100.0;
-                let min_mu = *mu;
-                max_mu * (1.0 - alpha) + min_mu * alpha
-            }
+    /// The square of the residual at which the loss begins to give in.
+    fn scale_squared(&self) -> f64 {
+        let scale = f64::from(self.loss.get_param());
+        match self.loss {
+            RobustLoss::GemanMcClure { .. } | RobustLoss::Welsch { .. } => scale,
+            RobustLoss::TruncatedLeastSquares { .. }
+            | RobustLoss::Huber { .. }
+            | RobustLoss::Cauchy { .. }
+            | RobustLoss::Tukey { .. } => scale * scale,
         }
     }
 
-    /// Check for convergence
-    fn has_converged(&self, residuals: &[f32], weights: &[f32]) -> bool {
-        // Check if cost change is small
-        if residuals.is_empty() {
-            return true;
-        }
-        let weighted_residual: f32 = residuals
-            .iter()
-            .zip(weights.iter())
-            .map(|(r, w)| r * w)
-            .sum();
-
-        // The MEAN, not the sum.
-        //
-        // The sum runs over every correspondence but was compared against a
-        // threshold inflated only by `len()`, so the test asked whether the mean
-        // per-point residual was below `eps / N` rather than `eps`. Verified: 60
-        // correspondences at 5e-7 each triggered convergence with
-        // `transformation` still equal to `init_transform` - not one
-        // Gauss-Newton step taken - while reporting a cost as though a solve had
-        // completed.
-        let mean_weighted_residual = weighted_residual / residuals.len() as f32;
-        mean_weighted_residual < self.convergence_threshold
-    }
-
-    /// Solve weighted least squares problem
-    fn solve_weighted_ls(
-        &self,
-        source: &[Point3<f32>],
-        target: &[Point3<f32>],
-        correspondences: &[(usize, usize)],
-        weights: &[f32],
-    ) -> Option<Matrix4<f32>> {
-        if correspondences.len() < 3 {
-            return None;
-        }
-
-        // Compute weighted centroids
-        let mut source_centroid = Point3::origin();
-        let mut target_centroid = Point3::origin();
-        let mut total_weight = 0.0;
-
-        for (i, &(src_idx, tgt_idx)) in correspondences.iter().enumerate() {
-            let w = weights[i];
-            source_centroid += source[src_idx].coords * w;
-            target_centroid += target[tgt_idx].coords * w;
-            total_weight += w;
-        }
-
-        if total_weight < 1e-6 {
-            return None;
-        }
-
-        source_centroid /= total_weight;
-        target_centroid /= total_weight;
-
-        // Compute weighted covariance
-        let mut covariance = nalgebra::Matrix3::<f32>::zeros();
-
-        for (i, &(src_idx, tgt_idx)) in correspondences.iter().enumerate() {
-            let w = weights[i];
-            let src = (source[src_idx] - source_centroid.coords).coords;
-            let tgt = (target[tgt_idx] - target_centroid.coords).coords;
-            covariance += tgt * src.transpose() * w;
-        }
-
-        // SVD to find rotation
-        let svd = covariance.svd(true, true);
-        let u = svd.u?;
-        let vt = svd.v_t?;
-
-        let mut rotation = u * vt;
-
-        // Ensure proper rotation (det = 1)
-        if rotation.determinant() < 0.0 {
-            let mut u_corrected = u;
-            u_corrected.set_column(2, &(u.column(2) * -1.0));
-            rotation = u_corrected * vt;
-        }
-
-        // Compute translation
-        let translation = target_centroid.coords - rotation * source_centroid.coords;
-
-        // Build transformation matrix
-        let mut transformation = Matrix4::identity();
-        transformation
-            .fixed_view_mut::<3, 3>(0, 0)
-            .copy_from(&rotation);
-        transformation
-            .fixed_view_mut::<3, 1>(0, 3)
-            .copy_from(&translation);
-
-        Some(transformation)
+    /// Weight of a pair under the loss with its squared scale `widening` times
+    /// as large. 1 is the loss itself.
+    fn weight(&self, residual: f64, widening: f64) -> f64 {
+        let wide = widening as f32;
+        let loss = match self.loss {
+            // Cutting off at a wider distance leaves a problem as far from
+            // convex. This is the surrogate of Yang et al., equation 14, whose
+            // mu is 1 / widening: the weight falls to 0 over a range.
+            RobustLoss::TruncatedLeastSquares { c } if widening > 1.0 => {
+                let mu = 1.0 / widening;
+                let ratio = residual / f64::from(c);
+                return if ratio * ratio <= mu / (mu + 1.0) {
+                    1.0
+                } else {
+                    ((mu * (mu + 1.0)).sqrt() / ratio - mu).max(0.0)
+                };
+            }
+            RobustLoss::TruncatedLeastSquares { c } => RobustLoss::TruncatedLeastSquares { c },
+            RobustLoss::GemanMcClure { mu } => RobustLoss::GemanMcClure { mu: mu * wide },
+            RobustLoss::Welsch { mu } => RobustLoss::Welsch { mu: mu * wide },
+            RobustLoss::Huber { mu } => RobustLoss::Huber {
+                mu: mu * wide.sqrt(),
+            },
+            RobustLoss::Cauchy { mu } => RobustLoss::Cauchy {
+                mu: mu * wide.sqrt(),
+            },
+            RobustLoss::Tukey { mu } => RobustLoss::Tukey {
+                mu: mu * wide.sqrt(),
+            },
+        };
+        loss.weight(residual as f32).into()
     }
 }
 
@@ -410,7 +288,7 @@ pub fn registration_gnc(
         }
     }
 
-    let mut optimizer = match loss_type {
+    let optimizer = match loss_type {
         RobustLossType::GemanMcClure => {
             GNCOptimizer::new_geman_mcclure(max_correspondence_distance)
         }
@@ -452,17 +330,34 @@ mod tests {
     }
 
     #[test]
-    fn the_schedule_interpolates_between_surrogate_and_target() {
-        let target = RobustLoss::GemanMcClure { mu: 0.0025 };
-        let first = GNCOptimizer::compute_parameter_schedule(&target, 0.0);
-        let last = GNCOptimizer::compute_parameter_schedule(&target, 1.0);
-        assert!((first - 0.25).abs() < 1e-6, "alpha=0 gave {first}");
-        assert!((last - 0.0025).abs() < 1e-9, "alpha=1 gave {last}");
-        let mut prev = f32::INFINITY;
-        for i in 0..=9 {
-            let mu = GNCOptimizer::compute_parameter_schedule(&target, i as f32 / 9.0);
-            assert!((0.0025..=0.25).contains(&mu) && mu <= prev);
-            prev = mu;
+    fn a_widened_loss_gives_every_pair_a_say_and_ends_at_the_loss_itself() {
+        for optimizer in [
+            GNCOptimizer::new_geman_mcclure(0.05),
+            GNCOptimizer::new_tls(0.05),
+            GNCOptimizer::new_welsch(0.05),
+        ] {
+            assert!((optimizer.scale_squared() - 0.0025).abs() < 1e-9);
+            // A fit depends on the ratios of the weights only.
+            let ratio = |far, near, widening| {
+                optimizer.weight(far, widening) / optimizer.weight(near, widening)
+            };
+            // The largest residual sets the first width to 2 r^2 / c^2.
+            for largest in [0.1, 3.0, 5000.0] {
+                let widening = 2.0 * largest * largest / 0.0025;
+                let say = ratio(largest, largest / 2.0, widening);
+                assert!((0.2..1.0).contains(&say), "{largest}: {say}");
+            }
+            let mut last = 1.0;
+            for widening in [1000.0, 30.0, 3.0, 1.0] {
+                let say = ratio(0.2, 0.02, widening);
+                assert!(say <= last, "{widening}: {say} after {last}");
+                last = say;
+            }
+            assert!(last < 0.01, "{last}");
+            for residual in [0.0, 0.01, 0.04, 0.06, 1.0] {
+                let target = optimizer.loss.weight(residual as f32);
+                assert_eq!(optimizer.weight(residual, 1.0), f64::from(target));
+            }
         }
     }
 
