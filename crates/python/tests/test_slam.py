@@ -97,6 +97,43 @@ def test_a_camera_that_was_covered_goes_on_in_a_new_part():
     assert tracker.trajectory()[1].tolist() == [0] + [-1] * 11 + [1]
 
 
+def through_lens(k1, *images):
+    """What a lens with one radial coefficient makes of rendered images."""
+    y, x = np.mgrid[:240, :320]
+    xd, yd = (x - 160) / 400, (y - 120) / 400
+    ideal_x, ideal_y = xd, yd
+    for _ in range(50):
+        scale = 1 + k1 * (ideal_x**2 + ideal_y**2)
+        ideal_x, ideal_y = xd / scale, yd / scale
+    u, v = ideal_x * 400 + 160, ideal_y * 400 + 120
+    u, v = np.rint(u).astype(int), np.rint(v).astype(int)
+    inside = (u >= 0) & (u < 320) & (v >= 0) & (v < 240)
+    return [np.where(inside, i[v.clip(0, 239), u.clip(0, 319)], 0).astype(i.dtype) for i in images]
+
+
+def test_the_lens_is_corrected():
+    def error(**lens):
+        tracker = slam.Slam((320, 240), CAMERA, **lens)
+        worst = 0.0
+        for i in range(8):
+            image, depth, truth = render(np.array([0.05 * i, 0.0, 0.0]), 0.01 * i)
+            pose, _ = tracker.process_frame(*through_lens(-0.4, image, depth))
+            worst = max(worst, np.linalg.norm(pose[:3, 3] - truth[:3, 3]))
+        return worst
+
+    known = error(dist_coeffs=np.array([-0.4, 0, 0, 0, 0]))
+    assert known < 0.02
+    assert error() > 2 * known
+
+
+def test_a_lens_needs_the_right_coefficients():
+    with pytest.raises(ValueError, match="dist_coeffs"):
+        slam.Slam((320, 240), CAMERA, dist_coeffs=np.zeros(3))
+    with pytest.raises(ValueError, match="dist_coeffs"):
+        slam.Slam((320, 240), CAMERA, dist_coeffs=np.zeros(5), fisheye=True)
+    slam.Slam((320, 240), CAMERA, dist_coeffs=np.zeros(4), fisheye=True)
+
+
 def test_the_first_frame_without_depth_has_no_pose():
     tracker = slam.Slam((320, 240), CAMERA)
     with pytest.raises(RuntimeError, match="no pose yet"):

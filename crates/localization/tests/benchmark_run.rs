@@ -96,6 +96,8 @@ impl TempSequence {
             seed: 0,
             candidates: 10,
             intrinsics: CameraIntrinsics::new(500.0, 500.0, 32.0, 24.0, 64, 64),
+            lens: None,
+            even_spread: false,
         }
     }
 }

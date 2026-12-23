@@ -101,9 +101,15 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   the map, which is joined to the old one when it recognises a place
   (`Tracker::restart_after`, `KeyFrame::part`, `LoopClosure::joined`). It used to stay
   lost until it was back.
+- `cv-calib3d`: `undistort_features` corrects detected features for the lens, so that the
+  image need not be resampled. `cv-slam`: `Tracker::lens` does that for every frame,
+  with the lens models of OpenCV including `fisheye`; `dist_coeffs` and `fisheye` of
+  `cv_native.slam.Slam`. `cv-io`: `tum::colour_camera`. The benchmarks `tum_sfm` and
+  `tum_benchmark` used to ignore the lens of TUM fr1.
+- `cv-features`: `Orb::detect_and_describe` is public: an `Orb` with options in one call.
 - `cv-slam`: `Slam::trajectory` returns the pose of every frame, corrected by the
-  adjustments and loops that came after it, and the part of the map it is in; `Tracker::depth_noise`; the example
-  `tum_slam` runs and scores TUM RGB-D sequences.
+  adjustments and loops that came after it, and the part of the map it is in;
+  `Tracker::depth_noise`; the example `tum_slam` runs and scores TUM RGB-D sequences.
 - `cv_native.slam.Slam`: `process_stereo`, `trajectory` and `num_loops`.
 - `cv-features`: `Orb::with_even_spread` spreads keypoints over the image and the
   pyramid, on the CPU and the GPU; `even_spread` in `features.orb_detect_and_compute`.

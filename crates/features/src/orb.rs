@@ -303,7 +303,7 @@ impl Orb {
 
     /// Detect, orient and describe on one pyramid. The returned keypoints are
     /// the descriptors' own, so the two lists are index-parallel.
-    fn detect_and_describe(&self, image: &GrayImage) -> (KeyPoints, Descriptors) {
+    pub fn detect_and_describe(&self, image: &GrayImage) -> (KeyPoints, Descriptors) {
         let levels = self.pyramid(image, self.n_levels);
         let mut keypoints = self.detect_on(&levels);
         let described_on = if self.scale_aware_descriptor {

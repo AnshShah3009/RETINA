@@ -113,19 +113,23 @@ not a measurement of ours.
 | RGB-D | frames tracked before | ATE before | frames tracked | ATE | ORB-SLAM2 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | fr1/xyz | not noted | 2.7 cm | all | 1.04 cm (1.02 to 1.05) | not in the table |
-| fr1/desk | 426 of 573 | 4.2 cm | all | 1.64 cm (1.60 to 1.70) | 1.6 cm |
-| fr1/room | 554 of 1352 | 9.9 cm | all | 6.7 cm (4.5 to 11.4) | 4.7 cm |
+| fr1/desk | 426 of 573 | 4.2 cm | all | 1.89 cm (1.82 to 1.95) | 1.6 cm |
+| fr1/room | 554 of 1352 | 9.9 cm | all | 4.8 cm (3.6 to 6.3) | 4.7 cm |
 | fr3/long_office_household | not measured | not measured | all 2488 | 1.1 cm (one run) | 1.0 cm |
 
 | images only | frames tracked before | ATE before | frames tracked | ATE |
 | --- | ---: | ---: | ---: | ---: |
 | fr1/xyz | 790 of 798 | 1.3 cm | 99 % | 1.0 cm |
-| fr1/desk | 42 of 613 | - | 99 to 100 % | 2.9 cm (1.9 to 5.5) |
-| fr1/room | 340 of 1362 | - | 99 to 100 % | 42 cm (33 to 63) |
+| fr1/desk | 42 of 613 | - | 99 to 100 % | 2.8 cm (1.7 to 4.0) |
+| fr1/room | 340 of 1362 | - | 98 % | 49 cm (19 to 64) |
 | fr3/long_office_household | not measured | not measured | 2564 of 2585 | 2.3 cm (one run) |
 
-With depth, the two office scenes are on a par with ORB-SLAM2 and fr1/room is not
-yet. Without depth, fr1/room is followed to the end, but the scale drifts in its fast
+With depth, all are close to ORB-SLAM2. The lens of the first series is corrected on
+the features (`Tracker::lens`). Undistorting the images first (`--undistort-images`)
+is neither better nor worse for certain: fr1/desk 1.8 cm on average over twelve
+starts instead of 2.4 (median 1.75 instead of 1.95), fr1/room 6.7 cm over four
+instead of 4.8. Two of the twelve starts on fr1/desk end at 3.3 and 5.7 cm for
+reasons not yet found. Without depth, fr1/room is followed to the end, but the scale drifts in its fast
 turns by more than the loops can take out again.
 
 With 12 threads a frame of fr1/room takes 12 ms (median), 20 ms on average with the

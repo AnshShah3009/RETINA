@@ -3,7 +3,7 @@
 //! This module provides functions to correct lens distortion in images and points.
 
 use crate::Result;
-use cv_core::{CameraIntrinsics, Distortion, FisheyeDistortion, LensModel};
+use cv_core::{CameraIntrinsics, Descriptors, Distortion, FisheyeDistortion, LensModel};
 use cv_imgproc::{BorderMode, Interpolation, remap};
 use image::GrayImage;
 use nalgebra::{Matrix3, Vector3};
@@ -52,6 +52,44 @@ pub fn undistort_points<L: LensModel>(
         ));
     }
     Ok(out)
+}
+
+/// Move the keypoints of `features` to where a camera without a lens would see them.
+///
+/// The image needs no resampling then: detect in the image as it was recorded,
+/// correct the features with this, and use them with `intrinsics` alone. That is
+/// faster than undistorting the image and leaves its corners as sharp as they were.
+/// A corrected keypoint may lie outside the image.
+///
+/// Features at which the lens has no inverse are removed. Returns the former
+/// indices of those that stay, in order, for data that is parallel to them.
+///
+/// # Errors
+/// If a focal length is zero.
+pub fn undistort_features<L: LensModel>(
+    features: &mut Descriptors,
+    intrinsics: &CameraIntrinsics,
+    distortion: &L,
+) -> Result<Vec<usize>> {
+    let k = intrinsics;
+    if k.fx.abs() <= 1e-12 || k.fy.abs() <= 1e-12 {
+        return Err(cv_core::Error::InvalidInput(
+            "undistort_features requires non-zero focal lengths".to_string(),
+        ));
+    }
+    let mut kept = Vec::with_capacity(features.len());
+    let mut index = 0;
+    features.descriptors.retain_mut(|feature| {
+        let at = &mut feature.keypoint;
+        let ideal = distortion.undistort((at.x - k.cx) / k.fx, (at.y - k.cy) / k.fy);
+        if let Some((x, y)) = ideal {
+            (at.x, at.y) = (x * k.fx + k.cx, y * k.fy + k.cy);
+            kept.push(index);
+        }
+        index += 1;
+        ideal.is_some()
+    });
+    Ok(kept)
 }
 
 /// Undistort points for fisheye cameras
@@ -502,5 +540,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Corrected features lie where a camera without a lens sees them, and one the
+    /// lens cannot have produced goes, whichever model it is.
+    #[test]
+    fn features_are_corrected_and_those_without_an_inverse_dropped() {
+        fn check<L: LensModel>(lens: &L, impossible: Point2<f64>) {
+            let k = CameraIntrinsics::new(300.0, 310.0, 320.0, 240.0, 640, 480);
+            let ideal = [(60.0, 80.0), (320.0, 240.0), (500.0, 410.0)];
+            let feature = |x: f64, y: f64, id: u8| {
+                let keypoint = cv_core::KeyPoint::new(x, y).with_size(31.0);
+                cv_core::Descriptor::new(vec![id; 32], keypoint)
+            };
+            let mut features = cv_core::Descriptors::new();
+            features.push(feature(impossible.x, impossible.y, 9));
+            for (id, (u, v)) in (0..).zip(ideal) {
+                let (x, y) = lens.distort((u - k.cx) / k.fx, (v - k.cy) / k.fy);
+                features.push(feature(x * k.fx + k.cx, y * k.fy + k.cy, id));
+            }
+            let before = features.clone();
+
+            let kept = undistort_features(&mut features, &k, lens).unwrap();
+            assert_eq!(kept, [1, 2, 3]);
+            assert_eq!(features.len(), 3);
+            for (i, (u, v)) in ideal.into_iter().enumerate() {
+                let (got, was) = (&features.descriptors[i], &before.descriptors[kept[i]]);
+                assert!((got.keypoint.x - u).abs() < 1e-6, "{:?}", got.keypoint);
+                assert!((got.keypoint.y - v).abs() < 1e-6, "{:?}", got.keypoint);
+                assert_eq!(got.keypoint.size, was.keypoint.size);
+                assert_eq!(got.data, was.data);
+            }
+        }
+        // This barrel lens images nothing further out than a radius of 0.77.
+        check(
+            &Distortion::new(-0.25, 0.0, 0.001, -0.002, 0.0),
+            Point2::new(320.0 + 300.0 * 0.9, 240.0),
+        );
+        check(
+            &FisheyeDistortion::new(0.01, -0.002, 0.0, 0.0),
+            Point2::new(320.0 + 300.0 * 2.0, 240.0),
+        );
+    }
+
+    #[test]
+    fn features_need_a_focal_length() {
+        let k = CameraIntrinsics::new(0.0, 300.0, 320.0, 240.0, 640, 480);
+        let mut none = cv_core::Descriptors::new();
+        assert!(undistort_features(&mut none, &k, &Distortion::none()).is_err());
     }
 }

@@ -1,6 +1,6 @@
 //! `cv_native.slam`: visual SLAM (cv-slam).
 
-use cv_core::CameraIntrinsics;
+use cv_core::{CameraIntrinsics, ExtendedDistortion, FisheyeDistortion};
 use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods};
 use pyo3::prelude::*;
 
@@ -15,6 +15,10 @@ use crate::runtime;
 /// Args:
 ///     size: (width, height) of the images.
 ///     camera_matrix: (3, 3) float64 pinhole matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]].
+///     dist_coeffs: distortion of the lens, if the images show it: float64, in OpenCV's order,
+///         4, 5, 8, 12 or 14 of them (k1, k2, p1, p2, k3, ...). The images need not be
+///         undistorted then. Stereo pairs are rectified and have none.
+///     fisheye: `dist_coeffs` are the four of OpenCV's `fisheye` model.
 ///
 /// Without depth the map has no known scale: its unit is arbitrary. With depth, a tracker made
 /// while `runtime.set_device` selects a GPU also aligns each depth image with the last one there,
@@ -36,12 +40,22 @@ pub struct Slam {
 #[pymethods]
 impl Slam {
     #[new]
-    fn new(py: Python<'_>, size: (u32, u32), camera_matrix: &Bound<'_, PyAny>) -> PyResult<Self> {
+    #[pyo3(signature = (size, camera_matrix, dist_coeffs=None, fisheye=false))]
+    fn new(
+        py: Python<'_>,
+        size: (u32, u32),
+        camera_matrix: &Bound<'_, PyAny>,
+        dist_coeffs: Option<&Bound<'_, PyAny>>,
+        fisheye: bool,
+    ) -> PyResult<Self> {
         let (width, height) = checked_size("size", size)?;
         let [fx, fy, cx, cy] = pinhole("camera_matrix", camera_matrix)?;
         let intrinsics = CameraIntrinsics::new(fx, fy, cx, cy, width, height);
+        let lens = dist_coeffs.map(|c| lens(c, fisheye)).transpose()?;
         let inner = run(py, "Slam", || {
-            Ok(cv_slam::Slam::new(runtime::group()?, intrinsics))
+            let mut slam = cv_slam::Slam::new(runtime::group()?, intrinsics);
+            slam.tracker.lens = lens;
+            Ok(slam)
         })?;
         Ok(Self {
             inner,
@@ -190,6 +204,25 @@ impl Slam {
     #[getter]
     fn num_keyframes(&self) -> usize {
         self.inner.map.keyframes.len()
+    }
+}
+
+/// The lens with these coefficients of OpenCV.
+fn lens(coefficients: &Bound<'_, PyAny>, fisheye: bool) -> PyResult<cv_slam::Lens> {
+    let name = "dist_coeffs";
+    let c = read::<f64>(name, coefficients, "(N,)")?.data;
+    if !fisheye {
+        let lens = ExtendedDistortion::from_slice(&c);
+        return Ok(lens.map_err(|e| value_error(name, e.to_string()))?.into());
+    }
+    match c[..] {
+        [k1, k2, k3, k4] if c.iter().all(|v| v.is_finite()) => {
+            Ok(FisheyeDistortion::new(k1, k2, k3, k4).into())
+        }
+        _ => Err(value_error(
+            name,
+            "a fisheye lens has 4 finite coefficients".to_string(),
+        )),
     }
 }
 

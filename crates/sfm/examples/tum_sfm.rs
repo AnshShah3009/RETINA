@@ -24,21 +24,14 @@
 //! exits 0 with the diagnostic instead of inventing numbers.
 
 use cv_calib3d::TwoViewModel;
-use cv_core::{CameraIntrinsics, Pose};
+use cv_core::{CameraIntrinsics, Distortion, Pose};
 use cv_eval::{Alignment, Trajectory};
-use cv_features::orb::{orb_detect_and_compute, orb_detect_and_compute_scale_aware};
+use cv_features::orb::Orb;
 use cv_io::datasets::tum;
 use cv_sfm::mapper::{MapperConfig, Mapping, PairSelection, View, map_views};
 use nalgebra::{Point3, UnitQuaternion, Vector3};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-
-/// TUM RGB-D published intrinsics for the 640x480 rgb stream (fr1/fr2 series are
-/// within ~1 px of these values). Overridable with `--fx/--fy/--cx/--cy`.
-const TUM_FX: f64 = 517.3;
-const TUM_FY: f64 = 516.5;
-const TUM_CX: f64 = 318.6;
-const TUM_CY: f64 = 255.3;
 
 fn usage() -> String {
     "\
@@ -114,8 +107,11 @@ OPTIONS:
     --no-ba-final         skip the final bundle adjustment
     --ba-robust           drop landmarks that do not fit in bundle adjustment
     --seed <S>            deterministic seed for the vocabulary  [default: 0]
+    --even-spread         spread the features over the image instead of taking
+                          the strongest corners
+    --ignore-lens         do not correct the features for the lens
     --fx --fy --cx --cy   camera intrinsics overrides
-                          [default: TUM RGB-D 640x480: 517.3 516.5 318.6 255.3]
+                          [default: those of the TUM series in the name of --dir]
     --repeat-check        run the mapper twice and report whether the two
                           reconstructions are bit-identical (determinism check)
     --outcomes            print the per-view registration outcome
@@ -173,6 +169,9 @@ struct Args {
     ba_robust: bool,
     seed: u64,
     intrinsics: CameraIntrinsics,
+    /// The lens, if the images show its distortion.
+    lens: Option<Distortion>,
+    even_spread: bool,
     repeat_check: bool,
     outcomes: bool,
     pairs: bool,
@@ -241,6 +240,7 @@ fn run(args: &mut Args) -> Result<(), String> {
             k.fx, k.fy, k.cx, k.cy
         );
         args.intrinsics = k;
+        args.lens = None;
     }
     let indices: Vec<usize> = (0..args.frames)
         .map(|k| k * args.stride)
@@ -263,13 +263,7 @@ fn run(args: &mut Args) -> Result<(), String> {
     let extract_started = Instant::now();
     let mut views: Vec<View> = Vec::with_capacity(indices.len());
     for &index in &indices {
-        views.push(extract_view(
-            &args.dir,
-            &files[index],
-            args.features,
-            args.max_dimension,
-            args.scale_aware,
-        )?);
+        views.push(extract_view(&files[index], args)?);
     }
     let extract_time = extract_started.elapsed();
 
@@ -1318,14 +1312,9 @@ fn greedy_chain_order(entries: &[(String, Pose)], max_step: f64, _texture: &[f64
 }
 
 /// Detect ORB features on one frame.
-fn extract_view(
-    dir: &Path,
-    filename: &str,
-    features: usize,
-    max_dimension: u32,
-    scale_aware: bool,
-) -> Result<View, String> {
-    let path = dir.join(filename);
+fn extract_view(filename: &str, args: &Args) -> Result<View, String> {
+    let max_dimension = args.max_dimension;
+    let path = args.dir.join(filename);
     let image =
         image::open(&path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     // Cap the working resolution. ORB's patch is a fixed number of pixels, so at
@@ -1344,11 +1333,17 @@ fn extract_view(
     }
     .to_luma8();
     let (width, height) = (gray.width(), gray.height());
-    let (_keypoints, descriptors) = if scale_aware {
-        orb_detect_and_compute_scale_aware(&gray, features.max(1))
-    } else {
-        orb_detect_and_compute(&gray, features.max(1))
-    };
+    let mut orb = Orb::new()
+        .with_n_features(args.features.max(1))
+        .with_scale_aware_descriptor(args.scale_aware);
+    if args.even_spread {
+        orb = orb.with_even_spread(7);
+    }
+    let (_keypoints, mut descriptors) = orb.detect_and_describe(&gray);
+    if let Some(lens) = &args.lens {
+        cv_calib3d::undistort_features(&mut descriptors, &args.intrinsics, lens)
+            .map_err(|e| e.to_string())?;
+    }
     // Rebuild the keypoint list from the descriptors so the two stay parallel
     // even though ORB drops border keypoints with no descriptor.
     let keypoints = descriptors.iter().map(|d| d.keypoint).collect();
@@ -1402,10 +1397,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut ba_final = true;
     let mut ba_robust = false;
     let mut seed = 0u64;
-    let mut fx = TUM_FX;
-    let mut fy = TUM_FY;
-    let mut cx = TUM_CX;
-    let mut cy = TUM_CY;
+    let (mut fx, mut fy, mut cx, mut cy) = (None, None, None, None);
+    let mut use_lens = true;
+    let mut even_spread = false;
     let mut repeat_check = false;
     let mut outcomes = false;
     let mut pairs = false;
@@ -1465,10 +1459,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--no-ba-final" => ba_final = false,
             "--ba-robust" => ba_robust = true,
             "--seed" => seed = parse(&take(argv, &mut i, flag)?, flag)?,
-            "--fx" => fx = parse(&take(argv, &mut i, flag)?, flag)?,
-            "--fy" => fy = parse(&take(argv, &mut i, flag)?, flag)?,
-            "--cx" => cx = parse(&take(argv, &mut i, flag)?, flag)?,
-            "--cy" => cy = parse(&take(argv, &mut i, flag)?, flag)?,
+            "--ignore-lens" => use_lens = false,
+            "--even-spread" => even_spread = true,
+            "--fx" => fx = Some(parse(&take(argv, &mut i, flag)?, flag)?),
+            "--fy" => fy = Some(parse(&take(argv, &mut i, flag)?, flag)?),
+            "--cx" => cx = Some(parse(&take(argv, &mut i, flag)?, flag)?),
+            "--cy" => cy = Some(parse(&take(argv, &mut i, flag)?, flag)?),
             "--repeat-check" => repeat_check = true,
             "--outcomes" => outcomes = true,
             "--pairs" => pairs = true,
@@ -1523,6 +1519,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     if !(max_reproj.is_finite() && max_reproj > 0.0) {
         return Err("--max-reproj must be positive".to_string());
     }
+    // The images of a sequence and the table agree unless the options say otherwise.
+    let (known, lens) = tum::colour_camera(&dir.to_string_lossy());
+    let lens = lens.filter(|_| use_lens);
+    let (fx, fy) = (fx.unwrap_or(known.fx), fy.unwrap_or(known.fy));
+    let (cx, cy) = (cx.unwrap_or(known.cx), cy.unwrap_or(known.cy));
     if !(fx.is_finite() && fx > 0.0 && fy.is_finite() && fy > 0.0) {
         return Err("--fx and --fy must be positive".to_string());
     }
@@ -1570,6 +1571,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         ba_robust,
         seed,
         intrinsics: CameraIntrinsics::new(fx, fy, cx, cy, 640, 480),
+        lens,
+        even_spread,
         repeat_check,
         outcomes,
         pairs,

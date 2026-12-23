@@ -48,11 +48,34 @@
 //! ~20 GiB for two 30 000-entry sequences.
 
 use crate::datasets::{parse_f64, unit_quaternion_from_wxyz};
-use cv_core::{Error, Pose, Result};
+use cv_core::{CameraIntrinsics, Distortion, Error, Pose, Result};
 use nalgebra::Vector3;
 use std::collections::BinaryHeap;
 use std::fs;
 use std::path::Path;
+
+/// The colour camera of a sequence, from the calibration on the page of the
+/// benchmark, and its lens, or `None` for the third series: its images have been
+/// undistorted.
+///
+/// `sequence` is the name of the sequence or of its folder. Any that does not
+/// contain `freiburg1` or `freiburg2` counts as one of the third series.
+pub fn colour_camera(sequence: &str) -> (CameraIntrinsics, Option<Distortion>) {
+    let k = |fx, fy, cx, cy| CameraIntrinsics::new(fx, fy, cx, cy, 640, 480);
+    if sequence.contains("freiburg1") {
+        (
+            k(517.3, 516.5, 318.6, 255.3),
+            Some(Distortion::new(0.2624, -0.9531, -0.0054, 0.0026, 1.1633)),
+        )
+    } else if sequence.contains("freiburg2") {
+        (
+            k(520.9, 521.0, 325.1, 249.7),
+            Some(Distortion::new(0.2312, -0.7849, -0.0033, -0.0001, 0.9172)),
+        )
+    } else {
+        (k(535.4, 539.2, 320.1, 247.6), None)
+    }
+}
 
 /// One entry of an index file (`rgb.txt`, `depth.txt`, ...).
 #[derive(Debug, Clone, PartialEq)]

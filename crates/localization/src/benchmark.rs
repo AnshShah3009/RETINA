@@ -28,10 +28,10 @@
 use crate::localizer::{LocalizationResult, Localizer, LocalizerConfig};
 use crate::{Database, DatabaseImage, Landmark, evaluate_localization};
 use cv_calib3d::triangulate_points;
-use cv_core::{CameraIntrinsics, Descriptors, KeyPoint, Pose};
+use cv_core::{CameraIntrinsics, Descriptors, Distortion, KeyPoint, Pose};
 use cv_eval::retrieval::{hit_rate_at_k, mean_average_precision, recall_at_k};
 use cv_features::matcher::{MatchType, Matcher};
-use cv_features::orb::orb_detect_and_compute;
+use cv_features::orb::Orb;
 use cv_features::retrieval::{BowVector, Vocabulary, descriptors_to_bytes};
 use cv_io::datasets::tum;
 use nalgebra::{Matrix3x4, Point3};
@@ -79,6 +79,12 @@ pub struct BenchmarkConfig {
     pub candidates: usize,
     /// Camera intrinsics used for every frame.
     pub intrinsics: CameraIntrinsics,
+    /// The lens, if the images show its distortion. The features are corrected
+    /// for it.
+    pub lens: Option<Distortion>,
+    /// Spread the features over the image ([`Orb::with_even_spread`]) instead of
+    /// taking the strongest corners.
+    pub even_spread: bool,
 }
 
 /// What was loaded and how large the reconstructed map turned out to be.
@@ -297,18 +303,18 @@ pub fn run(config: &BenchmarkConfig) -> Result<BenchmarkReport, String> {
     // ---- 3. Extract ORB features on every selected frame ----
     let mut db_frames = Vec::with_capacity(db_indices.len());
     for &i in &db_indices {
-        db_frames.push(extract_frame(&config.db_dir, &db_seq[i], config.features)?);
+        db_frames.push(extract_frame(&config.db_dir, &db_seq[i], config)?);
     }
 
     let mut query_frames = Vec::with_capacity(query_indices.len());
     if cross_sequence {
         for &i in &query_indices {
-            query_frames.push(extract_frame(&query_dir, &query_seq[i], config.features)?);
+            query_frames.push(extract_frame(&query_dir, &query_seq[i], config)?);
         }
     } else {
         // Same directory: the query half is disjoint from the database half.
         for &i in &query_indices {
-            query_frames.push(extract_frame(&config.db_dir, &db_seq[i], config.features)?);
+            query_frames.push(extract_frame(&config.db_dir, &db_seq[i], config)?);
         }
     }
 
@@ -561,7 +567,7 @@ fn load_sequence(dir: &Path, max_dt: f64, label: &str) -> Result<Vec<SequenceFra
 fn extract_frame(
     dir: &Path,
     frame: &SequenceFrame,
-    features: usize,
+    config: &BenchmarkConfig,
 ) -> Result<ExtractedFrame, String> {
     let path = dir.join(&frame.filename);
     let image =
@@ -569,7 +575,15 @@ fn extract_frame(
     let gray = image.to_luma8();
     let (width, height) = (gray.width(), gray.height());
 
-    let (_keypoints, descriptors) = orb_detect_and_compute(&gray, features.max(1));
+    let mut orb = Orb::new().with_n_features(config.features.max(1));
+    if config.even_spread {
+        orb = orb.with_even_spread(7);
+    }
+    let (_keypoints, mut descriptors) = orb.detect_and_describe(&gray);
+    if let Some(lens) = &config.lens {
+        cv_calib3d::undistort_features(&mut descriptors, &config.intrinsics, lens)
+            .map_err(|e| e.to_string())?;
+    }
     // The descriptor carries the keypoint it was computed at; rebuilding the
     // keypoint list from the descriptors keeps the two parallel even though ORB
     // drops border keypoints for which no descriptor could be computed.

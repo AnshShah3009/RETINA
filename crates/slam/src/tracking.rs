@@ -1,7 +1,7 @@
 use crate::loop_closure::LoopClosure;
 use crate::mapping::MapExt;
 use crate::stereo::{self, StereoRig};
-use crate::types::{FeatureDepth, KeyFrame, MapPoint, WorldMap};
+use crate::types::{FeatureDepth, KeyFrame, Lens, MapPoint, WorldMap};
 use crate::{depth_refine, local_ba, local_map};
 use cv_calib3d::{recover_pose_from_essential, solve_pnp_ransac, triangulate_points};
 use cv_core::storage::CpuStorage;
@@ -47,8 +47,9 @@ pub enum TrackingState {
 /// [`Tracker::process_frame_with_depth`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DepthRefinement {
-    /// There was nothing to do: the resource group is not on a GPU, or this
-    /// frame or the one before it came without a depth image.
+    /// There was nothing to do: the resource group is not on a GPU, this frame or
+    /// the one before it came without a depth image, or the images show the
+    /// distortion of a lens ([`Tracker::lens`]).
     NotRun,
     /// The returned pose is the refined one.
     Applied {
@@ -162,6 +163,15 @@ pub struct Tracker {
     ///
     /// A new part starts at the last known pose, which is the best guess there is.
     pub restart_after: Option<usize>,
+    /// The lens, if the images show its distortion. [`Tracker::intrinsics`] are then
+    /// those of the calibration that found it, and depth images must be registered to
+    /// the images as they are. The features are corrected, not the images, so poses
+    /// and map are as if there were no lens. The default is `None`.
+    ///
+    /// Images of a stereo pair have been rectified, which removes the lens. The dense
+    /// refinement on a GPU ([`Tracker::depth_refinement`]) does not know lenses and is
+    /// left out.
+    pub lens: Option<Lens>,
     /// Frames without a pose since the last one with.
     lost_frames: usize,
     /// The map points of the last tracked frame.
@@ -196,6 +206,7 @@ impl Tracker {
             track_local_map: false,
             depth_noise: 0.025,
             restart_after: None,
+            lens: None,
             lost_frames: 0,
             tracked_points: Vec::new(),
         }
@@ -258,6 +269,18 @@ impl Tracker {
         };
         if let Some(depth) = &depth {
             frame.depths = depth.at_features(&self.intrinsics, &frame)?;
+        }
+        // The depth was read where the feature is in the image. From here on only the
+        // direction it lies in matters.
+        if let Some(lens) = &self.lens {
+            let kept = lens
+                .correct(&mut frame.descriptors, &self.intrinsics)
+                .map_err(|e| e.to_string())?;
+            if !frame.depths.is_empty() {
+                frame.depths = kept.iter().map(|&i| frame.depths[i]).collect();
+            }
+            let corrected = frame.descriptors.iter().map(|d| d.keypoint).collect();
+            frame.keypoints.keypoints = corrected;
         }
 
         if map.points.is_empty() {
@@ -791,6 +814,9 @@ impl Tracker {
                 rig.baseline
             ));
         }
+        if self.lens.is_some() {
+            return Err("a stereo pair must be rectified, which leaves no lens to correct".into());
+        }
         if left.shape != right.shape {
             return Err(format!(
                 "the left image is {:?} but the right one is {:?}",
@@ -889,7 +915,9 @@ impl Tracker {
             };
 
         // A failed refinement leaves the pose of the sparse tracking.
-        if let (Some(last_depth), Some(last_frame)) = (&last_depth, &self.last_frame) {
+        if let (Some(last_depth), Some(last_frame), None) =
+            (&last_depth, &self.last_frame, &self.lens)
+        {
             self.depth_refinement =
                 match self.refine_pose_with_icp(&pose, &last_frame.pose, last_depth, &depth_cpu) {
                     Ok(None) => DepthRefinement::NotRun,
