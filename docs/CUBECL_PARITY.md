@@ -17,6 +17,7 @@ GPU kernel is added or changed on either side.
 | `convolve_2d` | `cubecl_geometry::convolve_2d` | same results, CubeCL faster |
 | `optical_flow_lk` | `cubecl_volume::optical_flow_lk` | same results, CubeCL faster. `lucas_kanade_flow` is the dense, single-level variant |
 | `icp_correspondences`, `icp_accumulate` | `icp_correspondences`, `icp_normal_equations` | same results, CubeCL faster |
+| `dense_icp_step` | none | missing. RGB-D tracking uses the WGSL kernel |
 | k-NN (`knn_bruteforce.wgsl`) | `knn` | same results, CubeCL faster; k up to 32, WGSL 128 |
 | voxel grid, Morton codes | `cubecl_volume::voxel_downsample`, `voxel_coordinates`, `morton_codes` | CubeCL returns the mean of each voxel, as Open3D does; WGSL keeps one point of it |
 | `pyramid_down` | `cubecl_geometry::pyramid_down` | same results and speed. `GaussianPyramidPlan` uses a different kernel |
