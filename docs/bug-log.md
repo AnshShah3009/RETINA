@@ -1485,6 +1485,14 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | `dense_icp_step` gave a different system on the CPU and the GPU. The GPU paired points outside the image with column or row 0 and ignored `max_angle`; the CPU compared the target normal with the view axis, which dropped floors and side walls | NumPy and Open3D on the same pair of depth images | one definition, held to 2e-5 of NumPy on both |
 | `hough_circles` had a different rule on the CPU, in the WGSL shader and in `cv-imgproc`, and none was OpenCV's: 159, 5 and 0 circles on an image where `cv2.HoughCircles` finds 3. An edge pixel next to a NaN or infinite value voted for the first column or row | comparison with cv2 5.1.0 | one transform after `HoughCirclesGradient` for all paths, equal to cv2 bit for bit; a pixel next to a non-finite value is no edge |
 
+### Found by comparing registration with Open3D 0.20
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| Feature RANSAC ended at a fitness of 0.02 to 0.28 where Open3D reaches 0.88 to 1.0. It sampled from the 1000 closest feature matches, and on 12000 points only 1 to 6 of those were right: flat areas look most alike | Open3D on the same clouds and features | samples come from all mutual matches, samples whose edges differ in length are dropped, and the points of the cloud decide |
+| GNC returned the identity for clouds that start far apart. Its loss began at a fixed multiple of the maximum distance, so every pair had a weight of zero | matched pairs at 1, 50 and 5000 m | it starts from the least-squares fit, with the loss widened to the largest residual (Yang et al. 2020) |
+| ICP returned the step with the highest fitness. When some points stay without a pair, that can be the first step, so the answer was the starting pose | Open3D on partly overlapping clouds | the last pose is returned, with its own metrics |
+
 ## A crash after the last line of a program
 
 Now and then a program that used an NVIDIA GPU dies with a segmentation fault

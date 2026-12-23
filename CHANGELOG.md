@@ -92,8 +92,15 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - `cv-imgproc`: `ColorModel::Oklab`; `alpha_composite` with the 13 Porter-Duff
   operators; `phase_correlate`. `cv-video`: `find_transform_ecc` aligns two images.
 
+- `cv-registration`: `registration_ransac` with `RansacRegistrationOption` (samples,
+  confidence, mutual filter, edge length check, seed), and
+  `cv_native.geometry.registration_ransac`; `registration_gnc` in Python takes the loss.
+- `cv-3d`: `KDTree::nearest_within`.
+
 ### Changed
 
+- **Breaking:** `GNCOptimizer` loses `geometric_cost_threshold`, takes 100
+  `gnc_iterations` by default, and `solve_registration` takes `&self`.
 - **Breaking:** `ComputeContext::hough_circles` takes the gray image, not an edge
   map, and finds the edges itself.
 - **Breaking:** `ComputeContext::dense_icp_step` takes a `(1, H, W)` depth image or
@@ -190,6 +197,13 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- `registration_ransac_based_on_feature_matching` finds the alignment as often as
+  Open3D. It used the 1000 closest feature matches only, and on clouds of 12000
+  points at most 6 of those were right.
+- `registration_gnc` aligns clouds that start any distance apart, with every loss. It
+  used to return the identity for them.
+- `registration_icp` and its variants return the pose the iterations end at, not an
+  earlier one with a higher fitness.
 - RGB-D tracking on a GPU no longer diverges. Its error is that of the CPU: 0.037 m
   against kilometres on a rendered sequence of 20 frames.
 - `hough_circles` returns the circles of `cv2.HoughCircles(HOUGH_GRADIENT)` bit for
