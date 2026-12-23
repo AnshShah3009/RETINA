@@ -1,10 +1,10 @@
-use crate::canny;
 use cv_hal::compute::ComputeDevice;
+pub use cv_hal::context::HoughCirclesParams;
 use cv_hal::tensor_ext::TensorToGpu;
 use cv_runtime::orchestrator::{ResourceGroup, scheduler};
 use image::GrayImage;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicU32, Ordering};
+use tracing::warn;
 
 /// Hough Line result (rho, theta)
 #[derive(Debug, Clone, Copy)]
@@ -23,124 +23,34 @@ pub struct LineSegment {
     pub y2: f32,
 }
 
-/// Compute signed f32 Sobel gradients directly from pixel data.
-/// Returns (gx, gy) as Vec<f32> with true signed values (not clamped to u8).
-fn sobel_f32(src: &GrayImage) -> (Vec<f32>, Vec<f32>) {
-    let width = src.width() as usize;
-    let height = src.height() as usize;
-    let raw = src.as_raw();
-    let mut gx = vec![0.0f32; width * height];
-    let mut gy = vec![0.0f32; width * height];
-
-    // A 3x3 Sobel window needs at least one interior row/column. Without this
-    // guard `1..(height - 1)`/`1..(width - 1)` underflow on zero-sized images
-    // (debug panic, wrap-then-OOB in release).
-    if width < 3 || height < 3 {
-        return (gx, gy);
-    }
-
-    // Sobel 3x3 kernels:
-    // Gx: [-1 0 1; -2 0 2; -1 0 1]
-    // Gy: [-1 -2 -1; 0 0 0; 1 2 1]
-    for y in 1..(height - 1) {
-        for x in 1..(width - 1) {
-            let p00 = raw[(y - 1) * width + (x - 1)] as f32;
-            let p01 = raw[(y - 1) * width + x] as f32;
-            let p02 = raw[(y - 1) * width + (x + 1)] as f32;
-            let p10 = raw[y * width + (x - 1)] as f32;
-            let p12 = raw[y * width + (x + 1)] as f32;
-            let p20 = raw[(y + 1) * width + (x - 1)] as f32;
-            let p21 = raw[(y + 1) * width + x] as f32;
-            let p22 = raw[(y + 1) * width + (x + 1)] as f32;
-
-            gx[y * width + x] = -p00 + p02 - 2.0 * p10 + 2.0 * p12 - p20 + p22;
-            gy[y * width + x] = -p00 - 2.0 * p01 - p02 + p20 + 2.0 * p21 + p22;
-        }
-    }
-
-    (gx, gy)
-}
-
-/// Non-maximum suppression for circles: sort by score descending, suppress any
-/// circle whose center is within `min_dist` of a previously-accepted circle.
-fn nms_circles(circles: &mut Vec<cv_core::HoughCircle>, min_dist: f32) {
-    circles.sort_by(|a, b| b.score.cmp(&a.score));
-    let min_dist_sq = min_dist * min_dist;
-    let mut accepted = Vec::with_capacity(circles.len());
-    for c in circles.iter() {
-        let dominated = accepted.iter().any(|a: &cv_core::HoughCircle| {
-            let dx = c.cx - a.cx;
-            let dy = c.cy - a.cy;
-            dx * dx + dy * dy < min_dist_sq
-        });
-        if !dominated {
-            accepted.push(*c);
-        }
-    }
-    *circles = accepted;
-}
-
-/// Gradient Hough circle transform on a **grayscale** image.
+/// Circles in a **grayscale** image, as `cv2.HoughCircles(.., HOUGH_GRADIENT,
+/// dp=1, minDist=10, param1=100, param2=threshold, ..)` finds them.
 ///
-/// Like `cv2.HoughCircles(.., HOUGH_GRADIENT, ..)`, and unlike
-/// [`hough_lines`] / [`hough_lines_p`], this takes the intensity image and
-/// runs [`canny`] internally (low 50, high 150); the Sobel gradient direction
-/// of the intensity image steers the votes. The parameters and the voting
-/// scheme are this crate's own (one accumulator per integer radius,
-/// `threshold` votes, centres closer than 10 px suppressed), not OpenCV's.
+/// Unlike [`hough_lines`] / [`hough_lines_p`] this takes the image itself:
+/// [`canny`](crate::canny) runs inside, with thresholds 50 and 100. The radii are
+/// truncated to integers, a `max_radius` of 0 stands for the longer side of the
+/// image, and one that is not above `min_radius` for `min_radius + 2`.
+///
+/// A circle needs more than `threshold` votes for its centre and more than
+/// `threshold` edge pixels around it; the latter are its `score`. The strongest
+/// comes first. Centres lie in the middle of a pixel: a circle around pixel
+/// (30, 40) is found at (30.5, 40.5).
+///
+/// Nothing is found with a radius that is negative or NaN, or in an image too
+/// large for [`hough_circles_with_params`], which reports that and takes the
+/// other parameters as well.
 pub fn hough_circles(
     src: &GrayImage,
     min_radius: f32,
     max_radius: f32,
     threshold: u32,
 ) -> Vec<cv_core::HoughCircle> {
-    if let Ok(s) = scheduler()
-        && let Ok(group) = s.get_default_group()
-    {
-        return hough_circles_ctx(src, min_radius, max_radius, threshold, &group);
-    }
-    // Fallback: dummy group or sequential
-    let edges = canny(src, 50, 150);
-    let (gx_f32, gy_f32) = sobel_f32(src);
-    let width = src.width() as usize;
-    let height = src.height() as usize;
-    let mut all_circles = Vec::new();
-    for r in (min_radius as i32)..=(max_radius as i32) {
-        let r_f = r as f32;
-        let mut acc = vec![0u32; width * height];
-        for i in 0..edges.as_raw().len() {
-            if edges.as_raw()[i] > 0 {
-                let ex = (i % width) as f32;
-                let ey = (i / width) as f32;
-                let dx = gx_f32[i];
-                let dy = gy_f32[i];
-                let angle = dy.atan2(dx);
-                for sign in [-1.0, 1.0] {
-                    let cx = (ex + sign * r_f * angle.cos()) as i32;
-                    let cy = (ey + sign * r_f * angle.sin()) as i32;
-                    if cx >= 0 && cx < width as i32 && cy >= 0 && cy < height as i32 {
-                        acc[cy as usize * width + cx as usize] += 1;
-                    }
-                }
-            }
-        }
-        for (i, &count) in acc.iter().enumerate() {
-            if count >= threshold {
-                all_circles.push(cv_core::HoughCircle::new(
-                    (i % width) as f32,
-                    (i / width) as f32,
-                    r_f,
-                    count,
-                ));
-            }
-        }
-    }
-    nms_circles(&mut all_circles, 10.0);
-    all_circles
+    circles_or_none(min_radius, max_radius, threshold, |params| {
+        hough_circles_with_params(src, params)
+    })
 }
 
-/// [`hough_circles`] with an explicit resource group. Takes a grayscale image
-/// and runs [`canny`] internally.
+/// [`hough_circles`] with an explicit resource group.
 pub fn hough_circles_ctx(
     src: &GrayImage,
     min_radius: f32,
@@ -148,74 +58,114 @@ pub fn hough_circles_ctx(
     threshold: u32,
     group: &ResourceGroup,
 ) -> Vec<cv_core::HoughCircle> {
-    if let Ok(ComputeDevice::Gpu(gpu)) = group.device()
-        && let Ok(res) = hough_circles_gpu(gpu, src, min_radius, max_radius, threshold)
-    {
-        return res;
-    }
-
-    let edges = canny(src, 50, 150);
-    let (gx_f32, gy_f32) = sobel_f32(src);
-
-    let width = src.width() as usize;
-    let height = src.height() as usize;
-
-    let mut all_circles = Vec::new();
-
-    for r in (min_radius as i32)..=(max_radius as i32) {
-        let r_f = r as f32;
-        let acc_atomic: Vec<AtomicU32> = std::iter::repeat_with(|| AtomicU32::new(0))
-            .take(width * height)
-            .collect();
-
-        group.run(|| {
-            edges.as_raw().par_iter().enumerate().for_each(|(i, &e)| {
-                if e > 0 {
-                    let ex = (i % width) as i32;
-                    let ey = (i / width) as i32;
-
-                    let dx = gx_f32[i];
-                    let dy = gy_f32[i];
-                    let angle = dy.atan2(dx);
-
-                    for sign in [-1.0, 1.0] {
-                        let cx = ex as f32 + sign * r_f * angle.cos();
-                        let cy = ey as f32 + sign * r_f * angle.sin();
-
-                        if cx >= 0.0 && cx < width as f32 && cy >= 0.0 && cy < height as f32 {
-                            let idx = (cy as usize) * width + (cx as usize);
-                            acc_atomic[idx].fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-            });
-        });
-
-        for (i, atomic_count) in acc_atomic.into_iter().enumerate() {
-            let count = atomic_count.into_inner();
-            if count >= threshold {
-                all_circles.push(cv_core::HoughCircle::new(
-                    (i % width) as f32,
-                    (i / width) as f32,
-                    r_f,
-                    count,
-                ));
-            }
-        }
-    }
-
-    nms_circles(&mut all_circles, 10.0);
-    all_circles
+    circles_or_none(min_radius, max_radius, threshold, |params| {
+        hough_circles_with_params_ctx(src, params, group)
+    })
 }
 
-fn hough_circles_gpu(
-    gpu: &cv_hal::gpu::GpuContext,
-    src: &GrayImage,
+/// What `find` returns for the parameters of [`hough_circles`], and no circles
+/// if they are bad.
+fn circles_or_none(
     min_radius: f32,
     max_radius: f32,
     threshold: u32,
+    find: impl FnOnce(&HoughCirclesParams) -> crate::Result<Vec<cv_core::HoughCircle>>,
+) -> Vec<cv_core::HoughCircle> {
+    if !(min_radius >= 0.0 && max_radius >= 0.0) {
+        warn!("hough_circles: no circle has a radius from {min_radius} to {max_radius}");
+        return Vec::new();
+    }
+    let params = HoughCirclesParams {
+        acc_threshold: threshold,
+        min_radius: min_radius as u32,
+        max_radius: max_radius as u32,
+        ..Default::default()
+    };
+    find(&params).unwrap_or_else(|e| {
+        warn!("{e}");
+        Vec::new()
+    })
+}
+
+/// `cv2.HoughCircles(src, HOUGH_GRADIENT, ..)` on a grayscale image: the same
+/// circles in the same order, with the votes that OpenCV's
+/// `HoughCirclesWithAccumulator` adds. A GPU returns what the CPU returns.
+///
+/// # Errors
+///
+/// [`crate::ImgprocError::InvalidInput`] if `dp` or `min_dist` is not positive,
+/// or a side of the image is longer than 262,144 pixels.
+///
+/// # Example
+///
+/// ```
+/// use cv_imgproc::hough::{HoughCirclesParams, hough_circles_with_params};
+/// use image::{GrayImage, Luma};
+///
+/// let disk = GrayImage::from_fn(64, 64, |x, y| {
+///     let (dx, dy) = (x as i32 - 30, y as i32 - 40);
+///     Luma([if dx * dx + dy * dy <= 14 * 14 { 255 } else { 0 }])
+/// });
+/// let params = HoughCirclesParams {
+///     acc_threshold: 12,
+///     min_radius: 5,
+///     max_radius: 30,
+///     ..Default::default()
+/// };
+/// let circles = hough_circles_with_params(&disk, &params)?;
+/// assert_eq!(circles.len(), 1);
+/// assert_eq!((circles[0].cx, circles[0].cy, circles[0].r), (30.5, 40.5, 14.7));
+/// # Ok::<(), cv_imgproc::ImgprocError>(())
+/// ```
+pub fn hough_circles_with_params(
+    src: &GrayImage,
+    params: &HoughCirclesParams,
+) -> crate::Result<Vec<cv_core::HoughCircle>> {
+    match scheduler().and_then(|s| s.get_default_group()) {
+        Ok(group) => hough_circles_with_params_ctx(src, params, &group),
+        Err(_) => hough_circles_cpu(src, params),
+    }
+}
+
+/// [`hough_circles_with_params`] with an explicit resource group.
+///
+/// # Errors
+///
+/// As for [`hough_circles_with_params`].
+pub fn hough_circles_with_params_ctx(
+    src: &GrayImage,
+    params: &HoughCirclesParams,
+    group: &ResourceGroup,
+) -> crate::Result<Vec<cv_core::HoughCircle>> {
+    if let Ok(ComputeDevice::Gpu(gpu)) = group.device() {
+        match hough_circles_gpu(gpu, src, params) {
+            Ok(circles) => return Ok(circles),
+            Err(e) => warn!("GPU hough_circles failed ({e}), falling back to CPU"),
+        }
+    }
+    group.run(|| hough_circles_cpu(src, params))
+}
+
+fn hough_circles_cpu(
+    src: &GrayImage,
+    params: &HoughCirclesParams,
+) -> crate::Result<Vec<cv_core::HoughCircle>> {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    cv_hal::cpu::hough_gradient::hough_circles_u8(src.as_raw(), w, h, params)
+        .map_err(|e| crate::ImgprocError::InvalidInput(e.to_string()))
+}
+
+/// [`hough_circles_with_params`] on `gpu`, without a CPU fallback.
+///
+/// # Errors
+///
+/// Those of [`hough_circles_with_params`], and an image too large for the
+/// buffers of the GPU.
+pub fn hough_circles_gpu(
+    gpu: &cv_hal::gpu::GpuContext,
+    src: &GrayImage,
+    params: &HoughCirclesParams,
 ) -> cv_hal::Result<Vec<cv_core::HoughCircle>> {
-    use cv_hal::context::ComputeContext;
     let src_f32: Vec<f32> = src.as_raw().iter().map(|&p| p as f32).collect();
     let input_tensor = cv_core::CpuTensor::from_vec(
         src_f32,
@@ -226,7 +176,7 @@ fn hough_circles_gpu(
         .to_gpu_ctx(gpu)
         .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?;
 
-    gpu.hough_circles(&input_gpu, min_radius, max_radius, threshold)
+    cv_hal::gpu_kernels::hough_circles::hough_circles_gradient(gpu, &input_gpu, params)
 }
 
 /// Validate the accumulator resolutions of the Hough line transforms.
@@ -425,7 +375,7 @@ fn hough_lines_cpu(edges: &GrayImage, rho: f32, theta: f32, threshold: u32) -> V
 /// Standard Hough line transform, `cv2.HoughLines(edges, rho_res, theta_res,
 /// threshold)`.
 ///
-/// `edges` is a binary edge map: every nonzero pixel votes. Run [`canny`] (or
+/// `edges` is a binary edge map: every nonzero pixel votes. Run [`canny`](crate::canny) (or
 /// any other edge detector) first; this function does not. (It used to run
 /// `canny(src, 50, 150)` internally, which turned an edge map into the edges
 /// of its edges.)
@@ -521,7 +471,7 @@ pub fn hough_lines_gpu(
 /// rho_res, theta_res, threshold, min_line_length, max_line_gap)`.
 ///
 /// `edges` is a binary edge map: every nonzero pixel is a candidate. Run
-/// [`canny`] first if needed; this function does not (it used to run
+/// [`canny`](crate::canny) first if needed; this function does not (it used to run
 /// `canny(src, 50, 150)` internally).
 ///
 /// A port of OpenCV's `HoughLinesProbabilistic`, including its `cv::RNG`
@@ -696,18 +646,15 @@ pub fn hough_lines_p(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canny;
     use image::{GrayImage, Luma};
 
     #[test]
-    fn sobel_f32_handles_tiny_images() {
+    fn hough_circles_handles_tiny_images() {
         // Regression: `1..(height - 1)` underflowed for zero-sized inputs.
-        for (w, h) in [(0u32, 0u32), (1, 1), (2, 1), (1, 2), (2, 2)] {
+        for (w, h) in [(0u32, 0u32), (0, 3), (1, 1), (2, 1), (1, 2), (2, 2)] {
             let img = GrayImage::new(w, h);
-            let (gx, gy) = sobel_f32(&img);
-            assert_eq!(gx.len(), (w * h) as usize);
-            assert_eq!(gy.len(), (w * h) as usize);
-            assert!(gx.iter().all(|&v| v == 0.0));
-            assert!(gy.iter().all(|&v| v == 0.0));
+            assert!(hough_circles(&img, 0.0, 5.0, 0).is_empty(), "{w}x{h}");
         }
     }
 

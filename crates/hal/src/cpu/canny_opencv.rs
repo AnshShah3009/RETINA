@@ -42,7 +42,7 @@ pub fn canny_thresholds(low: f64, high: f64, l2: bool) -> (i64, i64) {
 }
 
 /// 3x3 Sobel with BORDER_REPLICATE, as `cv::Canny` computes it.
-fn sobel3_replicate(data: &[u8], w: usize, h: usize) -> (Vec<i32>, Vec<i32>) {
+pub(crate) fn sobel3_replicate(data: &[u8], w: usize, h: usize) -> (Vec<i32>, Vec<i32>) {
     let mut dx = vec![0i32; w * h];
     let mut dy = vec![0i32; w * h];
     dx.par_chunks_mut(w)
@@ -141,6 +141,22 @@ pub fn canny_u8(src: &[u8], w: usize, h: usize, low: f64, high: f64, l2: bool) -
     let (lo, hi) = canny_thresholds(low, high, l2);
 
     let (dx, dy) = sobel3_replicate(src, w, h);
+    let mut state = canny_states(&dx, &dy, w, h, lo, hi, l2);
+    canny_hysteresis(&mut state, w, h)
+}
+
+/// Non-maximum suppression and the double threshold on the gradients of a
+/// `w x h` image that is not empty: 0 = none, 1 = weak, 2 = strong, the input
+/// of [`canny_hysteresis`]. `lo` and `hi` come from [`canny_thresholds`].
+pub(crate) fn canny_states(
+    dx: &[i32],
+    dy: &[i32],
+    w: usize,
+    h: usize,
+    lo: i64,
+    hi: i64,
+    l2: bool,
+) -> Vec<u8> {
     let mag: Vec<i64> = dx
         .par_iter()
         .zip(dy.par_iter())
@@ -192,17 +208,35 @@ pub fn canny_u8(src: &[u8], w: usize, h: usize, low: f64, high: f64, l2: bool) -
             }
         }
     });
-
-    canny_hysteresis(&mut state, w, h)
+    state
 }
 
 /// Quantise an arbitrary float image to the 8-bit input `cv::Canny`
 /// requires: round half to even, saturate to 0..=255 (NaN -> 0).
 pub fn quantize_u8(v: f32) -> u8 {
-    if v.is_nan() {
-        0
-    } else {
-        v.round_ties_even().clamp(0.0, 255.0) as u8
+    // Floats this large have no fraction, so the sum is rounded half to even.
+    // `round_ties_even` is a library call on the x86-64 baseline.
+    const WHOLE: f32 = 8_388_608.0;
+    // The cast turns NaN into 0.
+    ((v.clamp(0.0, 255.0) + WHOLE) - WHOLE) as u8
+}
+
+#[cfg(test)]
+mod quantize_tests {
+    use super::quantize_u8;
+
+    #[test]
+    fn rounds_half_to_even_and_saturates() {
+        let plain = |v: f32| v.round_ties_even().clamp(0.0, 255.0) as u8;
+        // Every quarter from -2 to 258 and the floats on either side of it.
+        for quarter in -8i32..=1032 {
+            let v = quarter as f32 / 4.0;
+            for v in [v.next_down(), v, v.next_up()] {
+                assert_eq!(quantize_u8(v), plain(v), "{v}");
+            }
+        }
+        let special = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, -0.0];
+        assert_eq!(special.map(quantize_u8), [0, 255, 0, 255, 0]);
     }
 }
 

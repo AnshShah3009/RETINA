@@ -12,6 +12,7 @@ pub(crate) mod bilinear;
 pub mod border;
 pub mod canny_opencv;
 pub(crate) mod dense_icp;
+pub mod hough_gradient;
 pub mod hough_standard;
 pub mod morph_rect;
 mod separable;

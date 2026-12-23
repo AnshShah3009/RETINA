@@ -77,14 +77,14 @@ remaining B source, `spatial.rs`, is not reachable through `dispatch`.
 
 ## Summary
 
-80 integer divisions or modulos, spread over 31 of the 115 sources that naga
-accepts (64 table rows):
+84 integer divisions or modulos, spread over 33 of the 114 sources that naga
+accepts (68 table rows):
 
 | class | sites | rows | before this audit |
 | --- | ---: | ---: | --- |
 | A, nonzero constant | 43 | 29 | 55 |
 | B, host-guaranteed | 2 | 2 | 4 (`feature_collection_f32.wgsl` moved to S) |
-| S, shader-proven | 35 | 33 | 8 |
+| S, shader-proven | 39 | 37 | 8 |
 | C, needs a guard | 0 | 0 | 20 |
 
 ### Guards added
@@ -154,6 +154,8 @@ Each guard is in the shader, so it also covers the raw-uniform `dispatch` path.
 | `crates/hal/shaders/hough.wgsl` | `/` | `params.width` | 1 | S | as above |
 | `crates/hal/shaders/icp_dense.wgsl` | `%` | `params.source_size.x` | 1 | S | `row_of(i)` runs for `i < source_size.x * source_size.y` only, which is false for width 0; the host returns early for an image without pixels |
 | `crates/hal/shaders/icp_dense.wgsl` | `/` | `params.source_size.x` | 1 | S | as above |
+| `crates/hal/shaders/hough_circles.wgsl` | `%` | `peak_params.width` | 1 | S | `peaks` returns unless `i < width * height`, which is false for width 0 |
+| `crates/hal/shaders/hough_circles.wgsl` | `/` | `peak_params.width` | 1 | S | as above |
 | `crates/hal/shaders/lbvh_build.wgsl` | `/` | `2` | 3 | A | literal |
 | `crates/hal/shaders/matching.wgsl` | `/` | `4u` | 1 | A | literal |
 | `crates/hal/shaders/morphology.wgsl` | `%` | `params.width` | 1 | S | `main` returns when `width == 0` or `height == 0` before any division (guard added when the shader was rewritten) |
