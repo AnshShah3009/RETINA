@@ -15,7 +15,7 @@ pub use cv_video::kalman::{
 };
 pub use loop_closure::{LoopCloser, LoopClosure};
 pub use stereo::StereoRig;
-pub use types::{KeyFrame, MapPoint, WorldMap};
+pub use types::{KeyFrame, Lens, MapPoint, WorldMap};
 
 use crate::tracking::Tracker;
 use cv_core::{CameraIntrinsics, Pose, Tensor, storage::CpuStorage};

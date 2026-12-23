@@ -7,7 +7,13 @@ __all__ = ["Slam"]
 
 @final
 class Slam:
-    def __new__(cls, size: tuple[int, int], camera_matrix: NDArray[np.float64]) -> Slam: ...
+    def __new__(
+        cls,
+        size: tuple[int, int],
+        camera_matrix: NDArray[np.float64],
+        dist_coeffs: NDArray[np.float64] | None = None,
+        fisheye: bool = False,
+    ) -> Slam: ...
     def process_frame(
         self, image: NDArray[np.uint8], depth: NDArray[np.float32] | None = None
     ) -> tuple[NDArray[np.float64], NDArray[np.int64]]: ...

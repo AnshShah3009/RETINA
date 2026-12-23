@@ -87,7 +87,8 @@ pub enum MatchType {
 }
 
 impl MatchType {
-    fn distance(&self, a: &cv_core::Descriptor, b: &cv_core::Descriptor) -> f32 {
+    /// The distance between two descriptors as this kind of matching measures it.
+    pub fn distance(&self, a: &cv_core::Descriptor, b: &cv_core::Descriptor) -> f32 {
         match self {
             MatchType::BruteForce | MatchType::BruteForceHamming => a.hamming_distance(b) as f32,
             MatchType::BruteForceL2 => {

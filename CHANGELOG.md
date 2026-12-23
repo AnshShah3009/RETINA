@@ -133,9 +133,15 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   the map, which is joined to the old one when it recognises a place
   (`Tracker::restart_after`, `KeyFrame::part`, `LoopClosure::joined`). It used to stay
   lost until it was back.
+- `cv-calib3d`: `undistort_features` corrects detected features for the lens, so that the
+  image need not be resampled. `cv-slam`: `Tracker::lens` does that for every frame,
+  with the lens models of OpenCV including `fisheye`; `dist_coeffs` and `fisheye` of
+  `cv_native.slam.Slam`. `cv-io`: `tum::colour_camera`. The benchmarks `tum_sfm` and
+  `tum_benchmark` used to ignore the lens of TUM fr1.
+- `cv-features`: `Orb::detect_and_describe` and `MatchType::distance` are public.
 - `cv-slam`: `Slam::trajectory` returns the pose of every frame, corrected by the
-  adjustments and loops that came after it, and the part of the map it is in; `Tracker::depth_noise`; the example
-  `tum_slam` runs and scores TUM RGB-D sequences.
+  adjustments and loops that came after it, and the part of the map it is in;
+  `Tracker::depth_noise`; the example `tum_slam` runs and scores TUM RGB-D sequences.
 - `cv_native.slam.Slam`: `process_stereo`, `trajectory` and `num_loops`.
 - `cv-features`: `Orb::with_even_spread` spreads keypoints over the image and the
   pyramid, on the CPU and the GPU; `even_spread` in `features.orb_detect_and_compute`.
@@ -144,6 +150,12 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Changed
 
+- `cv-sfm` maps all 120 views of the TUM fr1 benchmark instead of 99, with errors of 1.0,
+  2.1 and 7.8 cm instead of 2.3, 9.6 and 10.9 cm. It matches verified pairs again along
+  their epipolar lines (`MapperConfig::guided_matching`), registers the best supported
+  view first, holds local adjustments by the cameras around them, and drops wrong
+  observations. `ba_robust_kernel` is now on by default and means Huber's kernel. See
+  [docs/localization.md](docs/localization.md#mapping-results).
 - `cv-slam` tracks TUM fr1/desk and fr1/room to the end, where it used to lose a
   quarter and more than half of the frames, and with a smaller error. It uses 1000
   evenly spread keypoints, weights reprojection errors by pyramid level and depth by its

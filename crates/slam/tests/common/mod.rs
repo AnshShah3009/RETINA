@@ -1,7 +1,7 @@
 //! A textured synthetic scene of axis-aligned boxes, rendered by ray casting.
 #![allow(dead_code)] // each test file uses a part of this
 
-use cv_core::{CameraIntrinsics, CpuTensor, Pose, Tensor, TensorShape};
+use cv_core::{CameraIntrinsics, CpuTensor, Distortion, LensModel, Pose, Tensor, TensorShape};
 use cv_slam::tracking::Tracker;
 use nalgebra::{Rotation3, UnitQuaternion, Vector3};
 
@@ -96,10 +96,25 @@ pub fn render(scene: &[Aabb], pose: &Pose) -> (CpuTensor<u8>, CpuTensor<f32>) {
 /// [`render`] with `ss * ss` rays per pixel. An edge is placed to `1 / ss` of a
 /// pixel, which limits what a comparison of two images can find out.
 pub fn render_with(scene: &[Aabb], pose: &Pose, ss: usize) -> (CpuTensor<u8>, CpuTensor<f32>) {
+    render_through(scene, pose, ss, &Distortion::none())
+}
+
+/// [`render_with`] through a lens.
+pub fn render_through(
+    scene: &[Aabb],
+    pose: &Pose,
+    ss: usize,
+    lens: &impl LensModel,
+) -> (CpuTensor<u8>, CpuTensor<f32>) {
     let inv = pose.inverse(); // camera -> world
     let origin = inv.translation;
     let r_wc = inv.rotation;
     let (cx, cy) = (W as f64 / 2.0, H as f64 / 2.0);
+    // The direction a pixel looks in, with z = 1.
+    let ray = |u: f64, v: f64| {
+        let (x, y) = lens.undistort((u - cx) / F, (v - cy) / F).unwrap();
+        Vector3::new(x, y, 1.0)
+    };
     let mut img = vec![0u8; W * H];
     let mut depth = vec![0f32; W * H];
     for y in 0..H {
@@ -110,7 +125,7 @@ pub fn render_with(scene: &[Aabb], pose: &Pose, ss: usize) -> (CpuTensor<u8>, Cp
                 for sx in 0..ss {
                     let u = x as f64 + (sx as f64 + 0.5) / ss as f64 - 0.5;
                     let v = y as f64 + (sy as f64 + 0.5) / ss as f64 - 0.5;
-                    let d_cam = Vector3::new((u - cx) / F, (v - cy) / F, 1.0);
+                    let d_cam = ray(u, v);
                     if let Some((_, i)) = cast(&origin, &(r_wc * d_cam), scene) {
                         acc += i;
                         n += 1.0;
@@ -119,7 +134,7 @@ pub fn render_with(scene: &[Aabb], pose: &Pose, ss: usize) -> (CpuTensor<u8>, Cp
             }
             img[y * W + x] = if n > 0.0 { (acc / n).round() as u8 } else { 0 };
             // Pixel-centre ray; its camera z is 1, so the ray parameter is depth.
-            let d_cam = Vector3::new((x as f64 - cx) / F, (y as f64 - cy) / F, 1.0);
+            let d_cam = ray(x as f64, y as f64);
             depth[y * W + x] = cast(&origin, &(r_wc * d_cam), scene)
                 .map(|(t, _)| t as f32)
                 .unwrap_or(0.0);

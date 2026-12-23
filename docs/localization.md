@@ -162,58 +162,57 @@ piece of work. These numbers are the baseline it has to beat.
 
 ## Mapping results
 
-`cv-sfm` builds a map from images with no ground-truth poses, and is scored with
-`cargo run --release -p cv-sfm --example tum_sfm -- --dir <dataset> --frames N
---stride S --window W`. These are the measured numbers that established the
-performance work and the remaining gaps.
+`cv-sfm` builds a map from images with no ground-truth poses. It is scored with
 
-| sequence | views | stride | window | registered | points | centre RMSE | rotation |
+```bash
+cargo run --release -p cv-sfm --example tum_sfm -- --dir <sequence> --frames 40 --stride 8
+```
+
+on every eighth image of a TUM RGB-D sequence, without its depth. The error is the root
+mean square distance of the camera centres after a similarity alignment. The rotation
+error is that of the orientations after the best common rotation. December 2026,
+Ryzen AI 9 HX 370, 4 threads for each of five runs at a time.
+
+| sequence, 40 views | registered before | centre | rotation | registered now | centre | rotation | time now |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| fr1_xyz | 14 | 10 | 3 | **100.0%** | 1,784 | 2.0 cm | 1.1° |
-| fr1_xyz | 60 | 5 | 3 | **73.3%** | 5,658 | 5.4 cm | 9.2° |
-| fr1_desk | 40 | 5 | 3 | 22.5% | — | — | — |
-| fr1_desk | 40 | 2 | 3 | **100.0%** | 5,490 | 7.7 cm | **2.7°** |
-| fr1_desk | 60 | 2 | 3 | **83.3%** | — | 6.9 cm | **3.3°** |
-| fr1_desk | 150 | 2 | 3 | 43.3% → **63.3%** | 16,631 | 13.0 → **5.8 cm** | 18.1 → **3.8°** |
+| fr1/xyz | 40 | 2.3 cm | 1.0° | **40** | **1.0 cm** | 0.7° | 26 s |
+| fr1/desk | 34 | 9.6 cm | 9.9° | **40** | **2.1 cm** | 1.2° | 25 s |
+| fr1/room | 25 | 10.9 cm | 4.9° | **40** | **7.8 cm** | 2.0° | 19 s |
 
-(The xyz rows predate the bundle-adjustment and local-BA work; the desk rows are
-after. The 150-view row shows the effect of local bundle adjustment, which was
-added after the original measurement.)
+The same settings at other spacings:
 
-**Frame spacing dominates the registration rate.** The same mapper, the same
-code, the same sequence: at stride 5 it registers 22.5% of 40 views, at stride 2
-it registers 100%. `fr1_desk` is a slow trajectory, so stride 5 samples frames
-that no longer overlap enough to seed or to support PnP — 35 of 60 views failed
-with "no 3D point visible in this view", the signature of a map that cannot grow
-past the seed neighbourhood. Widening the pair window (3 → 6 → 10) barely helps
-(15.0% → 16.7% → 16.7%): the limiting factor is inter-frame motion, not the pair
-graph. A production pipeline must choose the stride from the sequence, not fix it.
+| | fr1/xyz | fr1/desk | fr1/room |
+| --- | ---: | ---: | ---: |
+| 60 views, every sixth image | 60, 1.1 cm | 60, 1.6 cm | 60, 16.1 cm |
+| 40 views, every tenth image | 40, 1.1 cm | 35, 1.8 cm | 23, 7.7 cm |
 
-**Two failures remain, and they are different problems.**
+What brought this about:
 
-1. *Coverage* — solved by adequate frame spacing, as above.
-2. *Drift* — local bundle adjustment after each registration addressed this. On
-   the 150-view run it took registration from 43.3% to 63.3%, camera-centre error
-   from 13.0 cm to 5.8 cm and rotation error from 18.1° to 3.8°, because an error
-   introduced at one view is now corrected where it happened rather than bending
-   the whole reconstruction at the next global pass. It costs a 7× wall-time
-   increase (53 s → 384 s) because the local window still goes through the
-   global solver; that is the obvious next optimisation.
+- **The lens.** The images of fr1 were used as if they had no distortion. Features are now
+  corrected with `cv_calib3d::undistort_features`.
+- **Features spread over the image**, 2000 of them (`Orb::with_even_spread`). With the
+  2000 strongest, fr1/desk ends between 8 and 11 cm at all three spacings. It is not
+  better everywhere: fr1/room with 60 views reaches 8.1 cm with the strongest.
+- **A second matching along the epipolar lines** once a pair is verified
+  (`MapperConfig::guided_matching`). The ratio test in the whole image rejects most right
+  matches of weaker corners, and with 1500 spread features only 18 views of fr1/desk
+  were linked.
+- **The view with the most support first.** All large errors came from single views that
+  were placed by a dozen landmarks of unknown depth, on which the rest was then built.
+- **More landmarks for each view**, searched for where a first pose projects them.
+- **Local bundle adjustment held by the cameras around it.** Nothing used to tell the
+  adjusted window where the rest of the map is.
+- **A robust kernel, and wrong observations dropped** after each adjustment. Landmarks
+  used to be triangulated anew from two views after each registration, which threw the
+  adjustment away.
+- **Seeds by parallax.** The ranking preferred neighbours, whose baseline is the shortest.
 
-   Still short of a mature mapper, which additionally needs: a
-   homography-versus-essential model decision (the standard defence for
-   low-parallax and near-planar pairs, which this mapper has no answer for),
-   explicit gauge fixing in bundle adjustment, per-observation rather than
-   per-landmark outlier rejection, and track merging so the same physical point
-   triangulated from several pairs becomes one landmark.
-
-For reference, the mapper currently uses: 1.5 px / 500-iteration F-matrix RANSAC
-for pair verification, eight-point essential-matrix seeding from the best of 8
-hypotheses, 1° minimum parallax and 4 px reprojection for triangulation, and
-registration gated at ≥10 PnP inliers and ≥0.25 inlier ratio (the ratio is load
--bearing — removing it registered one more view and cost an order of magnitude in
-accuracy). It has no homography-versus-essential model selection, no local BA, and
-no observation filtering.
+**What is still weak.** Where a fast turn leaves few matches between two views, the scale
+can jump: with a local window of 12 cameras instead of 6, fr1/desk ends at 10.5 cm because
+of one such place. The first seconds of fr1/room hardly move at all, and one camera
+cannot measure depth there. A loop is only closed if the map agrees with it already, so
+drift is not corrected by it. The ETH3D numbers in [performance.md](performance.md) are
+older than these changes and have not been measured again.
 
 ## What is proven, and what is not
 Proven by the test suite, on a deterministic synthetic scene:
@@ -226,9 +225,8 @@ Proven by the test suite, on a deterministic synthetic scene:
 - a query with no overlap returns `None` instead of a wrong pose;
 - repeated queries are bit-identical.
 
-Not proven here, and therefore not claimed: any result on a real dataset. There
-is no ETH3D, EuRoC, TUM, KITTI or OpenLORIS number in this repository, because
-none has been measured. When one is, it must come with the command, the dataset
+Not proven here, and therefore not claimed: any result on EuRoC, KITTI or OpenLORIS,
+because none has been measured. When one is, it must come with the command, the dataset
 revision, the hardware and the raw output — see
 [docs/evaluation.md](evaluation.md).
 
@@ -236,6 +234,5 @@ revision, the hardware and the raw output — see
 
 Relative to `visloc-rs` (the reference this layer was built to be measured
 against), what exists here is the localization capability and its measurement
-layer. What does not exist yet: an incremental SfM mapper that builds the map
-from images, a VI-SLAM fusion stack, and published real-data comparisons. Those
-are the next pieces, and the evaluation tooling is already in place to judge them.
+layer, and an incremental SfM mapper that builds the map from images. What does not exist
+yet: a VI-SLAM fusion stack, and a comparison of both programs on the same real data.

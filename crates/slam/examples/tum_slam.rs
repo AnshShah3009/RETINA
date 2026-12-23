@@ -18,7 +18,7 @@
 //! * keyframes, map points, loops closed, and time per frame without decoding.
 //!
 //! The ground truth is only used for the score. The first camera series was
-//! recorded with a lens that distorts; its images are undistorted first.
+//! recorded with a lens that distorts, which the tracker corrects.
 
 use cv_core::{CameraIntrinsics, Distortion, Pose};
 use cv_eval::{Alignment, Trajectory};
@@ -40,10 +40,20 @@ USAGE: tum_slam <sequence folder>... [options]
     --cut <n>            leave out 100 frames after every n, as if the camera had
                          been covered for three seconds
     --no-loops           turn loop closure off
-    --no-undistort       feed the images as they are
+    --undistort-images   resample the images without the distortion of the lens
+                         instead of telling the tracker about it
+    --ignore-lens        do neither
     --save <folder>      write <sequence>.txt files in the TUM format
     --verbose            report every lost frame
 ";
+
+/// What is done about the distortion of the lens.
+#[derive(Clone, Copy, PartialEq)]
+enum LensUse {
+    Features,
+    Images,
+    Ignore,
+}
 
 struct Options {
     mono: bool,
@@ -53,7 +63,7 @@ struct Options {
     skip: usize,
     cut: Option<usize>,
     loops: bool,
-    undistort: bool,
+    lens: LensUse,
     save: Option<PathBuf>,
     verbose: bool,
 }
@@ -67,7 +77,7 @@ fn main() {
         skip: 0,
         cut: None,
         loops: true,
-        undistort: true,
+        lens: LensUse::Features,
         save: None,
         verbose: false,
     };
@@ -87,7 +97,8 @@ fn main() {
             "--frames" => options.frames = number(),
             "--skip" => options.skip = number(),
             "--no-loops" => options.loops = false,
-            "--no-undistort" => options.undistort = false,
+            "--undistort-images" => options.lens = LensUse::Images,
+            "--ignore-lens" => options.lens = LensUse::Ignore,
             "--verbose" => options.verbose = true,
             "--save" => match args.next() {
                 Some(folder) => options.save = Some(folder.into()),
@@ -113,24 +124,6 @@ fn main() {
 fn fail(message: &str) -> ! {
     eprintln!("{message}\n\n{USAGE}");
     std::process::exit(2);
-}
-
-/// Calibration of the colour cameras, from the page of the benchmark.
-fn camera(name: &str) -> (CameraIntrinsics, Option<Distortion>) {
-    let k = |fx, fy, cx, cy| CameraIntrinsics::new(fx, fy, cx, cy, 640, 480);
-    if name.contains("freiburg1") {
-        (
-            k(517.3, 516.5, 318.6, 255.3),
-            Some(Distortion::new(0.2624, -0.9531, -0.0054, 0.0026, 1.1633)),
-        )
-    } else if name.contains("freiburg2") {
-        (
-            k(520.9, 521.0, 325.1, 249.7),
-            Some(Distortion::new(0.2312, -0.7849, -0.0033, -0.0001, 0.9172)),
-        )
-    } else {
-        (k(535.4, 539.2, 320.1, 247.6), None)
-    }
 }
 
 /// Where each pixel of the undistorted image lies in the recorded one.
@@ -246,9 +239,9 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
         .map(|(_, frame)| frame)
         .collect();
 
-    let (k, lens) = camera(&name);
+    let (k, lens) = tum::colour_camera(&name);
     let undistort = lens
-        .filter(|_| options.undistort)
+        .filter(|_| options.lens == LensUse::Images)
         .map(|lens| Undistort::new(&k, &lens));
 
     let registry = cv_runtime::registry().map_err(|e| text(&e))?;
@@ -266,6 +259,9 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
             .with_n_features(n)
             .with_even_spread(7);
     }
+    slam.tracker.lens = lens
+        .filter(|_| options.lens == LensUse::Features)
+        .map(Into::into);
     if !options.loops {
         slam.loop_closer = None;
     }

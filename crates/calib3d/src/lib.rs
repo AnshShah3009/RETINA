@@ -10,7 +10,7 @@ pub mod distortion;
 // right in the first place.
 pub use distortion::{
     fisheye_init_undistort_rectify_map, fisheye_undistort_points, init_undistort_rectify_map,
-    undistort_image, undistort_points,
+    undistort_features, undistort_image, undistort_points,
 };
 
 /// Camera matrices for undistorted images.

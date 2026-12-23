@@ -19,15 +19,9 @@
 //! are reported.
 
 use cv_core::CameraIntrinsics;
+use cv_io::datasets::tum;
 use cv_localization::benchmark::{BenchmarkConfig, run};
 use std::path::PathBuf;
-
-/// TUM RGB-D published intrinsics for the 640x480 rgb stream (fr1 / fr2 series
-/// are within ~1 px of these values). Overridable with `--fx/--fy/--cx/--cy`.
-const TUM_FX: f64 = 517.3;
-const TUM_FY: f64 = 516.5;
-const TUM_CX: f64 = 318.6;
-const TUM_CY: f64 = 255.3;
 
 fn usage() -> String {
     "\
@@ -59,8 +53,11 @@ OPTIONS:
                            descriptors (default: no vocabulary)
     --seed <S>             deterministic vocabulary seed [default: 0]
     --candidates <C>       retrieval candidates the localizer tries per query [default: 10]
+    --even-spread         spread the features over the image instead of taking
+                          the strongest corners
+    --ignore-lens         do not correct the features for the lens
     --fx --fy --cx --cy    camera intrinsics overrides
-                           [default: TUM RGB-D 640x480: 517.3 516.5 318.6 255.3]
+                          [default: those of the TUM series in the name of --dir]
     -h, --help             print this help
 
 The report lists what each number means. Translation error is the Euclidean
@@ -121,10 +118,9 @@ fn parse_args(args: &[String]) -> Result<BenchmarkConfig, String> {
     let mut vocab: Option<usize> = None;
     let mut seed = 0u64;
     let mut candidates = 10usize;
-    let mut fx = TUM_FX;
-    let mut fy = TUM_FY;
-    let mut cx = TUM_CX;
-    let mut cy = TUM_CY;
+    let (mut fx, mut fy, mut cx, mut cy) = (None, None, None, None);
+    let mut use_lens = true;
+    let mut even_spread = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -150,10 +146,12 @@ fn parse_args(args: &[String]) -> Result<BenchmarkConfig, String> {
             "--vocab" => vocab = Some(parse_usize(&take_value(args, &mut i, flag)?, flag)?),
             "--seed" => seed = parse_u64(&take_value(args, &mut i, flag)?, flag)?,
             "--candidates" => candidates = parse_usize(&take_value(args, &mut i, flag)?, flag)?,
-            "--fx" => fx = parse_f64(&take_value(args, &mut i, flag)?, flag)?,
-            "--fy" => fy = parse_f64(&take_value(args, &mut i, flag)?, flag)?,
-            "--cx" => cx = parse_f64(&take_value(args, &mut i, flag)?, flag)?,
-            "--cy" => cy = parse_f64(&take_value(args, &mut i, flag)?, flag)?,
+            "--ignore-lens" => use_lens = false,
+            "--even-spread" => even_spread = true,
+            "--fx" => fx = Some(parse_f64(&take_value(args, &mut i, flag)?, flag)?),
+            "--fy" => fy = Some(parse_f64(&take_value(args, &mut i, flag)?, flag)?),
+            "--cx" => cx = Some(parse_f64(&take_value(args, &mut i, flag)?, flag)?),
+            "--cy" => cy = Some(parse_f64(&take_value(args, &mut i, flag)?, flag)?),
             other => return Err(format!("unknown argument {other:?}")),
         }
         i += 1;
@@ -193,6 +191,11 @@ fn parse_args(args: &[String]) -> Result<BenchmarkConfig, String> {
     if candidates == 0 {
         return Err("--candidates must be at least 1".to_string());
     }
+    // The images of a sequence and the table agree unless the options say otherwise.
+    let (known, lens) = tum::colour_camera(&db_dir.to_string_lossy());
+    let lens = lens.filter(|_| use_lens);
+    let (fx, fy) = (fx.unwrap_or(known.fx), fy.unwrap_or(known.fy));
+    let (cx, cy) = (cx.unwrap_or(known.cx), cy.unwrap_or(known.cy));
     if !(fx.is_finite() && fx > 0.0 && fy.is_finite() && fy > 0.0) {
         return Err("--fx and --fy must be positive".to_string());
     }
@@ -220,6 +223,8 @@ fn parse_args(args: &[String]) -> Result<BenchmarkConfig, String> {
         seed,
         candidates,
         intrinsics,
+        lens,
+        even_spread,
     })
 }
 

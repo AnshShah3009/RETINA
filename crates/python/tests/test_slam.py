@@ -21,10 +21,17 @@ def make_wall():
 WALL = make_wall()
 
 
-def render(center, angle):
-    """Image, depth and world-to-camera transform of a camera that turned about y."""
+def render(center, angle, k1=0.0):
+    """Image, depth and world-to-camera transform of a camera that turned about y.
+
+    `k1` is the radial coefficient of its lens."""
     y, x = np.mgrid[:240, :320]
-    rays = np.stack([(x - 160) / 400, (y - 120) / 400, np.ones_like(x, float)], axis=-1)
+    x, y = (x - 160) / 400, (y - 120) / 400
+    ideal_x, ideal_y = x, y
+    for _ in range(50 if k1 else 0):
+        scale = 1 + k1 * (ideal_x**2 + ideal_y**2)
+        ideal_x, ideal_y = x / scale, y / scale
+    rays = np.stack([ideal_x, ideal_y, np.ones_like(x)], axis=-1)
     c, s = np.cos(angle), np.sin(angle)
     rotation = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
     rays = rays @ rotation.T
@@ -95,6 +102,29 @@ def test_a_camera_that_was_covered_goes_on_in_a_new_part():
     image, depth, _ = render(np.array([1.0, 0, 0]), 0)  # sees nothing of the first image
     tracker.process_frame(image, depth)
     assert tracker.trajectory()[1].tolist() == [0] + [-1] * 11 + [1]
+
+
+def test_the_lens_is_corrected():
+    def error(**lens):
+        tracker = slam.Slam((320, 240), CAMERA, **lens)
+        worst = 0.0
+        for i in range(8):
+            image, depth, truth = render(np.array([0.05 * i, 0.0, 0.0]), 0.01 * i, k1=-0.4)
+            pose, _ = tracker.process_frame(image, depth)
+            worst = max(worst, np.linalg.norm(pose[:3, 3] - truth[:3, 3]))
+        return worst
+
+    known = error(dist_coeffs=np.array([-0.4, 0, 0, 0, 0]))
+    assert known < 0.02
+    assert error() > 2 * known
+
+
+def test_a_lens_needs_the_right_coefficients():
+    with pytest.raises(ValueError, match="dist_coeffs"):
+        slam.Slam((320, 240), CAMERA, dist_coeffs=np.zeros(3))
+    with pytest.raises(ValueError, match="dist_coeffs"):
+        slam.Slam((320, 240), CAMERA, dist_coeffs=np.zeros(5), fisheye=True)
+    slam.Slam((320, 240), CAMERA, dist_coeffs=np.zeros(4), fisheye=True)
 
 
 def test_the_first_frame_without_depth_has_no_pose():
