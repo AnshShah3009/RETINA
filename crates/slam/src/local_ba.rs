@@ -16,7 +16,8 @@
 //! alone cannot see scale, and on an RGB-D map it slid keyframes off the
 //! points that depth had just placed.
 
-use crate::types::WorldMap;
+use crate::local_map::feature_sigma;
+use crate::types::{FeatureDepth, WorldMap};
 use cv_core::{CameraIntrinsics, FrameConvention, Pose, TypedPose};
 use nalgebra::{
     DMatrix, DVector, Matrix2x3, Matrix3, Matrix3x6, Matrix6, Matrix6x3, Point2, Point3, Rotation3,
@@ -50,11 +51,13 @@ struct Obs {
     /// Slot in `points`.
     point: usize,
     uv: Point2<f64>,
+    /// See [`feature_sigma`].
+    sigma: f64,
     kf_id: u64,
     kp_idx: usize,
 }
 
-/// A depth measurement in the keyframe that created the point.
+/// The depth of a point, measured in one of the keyframes that see it.
 struct DepthRef {
     cam: usize,
     point: usize,
@@ -160,7 +163,7 @@ fn robust_cost(
         .iter()
         .map(|o| match residual(k, &poses[o.cam], &pts[o.point], &o.uv) {
             Some((r, _)) => {
-                let n = r.norm();
+                let n = r.norm() / o.sigma;
                 if n <= HUBER_PX {
                     n * n
                 } else {
@@ -192,7 +195,10 @@ fn once_seen_depth_on_optimised_camera(map: &WorldMap, kf_ids: &[u64], fixed: &[
             continue;
         };
         let kf = kf.read().unwrap_or_else(|e| e.into_inner());
-        for p in &map.points {
+        for id in kf.map_points.iter().flatten() {
+            let Some(p) = map.points.get(*id as usize) else {
+                continue;
+            };
             let p = p.read().unwrap_or_else(|e| e.into_inner());
             let Some(z) = p.depth_m else {
                 continue;
@@ -288,6 +294,7 @@ pub fn local_bundle_adjust(
     let mut kf_ids: Vec<u64> = Vec::new();
     let mut poses: Vec<Pose> = Vec::new();
     let mut obs: Vec<Obs> = Vec::new();
+    let mut depths: Vec<DepthRef> = Vec::new();
     let mut pts: Vec<Vector3<f64>> = Vec::with_capacity(point_ids.len());
     for (slot, &pid) in point_ids.iter().enumerate() {
         let p = map.points[pid].read().unwrap_or_else(|e| e.into_inner());
@@ -314,31 +321,30 @@ pub fn local_bundle_adjust(
                 cam,
                 point: slot,
                 uv: Point2::new(d.keypoint.x, d.keypoint.y),
+                sigma: feature_sigma(&d.keypoint),
                 kf_id,
                 kp_idx,
             });
+            let depth = match kf.depths.get(kp_idx) {
+                Some(depth) => *depth,
+                // A map from elsewhere may know only the depth at birth.
+                None => p
+                    .depth_m
+                    .filter(|_| kf_id == p.born_kf)
+                    .map(|z| FeatureDepth {
+                        z,
+                        weight: p.depth_weight,
+                    }),
+            };
+            if let Some(d) = depth.filter(|d| d.z.is_finite() && d.z > 1e-6) {
+                depths.push(DepthRef {
+                    cam,
+                    point: slot,
+                    z_meas: f64::from(d.z),
+                    weight: f64::from(d.weight),
+                });
+            }
         }
-    }
-
-    // Depth of each point in the keyframe that created it. `born_kf` is that
-    // keyframe; it is in `kf_slot` only while the creating observation remains.
-    let mut depths: Vec<DepthRef> = Vec::new();
-    for (slot, &pid) in point_ids.iter().enumerate() {
-        let p = map.points[pid].read().unwrap_or_else(|e| e.into_inner());
-        let Some(z) = p.depth_m else { continue };
-        let z = z as f64;
-        if !(z.is_finite() && z > 1e-6) {
-            continue;
-        }
-        let Some(&cam) = kf_slot.get(&p.born_kf) else {
-            continue;
-        };
-        depths.push(DepthRef {
-            cam,
-            point: slot,
-            z_meas: z,
-            weight: f64::from(p.depth_weight),
-        });
     }
 
     // Which cameras move. Keyframe ids are their indices in `map.keyframes`.
@@ -398,6 +404,7 @@ pub fn local_bundle_adjust(
             let Some((r, c)) = residual(k, pose, &pts[o.point], &o.uv) else {
                 continue;
             };
+            let r = r / o.sigma;
             let w = huber_weight(r.norm());
             let jp = Matrix2x3::new(
                 k.fx / c.z,
@@ -406,7 +413,7 @@ pub fn local_bundle_adjust(
                 0.0,
                 k.fy / c.z,
                 -k.fy * c.y / (c.z * c.z),
-            );
+            ) / o.sigma;
             let r_mat = pose.rotation_matrix();
             let j_point = jp * r_mat;
             v_p[o.point] += w * j_point.transpose() * j_point;
@@ -624,7 +631,8 @@ pub fn local_bundle_adjust(
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let mut place: Vec<(usize, f64, f64, f64)> = Vec::new();
-        for (i, p) in map.points.iter().enumerate() {
+        for i in kf.map_points.iter().flatten().map(|id| *id as usize) {
+            let Some(p) = map.points.get(i) else { continue };
             let p = p.read().unwrap_or_else(|e| e.into_inner());
             let Some(z) = p.depth_m else { continue };
             let z = z as f64;
@@ -652,7 +660,7 @@ pub fn local_bundle_adjust(
     let mut outliers_removed = 0;
     for o in &obs {
         let bad = residual(k, &poses[o.cam], &pts[o.point], &o.uv)
-            .is_none_or(|(r, _)| r.norm() > OUTLIER_PX);
+            .is_none_or(|(r, _)| r.norm() / o.sigma > OUTLIER_PX);
         if !bad {
             continue;
         }

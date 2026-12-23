@@ -49,6 +49,16 @@ impl MapPoint {
     }
 }
 
+/// Depth measured at a feature.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeatureDepth {
+    /// Metres along the axis of the camera.
+    pub z: f32,
+    /// How well `z` is known: 1 if errors along the axis are as long as those
+    /// that one pixel makes sideways, less if they are longer.
+    pub weight: f32,
+}
+
 /// A keyframe in the SLAM system.
 #[derive(Debug)]
 pub struct KeyFrame {
@@ -59,6 +69,9 @@ pub struct KeyFrame {
     /// Index into [`WorldMap::points`] of the map point at each keypoint, if
     /// any. Rewritten when culling compacts the map.
     pub map_points: Vec<Option<u64>>,
+    /// Depth measured at each keypoint, if any. Empty without a depth image or
+    /// a second camera.
+    pub depths: Vec<Option<FeatureDepth>>,
 }
 
 impl KeyFrame {
@@ -70,6 +83,7 @@ impl KeyFrame {
             keypoints,
             descriptors,
             map_points: vec![None; num_kps],
+            depths: Vec::new(),
         }
     }
 }

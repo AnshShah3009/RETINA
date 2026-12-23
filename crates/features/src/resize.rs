@@ -31,6 +31,19 @@ struct Taps {
     weights: Vec<f32>,
 }
 
+/// Rows the horizontal pass resamples together.
+const LANES: usize = 8;
+
+/// Clamps to a byte and rounds half away from zero, as `f32::round` does, but
+/// without its library call on processors before SSE4.1.
+#[inline(always)]
+fn round_to_u8(t: f32) -> u8 {
+    let t = t.clamp(0.0, 255.0);
+    let whole = t as i32;
+    // Exact: both are below 2^23.
+    (whole + i32::from(t - whole as f32 >= 0.5)) as u8
+}
+
 /// The `image` crate's triangle kernel.
 #[inline]
 fn triangle_kernel(x: f32) -> f32 {
@@ -100,27 +113,35 @@ pub(crate) fn resize_triangle(image: &GrayImage, nwidth: u32, nheight: u32) -> G
 
     let cols = taps(width, nwidth);
     let mut out = vec![0u8; nw * nheight as usize];
-    out.par_chunks_mut(nw)
-        .zip(tmp.par_chunks(w))
-        .for_each(|(dst, row)| {
-            for (d, tap) in dst.iter_mut().zip(&cols) {
-                let mut t = 0.0f32;
-                for (&p, &wt) in row[tap.left..][..tap.weights.len()]
-                    .iter()
-                    .zip(&tap.weights)
-                {
-                    t += p * wt;
+    out.par_chunks_mut(nw * LANES)
+        .zip(tmp.par_chunks(w * LANES))
+        .for_each_init(
+            || vec![[0.0f32; LANES]; w],
+            |columns, (dst, rows)| {
+                // `LANES` rows side by side, so that one tap is one vector.
+                for (lane, row) in rows.chunks_exact(w).enumerate() {
+                    for (column, &p) in columns.iter_mut().zip(row) {
+                        column[lane] = p;
+                    }
                 }
-                let t = if t < 0.0 {
-                    0.0
-                } else if t > 255.0 {
-                    255.0
-                } else {
-                    t
-                };
-                *d = t.round() as u8;
-            }
-        });
+                let lanes = dst.len() / nw;
+                for (x, tap) in cols.iter().enumerate() {
+                    let mut t = [0.0f32; LANES];
+                    for (p, &wt) in columns[tap.left..][..tap.weights.len()]
+                        .iter()
+                        .zip(&tap.weights)
+                    {
+                        for lane in 0..LANES {
+                            t[lane] += p[lane] * wt;
+                        }
+                    }
+                    let bytes = t.map(round_to_u8);
+                    for lane in 0..lanes {
+                        dst[lane * nw + x] = bytes[lane];
+                    }
+                }
+            },
+        );
 
     GrayImage::from_raw(nwidth, nheight, out).expect("buffer matches the output size")
 }

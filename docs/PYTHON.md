@@ -14,7 +14,7 @@ python -c "import cv_native; print(cv_native.__version__)"
 | `imgproc` | filters, edges, morphology, resize and warps, thresholds, histograms, contours, Hough lines and circles |
 | `features` | FAST, Harris, Shi-Tomasi, ORB, SIFT, AKAZE, BRIEF, LBD; matching |
 | `geometry` | `PointCloud`, `TriangleMesh`, `KDTree`, `TSDFVolume`; normals, registration, reconstruction |
-| `slam` | RGB-D and monocular camera tracking |
+| `slam` | RGB-D, stereo and monocular SLAM |
 | `optimize` | factor graphs, iSAM2, Nelder-Mead, conjugate gradients |
 | `signal` | Fourier transform, Welch, Butterworth, peaks |
 | `photo` | inpainting, denoising, tone mapping |

@@ -2,100 +2,182 @@ use cv_core::{KeyPoint, KeyPoints};
 use image::GrayImage;
 use rayon::prelude::*;
 
+/// Pixels [`ring_contrast`] handles at once. The loops over such a block
+/// compile to vector instructions.
+const BLOCK: usize = 32;
+
+/// How far each pixel of row `y` is from being ordinary: the greatest contrast
+/// that nine contiguous pixels of its ring all have to it, in the same
+/// direction. The pixel is a corner at threshold `t` if this is above `t`, so
+/// its [`corner_score`] is one less.
+///
+/// `out[i]` belongs to `x = 3 + i`. Pixels that are no corner at `threshold`
+/// get 0.
+fn ring_contrast(raw: &[u8], width: usize, y: usize, threshold: u8, out: &mut [u8]) {
+    let n = width - 6;
+    let ring: [&[u8]; 16] = CIRCLE_OFFSETS.map(|(dx, dy)| {
+        let row = (y as isize + dy as isize) as usize * width;
+        &raw[(row as isize + 3 + dx as isize) as usize..][..n]
+    });
+    let centre = &raw[y * width + 3..][..n];
+    let mut start = 0;
+    while start < n {
+        // The last block overlaps the one before it.
+        let at = start.min(n.saturating_sub(BLOCK));
+        if n >= BLOCK {
+            block_contrast(at, centre, &ring, threshold, &mut out[at..at + BLOCK]);
+        } else {
+            let mut wide = [[0u8; BLOCK]; 17];
+            for (wide, row) in wide.iter_mut().zip(ring.iter().chain([&centre])) {
+                wide[..n].copy_from_slice(row);
+            }
+            let rows: [&[u8]; 16] = std::array::from_fn(|k| &wide[k][..]);
+            let mut result = [0u8; BLOCK];
+            block_contrast(0, &wide[16], &rows, threshold, &mut result);
+            out.copy_from_slice(&result[..n]);
+        }
+        start += BLOCK;
+    }
+}
+
+/// [`ring_contrast`] of the `BLOCK` pixels from `at`.
+///
+/// Both loops are written for the compiler to turn into vector instructions:
+/// one flat body on bytes, with arrays of known length.
+fn block_contrast(at: usize, centre: &[u8], ring: &[&[u8]; 16], threshold: u8, out: &mut [u8]) {
+    let load =
+        |row: &[u8]| -> [u8; BLOCK] { row[at..at + BLOCK].try_into().expect("BLOCK pixels") };
+    let p = load(centre);
+
+    // Nine contiguous pixels of sixteen contain two neighbours out of 0, 4, 8
+    // and 12, so one of each opposite pair (OpenCV's quick test).
+    let (north, east) = (load(ring[0]), load(ring[4]));
+    let (south, west) = (load(ring[8]), load(ring[12]));
+    let mut possible = 0u8;
+    for i in 0..BLOCK {
+        let up = |v: u8| v.saturating_sub(p[i]);
+        let down = |v: u8| p[i].saturating_sub(v);
+        let brighter = up(north[i].max(south[i])).min(up(east[i].max(west[i])));
+        let darker = down(north[i].min(south[i])).min(down(east[i].min(west[i])));
+        possible = possible.max(brighter.max(darker));
+    }
+    if possible <= threshold {
+        out.fill(0);
+        return;
+    }
+
+    let taps = ring.map(load);
+    let mut contrast = [0u8; BLOCK];
+    // With `lo` and `hi` the least and the greatest pixel of a run, the run is
+    // brighter than the centre by `lo - p`, or darker by `p - hi`. So the best
+    // run has the greatest `lo`, or the least `hi`.
+    for i in 0..BLOCK {
+        let t: [u8; 16] = [
+            taps[0][i],
+            taps[1][i],
+            taps[2][i],
+            taps[3][i],
+            taps[4][i],
+            taps[5][i],
+            taps[6][i],
+            taps[7][i],
+            taps[8][i],
+            taps[9][i],
+            taps[10][i],
+            taps[11][i],
+            taps[12][i],
+            taps[13][i],
+            taps[14][i],
+            taps[15][i],
+        ];
+        // Two runs of nine share the eight pixels from an odd tap on, so these
+        // eight groups cover all sixteen.
+        macro_rules! best_run {
+            ($least:ident, $greatest:ident) => {{
+                macro_rules! two {
+                    ($k:expr) => {
+                        t[$k].$least(t[($k + 1) % 16])
+                    };
+                }
+                let m = [
+                    two!(1),
+                    two!(3),
+                    two!(5),
+                    two!(7),
+                    two!(9),
+                    two!(11),
+                    two!(13),
+                    two!(15),
+                ];
+                macro_rules! runs {
+                    ($j:expr) => {{
+                        let eight = m[$j]
+                            .$least(m[($j + 1) % 8])
+                            .$least(m[($j + 2) % 8].$least(m[($j + 3) % 8]));
+                        // The tap before the group, or the one after it.
+                        eight.$least(t[2 * $j].$greatest(t[(2 * $j + 9) % 16]))
+                    }};
+                }
+                runs!(0)
+                    .$greatest(runs!(1))
+                    .$greatest(runs!(2).$greatest(runs!(3)))
+                    .$greatest(
+                        runs!(4)
+                            .$greatest(runs!(5))
+                            .$greatest(runs!(6).$greatest(runs!(7))),
+                    )
+            }};
+        }
+        let brighter = best_run!(min, max).saturating_sub(p[i]);
+        let darker = p[i].saturating_sub(best_run!(max, min));
+        contrast[i] = brighter.max(darker);
+    }
+    for (out, c) in out.iter_mut().zip(contrast) {
+        *out = if c > threshold { c } else { 0 };
+    }
+}
+
+/// [`ring_contrast`] of every row, `width - 6` values for each of the
+/// `height - 6` rows. Empty if the image has no room for a ring.
+fn contrast_map(image: &GrayImage, threshold: u8) -> Vec<u8> {
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    if width < 7 || height < 7 {
+        return Vec::new();
+    }
+    let mut map = vec![0u8; (width - 6) * (height - 6)];
+    map.par_chunks_mut(width - 6)
+        .enumerate()
+        .for_each(|(i, row)| ring_contrast(image.as_raw(), width, i + 3, threshold, row));
+    map
+}
+
+/// Calls `found` with the position of every value of `row` that is not 0.
+#[inline]
+fn for_each_set(row: &[u8], mut found: impl FnMut(usize)) {
+    for (i, eight) in row.chunks(8).enumerate() {
+        if eight.iter().fold(0, |a, b| a | b) != 0 {
+            for (j, _) in eight.iter().enumerate().filter(|(_, v)| **v != 0) {
+                found(8 * i + j);
+            }
+        }
+    }
+}
+
 /// FAST-9 corner detector
 /// Uses a 16-pixel Bresenham circle of radius 3
 /// A corner is detected if 9 contiguous pixels are all brighter or all darker
-pub fn fast_detect(image: &GrayImage, threshold: u8, max_keypoints: usize) -> KeyPoints {
-    let width = image.width() as i32;
-    let height = image.height() as i32;
-    let mut keypoints = Vec::new();
-
-    // Bresenham circle of radius 3 - 16 points
-    let circle_offsets = CIRCLE_OFFSETS;
-
-    // Scan the image one row at a time, in parallel. Each pixel's verdict
-    // depends only on its own 16-pixel neighbourhood, so rows are independent;
-    // collecting per-row and concatenating in order preserves the exact
-    // raster-order output the serial loop produced, which the pyramid-level
-    // truncation and non-maximum suppression downstream rely on.
-    //
-    // This scan was the single largest cost in ORB detection: it runs once per
-    // pyramid level (8 per image) and measured 40 ms/frame on 640x480 TUM frames
-    // while descriptor extraction, which already parallelises, took the rest.
-    //
-    // Each pixel is first screened with OpenCV's high-speed test before the
-    // full ring is read: a run of 9 contiguous taps always contains tap 0 or
-    // tap 8 (they are 8 apart, so 7 taps lie strictly between them on either
-    // side) and likewise tap 4 or tap 12. A pixel failing that for both the
-    // brighter and the darker class cannot have a 9-run of either, so skipping
-    // it changes nothing. The survivors get the full 16-tap test as two 16-bit
-    // masks whose 9-runs are found with shifts of the ring doubled into 32
-    // bits; that is exactly "9 contiguous taps on the circular ring", the test
-    // `has_n_contiguous` performs.
-    let raw = image.as_raw();
-    let w = width as usize;
-    let ring: [isize; 16] = circle_offsets.map(|(dx, dy)| dy as isize * w as isize + dx as isize);
-    let mut rows: Vec<Vec<KeyPoint>> = (3..height - 3)
-        .into_par_iter()
-        .map(|y| {
-            let mut found: Vec<KeyPoint> = Vec::new();
-            let row = y as usize * w;
-            for x in 3..width - 3 {
-                let center = row + x as usize;
-                let p = raw[center];
-                let tap = |i: usize| raw[(center as isize + ring[i]) as usize];
-
-                let high_threshold = p.saturating_add(threshold);
-                let low_threshold = p.saturating_sub(threshold);
-                let class =
-                    |v: u8| ((v > high_threshold) as u32) | (((v < low_threshold) as u32) << 1);
-
-                // Bit 0: brighter, bit 1: darker.
-                let pair_08 = class(tap(0)) | class(tap(8));
-                let pair_412 = class(tap(4)) | class(tap(12));
-                if pair_08 & pair_412 == 0 {
-                    continue;
-                }
-
-                let mut bright = 0u32;
-                let mut dark = 0u32;
-                for (i, &off) in ring.iter().enumerate() {
-                    let v = raw[(center as isize + off) as usize];
-                    bright |= ((v > high_threshold) as u32) << i;
-                    dark |= ((v < low_threshold) as u32) << i;
-                }
-
-                if has_9_contiguous_bits(bright) || has_9_contiguous_bits(dark) {
-                    found.push(KeyPoint::new(x as f64, y as f64));
-                }
-            }
-            found
-        })
-        .collect::<Vec<Vec<KeyPoint>>>();
-    for r in rows.iter_mut() {
-        keypoints.append(r);
-    }
-
-    if keypoints.len() > max_keypoints {
-        keypoints.truncate(max_keypoints);
-    }
-
-    KeyPoints { keypoints }
-}
-
-/// Whether the 16-tap ring mask (bit `i` set when tap `i` passes) holds 9
-/// contiguous set bits, wrapping from tap 15 back to tap 0.
 ///
-/// The ring is doubled into 32 bits so every circular run appears as a linear
-/// one; `r` then keeps a bit only where it starts a run of 2, 4, 8 and finally
-/// 9 set bits. The shifts fill with zeros, so no run is invented past bit 31.
-#[inline]
-fn has_9_contiguous_bits(mask: u32) -> bool {
-    let m = mask | (mask << 16);
-    let r = m & (m >> 1);
-    let r = r & (r >> 2);
-    let r = r & (r >> 4);
-    r & (m >> 8) != 0
+/// Corners come out in raster order, the first `max_keypoints` of them.
+pub fn fast_detect(image: &GrayImage, threshold: u8, max_keypoints: usize) -> KeyPoints {
+    let map = contrast_map(image, threshold);
+    let mut keypoints = Vec::new();
+    for (i, row) in map.chunks((image.width() as usize).max(7) - 6).enumerate() {
+        for_each_set(row, |x| {
+            keypoints.push(KeyPoint::new((x + 3) as f64, (i + 3) as f64));
+        });
+    }
+    keypoints.truncate(max_keypoints);
+    KeyPoints { keypoints }
 }
 
 /// Check if there are n contiguous pixels that are all brighter or all darker
@@ -284,41 +366,37 @@ const CIRCLE_OFFSETS: [(i32, i32); 16] = [
 /// `tests/fast_opencv_parity.rs` for the comparison with
 /// `cv2.FastFeatureDetector`. [`crate::orb`] detects with this function.
 pub fn fast_detect_opencv(image: &GrayImage, threshold: u8, nonmax_suppression: bool) -> KeyPoints {
-    let corners = fast_detect(image, threshold, usize::MAX).keypoints;
-    let keypoint = |x: usize, y: usize, response: f64| {
-        KeyPoint::new(x as f64, y as f64)
-            .with_size(7.0)
-            .with_response(response)
-    };
-    if !nonmax_suppression {
-        return KeyPoints {
-            keypoints: corners
-                .iter()
-                .map(|k| keypoint(k.x as usize, k.y as usize, 0.0))
-                .collect(),
-        };
-    }
-
-    let w = image.width() as usize;
-    let h = image.height() as usize;
-    // Score grid: 0 everywhere but at corners, like OpenCV's row buffers.
-    let mut score = vec![0u8; w * h];
-    for k in &corners {
-        let (x, y) = (k.x as usize, k.y as usize);
-        score[y * w + x] = corner_score_u8(image, x as i32, y as i32, threshold);
-    }
-    let keypoints = corners
-        .iter()
-        .filter_map(|k| {
-            let (x, y) = (k.x as usize, k.y as usize);
-            // Corners lie in [3, w - 3) x [3, h - 3), so all 8 neighbours
-            // are inside the grid.
-            let s = score[y * w + x];
-            let beats_all = (y - 1..=y + 1)
-                .flat_map(|ny| (x - 1..=x + 1).map(move |nx| (nx, ny)))
-                .filter(|&(nx, ny)| (nx, ny) != (x, y))
-                .all(|(nx, ny)| s > score[ny * w + nx]);
-            beats_all.then(|| keypoint(x, y, s as f64))
+    let map = contrast_map(image, threshold);
+    let n = (image.width() as usize).max(7) - 6;
+    // Beyond the first and the last row there is no corner.
+    let none = vec![0u8; n];
+    let rows: Vec<&[u8]> = map.chunks(n).collect();
+    let keypoints = (0..rows.len())
+        .into_par_iter()
+        .with_min_len(16)
+        .flat_map_iter(|i| {
+            let near = |i: Option<usize>| i.and_then(|i| rows.get(i)).copied().unwrap_or(&none);
+            let around = [near(i.checked_sub(1)), rows[i], near(Some(i + 1))];
+            let mut kept = Vec::new();
+            for_each_set(rows[i], |x| {
+                let s = rows[i][x];
+                // A score of 0 is that of any other pixel, so a corner needs more.
+                let suppressed = nonmax_suppression
+                    && (s == 1
+                        || around.iter().enumerate().any(|(dy, row)| {
+                            (x.saturating_sub(1)..(x + 2).min(n))
+                                .any(|nx| (dy, nx) != (1, x) && row[nx] >= s)
+                        }));
+                if !suppressed {
+                    let response = if nonmax_suppression { s - 1 } else { 0 };
+                    kept.push(
+                        KeyPoint::new((x + 3) as f64, (i + 3) as f64)
+                            .with_size(7.0)
+                            .with_response(f64::from(response)),
+                    );
+                }
+            });
+            kept
         })
         .collect();
     KeyPoints { keypoints }
@@ -1017,17 +1095,25 @@ mod tests {
     }
 
     #[test]
-    fn nine_run_bit_test_matches_has_n_contiguous_for_every_ring() {
-        // Every brighter pattern of the ring: bit i of `mask` makes tap i
-        // bright (255) against a centre of 128; the rest equal the centre.
-        for mask in 0u32..(1 << 16) {
-            let ring: [u8; 16] =
-                std::array::from_fn(|i| if mask >> i & 1 == 1 { 255 } else { 128 });
-            assert_eq!(
-                has_9_contiguous_bits(mask),
-                has_n_contiguous(&ring, 128, 20, 9, true),
-                "mask {mask:#06x}"
-            );
+    fn block_contrast_matches_has_n_contiguous_for_every_ring() {
+        // Every pattern of the ring: bit k of a mask makes tap k differ from
+        // the centre by 100, the others by 20. A block takes BLOCK masks.
+        for first in (0..1usize << 16).step_by(BLOCK) {
+            for bright in [true, false] {
+                let value = |by: u8| if bright { 128 + by } else { 128 - by };
+                let taps: [[u8; BLOCK]; 16] = std::array::from_fn(|k| {
+                    std::array::from_fn(|i| value(if (first + i) >> k & 1 == 1 { 100 } else { 20 }))
+                });
+                let rows: [&[u8]; 16] = std::array::from_fn(|k| &taps[k][..]);
+                let mut contrast = [0u8; BLOCK];
+                block_contrast(0, &[128; BLOCK], &rows, 19, &mut contrast);
+                for (i, c) in contrast.into_iter().enumerate() {
+                    let ring = std::array::from_fn(|k| taps[k][i]);
+                    let corner = has_n_contiguous(&ring, 128, 99, 9, bright);
+                    let mask = first + i;
+                    assert_eq!(c, if corner { 100 } else { 20 }, "mask {mask:#06x}");
+                }
+            }
         }
     }
 

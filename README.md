@@ -102,7 +102,7 @@ python -c "import cv_native"
 | | `cv-3d` | Point clouds, normals, TSDF, meshing (Poisson, ball pivoting, alpha shapes) |
 | | `cv-pointcloud` | Lightweight point-cloud algorithms |
 | | `cv-registration` | ICP variants, FPFH, global registration |
-| | `cv-sfm`, `cv-slam` | Structure from motion, bundle adjustment, SLAM with ISAM2 |
+| | `cv-sfm`, `cv-slam` | Structure from motion, bundle adjustment, RGB-D, stereo and monocular SLAM with loop closing |
 | | `cv-localization` | Retrieval + 2-D/3-D matching + PnP localization |
 | | `cv-optimize` | Factor graphs, sparse solvers, ISAM2, Levenberg–Marquardt, `curve_fit` |
 | Signals | `cv-signal` | Filters, FFT and resampling, SciPy-style |

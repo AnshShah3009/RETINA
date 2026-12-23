@@ -70,9 +70,10 @@ fn the_first_pair_makes_a_metric_map() {
     }
     errors.sort_by(f64::total_cmp);
     let part = |f: f64| errors[(f * errors.len() as f64) as usize];
-    // 0.01 and 0.07 when this was written.
-    assert!(part(0.5) < 0.02, "median {} px", part(0.5));
-    assert!(part(0.9) < 0.1, "9 of 10 within {} px", part(0.9));
+    // 0.03 and 0.14 when this was written. Of the strongest corners alone,
+    // half are within 0.01 and 90% within 0.07, but they leave parts of the image empty.
+    assert!(part(0.5) < 0.04, "median {} px", part(0.5));
+    assert!(part(0.9) < 0.2, "9 of 10 within {} px", part(0.9));
 }
 
 /// The sweep of `slam_bootstrap.rs`: 3 m to the right while turning, so that
@@ -113,7 +114,7 @@ fn a_stereo_sweep_has_metric_scale() {
         end.0 / end.1
     );
     assert!(
-        (3..=N / 2).contains(&map.keyframes.len()),
+        (3..=12).contains(&map.keyframes.len()),
         "{} keyframes",
         map.keyframes.len()
     );

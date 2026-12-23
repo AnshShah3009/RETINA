@@ -4057,7 +4057,7 @@ impl ComputeContext for CpuBackend {
 
                 for ti in 0..t_len {
                     let t_desc = &t_slice[ti * d_size..(ti + 1) * d_size];
-                    let dist = utils::hamming_dist(q_desc, t_desc);
+                    let dist = cv_core::hamming_distance(q_desc, t_desc);
 
                     if dist < best_dist {
                         second_best = best_dist;

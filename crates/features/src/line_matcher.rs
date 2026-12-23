@@ -49,7 +49,7 @@ impl LineMatcher {
             let mut best_idx = None;
 
             for (ti, t) in train.iter().enumerate() {
-                let dist = hamming_dist(&q.data, &t.data);
+                let dist = cv_core::hamming_distance(&q.data, &t.data);
                 if dist < best_dist {
                     best_dist = dist;
                     best_idx = Some(ti);
@@ -69,19 +69,6 @@ impl LineMatcher {
 
         matches
     }
-}
-
-/// Hamming distance; the maximum, which is never a match, between descriptors
-/// of different lengths.
-fn hamming_dist(a: &[u8], b: &[u8]) -> u32 {
-    if a.len() != b.len() {
-        return u32::MAX;
-    }
-    let mut dist = 0;
-    for i in 0..a.len() {
-        dist += (a[i] ^ b[i]).count_ones();
-    }
-    dist
 }
 
 #[cfg(test)]

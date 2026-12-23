@@ -30,22 +30,7 @@ pub use lsh::LshIndex;
 pub use vocabulary::Vocabulary;
 
 use cv_core::Descriptors;
-
-/// Hamming distance between two binary descriptors.
-///
-/// Different lengths are not comparable. Comparing only the overlapping prefix
-/// reported distance 0 for an 8-byte descriptor and a 32-byte descriptor that
-/// differed in every byte the short one does not have. A mismatch returns the
-/// maximum distance, which fails a ratio test and any distance threshold.
-pub(crate) fn hamming_distance(a: &[u8], b: &[u8]) -> u32 {
-    if a.len() != b.len() {
-        return u32::MAX;
-    }
-    a.iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x ^ y).count_ones())
-        .sum()
-}
+pub(crate) use cv_core::hamming_distance;
 
 /// Flatten a cv-core [`Descriptors`] collection into plain byte vectors.
 ///

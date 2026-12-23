@@ -110,6 +110,13 @@ impl Vocabulary {
         nearest(self.kind, &self.centroids, descriptor)
     }
 
+    /// The closest word to each descriptor, as [`Vocabulary::nearest_word`]
+    /// finds it, on several threads.
+    pub fn nearest_words<D: AsRef<[u8]>>(&self, descriptors: &[D]) -> Vec<u32> {
+        let descriptors: Vec<&[u8]> = descriptors.iter().map(|d| d.as_ref()).collect();
+        assign(self.kind, &self.centroids, &descriptors)
+    }
+
     /// Inverse document frequency of `word`, derived from training statistics.
     ///
     /// `idf = ln((n_train + 1) / (df + 1)) + 1`, where `df` is the number of
@@ -346,6 +353,15 @@ mod tests {
         let (word, dist) = vocab.nearest_word(&center0);
         assert_eq!(dist, 0, "centroid should coincide with the cluster center");
         assert_eq!(vocab.word(word), Some(center0.as_slice()));
+    }
+
+    #[test]
+    fn words_of_many_descriptors_are_the_words_of_each() {
+        let (descs, _) = make_clusters(32, 40, 5);
+        let vocab = Vocabulary::train(&descs, 12, 5, 7);
+        let one_by_one: Vec<u32> = descs.iter().map(|d| vocab.nearest_word(d).0).collect();
+        assert_eq!(vocab.nearest_words(&descs), one_by_one);
+        assert_eq!(vocab.nearest_words::<Vec<u8>>(&[]), Vec::<u32>::new());
     }
 
     #[test]

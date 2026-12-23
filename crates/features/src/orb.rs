@@ -129,6 +129,8 @@ pub struct Orb {
     pub scale_aware_descriptor: bool,
     patch_size: i32,
     fast_threshold: u8,
+    /// See [`Orb::with_even_spread`].
+    spread: Option<u8>,
 }
 
 /// Keypoint scoring method used to rank and filter ORB keypoints.
@@ -150,6 +152,7 @@ impl Default for Orb {
             scale_aware_descriptor: false,
             patch_size: 31,
             fast_threshold: 20,
+            spread: None,
         }
     }
 }
@@ -241,6 +244,41 @@ impl Orb {
         self
     }
 
+    /// Spread the keypoints over the image and the pyramid instead of keeping
+    /// the strongest, which is what OpenCV and [`Orb::default`] do.
+    ///
+    /// The strongest corners crowd together on the few objects with the most
+    /// contrast. A pose needs them all over the image, and a tracker needs some
+    /// left when those objects leave the view. Here every pyramid level gets a
+    /// share of [`Orb::n_features`] by its side length, and each level keeps the best
+    /// corner of every cell of a grid as fine as that share allows. A part of
+    /// the image without a corner at the normal FAST threshold may use corners
+    /// down to `low_threshold`.
+    pub fn with_even_spread(mut self, low_threshold: u8) -> Self {
+        self.spread = Some(low_threshold.max(1));
+        self
+    }
+
+    /// The FAST threshold corners are searched with.
+    fn search_threshold(&self) -> u8 {
+        self.spread
+            .map_or(self.fast_threshold, |low| low.min(self.fast_threshold))
+    }
+
+    /// The share of the keypoints each of `scales` gets, by its side length.
+    fn level_quotas(&self, scales: &[f32]) -> Vec<usize> {
+        let total: f32 = scales.iter().map(|s| 1.0 / s).sum();
+        let mut quotas: Vec<usize> = scales
+            .iter()
+            .map(|s| (self.n_features as f32 / s / total) as usize)
+            .collect();
+        let given = quotas.iter().fold(0usize, |sum, q| sum.saturating_add(*q));
+        if let Some(first) = quotas.first_mut() {
+            *first += self.n_features.saturating_sub(given);
+        }
+        quotas
+    }
+
     /// The scale factor actually in effect, after [`Orb::with_scale_factor`] clamped it.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
@@ -289,6 +327,8 @@ impl Orb {
         // The levels are independent and run in parallel. The per-level lists
         // are concatenated in level order, so the list handed to the response
         // sort below is the one a serial loop would build.
+        let scales: Vec<f32> = pyramid.iter().map(|l| l.scale).collect();
+        let quotas = self.level_quotas(&scales);
         let levels: Vec<Vec<KeyPoint>> = pyramid
             .par_iter()
             .enumerate()
@@ -305,22 +345,34 @@ impl Orb {
                 // beats its 8 neighbours. A greedy 5-pixel exclusion radius was
                 // used here before; it dropped real corners that sit next to a
                 // stronger one and moved others onto a neighbouring pixel.
-                let kps = fast::fast_detect_opencv(scaled, self.fast_threshold, true);
+                let kps = fast::fast_detect_opencv(scaled, self.search_threshold(), true);
 
                 // Bug 4 fix: if Harris scoring is selected, re-score with Harris
                 // response; the FAST score is already the keypoint's response.
                 // The response of each keypoint depends only on the level image, so
                 // this maps in parallel and preserves the input order.
-                let candidates = kps.keypoints;
+                let mut candidates = kps.keypoints;
+                let response = |kp: &KeyPoint| match self.score_type {
+                    ScoreType::Harris => compute_harris_response(scaled, kp.x as i32, kp.y as i32),
+                    ScoreType::Fast => kp.response,
+                };
+                if self.spread.is_some() {
+                    let size = scaled.dimensions();
+                    let border = f64::from(self.patch_size / 2);
+                    let strong = f64::from(self.fast_threshold);
+                    spread_evenly(
+                        &mut candidates,
+                        size,
+                        border,
+                        strong,
+                        quotas[level],
+                        response,
+                    );
+                }
                 candidates
                     .par_iter()
                     .map(|kp| {
-                        let response = match self.score_type {
-                            ScoreType::Harris => {
-                                compute_harris_response(scaled, kp.x as i32, kp.y as i32)
-                            }
-                            ScoreType::Fast => kp.response,
-                        };
+                        let response = response(kp);
 
                         KeyPoint::new(kp.x * scale as f64, kp.y * scale as f64)
                             .with_size(self.patch_size as f64 * scale as f64)
@@ -435,6 +487,74 @@ impl Orb {
     ) {
         group.run(|| self.compute_orientations(image, keypoints));
     }
+}
+
+/// Side of the cells that decide where weak corners are needed, in pixels.
+const WEAK_CORNER_CELL: f64 = 32.0;
+
+/// Reduce the corners of one pyramid level of `size` to `quota` that cover it
+/// evenly. `response` ranks corners that compete for a place.
+///
+/// The FAST score of a corner is its keypoint's response here. One below
+/// `strong` stays only if its surroundings have nothing better. Corners within
+/// `border` pixels of the edge cannot be described, so they take no place.
+fn spread_evenly(
+    corners: &mut Vec<KeyPoint>,
+    size: (u32, u32),
+    border: f64,
+    strong: f64,
+    quota: usize,
+    response: impl Fn(&KeyPoint) -> f64,
+) {
+    let (width, height) = (f64::from(size.0), f64::from(size.1));
+    let cell = |kp: &KeyPoint, side: f64| {
+        let columns = (width / side) as usize + 1;
+        (kp.y / side) as usize * columns + (kp.x / side) as usize
+    };
+    let cells = |side: f64| ((width / side) as usize + 1) * ((height / side) as usize + 1);
+
+    corners.retain(|kp| {
+        kp.x >= border && kp.y >= border && kp.x < width - border && kp.y < height - border
+    });
+    let mut has_strong = vec![false; cells(WEAK_CORNER_CELL)];
+    for kp in corners.iter().filter(|kp| kp.response >= strong) {
+        has_strong[cell(kp, WEAK_CORNER_CELL)] = true;
+    }
+    corners.retain(|kp| kp.response >= strong || !has_strong[cell(kp, WEAK_CORNER_CELL)]);
+    if corners.len() <= quota {
+        return;
+    }
+
+    // The coarsest grid that still has a corner in at least `quota` cells.
+    let occupied = |side: f64| {
+        let mut seen = vec![false; cells(side)];
+        for kp in corners.iter() {
+            seen[cell(kp, side)] = true;
+        }
+        seen.into_iter().filter(|s| *s).count()
+    };
+    let (mut fine, mut coarse) = (1u32, size.0.max(size.1) + 1);
+    while coarse - fine > 1 {
+        let middle = (fine + coarse) / 2;
+        if occupied(f64::from(middle)) >= quota {
+            fine = middle;
+        } else {
+            coarse = middle;
+        }
+    }
+    let side = f64::from(fine);
+    let mut best: Vec<Option<(f64, KeyPoint)>> = vec![None; cells(side)];
+    for kp in corners.iter() {
+        let r = response(kp);
+        let place = &mut best[cell(kp, side)];
+        if place.as_ref().is_none_or(|(b, _)| r > *b) {
+            *place = Some((r, *kp));
+        }
+    }
+    let mut best: Vec<(f64, KeyPoint)> = best.into_iter().flatten().collect();
+    best.sort_by(|a, b| b.0.total_cmp(&a.0));
+    best.truncate(quota);
+    *corners = best.into_iter().map(|(_, kp)| kp).collect();
 }
 
 /// Half-width of the intensity-centroid patch on rows `0..=half_patch` away from
@@ -589,6 +709,7 @@ pub fn detect_and_compute_ctx<S: Storage<u8> + cv_core::StorageFactory<u8> + 'st
         let mut all_descriptors = Vec::new();
 
         let brief_pattern = generate_gpu_brief_pattern(orb.patch_size);
+        let quotas = orb.level_quotas(&pyramid.scales);
 
         for (level, scaled_img) in pyramid.levels.iter().enumerate() {
             let scale = pyramid.scales[level];
@@ -599,7 +720,7 @@ pub fn detect_and_compute_ctx<S: Storage<u8> + cv_core::StorageFactory<u8> + 'st
                 scaled_img,
                 // Pyramid tensors are normalized to [0, 1] (the u8->f32 cast
                 // divides by 255), so keep the FAST threshold in the same units.
-                orb.fast_threshold as f32 / 255.0,
+                orb.search_threshold() as f32 / 255.0,
                 true,
             )
             .unwrap();
@@ -617,6 +738,26 @@ pub fn detect_and_compute_ctx<S: Storage<u8> + cv_core::StorageFactory<u8> + 'st
                     && kp.x < level_w as f32 - half_patch
                     && kp.y < level_h as f32 - half_patch
             });
+            if orb.spread.is_some() {
+                // The score here is the mean contrast of the ring, in [0, 1].
+                let mut corners: Vec<KeyPoint> = (0i32..)
+                    .zip(&kps_f32)
+                    .map(|(i, kp)| {
+                        KeyPoint::new(f64::from(kp.x), f64::from(kp.y))
+                            .with_response(f64::from(kp.response) * 255.0)
+                            .with_octave(i)
+                    })
+                    .collect();
+                let size = (level_w as u32, level_h as u32);
+                let strong = f64::from(orb.fast_threshold);
+                spread_evenly(&mut corners, size, 0.0, strong, quotas[level], |kp| {
+                    kp.response
+                });
+                kps_f32 = corners
+                    .iter()
+                    .map(|kp| kps_f32[kp.octave as usize])
+                    .collect();
+            }
             if kps_f32.is_empty() {
                 continue;
             }
@@ -893,6 +1034,18 @@ fn generate_steered_brief_pattern(patch_size: i32) -> Vec<(f32, f32, f32, f32)> 
         .collect()
 }
 
+/// `v` rounded to the nearest integer, ties to even, as OpenCV's `cvRound`.
+/// For `v` below 2^22 in magnitude.
+///
+/// Adding 1.5 * 2^23 leaves the integer in the low bits of the sum. Unlike
+/// `as i32`, which has to check for overflow and NaN, and `f32::round`, which is
+/// a library call before SSE4.1, this compiles to two vector instructions.
+#[inline(always)]
+fn round_to_i32(v: f32) -> i32 {
+    const SHIFT: f32 = 12_582_912.0;
+    (v + SHIFT).to_bits() as i32 - SHIFT.to_bits() as i32
+}
+
 /// Compute ORB descriptor with rotation
 fn compute_orb_descriptor(
     level: &Level,
@@ -946,52 +1099,51 @@ fn compute_orb_descriptor(
     let cos_a = angle_rad.cos() as f32;
     let sin_a = angle_rad.sin() as f32;
 
+    // The offsets of the sampled pixels, turned by the keypoint's angle and
+    // rounded, as OpenCV's ORB does (`cvRound`). Casting `cx + rx` truncated
+    // instead, which is direction-dependent: at 90 deg a pattern offset of 3
+    // lands at -3.0000000001 and snapped a whole pixel away, so a rotated patch
+    // no longer reproduced its descriptor.
+    //
+    // `pattern` is in base-patch units and is scaled to this keypoint's patch.
+    // Kept apart from the lookups so that it compiles to vector instructions.
+    let mut offsets = [[0i32; 4]; 256];
+    for (offset, &(x1, y1, x2, y2)) in offsets.iter_mut().zip(pattern) {
+        let turn_x =
+            |x: f32, y: f32| round_to_i32(cos_a * (x * level_scale) - sin_a * (y * level_scale));
+        let turn_y =
+            |x: f32, y: f32| round_to_i32(sin_a * (x * level_scale) + cos_a * (y * level_scale));
+        offset[0] = turn_x(x1, y1);
+        offset[1] = turn_y(x1, y1);
+        offset[2] = turn_x(x2, y2);
+        offset[3] = turn_y(x2, y2);
+    }
+
+    let raw = image.as_raw();
     let mut descriptor_data = vec![0u8; 32]; // 256 bits
-    let mut bit_idx = 0;
-    let mut byte_idx = 0;
-
-    for &(x1, y1, x2, y2) in pattern {
-        // `pattern` is in base-patch units; scale to this keypoint's patch.
-        let sx1 = x1 * level_scale;
-        let sy1 = y1 * level_scale;
-        let sx2 = x2 * level_scale;
-        let sy2 = y2 * level_scale;
-        let rx1 = cos_a * sx1 - sin_a * sy1;
-        let ry1 = sin_a * sx1 + cos_a * sy1;
-        let rx2 = cos_a * sx2 - sin_a * sy2;
-        let ry2 = sin_a * sx2 + cos_a * sy2;
-
-        // Round the rotated offset, as OpenCV's ORB does (`cvRound`). Casting
-        // `cx + rx` truncated instead, which is direction-dependent: at 90 deg
-        // a pattern offset of 3 lands at -3.0000000001 and snapped a whole
-        // pixel away, so a rotated patch no longer reproduced its descriptor.
-        let px1 = cx + rx1.round() as i32;
-        let py1 = cy + ry1.round() as i32;
-        let px2 = cx + rx2.round() as i32;
-        let py2 = cy + ry2.round() as i32;
-
-        let in_bounds = px1 >= 0
-            && px1 < width
-            && py1 >= 0
-            && py1 < height
-            && px2 >= 0
-            && px2 < width
-            && py2 >= 0
-            && py2 < height;
-
-        if in_bounds {
-            let val1 = image.get_pixel(px1 as u32, py1 as u32)[0];
-            let val2 = image.get_pixel(px2 as u32, py2 as u32)[0];
-
-            if val1 < val2 {
-                descriptor_data[byte_idx] |= 1 << bit_idx;
+    // The corners of the pattern reach beyond `half_patch` once turned. A test
+    // with a pixel outside the image leaves its bit 0.
+    let reach = offsets.iter().flatten().fold(0, |r, v| r.max(v.abs()));
+    if cx >= reach && cy >= reach && cx + reach < width && cy + reach < height {
+        let centre = (cy * width + cx) as isize;
+        let at = |x: i32, y: i32| raw[(centre + (y * width + x) as isize) as usize];
+        for (byte, tests) in descriptor_data.iter_mut().zip(offsets.chunks_exact(8)) {
+            for (bit, &[x1, y1, x2, y2]) in tests.iter().enumerate() {
+                *byte |= u8::from(at(x1, y1) < at(x2, y2)) << bit;
             }
         }
-        // Always advance bit position to keep alignment consistent across keypoints
-        bit_idx += 1;
-        if bit_idx == 8 {
-            bit_idx = 0;
-            byte_idx += 1;
+    } else {
+        let at = |x: i32, y: i32| {
+            let (x, y) = (cx + x, cy + y);
+            let inside = x >= 0 && y >= 0 && x < width && y < height;
+            inside.then(|| raw[(y * width + x) as usize])
+        };
+        for (byte, tests) in descriptor_data.iter_mut().zip(offsets.chunks_exact(8)) {
+            for (bit, &[x1, y1, x2, y2]) in tests.iter().enumerate() {
+                if let (Some(a), Some(b)) = (at(x1, y1), at(x2, y2)) {
+                    *byte |= u8::from(a < b) << bit;
+                }
+            }
         }
     }
 
@@ -1092,6 +1244,75 @@ mod tests {
 
     use image::{GrayImage, Luma};
 
+    /// Noise of full contrast on the left third, faint noise on the rest.
+    fn unevenly_textured() -> GrayImage {
+        let mut state = 7u32;
+        GrayImage::from_fn(640, 480, |x, _| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = state >> 24;
+            Luma([if x < 213 { noise } else { 110 + noise / 8 } as u8])
+        })
+    }
+
+    #[test]
+    fn an_even_spread_covers_the_image_and_the_pyramid() {
+        let image = unevenly_textured();
+        let share = |orb: &Orb, descriptors: &Descriptors| {
+            let right = descriptors
+                .descriptors
+                .iter()
+                .filter(|d| d.keypoint.x > 230.0)
+                .count();
+            assert!(descriptors.len() <= orb.n_features());
+            (right as f64 / descriptors.len() as f64, descriptors.len())
+        };
+        let strongest = Orb::new().with_n_features(1000);
+        let (_, descriptors) = strongest.detect_and_describe(&image);
+        assert_eq!(share(&strongest, &descriptors).0, 0.0);
+
+        let even = Orb::new().with_n_features(1000).with_even_spread(7);
+        let (_, descriptors) = even.detect_and_describe(&image);
+        let (right, n) = share(&even, &descriptors);
+        assert!(right > 0.4, "{right} of the keypoints on the faint part");
+        assert!(n > 900, "{n} keypoints");
+        for octave in 0..4 {
+            let on_level = descriptors
+                .descriptors
+                .iter()
+                .filter(|d| d.keypoint.octave == octave)
+                .count();
+            assert!(on_level > 80, "{on_level} on level {octave}");
+        }
+    }
+
+    #[test]
+    fn the_gpu_spreads_keypoints_like_the_cpu() {
+        use cv_hal::tensor_ext::TensorToGpu;
+        let registry = cv_runtime::registry().unwrap();
+        let Some(gpu) = registry.default_gpu() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let policy = cv_runtime::orchestrator::GroupPolicy::default();
+        let group =
+            cv_runtime::orchestrator::ResourceGroup::new("orb", gpu.id(), 1, None, policy).unwrap();
+        let device = group.device().unwrap();
+        let ComputeDevice::Gpu(ctx) = &device else {
+            panic!("a GPU group without a GPU");
+        };
+        let shape = cv_core::TensorShape::new(1, 480, 640);
+        let image: Tensor<u8, cv_core::storage::CpuStorage<u8>> =
+            Tensor::from_vec(unevenly_textured().into_raw(), shape).unwrap();
+        let image = image.to_gpu_ctx(ctx).unwrap();
+        let orb = Orb::new().with_n_features(1000).with_even_spread(7);
+        let (keypoints, descriptors) = detect_and_compute_ctx(&orb, &device, &group, &image);
+        assert_eq!(keypoints.len(), descriptors.len());
+        let right = keypoints.iter().filter(|kp| kp.x > 230.0).count();
+        let n = keypoints.len();
+        assert!(n > 900 && n <= 1000, "{n} keypoints");
+        assert!(right * 10 > 4 * n, "{right} of {n} on the faint part");
+    }
+
     fn create_checkerboard(size: u32, square_size: u32) -> GrayImage {
         let mut img = GrayImage::new(size, size);
         for y in 0..size {
@@ -1136,6 +1357,7 @@ mod tests {
             scale_aware_descriptor: false,
             patch_size: 31,
             fast_threshold: 20,
+            spread: None,
         }
     }
 

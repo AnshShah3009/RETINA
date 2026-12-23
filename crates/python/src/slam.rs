@@ -1,12 +1,12 @@
 //! `cv_native.slam`: visual SLAM (cv-slam).
 
 use cv_core::CameraIntrinsics;
-use numpy::{PyArray1, PyArray2};
+use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods};
 use pyo3::prelude::*;
 
 use crate::errors::Error;
 use crate::helpers::{
-    Gray, index_array, matrix_to_py, pinhole, read, run, size as checked_size, value_error,
+    Gray, index_array, matrix_to_py, pinhole, read, require, run, size as checked_size, value_error,
 };
 use crate::runtime;
 
@@ -72,18 +72,8 @@ impl Slam {
         image: &Bound<'py, PyAny>,
         depth: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<i64>>)> {
-        let gray = Gray::read("image", image)?.image;
+        let gray = self.frame("image", image)?;
         let shape = format!("({}, {})", self.height, self.width);
-        if gray.dimensions() != (self.width, self.height) {
-            return Err(value_error(
-                "image",
-                format!(
-                    "expected shape {shape}, got ({}, {})",
-                    gray.height(),
-                    gray.width()
-                ),
-            ));
-        }
         let depth = depth.map(|d| read::<f32>("depth", d, &shape)).transpose()?;
         let inner = &mut self.inner;
         let (pose, tracked) = run(py, "Slam.process_frame", || {
@@ -96,6 +86,83 @@ impl Slam {
         Ok((matrix_to_py(py, &pose.matrix())?, index_array(py, tracked)))
     }
 
+    /// Track one frame of a rectified stereo camera.
+    ///
+    /// Args:
+    ///     left: gray image, (H, W) uint8; the pose is that of this camera.
+    ///     right: gray image, (H, W) uint8, with every point on the same row as in `left`. Both
+    ///         cameras have the camera matrix of the tracker.
+    ///     baseline: distance between the cameras in metres. It gives the map its scale.
+    ///     max_disparity: largest shift between the images in pixels, which sets the nearest
+    ///         depth that can be measured, fx * baseline / max_disparity.
+    ///
+    /// Returns:
+    ///     (pose, tracked), as `process_frame` returns them. The first frame starts the map.
+    ///
+    /// Raises:
+    ///     RuntimeError: the frame has no pose.
+    #[pyo3(signature = (left, right, baseline, max_disparity=128))]
+    #[allow(clippy::type_complexity)]
+    fn process_stereo<'py>(
+        &mut self,
+        py: Python<'py>,
+        left: &Bound<'py, PyAny>,
+        right: &Bound<'py, PyAny>,
+        baseline: f64,
+        max_disparity: usize,
+    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<i64>>)> {
+        let (left, right) = (self.frame("left", left)?, self.frame("right", right)?);
+        let positive = baseline.is_finite() && baseline > 0.0;
+        require("baseline", baseline, positive, "a positive distance")?;
+        let width = self.width as usize;
+        require(
+            "max_disparity",
+            max_disparity,
+            (1..=width).contains(&max_disparity),
+            "1 to the image width",
+        )?;
+        let rig = cv_slam::StereoRig {
+            max_disparity,
+            ..cv_slam::StereoRig::new(baseline)
+        };
+        let inner = &mut self.inner;
+        let (pose, tracked) = run(py, "Slam.process_stereo", || {
+            inner
+                .process_stereo_images(&left, &right, &rig)
+                .map_err(Error::Runtime)
+        })?;
+        Ok((matrix_to_py(py, &pose.matrix())?, index_array(py, tracked)))
+    }
+
+    /// Poses of all frames so far, corrected by everything learned since.
+    ///
+    /// The map moves when it is adjusted and when a loop is closed, and the frames move with
+    /// it. `process_frame` returns what was known at the time; this is the better record of
+    /// the path.
+    ///
+    /// Returns:
+    ///     World-to-camera transforms, (N, 4, 4) float64, one for each call of `process_frame`
+    ///     and `process_stereo`. A frame that got no pose is all NaN.
+    fn trajectory<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<f64>>> {
+        let poses = self.inner.trajectory();
+        let mut out = Vec::with_capacity(16 * poses.len());
+        for pose in &poses {
+            match pose {
+                // nalgebra stores columns first; iterate the transpose to emit rows.
+                Some(pose) => out.extend(pose.matrix().transpose().iter().copied()),
+                None => out.extend([f64::NAN; 16]),
+            }
+        }
+        PyArray1::from_vec(py, out).reshape([poses.len(), 4, 4])
+    }
+
+    /// Number of loops closed so far.
+    #[getter]
+    fn num_loops(&self) -> usize {
+        let closer = self.inner.loop_closer.as_ref();
+        closer.map_or(0, |closer| closer.closures.len())
+    }
+
     /// Number of points in the map.
     #[getter]
     fn num_map_points(&self) -> usize {
@@ -106,6 +173,21 @@ impl Slam {
     #[getter]
     fn num_keyframes(&self) -> usize {
         self.inner.map.keyframes.len()
+    }
+}
+
+impl Slam {
+    /// A gray image of the size the tracker was made for.
+    fn frame(&self, name: &str, image: &Bound<'_, PyAny>) -> PyResult<image::GrayImage> {
+        let gray = Gray::read(name, image)?.image;
+        if gray.dimensions() == (self.width, self.height) {
+            return Ok(gray);
+        }
+        let (expected, got) = ((self.height, self.width), (gray.height(), gray.width()));
+        Err(value_error(
+            name,
+            format!("expected shape {expected:?}, got {got:?}"),
+        ))
     }
 }
 

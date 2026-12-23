@@ -213,6 +213,22 @@ def test_descriptors_turn_with_the_image(name):
     assert len(pairs) > 80 and np.mean(right) > 0.85
 
 
+def test_orb_spreads_keypoints_when_asked():
+    # One corner of the image has far more contrast than the rest.
+    rng = np.random.default_rng(4)
+    blocks = np.kron(rng.integers(0, 2, (30, 40)), np.ones((8, 8), int))
+    image = np.uint8(120 + 14 * blocks)
+    image[:80, :80] = 255 * blocks[:80, :80]
+
+    def outside(**options):
+        keypoints, descriptors = features.orb_detect_and_compute(image, 200, **options)
+        assert descriptors.shape == (len(keypoints), 32) and len(keypoints) <= 200
+        return np.mean((keypoints.xy > 90).any(axis=1))
+
+    assert outside() < 0.1
+    assert outside(even_spread=7) > 0.6
+
+
 def test_orb_keeps_at_most_n_features():
     keypoints, _ = features.orb_detect_and_compute(SCENE, 60)
     assert 0 < len(keypoints) <= 60

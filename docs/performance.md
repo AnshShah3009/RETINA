@@ -94,6 +94,65 @@ build, machine shared with other work:
 | 100 / 10,000 | 0 | 6.6 s | 107 ms |
 | 100 / 10,000 | 10 %, dropped | 14.2 s | 443 ms |
 
+## SLAM on TUM RGB-D
+
+`cv_slam::Slam` on whole sequences, December 2026, on the CPU (Ryzen AI 9 HX 370):
+
+```bash
+cargo run --release -p cv-slam --example tum_slam -- <sequence folder> [--mono] [--skip n]
+```
+
+ATE is the root mean square error of the camera centre after a rigid alignment (a
+similarity without depth), over the trajectory corrected at the end
+(`Slam::trajectory`). RANSAC and the keyframe choice make a run sensitive to where it
+starts, so each fr1 sequence was run from frames 0, 10, 20 and 30. The figure is the
+mean, with the range behind it. "Before" is the state of 22 December 2026, from
+frame 0. The last column is what the ORB-SLAM2 paper reports (arXiv:1610.06475),
+not a measurement of ours.
+
+| RGB-D | frames tracked before | ATE before | frames tracked | ATE | ORB-SLAM2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| fr1/xyz | not noted | 2.7 cm | all | 1.04 cm (1.02 to 1.05) | not in the table |
+| fr1/desk | 426 of 573 | 4.2 cm | all | 1.64 cm (1.60 to 1.70) | 1.6 cm |
+| fr1/room | 554 of 1352 | 9.9 cm | all | 6.7 cm (4.5 to 11.4) | 4.7 cm |
+| fr3/long_office_household | not measured | not measured | all 2488 | 1.1 cm (one run) | 1.0 cm |
+
+| images only | frames tracked before | ATE before | frames tracked | ATE |
+| --- | ---: | ---: | ---: | ---: |
+| fr1/xyz | 790 of 798 | 1.3 cm | 99 % | 1.0 cm |
+| fr1/desk | 42 of 613 | - | 76 to 99 % | 2.6, 3.4, 4.7 and 48 cm |
+| fr1/room | 340 of 1362 | - | 40 to 99 % | 8 to 54 cm |
+| fr3/long_office_household | not measured | not measured | 2564 of 2585 | 2.1 cm (one run) |
+
+With depth, the two office scenes are on a par with ORB-SLAM2 and fr1/room is not
+yet. Without depth, fast turns in fr1 still lose the camera or its scale: a lost
+tracker only looks for its pose in the map it has, and cannot start a second one.
+
+With 12 threads a frame of fr1/room takes 12 ms (median), 20 ms on average with the keyframes, and
+208 ms at worst, when a loop is closed. The images are 30 ms apart.
+
+What brought this about, in the order of what it was worth:
+
+- **Keypoints spread over the image** (`Orb::with_even_spread`). The 500 strongest
+  corners crowded on a few objects, and tracking ended when those left the view.
+- **A wider search from the last frame** before a frame counts as lost.
+- **Depth believed as far as a depth camera deserves**, 2.5 cm at 1 m and growing
+  with the square of the distance, at every sighting of a point. It was treated as
+  exact to 2 mm.
+- **Reprojection errors counted in units of the pyramid level** they were seen on.
+- **Rotations that stay rotations** (`Pose::new`, see the bug log): in long
+  sequences single keyframes flew off by metres.
+- **Speed**: ORB on one thread went from 27 to 10 ms per frame (vector instructions
+  for FAST, the pyramid and the descriptor, all bit-identical to before). The longest
+  frame went from 950 to 208 ms, since the loop search assigns each keyframe to its
+  visual words once and on several threads, and one distance between descriptors
+  that works on eight bytes at a time serves the whole workspace.
+
+Tried and dropped because they did not help on these sequences: fusing and culling
+RGB-D points, limiting matches to neighbouring pyramid levels, refreshing the
+descriptor of a point, a window of 20 keyframes, and a bundle adjustment of the whole
+map after an RGB-D loop (5.6 instead of 5.0 cm on fr1/room).
+
 ## What is still serial
 
 * The 8 ORB pyramid levels are still processed one after another; parallelising

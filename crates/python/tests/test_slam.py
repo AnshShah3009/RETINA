@@ -63,6 +63,27 @@ def test_rgbd_tracking_follows_the_camera(device):
     assert tracker.num_map_points >= len(tracked) and tracker.num_keyframes >= 1
 
 
+def test_stereo_tracking_and_the_trajectory():
+    tracker = slam.Slam((320, 240), CAMERA)
+    assert tracker.trajectory().shape == (0, 4, 4)
+    returned = []
+    for i in range(12):
+        center = np.array([0.02 * i, 0, 0.01 * i])
+        left, _, truth = render(center, 0)
+        right = render(center + [0.1, 0, 0], 0)[0]
+        pose, tracked = tracker.process_stereo(left, right, 0.1)
+        assert len(tracked) > 30
+        np.testing.assert_allclose(pose, truth, atol=0.05)
+        returned.append(pose)
+    with pytest.raises(RuntimeError):
+        tracker.process_frame(np.zeros_like(left))
+    poses = tracker.trajectory()
+    assert poses.shape == (13, 4, 4) and poses.dtype == np.float64
+    np.testing.assert_allclose(poses[:12], returned, atol=0.03)
+    assert np.isnan(poses[12]).all()
+    assert tracker.num_loops == 0
+
+
 def test_the_first_frame_without_depth_has_no_pose():
     tracker = slam.Slam((320, 240), CAMERA)
     with pytest.raises(RuntimeError, match="no pose yet"):
@@ -84,6 +105,12 @@ def test_bad_input():
         tracker.process_frame(image, depth.astype(np.float64))
     with pytest.raises(ValueError, match=r"^depth: expected shape \(240, 320\)"):
         tracker.process_frame(image, depth[1:])
+    with pytest.raises(ValueError, match=r"^right: expected shape \(240, 320\)"):
+        tracker.process_stereo(image, image[1:], 0.1)
+    with pytest.raises(ValueError, match="^baseline: expected a positive distance, got -1"):
+        tracker.process_stereo(image, image, -1.0)
+    with pytest.raises(ValueError, match="^max_disparity: expected 1 to the image width"):
+        tracker.process_stereo(image, image, 0.1, 0)
     # An image without texture and a depth image without values are not a crash.
     with pytest.raises(RuntimeError):
         tracker.process_frame(np.zeros_like(image), np.zeros_like(depth))

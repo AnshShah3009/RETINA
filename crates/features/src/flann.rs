@@ -4,7 +4,7 @@
 //! k-means trees and randomized kd-trees for fast approximate matching.
 
 use crate::descriptor::Descriptors;
-use cv_core::{FeatureMatch, Matches};
+use cv_core::{FeatureMatch, Matches, hamming_distance};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -305,35 +305,6 @@ impl KdTree {
             }
         }
     }
-}
-
-/// Hamming distance between two binary descriptors.
-///
-/// Different lengths are not comparable. `zip` would stop at the shorter
-/// slice, so an 8-byte descriptor against a 32-byte one measured only the
-/// shared prefix and could report 0. That is a confident match between
-/// different kinds of descriptor, and a ratio test cannot repair a distance
-/// that was already wrong. A mismatch returns the maximum distance.
-fn hamming_distance(a: &[u8], b: &[u8]) -> u32 {
-    if a.len() != b.len() {
-        return u32::MAX;
-    }
-    // Eight bytes per popcount: the count of set bits in the XOR of two
-    // little-endian words is the sum of the counts of their bytes, so this is
-    // the byte-wise sum it replaces.
-    let (a_words, a_tail) = a.as_chunks::<8>();
-    let (b_words, b_tail) = b.as_chunks::<8>();
-    let words: u32 = a_words
-        .iter()
-        .zip(b_words)
-        .map(|(x, y)| (u64::from_le_bytes(*x) ^ u64::from_le_bytes(*y)).count_ones())
-        .sum();
-    words
-        + a_tail
-            .iter()
-            .zip(b_tail)
-            .map(|(x, y)| (x ^ y).count_ones())
-            .sum::<u32>()
 }
 
 /// FLANN-based matcher

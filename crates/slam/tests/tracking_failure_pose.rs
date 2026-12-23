@@ -52,6 +52,7 @@ fn frame_with_pose(pose: Pose) -> TrackingFrame<CpuStorage<u8>> {
             .expect("image tensor"),
         keypoints: KeyPoints::default(),
         descriptors: Descriptors::default(),
+        depths: Vec::new(),
         pose,
     }
 }

@@ -19,14 +19,15 @@ pub use types::{KeyFrame, MapPoint, WorldMap};
 
 use crate::tracking::Tracker;
 use cv_core::{CameraIntrinsics, Pose, Tensor, storage::CpuStorage};
+use std::sync::{Arc, RwLock, Weak};
 
 /// Tracking, mapping and loop closure in one: feed it frames, and it returns
 /// the pose of each and keeps the map.
 ///
 /// When the camera comes back to a place it has mapped, the drift since then is
 /// taken out of the map and out of the pose that is returned. Earlier poses are
-/// not sent again: read the corrected ones from the keyframes, and see
-/// [`LoopCloser::closures`] for what has been closed.
+/// not sent again: [`Slam::trajectory`] has all of them as the map now has them,
+/// and [`LoopCloser::closures`] tells what has been closed.
 pub struct Slam {
     pub map: WorldMap,
     pub tracker: Tracker,
@@ -35,6 +36,21 @@ pub struct Slam {
     /// [`Tracker::track_local_map`] too, so that a returning camera at least
     /// finds the old points by their projection.
     pub loop_closer: Option<LoopCloser>,
+    /// Every frame so far, `None` if it got no pose.
+    frames: Vec<Option<FramePlace>>,
+}
+
+/// Where a frame was, seen from the newest keyframe of its time. The keyframe
+/// moves when the map is adjusted, and takes the frame along.
+struct FramePlace {
+    keyframe: Weak<RwLock<KeyFrame>>,
+    /// Keyframe camera to frame camera.
+    from_keyframe: Pose,
+}
+
+fn keyframe_pose(keyframe: &RwLock<KeyFrame>) -> Pose {
+    let keyframe = keyframe.read().unwrap_or_else(|e| e.into_inner());
+    local_map::keyframe_world_to_camera(&keyframe.pose)
 }
 
 impl Slam {
@@ -49,7 +65,45 @@ impl Slam {
             tracker,
             intrinsics,
             loop_closer: Some(LoopCloser::new()),
+            frames: Vec::new(),
         }
+    }
+
+    /// World-to-camera pose of every frame so far, in order, with all that has
+    /// been learned since: the adjustment of the keyframes and the loops closed
+    /// after it. A frame without a pose is `None`, and so are the frames of a map
+    /// that has been cleared.
+    ///
+    /// The poses returned at the time are what a robot can act on; this is the
+    /// better record of the path, and what trajectory benchmarks score.
+    pub fn trajectory(&self) -> Vec<Option<Pose>> {
+        let pose = |place: &FramePlace| {
+            let keyframe = keyframe_pose(&*place.keyframe.upgrade()?);
+            Some(place.from_keyframe.compose(&keyframe))
+        };
+        self.frames
+            .iter()
+            .map(|place| place.as_ref().and_then(pose))
+            .collect()
+    }
+
+    /// Close a loop if there is one, and note where the frame was.
+    fn finish_frame(
+        &mut self,
+        tracked: Result<(Pose, Vec<usize>), String>,
+    ) -> Result<(Pose, Vec<usize>), String> {
+        let tracked = tracked.map(|tracked| self.close_loop(tracked));
+        let place = tracked.as_ref().ok().and_then(|(pose, _)| {
+            let keyframe = self.map.keyframes.last()?;
+            Some(FramePlace {
+                keyframe: Arc::downgrade(keyframe),
+                from_keyframe: pose.compose(&keyframe_pose(keyframe).inverse()),
+            })
+        });
+        self.frames.push(place);
+        // Clear pooled buffers to avoid accumulation
+        cv_hal::buffer_utils::global_pool().clear();
+        tracked
     }
 
     /// Look for a loop if the frame became a keyframe, and correct the pose
@@ -96,12 +150,7 @@ impl Slam {
 
         // Front-end tracking
         let res = self.tracker.process_frame(&tensor, &mut self.map);
-        let res = res.map(|tracked| self.close_loop(tracked));
-
-        // Clear pooled buffers to avoid accumulation
-        cv_hal::buffer_utils::global_pool().clear();
-
-        res
+        self.finish_frame(res)
     }
 
     /// Track one RGB-D frame. `depth` is row-major metric depth (camera z),
@@ -130,9 +179,7 @@ impl Slam {
         let res = self
             .tracker
             .process_frame_with_depth(&tensor, &depth, &mut self.map);
-        let res = res.map(|tracked| self.close_loop(tracked));
-        cv_hal::buffer_utils::global_pool().clear();
-        res
+        self.finish_frame(res)
     }
 
     /// Track one rectified stereo pair. The first one bootstraps a metric map.
@@ -152,8 +199,6 @@ impl Slam {
         let res = self
             .tracker
             .process_stereo_frame(&left, &right, rig, &mut self.map);
-        let res = res.map(|tracked| self.close_loop(tracked));
-        cv_hal::buffer_utils::global_pool().clear();
-        res
+        self.finish_frame(res)
     }
 }
