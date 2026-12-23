@@ -21,10 +21,17 @@ def make_wall():
 WALL = make_wall()
 
 
-def render(center, angle):
-    """Image, depth and world-to-camera transform of a camera that turned about y."""
+def render(center, angle, k1=0.0):
+    """Image, depth and world-to-camera transform of a camera that turned about y.
+
+    `k1` is the radial coefficient of its lens."""
     y, x = np.mgrid[:240, :320]
-    rays = np.stack([(x - 160) / 400, (y - 120) / 400, np.ones_like(x, float)], axis=-1)
+    x, y = (x - 160) / 400, (y - 120) / 400
+    ideal_x, ideal_y = x, y
+    for _ in range(50 if k1 else 0):
+        scale = 1 + k1 * (ideal_x**2 + ideal_y**2)
+        ideal_x, ideal_y = x / scale, y / scale
+    rays = np.stack([ideal_x, ideal_y, np.ones_like(x)], axis=-1)
     c, s = np.cos(angle), np.sin(angle)
     rotation = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
     rays = rays @ rotation.T
@@ -97,27 +104,13 @@ def test_a_camera_that_was_covered_goes_on_in_a_new_part():
     assert tracker.trajectory()[1].tolist() == [0] + [-1] * 11 + [1]
 
 
-def through_lens(k1, *images):
-    """What a lens with one radial coefficient makes of rendered images."""
-    y, x = np.mgrid[:240, :320]
-    xd, yd = (x - 160) / 400, (y - 120) / 400
-    ideal_x, ideal_y = xd, yd
-    for _ in range(50):
-        scale = 1 + k1 * (ideal_x**2 + ideal_y**2)
-        ideal_x, ideal_y = xd / scale, yd / scale
-    u, v = ideal_x * 400 + 160, ideal_y * 400 + 120
-    u, v = np.rint(u).astype(int), np.rint(v).astype(int)
-    inside = (u >= 0) & (u < 320) & (v >= 0) & (v < 240)
-    return [np.where(inside, i[v.clip(0, 239), u.clip(0, 319)], 0).astype(i.dtype) for i in images]
-
-
 def test_the_lens_is_corrected():
     def error(**lens):
         tracker = slam.Slam((320, 240), CAMERA, **lens)
         worst = 0.0
         for i in range(8):
-            image, depth, truth = render(np.array([0.05 * i, 0.0, 0.0]), 0.01 * i)
-            pose, _ = tracker.process_frame(*through_lens(-0.4, image, depth))
+            image, depth, truth = render(np.array([0.05 * i, 0.0, 0.0]), 0.01 * i, k1=-0.4)
+            pose, _ = tracker.process_frame(image, depth)
             worst = max(worst, np.linalg.norm(pose[:3, 3] - truth[:3, 3]))
         return worst
 
