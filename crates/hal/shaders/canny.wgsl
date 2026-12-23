@@ -25,8 +25,8 @@ struct Params {
     high: i32,
     l2: u32,
     tg22: i32,
-    _pad0: u32,
-    _pad1: u32,
+    finite_only: u32,
+    _pad: u32,
 }
 
 @group(0) @binding(3) var<uniform> params: Params;
@@ -48,6 +48,22 @@ fn pixel(x: i32, y: i32) -> i32 {
     return i32(clamp(round(v), 0.0, 255.0));
 }
 
+// Whether every value under the Sobel window is finite, by the bits: float
+// comparisons may assume finite math.
+fn finite_around(x: i32, y: i32) -> bool {
+    for (var j = y - 1; j <= y + 1; j++) {
+        for (var i = x - 1; i <= x + 1; i++) {
+            let ix = u32(clamp(i, 0, i32(params.width) - 1));
+            let iy = u32(clamp(j, 0, i32(params.height) - 1));
+            let bits = bitcast<u32>(input_data[iy * params.width + ix]);
+            if ((bits & 0x7f800000u) == 0x7f800000u) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 @compute @workgroup_size(256)
 fn sobel(
     @builtin(global_invocation_id) gid: vec3<u32>,
@@ -59,6 +75,10 @@ fn sobel(
     }
     let x = i32(i % params.width);
     let y = i32(i / params.width);
+    if (params.finite_only != 0u && !finite_around(x, y)) {
+        grad_out[i] = 0u;
+        return;
+    }
 
     let p00 = pixel(x - 1, y - 1);
     let p01 = pixel(x, y - 1);

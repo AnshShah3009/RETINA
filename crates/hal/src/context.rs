@@ -192,7 +192,27 @@ pub trait ComputeContext: Send + Sync {
         threshold: u32,
     ) -> Result<Vec<cv_core::HoughLine>>;
 
-    /// Execute Hough circle transform
+    /// Circles in a single-channel image, as `cv2.HoughCircles` with
+    /// `HOUGH_GRADIENT` finds them.
+    ///
+    /// `input` is the image itself, not its edges: Canny runs inside. Its values
+    /// are rounded and saturated to 0..=255. A pixel with an infinite or NaN
+    /// value next to it, or its own, is no edge.
+    ///
+    /// Radii are truncated to integers. `max_radius` 0 stands for the longer
+    /// side of the image, and one that is not above `min_radius` for
+    /// `min_radius + 2`. A circle needs more than `threshold` votes for its
+    /// centre and more than `threshold` edge pixels around it; the latter are
+    /// its `score`. The other parameters are those of
+    /// [`HoughCirclesParams::default`]; the backends take them all in
+    /// [`crate::cpu::hough_gradient::hough_circles`] and
+    /// [`crate::gpu_kernels::hough_circles::hough_circles_gradient`].
+    ///
+    /// The strongest circle comes first. All backends return the same.
+    ///
+    /// # Errors
+    ///
+    /// More than one channel, or a radius that is negative or NaN.
     fn hough_circles<
         T: Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
@@ -695,6 +715,62 @@ pub trait ComputeContext: Send + Sync {
         interpolation: Interpolation,
         border_mode: BorderMode<T>,
     ) -> Result<Tensor<T, S>>;
+}
+
+/// Parameters of the gradient Hough transform for circles, with the meaning
+/// that `cv2.HoughCircles(.., HOUGH_GRADIENT, ..)` gives them.
+///
+/// OpenCV turns a negative `maxRadius` into a search for centres alone; that is
+/// not available here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoughCirclesParams {
+    /// Pixels per cell of the grid that centres are counted in, at least 1.
+    /// Smaller positive values count as 1.
+    pub dp: f32,
+    /// Least distance between the centres of two circles. The one with fewer
+    /// votes goes.
+    pub min_dist: f32,
+    /// Upper threshold of Canny (`param1`); the lower one is half of it.
+    pub canny_threshold: u32,
+    /// Votes that a centre and a radius must exceed (`param2`).
+    pub acc_threshold: u32,
+    pub min_radius: u32,
+    /// 0 for the longer side of the image. `min_radius + 2` if it is positive
+    /// and not above `min_radius`.
+    pub max_radius: u32,
+}
+
+impl Default for HoughCirclesParams {
+    /// OpenCV's defaults, and a `min_dist` of 10, for which it has none.
+    fn default() -> Self {
+        Self {
+            dp: 1.0,
+            min_dist: 10.0,
+            canny_threshold: 100,
+            acc_threshold: 100,
+            min_radius: 0,
+            max_radius: 0,
+        }
+    }
+}
+
+impl HoughCirclesParams {
+    /// The parameters of [`ComputeContext::hough_circles`].
+    pub(crate) fn with_radii(min_radius: f32, max_radius: f32, threshold: u32) -> Result<Self> {
+        for radius in [min_radius, max_radius] {
+            if radius.is_nan() || radius < 0.0 {
+                return Err(crate::Error::InvalidInput(format!(
+                    "hough_circles: a radius cannot be {radius}"
+                )));
+            }
+        }
+        Ok(Self {
+            acc_threshold: threshold,
+            min_radius: min_radius as u32,
+            max_radius: max_radius as u32,
+            ..Self::default()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

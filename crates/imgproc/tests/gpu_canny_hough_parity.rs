@@ -1,6 +1,6 @@
-//! GPU `canny` / `hough_lines` must return exactly what the CPU paths return
-//! (which match OpenCV 4.13 - see canny_opencv_parity.rs and
-//! hough_opencv_parity.rs).
+//! GPU `canny` / `hough_lines` / `hough_circles` must return exactly what the
+//! CPU paths return (which match OpenCV 4.13 - see canny_opencv_parity.rs and
+//! hough_opencv_parity.rs - and 5.1 for the circles).
 //!
 //! The `*_ctx` entry points try the GPU first on a GPU runner/group and fall
 //! back to the CPU on error, so a GPU-runner result that equals the CPU result
@@ -9,7 +9,10 @@
 
 use cv_hal::context::ComputeContext;
 use cv_hal::gpu::GpuContext;
-use cv_imgproc::hough::{hough_lines, hough_lines_ctx};
+use cv_imgproc::hough::{
+    HoughCirclesParams, hough_circles, hough_circles_ctx, hough_circles_gpu,
+    hough_circles_with_params_ctx, hough_lines, hough_lines_ctx,
+};
 use cv_imgproc::{CannyOptions, canny_with_options_ctx};
 use cv_runtime::orchestrator::{ResourceGroup, RuntimeRunner};
 use image::GrayImage;
@@ -313,4 +316,67 @@ fn gpu_hough_lines_match_cpu_on_canny_edges_of_a_scene() {
     }
     // Default entry point too (whatever the default group is).
     let _ = hough_lines(&edges, 1.0, theta(180.0), 80).unwrap();
+}
+
+/// Four disks of `(x, y, radius, value)`, on both devices and by default.
+///
+/// The CPU path used to vote in an accumulator for every radius, so that no cell
+/// had enough votes here and it found nothing. The GPU path had other edges and
+/// no least distance between circles and found 5. OpenCV finds 3.
+#[test]
+fn hough_circles_match_opencv_on_every_path() {
+    let shapes = [
+        (30, 40, 14, 255),
+        (88, 35, 22, 120),
+        (60, 78, 11, 200),
+        (120, 90, 19, 90),
+    ];
+    let img = GrayImage::from_fn(131, 101, |x, y| {
+        let (x, y) = (x as i32, y as i32);
+        let inside = |s: &&(i32, i32, i32, u8)| (x - s.0).pow(2) + (y - s.1).pow(2) <= s.2 * s.2;
+        image::Luma([shapes.iter().find(inside).map_or(0, |s| s.3)])
+    });
+    // cv2.HoughCirclesWithAccumulator (5.1.0) of this image, HOUGH_GRADIENT:
+    // dp=1, minDist=10, param1=100, param2=12, minRadius=5, maxRadius=30
+    let plain = [
+        (88.5, 35.5, 21.7, 59),
+        (30.5, 40.5, 14.7, 39),
+        (60.5, 78.5, 11.6, 33),
+    ];
+    // dp=1.5, minDist=20, param1=150, param2=15, minRadius=10, maxRadius=25
+    let coarse = [
+        (87.75, 35.25, 22.3, 111),
+        (120.75, 90.75, 19.75, 53),
+        (30.75, 39.75, 13.0, 43),
+        (60.75, 78.75, 11.65, 37),
+    ];
+    let params = HoughCirclesParams {
+        dp: 1.5,
+        min_dist: 20.0,
+        canny_threshold: 150,
+        acc_threshold: 15,
+        min_radius: 10,
+        max_radius: 25,
+    };
+    let values = |circles: Vec<cv_core::HoughCircle>| -> Vec<_> {
+        circles.iter().map(|c| (c.cx, c.cy, c.r, c.score)).collect()
+    };
+    assert_eq!(values(hough_circles(&img, 5.0, 30.0, 12)), plain);
+    let mut groups = vec![cpu_group()];
+    if let Some(gpu) = gpu() {
+        groups.push(gpu_group(gpu));
+        let found = hough_circles_gpu(gpu, &img, &params).expect("GPU circles kernel");
+        assert_eq!(values(found), coarse);
+    }
+    for group in &groups {
+        let found = hough_circles_ctx(&img, 5.0, 30.0, 12, group);
+        assert_eq!(values(found), plain);
+        let found = hough_circles_with_params_ctx(&img, &params, group).unwrap();
+        assert_eq!(values(found), coarse);
+        for (low, high) in [(f32::NAN, 9.0), (-1.0, 9.0), (1.0, f32::NAN)] {
+            assert!(hough_circles_ctx(&img, low, high, 1, group).is_empty());
+        }
+        let bad = HoughCirclesParams { dp: -1.0, ..params };
+        assert!(hough_circles_with_params_ctx(&img, &bad, group).is_err());
+    }
 }
