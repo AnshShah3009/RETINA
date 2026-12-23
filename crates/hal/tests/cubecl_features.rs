@@ -21,9 +21,11 @@ use std::time::{Duration, Instant};
 use cubecl::std::tensor::TensorHandle;
 use cubecl_wgpu::WgpuDevice;
 use cv_core::{CpuTensor, Descriptor, FeatureMatch, KeyPoint, Storage, Tensor, TensorShape};
-use cv_hal::context::{ComputeContext, StereoMatchMethod, StereoMatchParams, TemplateMatchMethod};
+use cv_hal::context::{
+    ComputeContext, HoughCirclesParams, StereoMatchMethod, StereoMatchParams, TemplateMatchMethod,
+};
 use cv_hal::cpu::template_match::match_template_f64;
-use cv_hal::cpu::{CpuBackend, canny_opencv};
+use cv_hal::cpu::{CpuBackend, canny_opencv, hough_gradient};
 use cv_hal::gpu::GpuContext;
 use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
 use cv_hal::gpu_kernels::cubecl_features as feat;
@@ -1633,116 +1635,85 @@ fn disks(h: usize, w: usize, disks: &[(i32, i32, i32)]) -> Vec<f32> {
         .collect()
 }
 
-/// `cv2.HoughCircles` finds these three on the same image, by another method:
-/// see the end of `generate.py`. Votes count edge pixels here, which are all
-/// pixels above 0, so the ring of the disk is drawn alone.
-#[test]
-fn hough_circles_are_where_opencv_finds_them() {
-    let (h, w) = (90, 120);
-    let truth = [(30, 40, 14), (85, 35, 22), (60, 70, 11)];
-    let outer = disks(h, w, &truth);
-    let inner = disks(h, w, &truth.map(|(x, y, r)| (x, y, r - 3)));
-    // Brighter outwards, so that the gradient points at the centre.
-    let ring: Vec<f32> = outer
-        .iter()
-        .zip(&inner)
-        .enumerate()
-        .map(|(i, (&o, &n))| {
-            let (x, y) = ((i % w) as f32, (i / w) as f32);
-            let near = truth
-                .iter()
-                .map(|&(cx, cy, _)| (x - cx as f32).hypot(y - cy as f32))
-                .fold(f32::MAX, f32::min);
-            if o > n { near } else { 0.0 }
-        })
-        .collect();
-    for (rt, ctx) in runtimes() {
-        let found = feat::hough_circles(&ctx, &image(&ctx, &ring, h, w), 8.0, 30.0, 60).unwrap();
-        for (x, y, r) in truth {
-            let near = found.iter().find(|c| {
-                (c.cx - x as f32).abs() <= 1.0
-                    && (c.cy - y as f32).abs() <= 1.0
-                    && (c.r - r as f32).abs() <= 2.0
-            });
-            assert!(near.is_some(), "{rt}: ({x}, {y}, {r}) not in {found:?}");
-        }
-    }
-}
-
+/// Beside `hough_circles_opencv_parity.rs`, which has the results of OpenCV:
+/// sizes around that of a tile, grids of other cells and thousands of circles.
 #[test]
 fn hough_circles_agree_with_the_cpu() {
-    let cpu = CpuBackend::new().unwrap();
     for (rt, ctx) in runtimes() {
         let mut found = 0;
         for (i, (h, w)) in SIZES.into_iter().chain([(150, 170)]).enumerate() {
             let (hi, wi) = (h as i32, w as i32);
             let round = disks(h, w, &[(wi / 2, hi / 2, 12), (wi / 3, hi / 4, 7)]);
-            let gray: Vec<f32> = blocks(30 + i as u32, h, w, 6)
+            let gray = blocks(30 + i as u32, h, w, 6);
+            let noisy: Vec<f32> = noise(50 + i as u32, h * w)
                 .iter()
-                .map(|&v| if v > 200.0 { v } else { 0.0 })
+                .map(|&v| f32::from(v) * 1.5 - 60.0)
                 .collect();
-            for (name, img) in [
-                ("disks", round),
-                ("blocks", gray),
-                ("full", vec![1.0; h * w]),
-            ] {
-                let on_cpu = cpu_tensor(img.clone(), h, w);
+            for (name, img) in [("disks", round), ("blocks", gray), ("noise", noisy)] {
                 let on_device = image(&ctx, &img, h, w);
-                for (low, high, threshold) in [
-                    (5.0, 15.0, 20),
-                    (0.0, 3.5, 1),
-                    (3.0, 60.0, 2),
-                    (f32::NAN, 2.0, 0),
-                    (8.0, 900.0, 40),
+                for (dp, min_radius, max_radius, acc_threshold) in [
+                    (1.0, 5, 15, 20),
+                    (1.0, 0, 3, 1),
+                    (1.7, 3, 60, 2),
+                    (0.5, 9, 9, 0),
+                    (3.3, 8, 900, 40),
+                    (1.0, 0, 0, 4),
                 ] {
-                    if h * w > 10_000 && threshold < 20 {
-                        // Minutes on the CPU.
-                        continue;
-                    }
-                    let want = cpu.hough_circles(&on_cpu, low, high, threshold).unwrap();
-                    let got = feat::hough_circles(&ctx, &on_device, low, high, threshold).unwrap();
-                    let label = format!("{rt}: {name} {h}x{w}, {low} to {high}, {threshold}");
+                    let params = HoughCirclesParams {
+                        dp,
+                        min_dist: 1.0,
+                        acc_threshold,
+                        min_radius,
+                        max_radius,
+                        ..Default::default()
+                    };
+                    let want = hough_gradient::hough_circles(&img, w, h, &params).unwrap();
+                    let got = feat::hough_circles_gradient(&ctx, &on_device, &params).unwrap();
+                    let label = format!("{rt}: {name} {h}x{w}, {params:?}");
                     found += want.len();
                     assert_eq!(circle_values(got), circle_values(want), "{label}");
                 }
             }
         }
-        assert!(found > 100, "{rt}: {found}");
-
-        // The left one of these two has an infinite gradient, the right one
-        // votes along the row.
-        let mut img = vec![0.0; 400];
-        img[10 * 20 + 10] = 1.0;
-        img[10 * 20 + 11] = f32::INFINITY;
-        let img = image(&ctx, &img, 20, 20);
-        let found = feat::hough_circles(&ctx, &img, 9.0, 10.0, 1).unwrap();
-        let places: Vec<_> = found.iter().map(|c| (c.cx, c.cy)).collect();
-        assert_eq!(places, [(1.0, 10.0), (2.0, 10.0)], "{rt}");
+        assert!(found > 1000, "{rt}: {found}");
     }
 }
 
-/// Far from the origin some centres lie closer to the middle between two pixels
-/// than the GPU can tell. Edges are few here, so that a single vote decides
-/// whether its pixel is a centre.
+/// Far from the origin, and at large radii, squared distances do not fit an
+/// `f32` and have to be rounded as on the CPU.
 #[test]
-fn hough_circles_count_votes_in_doubt_once() {
-    let cpu = CpuBackend::new().unwrap();
-    let (h, w) = (40, 2000);
+fn hough_circles_agree_with_the_cpu_at_large_radii() {
+    let (h, w) = (40, 9000);
     let (places, values) = (noise(91, h * w), noise(92, h * w));
-    // Pixels below 0 are no edges, but they give those a gradient.
     let img: Vec<f32> = (0..h * w)
-        .map(|i| match (i % 7, places[i]) {
-            (0, 254..) => 1.0,
-            _ => -f32::from(values[i]),
+        .map(|i| {
+            if places[i] >= 254 {
+                f32::from(values[i])
+            } else {
+                0.0
+            }
         })
         .collect();
-    let want = cpu
-        .hough_circles(&cpu_tensor(img.clone(), h, w), 1.0, 2000.0, 2)
-        .unwrap();
-    assert!(want.len() > 100, "{}", want.len());
-    for (rt, ctx) in runtimes() {
-        let got = feat::hough_circles(&ctx, &image(&ctx, &img, h, w), 1.0, 2000.0, 2).unwrap();
-        assert_eq!(circle_values(got), circle_values(want.clone()), "{rt}");
+    for dp in [1.0, 1.3] {
+        let params = HoughCirclesParams {
+            dp,
+            min_dist: 5.0,
+            acc_threshold: 6,
+            min_radius: 4000,
+            max_radius: 9000,
+            ..Default::default()
+        };
+        let want = hough_gradient::hough_circles(&img, w, h, &params).unwrap();
+        assert!(want.len() > 100, "{}", want.len());
+        for (rt, ctx) in runtimes() {
+            let on_device = image(&ctx, &img, h, w);
+            let got = feat::hough_circles_gradient(&ctx, &on_device, &params).unwrap();
+            assert_eq!(
+                circle_values(got),
+                circle_values(want.clone()),
+                "{rt}: {dp}"
+            );
+        }
     }
 }
 
@@ -1761,7 +1732,7 @@ fn hough_takes_empty_input_and_rejects_bad_input() {
         let circles = |img: &TensorHandle, low, high| feat::hough_circles(&ctx, img, low, high, 0);
         assert!(circles(&tensor(&[4, 0], 1.0), 1.0, 5.0).unwrap().is_empty());
         assert!(circles(&tensor(&[4, 4], 0.0), 1.0, 5.0).unwrap().is_empty());
-        for (low, high) in [(5.0, 5.0), (6.0, 5.0), (1.0, f32::NAN), (0.0, 1.0)] {
+        for (low, high) in [(-1.0, 5.0), (f32::NAN, 5.0), (1.0, f32::NAN)] {
             assert!(circles(&tensor(&[0, 4], 1.0), low, high).is_err());
         }
         assert!(circles(&tensor(&[2, 4, 4], 1.0), 1.0, 5.0).is_err());
@@ -2335,16 +2306,13 @@ fn timings_hough_circles() {
         })
         .collect();
     let img = disks(h, w, &drawn);
-    let edges = cpu_canny(&img, w, 100.0, 300.0, false);
-    // Votes go along the gradient, which a mask of 0 and 255 has too.
-    let count = edges.iter().filter(|&&v| v > 0.0).count();
-    println!("1920x1080 hough_circles, radii 10 to 40, {count} edge pixels");
-    let on_cpu = cpu_tensor(edges.clone(), h, w);
+    println!("1920x1080 hough_circles, radii 10 to 40");
+    let on_cpu = cpu_tensor(img.clone(), h, w);
     let cpu = CpuBackend::new().unwrap();
     let on_wgsl = on_cpu.to_gpu_ctx(wgsl).unwrap();
     let images: Vec<_> = runtimes
         .iter()
-        .map(|(_, ctx)| image(ctx, &edges, h, w))
+        .map(|(_, ctx)| image(ctx, &img, h, w))
         .collect();
     let mut contenders: Vec<(String, Box<dyn FnMut() + '_>)> = Vec::new();
     for ((rt, ctx), img) in runtimes.iter().zip(&images) {

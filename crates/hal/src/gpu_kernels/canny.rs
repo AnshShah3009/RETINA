@@ -26,23 +26,44 @@ struct CannyParams {
     high: i32,
     l2: u32,
     tg22: i32,
-    _pad0: u32,
-    _pad1: u32,
+    finite_only: u32,
+    _pad: u32,
+}
+
+/// Pooled buffers that [`canny_passes`] fills.
+pub(super) struct CannyBuffers {
+    /// dx in the low 16 bits and dy in the high 16 bits of a word per pixel.
+    pub(super) gradients: wgpu::Buffer,
+    /// A byte per pixel, 0 none, 1 weak, 2 strong.
+    pub(super) states: wgpu::Buffer,
+}
+
+impl CannyBuffers {
+    const GRADIENT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE;
+    const STATE_USAGE: wgpu::BufferUsages =
+        wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_SRC);
+
+    pub(super) fn recycle(self, ctx: &GpuContext) {
+        ctx.return_buffer(self.gradients, Self::GRADIENT_USAGE);
+        ctx.return_buffer(self.states, Self::STATE_USAGE);
+    }
 }
 
 /// Run Sobel + NMS + double threshold on the GPU over an f32 image buffer of
-/// `w * h` pixels and return the state map (0 none, 1 weak, 2 strong).
-fn canny_states(
+/// `w * h` pixels. `lo` and `hi` come from [`canny_thresholds`]. With
+/// `finite_only`, a pixel has no gradient if a value next to it, or its own,
+/// is infinite or NaN; otherwise those count as 0 or 255.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn canny_passes(
     ctx: &GpuContext,
     input: &wgpu::Buffer,
     w: usize,
     h: usize,
-    low: f64,
-    high: f64,
+    (lo, hi): (i64, i64),
     l2: bool,
-) -> Result<Vec<u8>> {
+    finite_only: bool,
+) -> CannyBuffers {
     let n = w * h;
-    let (lo, hi) = canny_thresholds(low, high, l2);
     let clamp_i32 = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     let params = CannyParams {
         width: w as u32,
@@ -51,8 +72,8 @@ fn canny_states(
         high: clamp_i32(hi),
         l2: l2 as u32,
         tg22: canny_tg22() as i32,
-        _pad0: 0,
-        _pad1: 0,
+        finite_only: finite_only as u32,
+        _pad: 0,
     };
     let params_buffer = ctx
         .device
@@ -62,11 +83,9 @@ fn canny_states(
             usage: wgpu::BufferUsages::UNIFORM,
         });
 
-    let grad_usage = wgpu::BufferUsages::STORAGE;
-    let state_usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
     let words = n.div_ceil(4);
-    let grad_buffer = ctx.get_buffer((n * 4) as u64, grad_usage);
-    let state_buffer = ctx.get_buffer((words * 4) as u64, state_usage);
+    let grad_buffer = ctx.get_buffer((n * 4) as u64, CannyBuffers::GRADIENT_USAGE);
+    let state_buffer = ctx.get_buffer((words * 4) as u64, CannyBuffers::STATE_USAGE);
 
     let source = include_str!("../../shaders/canny.wgsl");
     let sobel_pipeline = ctx.create_compute_pipeline(source, "sobel");
@@ -126,16 +145,34 @@ fn canny_states(
         );
     }
 
+    CannyBuffers {
+        gradients: grad_buffer,
+        states: state_buffer,
+    }
+}
+
+/// The state map of [`canny_passes`] on the host, a byte per pixel.
+fn canny_states(
+    ctx: &GpuContext,
+    input: &wgpu::Buffer,
+    w: usize,
+    h: usize,
+    low: f64,
+    high: f64,
+    l2: bool,
+) -> Result<Vec<u8>> {
+    let n = w * h;
+    let thresholds = canny_thresholds(low, high, l2);
+    let buffers = canny_passes(ctx, input, w, h, thresholds, l2, false);
     let packed: Result<Vec<u32>> =
         pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
             ctx.device.clone(),
             &ctx.queue,
-            &state_buffer,
+            &buffers.states,
             0,
-            words * 4,
+            n.div_ceil(4) * 4,
         ));
-    ctx.return_buffer(grad_buffer, grad_usage);
-    ctx.return_buffer(state_buffer, state_usage);
+    buffers.recycle(ctx);
     let packed = packed?;
 
     let mut states: Vec<u8> = bytemuck::cast_slice::<u32, u8>(&packed).to_vec();
