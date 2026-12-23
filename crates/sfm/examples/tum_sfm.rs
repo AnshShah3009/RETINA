@@ -53,7 +53,7 @@ REQUIRED:
 OPTIONS:
     --frames <N>          number of views handed to the mapper   [default: 20]
     --stride <S>          index step between consecutive views   [default: 8]
-    --features <K>        ORB features per frame                 [default: 1500]
+    --features <K>        ORB features per frame                 [default: 2000]
     --ratio <R>           Lowe ratio-test threshold              [default: 0.75]
     --window <W>          sequential pair window: view i pairs with
                           i+1..=i+W                             [default: 3]
@@ -89,8 +89,8 @@ OPTIONS:
     --seed-pair <A> <B>   force the seed pair (diagnostic)
     --min-parallax <D>    minimum triangulation parallax, degrees [default: 1.0]
     --max-reproj <P>      maximum observation reprojection, px    [default: 4.0]
-    --no-retriangulate    keep each landmark at the depth of the first two views
-                          that registered it (ablation switch)
+    --no-retriangulate    do not add sightings to landmarks after they are made
+                          (ablation switch)
     --pnp-iters <N>       PnP RANSAC iterations                  [default: 2000]
                                                                  [default: 0.25]
     --ba-every <N>        global bundle adjustment every N registrations (0 = never)
@@ -105,10 +105,10 @@ OPTIONS:
     --ba-iters <N>        local/global bundle-adjustment iterations per call
                                                                   [default: 10]
     --no-ba-final         skip the final bundle adjustment
-    --ba-robust           drop landmarks that do not fit in bundle adjustment
+    --ba-least-squares    adjust without the robust kernel
     --seed <S>            deterministic seed for the vocabulary  [default: 0]
-    --even-spread         spread the features over the image instead of taking
-                          the strongest corners
+    --strongest           take the strongest corners instead of spreading the
+                          features over the image
     --ignore-lens         do not correct the features for the lens
     --fx --fy --cx --cy   camera intrinsics overrides
                           [default: those of the TUM series in the name of --dir]
@@ -1368,7 +1368,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut contiguous_radius = 1.0f64;
     let mut frames = 60usize;
     let mut stride = 5usize;
-    let mut features = 1500usize;
+    let mut features = 2000usize;
     let mut ratio = 0.75f32;
     // Swept on TUM fr1_xyz and fr1_desk: a window of 5 is strictly better than
     // 3 on both (fr1_xyz 44/45 -> 45/45, fr1_desk 22.5% -> 62.5%). A 3-view
@@ -1395,11 +1395,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut local_ba_max_points = 800usize;
     let mut ba_iters = 10usize;
     let mut ba_final = true;
-    let mut ba_robust = false;
+    let mut ba_robust = true;
     let mut seed = 0u64;
     let (mut fx, mut fy, mut cx, mut cy) = (None, None, None, None);
     let mut use_lens = true;
-    let mut even_spread = false;
+    let mut even_spread = true;
     let mut repeat_check = false;
     let mut outcomes = false;
     let mut pairs = false;
@@ -1457,10 +1457,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             }
             "--ba-iters" => ba_iters = parse(&take(argv, &mut i, flag)?, flag)?,
             "--no-ba-final" => ba_final = false,
-            "--ba-robust" => ba_robust = true,
+            "--ba-least-squares" => ba_robust = false,
             "--seed" => seed = parse(&take(argv, &mut i, flag)?, flag)?,
             "--ignore-lens" => use_lens = false,
-            "--even-spread" => even_spread = true,
+            "--strongest" => even_spread = false,
             "--fx" => fx = Some(parse(&take(argv, &mut i, flag)?, flag)?),
             "--fy" => fy = Some(parse(&take(argv, &mut i, flag)?, flag)?),
             "--cx" => cx = Some(parse(&take(argv, &mut i, flag)?, flag)?),

@@ -1508,6 +1508,17 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | Bundle adjustment trusted a depth image to 2 mm at 1 m, ten times better than the sensor | ATE rose when depth was used at more sightings | `Tracker::depth_noise`, growing with the square of the distance |
 | Each time the loop search retrained its vocabulary it assigned every descriptor of every keyframe to a word twice, on one thread: a pause of up to 1 s | stage timers on fr1/room | assigned once, on several threads: 208 ms at worst |
 
+### Found by mapping TUM sequences with SfM
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| Local bundle adjustment left out every camera outside its window, so nothing held the window to the rest of the map: scale and rotation jumped between neighbouring views | relative poses of fr1/desk against the ground truth | the other cameras that see the same landmarks take part and stay fixed |
+| After each registration landmarks were triangulated anew from two views, which overwrote what the bundle adjustment had found | the same | landmarks keep their adjusted position and only gain observations |
+| Observations that disagreed with the adjusted map stayed in it for good | the same | dropped after each adjustment; a landmark with fewer than two views left is removed |
+| Seed pairs were ranked by how far the map might reach from them, which favoured neighbouring images with next to no baseline | the first pair of each run | ranked by good points times parallax |
+| The next view was registered in the order it was found, even with a dozen landmarks of unknown depth to hold it: fr1/desk was wrong by 10 degrees after one such view | support per registration | the view with the most support, weighted by parallax, goes first |
+| `tum_sfm` and `tum_benchmark` treated the images of TUM fr1 as free of distortion | fr1/desk registered 34 of 40 views, and 40 with the lens | `cv_calib3d::undistort_features` |
+
 ## A crash after the last line of a program
 
 Now and then a program that used an NVIDIA GPU dies with a segmentation fault
