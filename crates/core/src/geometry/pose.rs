@@ -17,15 +17,17 @@ impl Pose {
     /// Create a new Pose from a rotation matrix and translation vector
     /// Converts the rotation matrix to a quaternion internally
     ///
-    /// # Panics
-    /// The rotation matrix is assumed orthonormal (det = +1). A matrix with
-    /// scale, shear, or reflection is silently misconverted by
-    /// `from_matrix_unchecked`. Use [`Pose::try_new`] to validate.
+    /// The rotation matrix is assumed orthonormal (det = +1) up to rounding,
+    /// which is taken out. A matrix with scale, shear, or reflection is silently
+    /// misconverted. Use [`Pose::try_new`] to validate.
     pub fn new(rotation: Matrix3<f64>, translation: Vector3<f64>) -> Self {
+        // The conversion does not normalise. The quaternion of a matrix that was
+        // stored in `f32` is off unit length by the rounding, and going back
+        // and forth multiplies that error each time.
         let quat =
             UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(rotation));
         Self {
-            rotation: quat,
+            rotation: UnitQuaternion::new_normalize(quat.into_inner()),
             translation,
         }
     }
