@@ -160,6 +160,17 @@ that shares its memory with the CPU, 10 ms on others.
 off, which is only sensible on a GPU that nothing else uses.
 `GpuContext::set_slice_budget` does the same per device.
 
+## Ending a process
+
+NVIDIA's Vulkan driver compiles busy kernels a second time in the background, and
+crashes if the process ends meanwhile. `crates/hal/src/gpu/exit.rs` therefore
+destroys the devices in an exit handler, which waits for the compiler. CubeCL
+devices are covered when their client comes from `cubecl_proto::client_of` or a
+context's `from_device`, not from `device.client()`.
+
+Threads that use the GPU have to be joined before the process ends. The driver
+takes everything away from under them.
+
 Networks that `cv-dnn` runs on CUDA go through ONNX Runtime, which RETINA cannot
 split. A slow network holds up a desktop that the same GPU draws.
 

@@ -68,7 +68,7 @@ impl OptimizedContext {
     /// Build a context from a device.
     pub fn from_device(device: &cubecl::Device, use_fp16: bool) -> Self {
         Self {
-            client: device.client(),
+            client: proto::client_of(device),
             use_fp16,
             tile_size: 16,
         }

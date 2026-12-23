@@ -197,6 +197,8 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- A program no longer crashes when it ends while NVIDIA's Vulkan driver compiles
+  kernels in the background, on WGSL and CubeCL.
 - `registration_ransac_based_on_feature_matching` finds the alignment as often as
   Open3D. It used the 1000 closest feature matches only, and on clouds of 12000
   points at most 6 of those were right.

@@ -1485,6 +1485,12 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | `dense_icp_step` gave a different system on the CPU and the GPU. The GPU paired points outside the image with column or row 0 and ignored `max_angle`; the CPU compared the target normal with the view axis, which dropped floors and side walls | NumPy and Open3D on the same pair of depth images | one definition, held to 2e-5 of NumPy on both |
 | `hough_circles` had a different rule on the CPU, in the WGSL shader and in `cv-imgproc`, and none was OpenCV's: 159, 5 and 0 circles on an image where `cv2.HoughCircles` finds 3. An edge pixel next to a NaN or infinite value voted for the first column or row | comparison with cv2 5.1.0 | one transform after `HoughCirclesGradient` for all paths, equal to cv2 bit for bit; a pixel next to a non-finite value is no edge |
 
+### Found by reading core dumps
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| A GPU program sometimes died with SIGSEGV or SIGABRT after its work was done. NVIDIA's driver compiles busy kernels again on a thread of its own, and its exit handler frees what that thread uses. The global device was never destroyed, which would have waited for it | a test that printed `ok` and then crashed; 15 of 18 exits at that moment go wrong | an exit handler destroys the devices first: 0 of 18, and 0 of 24 with CubeCL |
+
 ### Found by comparing registration with Open3D 0.20
 
 | Defect | Found by | Fix |

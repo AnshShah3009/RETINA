@@ -1925,6 +1925,7 @@ dependencies = [
  "half",
  "hashbrown 0.17.2",
  "image",
+ "libc",
  "nalgebra",
  "ndarray",
  "ndarray-npy",
