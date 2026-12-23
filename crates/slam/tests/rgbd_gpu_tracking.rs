@@ -158,7 +158,7 @@ fn a_frame_without_depth_in_between_leaves_nothing_to_refine_against() {
     let (scene, path) = wall();
     let frames = render(&scene, &path[..4]);
     let mut map = WorldMap::new();
-    let mut with_depth = |gpu: &mut Tracker, map: &mut WorldMap, i: usize| {
+    let with_depth = |gpu: &mut Tracker, map: &mut WorldMap, i: usize| {
         let (image, depth) = &frames[i];
         gpu.process_frame_with_depth(image, depth, map).unwrap();
         gpu.depth_refinement.clone()

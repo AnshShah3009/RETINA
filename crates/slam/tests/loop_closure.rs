@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{Aabb, W, camera_pose, intrinsics, render, tracker};
+use common::{Aabb, H, W, camera_pose, intrinsics, render, tracker};
 use cv_core::storage::Storage;
 use cv_core::{CpuTensor, Descriptor, Descriptors, KeyPoint, KeyPoints, Pose, TypedPose};
 use cv_eval::{Alignment, Trajectory};
@@ -186,7 +186,7 @@ fn room() -> Vec<Aabb> {
 }
 
 /// An RGB-D camera walks round the room looking outwards. Its depth is wrong
-/// by up to 5% from one side of the image to the other, as after a poor
+/// by up to 15% from one side of the image to the other, as after a poor
 /// calibration, and that is what makes it drift.
 #[test]
 fn a_loop_in_a_room_takes_out_the_drift_of_an_rgbd_camera() {
@@ -200,7 +200,7 @@ fn a_loop_in_a_room_takes_out_the_drift_of_an_rgbd_camera() {
     let mut seq = sequence(&room(), on_circle, LAP + 10);
     for (_, depth) in &mut seq.frames {
         for (i, z) in depth.iter_mut().enumerate() {
-            *z *= 1.0 + 0.1 * ((i % W) as f32 / W as f32 - 0.5);
+            *z *= 1.0 + 0.3 * ((i % W) as f32 / W as f32 - 0.5);
         }
     }
 
@@ -213,27 +213,62 @@ fn a_loop_in_a_room_takes_out_the_drift_of_an_rgbd_camera() {
     assert_eq!(closed.closures().len(), 1, "{:?}", closed.closures());
     let found = &closed.closures()[0];
     assert!((LAP - 5..=LAP).contains(&closed.closed_at[0]));
-    assert!(found.matched <= 1 && found.merged_points > 100, "{found:?}");
+    assert!(found.matched <= 1 && found.merged_points > 50, "{found:?}");
     assert_eq!(found.correction.scaling(), 1.0, "depth is metric");
 
-    // 0.71 m and 0.18 m when this was written, on a lap of 9.4 m.
+    // 0.64 m and 0.37 m when this was written, on a lap of 9.4 m. The rest is
+    // the bent depth itself, which the loop does not show.
     let before = open.keyframe_error(&seq, Alignment::None);
     let after = closed.keyframe_error(&seq, Alignment::None);
     assert!(before > 0.5, "no drift to correct: {before} m");
     assert!(
-        after < 0.25,
+        after < 0.65 * before,
         "keyframes {before} m off, after closing {after} m"
     );
 
     // The frame that closed the loop reports the corrected pose, and the frames
-    // after it go on from there.
-    for i in closed.closed_at[0]..LAP + 10 {
+    // after it go on from there. Later the bent depth leads them away again.
+    for i in closed.closed_at[0]..LAP + 4 {
         let off = |run: &Run| {
             let p = run.poses[i].expect("tracked").translation;
             (p - seq.truth[i].translation).norm()
         };
-        assert!(off(&closed) < 0.5 * off(&open), "frame {i}");
+        assert!(off(&closed) < 0.25 * off(&open), "frame {i}");
     }
+
+    // The frames from before that were returned with the drift; the trajectory
+    // has every one of them corrected along with its keyframe.
+    let trajectory = closed.slam.trajectory();
+    assert_eq!(trajectory.len(), seq.truth.len());
+    let to_world = |p: Option<Pose>| p.expect("tracked").inverse();
+    let last: Vec<Pose> = trajectory.into_iter().map(to_world).collect();
+    let live: Vec<Pose> = closed.poses.iter().map(|p| p.expect("tracked")).collect();
+    let returned = error(&live, &seq.truth, Alignment::None);
+    let corrected = error(&last, &seq.truth, Alignment::None);
+    assert!(
+        corrected < 0.75 * returned,
+        "{returned} m, corrected {corrected} m"
+    );
+    assert!(
+        (corrected - after).abs() < 0.2 * after,
+        "{corrected} m, keyframes {after} m"
+    );
+}
+
+/// A frame without a pose has its place in the trajectory all the same, and a
+/// map that is gone takes its frames along.
+#[test]
+fn the_trajectory_has_one_entry_per_frame() {
+    let still = |i: usize| camera_pose(Vector3::new(0.01 * i as f64, 0.0, 0.0), 0.0, 0.0);
+    let seq = sequence(&room(), still, 4);
+    let mut slam = Run::new(&seq, true, true).slam;
+    let blank = image::GrayImage::new(W as u32, H as u32);
+    assert!(slam.process_image(&blank).is_err());
+    let poses = slam.trajectory();
+    assert_eq!(poses.len(), 5);
+    assert!(poses[..4].iter().all(Option::is_some) && poses[4].is_none());
+    slam.map = WorldMap::default();
+    assert!(slam.trajectory().iter().all(Option::is_none));
 }
 
 /// A monocular camera goes round a circle in front of a wall, facing it. The

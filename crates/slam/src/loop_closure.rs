@@ -66,10 +66,6 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 /// Map points two keyframes must share to be neighbours: enough to have been
 /// tracked from one to the other.
 const MIN_SHARED: usize = 15;
-/// Largest Hamming distance and ratio to the second best for a match without
-/// a pose to guide it.
-const MATCH_HAMMING: u32 = 64;
-const MATCH_RATIO: f64 = 0.8;
 /// Matches needed to try a pose, and inliers needed to go on with it.
 const MIN_MATCHES: usize = 15;
 /// Search radius (pixels) around a point projected with the first pose.
@@ -306,7 +302,7 @@ impl LoopCloser {
             let data: Vec<&[u8]> = slices(&kf.descriptors);
             let bow = BowVector::from_descriptors(index.database.vocabulary(), &data);
             index.norms.push(bow.norm_l2());
-            index.database.add(i, &data);
+            index.database.add_vector(i, bow);
         }
         index.database.build();
     }
@@ -322,13 +318,10 @@ impl LoopCloser {
         for i in covisible.neighbours(map, query) {
             connected.extend(covisible.neighbours(map, i));
         }
-        let bow = {
-            let kf = read(&map.keyframes[query]);
-            BowVector::from_descriptors(index.database.vocabulary(), &slices(&kf.descriptors))
-        };
+        let (_, bow) = &index.database.entries()[query];
         let mut scored: Vec<(usize, f32)> = index
             .database
-            .query(&bow, index.norms.len())
+            .query(bow, index.norms.len())
             .into_iter()
             .filter(|(i, _)| !connected.contains(i) && index.norms[*i] > 0.0)
             .map(|(i, s)| (i, s / index.norms[i]))
@@ -474,7 +467,7 @@ fn verify(
             .zip(&old.descriptors.descriptors)
             .filter_map(|(p, d)| p.map(|p| (p as usize, d.data.as_slice())))
             .collect();
-        let pairs = match_descriptors(&slices(&kf.descriptors), &with_point);
+        let pairs = local_map::match_descriptors(&slices(&kf.descriptors), &with_point);
         if pairs.len() < MIN_MATCHES {
             return None;
         }
@@ -497,8 +490,8 @@ fn verify(
         &coarse,
         GUIDED_RADIUS,
     );
-    let (object, image) = correspondences(map, &kf.descriptors, &pairs);
-    let (pose, inliers) = local_map::refine_pose(k, &coarse, &object, &image, INLIER_PX);
+    let seen = local_map::sightings(map, &kf.descriptors, &kf.depths, &pairs);
+    let (pose, inliers) = local_map::refine_pose(k, &coarse, &seen, INLIER_PX);
     let pairs: Vec<(usize, usize)> = pairs
         .into_iter()
         .zip(inliers)
@@ -541,34 +534,6 @@ fn verify(
         pairs,
         around,
     })
-}
-
-/// Mutual nearest neighbours under a ratio test: `(point, query index)`.
-fn match_descriptors(query: &[&[u8]], points: &[(usize, &[u8])]) -> Vec<(usize, usize)> {
-    let mut back = vec![(u32::MAX, usize::MAX); points.len()];
-    let mut forward = Vec::with_capacity(query.len());
-    for (qi, q) in query.iter().enumerate() {
-        let (mut best, mut second, mut at) = (u32::MAX, u32::MAX, usize::MAX);
-        for (pi, (_, d)) in points.iter().enumerate() {
-            let h = local_map::hamming(q, d);
-            if h < best {
-                (second, best, at) = (best, h, pi);
-            } else if h < second {
-                second = h;
-            }
-            if h < back[pi].0 {
-                back[pi] = (h, qi);
-            }
-        }
-        if best <= MATCH_HAMMING && f64::from(best) < MATCH_RATIO * f64::from(second) {
-            forward.push((at, qi));
-        }
-    }
-    forward
-        .into_iter()
-        .filter(|&(at, qi)| back[at].1 == qi)
-        .map(|(at, qi)| (points[at].0, qi))
-        .collect()
 }
 
 fn correspondences(
@@ -884,21 +849,5 @@ mod tests {
             observation_information(&k, &Vector3::new(0.0, 0.0, -1.0)),
             Matrix6::zeros()
         );
-    }
-
-    #[test]
-    fn matches_are_mutual_and_distinct() {
-        let bits =
-            |n: usize| -> Vec<u8> { (0..32).map(|i| if i * 8 < n { 0xff } else { 0 }).collect() };
-        let (zero, near, far) = (bits(0), bits(16), bits(200));
-        // The first query is closest to point 5, but the second is closer still.
-        let points = [(5, near.as_slice()), (9, far.as_slice())];
-        let query = [zero.as_slice(), near.as_slice()];
-        assert_eq!(match_descriptors(&query, &points), [(5, 1)]);
-        // Two points alike: no way to tell which.
-        let points = [(5, near.as_slice()), (6, near.as_slice())];
-        assert!(match_descriptors(&query, &points).is_empty());
-        assert!(match_descriptors(&query, &[]).is_empty());
-        assert!(match_descriptors(&[], &points).is_empty());
     }
 }

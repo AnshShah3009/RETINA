@@ -21,6 +21,7 @@ image = { workspace = true }
 
 [dev-dependencies]
 cv-eval = { workspace = true }
+cv-io = { workspace = true }
 futures = { workspace = true }
 
 [features]

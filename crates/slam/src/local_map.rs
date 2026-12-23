@@ -4,11 +4,11 @@
 //! culling of the points that produces.
 
 use crate::mapping::MapExt;
-use crate::types::{MapPoint, WorldMap};
-use cv_calib3d::{solve_pnp_refine, triangulate_points};
-use cv_core::{CameraIntrinsics, Pose, TypedPose};
+use crate::types::{FeatureDepth, MapPoint, WorldMap};
+use cv_calib3d::triangulate_points;
+use cv_core::{CameraIntrinsics, KeyPoint, Pose, TypedPose, hamming_distance};
 use cv_features::Descriptors;
-use nalgebra::{Matrix3, Matrix3x4, Point2, Point3, UnitQuaternion, Vector3};
+use nalgebra::{Matrix3, Matrix3x4, Matrix6, Point2, Point3, UnitQuaternion, Vector3, Vector6};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -38,17 +38,37 @@ const FUSE_HAMMING: u32 = 50;
 /// A point that still has only its creating observations by then is removed.
 const CULL_MIN_AGE: u64 = 2;
 
-pub(crate) fn hamming(a: &[u8], b: &[u8]) -> u32 {
-    // Same sentinel as `cv_core::Descriptor::hamming_distance`. `zip` stops at
-    // the shorter slice, so an 8-byte descriptor against a 32-byte one can
-    // report 0 and pass the fusion and triangulation caps. ORB descriptors
-    // are 32 bytes; this only fires when lengths are mixed. Building a
-    // `Descriptor` to call that method would copy both slices on the match
-    // path, so the check is inlined.
-    if a.len() != b.len() {
-        return u32::MAX;
+/// Largest Hamming distance and ratio to the second best for a match without
+/// a pose to guide it.
+const MATCH_HAMMING: u32 = 64;
+const MATCH_RATIO: f64 = 0.8;
+
+/// Mutual nearest neighbours under a ratio test: `(point, query index)`.
+pub(crate) fn match_descriptors(query: &[&[u8]], points: &[(usize, &[u8])]) -> Vec<(usize, usize)> {
+    let mut back = vec![(u32::MAX, usize::MAX); points.len()];
+    let mut forward = Vec::with_capacity(query.len());
+    for (qi, q) in query.iter().enumerate() {
+        let (mut best, mut second, mut at) = (u32::MAX, u32::MAX, usize::MAX);
+        for (pi, (_, d)) in points.iter().enumerate() {
+            let h = hamming_distance(q, d);
+            if h < best {
+                (second, best, at) = (best, h, pi);
+            } else if h < second {
+                second = h;
+            }
+            if h < back[pi].0 {
+                back[pi] = (h, qi);
+            }
+        }
+        if best <= MATCH_HAMMING && f64::from(best) < MATCH_RATIO * f64::from(second) {
+            forward.push((at, qi));
+        }
     }
-    a.iter().zip(b).map(|(x, y)| (x ^ y).count_ones()).sum()
+    forward
+        .into_iter()
+        .filter(|&(at, qi)| back[at].1 == qi)
+        .map(|(at, qi)| (points[at].0, qi))
+        .collect()
 }
 
 /// Pixel projection of a world point, or `None` behind the camera.
@@ -227,53 +247,162 @@ fn consider_projection_candidate(
     if (kps[qi] - uv).norm_squared() > r2 {
         return;
     }
-    let d = hamming(map_desc, query_desc);
+    let d = hamming_distance(map_desc, query_desc);
     if d < best.0 || (d == best.0 && qi < best.1) {
         *best = (d, qi);
     }
 }
 
-/// Levenberg-Marquardt pose refinement with inlier re-selection: refine on
-/// the points within `threshold_px`, re-select, repeat. Returns the pose and a
-/// per-correspondence inlier flag.
+/// Standard deviation of a feature's position in pixels: one pixel of the
+/// pyramid level it was found on. ORB gives the size of its patch there.
+pub(crate) fn feature_sigma(kp: &KeyPoint) -> f64 {
+    (kp.size / 31.0).max(1.0)
+}
+
+/// Where a frame sees a map point.
+pub(crate) struct Sighting {
+    pub point: Vector3<f64>,
+    pub uv: Point2<f64>,
+    /// See [`feature_sigma`].
+    pub sigma: f64,
+    pub depth: Option<FeatureDepth>,
+}
+
+/// Residuals in standard deviations, with their Huber thresholds: the 95 %
+/// bounds of the chi-square distribution for two and for one dimension.
+const HUBER_PIXEL: f64 = 2.447;
+const HUBER_DEPTH: f64 = 1.96;
+
+/// The pose that agrees best with `sightings`: Gauss-Newton with a robust cost,
+/// from `initial`. Returns a flag for each sighting whose pixel error is within
+/// `threshold` standard deviations.
 pub(crate) fn refine_pose(
     k: &CameraIntrinsics,
     initial: &Pose,
-    object: &[Point3<f64>],
-    image: &[Point2<f64>],
-    threshold_px: f64,
+    sightings: &[Sighting],
+    threshold: f64,
 ) -> (Pose, Vec<bool>) {
-    let inliers_of = |pose: &Pose| -> Vec<bool> {
-        object
+    let error = |pose: &Pose, s: &Sighting| reprojection_px(k, pose, &s.point, &s.uv) / s.sigma;
+    let agree = |pose: &Pose| -> Vec<bool> {
+        sightings
             .iter()
-            .zip(image)
-            .map(|(o, i)| reprojection_px(k, pose, &o.coords, i) < threshold_px)
+            .map(|s| error(pose, s) < threshold)
             .collect()
     };
-    let mut pose = *initial;
-    let mut inliers = inliers_of(&pose);
-    for _ in 0..3 {
-        let (o, i): (Vec<Point3<f64>>, Vec<Point2<f64>>) = object
+    let huber = |r: f64, at: f64| if r <= at { r * r } else { at * (2.0 * r - at) };
+    let depth_error = |c: &Vector3<f64>, d: &FeatureDepth| {
+        let scale = f64::from(d.weight) * k.fx / f64::from(d.z);
+        ((c.z - f64::from(d.z)) * scale, scale)
+    };
+    // A wrong match far off must not pull at all, so only what agrees counts,
+    // with some room for the pose to improve.
+    let cost = |pose: &Pose, used: &[bool]| -> f64 {
+        let of = |s: &Sighting| {
+            let c = pose.rotation * s.point + pose.translation;
+            let depth = s
+                .depth
+                .map_or(0.0, |d| huber(depth_error(&c, &d).0.abs(), HUBER_DEPTH));
+            huber(error(pose, s).min(1e6), HUBER_PIXEL) + depth
+        };
+        sightings
             .iter()
-            .zip(image)
-            .zip(&inliers)
-            .filter(|&(_, &ok)| ok)
-            .map(|((o, i), _)| (*o, *i))
-            .unzip();
-        if o.len() < 6 {
+            .zip(used)
+            .filter(|(_, u)| **u)
+            .map(|(s, _)| of(s))
+            .sum()
+    };
+    let mut pose = *initial;
+    let mut inliers = agree(&pose);
+    for _ in 0..4 {
+        if inliers.iter().filter(|ok| **ok).count() < 6 {
             break;
         }
-        match solve_pnp_refine(&pose, &o, &i, k, None, 20) {
-            Ok(p) => pose = p,
-            Err(_) => break,
+        let mut lambda = 1e-4;
+        let mut now = cost(&pose, &inliers);
+        for _ in 0..10 {
+            let mut h = Matrix6::<f64>::zeros();
+            let mut g = Vector6::<f64>::zeros();
+            for (s, _) in sightings.iter().zip(&inliers).filter(|(_, ok)| **ok) {
+                let turned = pose.rotation * s.point;
+                let c = turned + pose.translation;
+                if c.z <= 1e-9 {
+                    continue;
+                }
+                // R <- exp(w) R, t <- t + v moves c by w x turned + v.
+                let mut add = |row: Vector3<f64>, r: f64, w: f64| {
+                    let m = turned.cross(&row);
+                    let j = Vector6::new(m.x, m.y, m.z, row.x, row.y, row.z);
+                    h += w * j * j.transpose();
+                    g += w * r * j;
+                };
+                let (fx, fy) = (k.fx / s.sigma, k.fy / s.sigma);
+                let rx = fx * c.x / c.z + (k.cx - s.uv.x) / s.sigma;
+                let ry = fy * c.y / c.z + (k.cy - s.uv.y) / s.sigma;
+                let w = (HUBER_PIXEL / rx.hypot(ry)).min(1.0);
+                add(Vector3::new(fx, 0.0, -fx * c.x / c.z) / c.z, rx, w);
+                add(Vector3::new(0.0, fy, -fy * c.y / c.z) / c.z, ry, w);
+                if let Some(d) = &s.depth {
+                    let (r, scale) = depth_error(&c, d);
+                    add(
+                        Vector3::new(0.0, 0.0, scale),
+                        r,
+                        (HUBER_DEPTH / r.abs()).min(1.0),
+                    );
+                }
+            }
+            for i in 0..6 {
+                h[(i, i)] *= 1.0 + lambda;
+            }
+            let Some(step) = h.cholesky().map(|c| c.solve(&-g)) else {
+                break;
+            };
+            let turn = UnitQuaternion::from_scaled_axis(step.fixed_rows::<3>(0).into_owned());
+            let next = Pose::from_quat_translation(
+                turn * pose.rotation,
+                pose.translation + step.fixed_rows::<3>(3),
+            );
+            let then = cost(&next, &inliers);
+            if then < now {
+                let done = now - then < 1e-6 * now;
+                (pose, now, lambda) = (next, then, lambda * 0.1);
+                if done {
+                    break;
+                }
+            } else {
+                lambda *= 100.0;
+                if lambda > 1e4 {
+                    break;
+                }
+            }
         }
-        let next = inliers_of(&pose);
+        let next = agree(&pose);
         if next == inliers {
             break;
         }
         inliers = next;
     }
     (pose, inliers)
+}
+
+/// The sightings behind `(map index, descriptor index)` pairs, in order.
+pub(crate) fn sightings(
+    map: &WorldMap,
+    descriptors: &Descriptors,
+    depths: &[Option<FeatureDepth>],
+    pairs: &[(usize, usize)],
+) -> Vec<Sighting> {
+    pairs
+        .iter()
+        .map(|&(point, feature)| {
+            let kp = &descriptors.descriptors[feature].keypoint;
+            Sighting {
+                point: read_point(map, point).world_pos.coords.cast(),
+                uv: Point2::new(kp.x, kp.y),
+                sigma: feature_sigma(kp),
+                depth: depths.get(feature).copied().flatten(),
+            }
+        })
+        .collect()
 }
 
 /// Median depth of the map points a keyframe observes, in its own camera.
@@ -484,7 +613,7 @@ pub(crate) fn triangulate_new_points(
                     if sampson_precomputed(xt, &l, *ea_xy2) > epi_thr {
                         continue;
                     }
-                    let d = hamming(&dq.data, &old.descriptors.descriptors[*ti].data);
+                    let d = hamming_distance(&dq.data, &old.descriptors.descriptors[*ti].data);
                     if d < best.0 {
                         second = best.0;
                         best = (d, *ti);
@@ -714,7 +843,7 @@ pub(crate) fn fuse_points(
             if dist > FUSE_PX {
                 continue;
             }
-            let ham = hamming(&descriptor, desc);
+            let ham = hamming_distance(&descriptor, desc);
             if ham > FUSE_HAMMING {
                 continue;
             }
@@ -944,11 +1073,27 @@ mod tests {
     }
 
     #[test]
+    fn matches_are_mutual_and_distinct() {
+        let bits =
+            |n: usize| -> Vec<u8> { (0..32).map(|i| if i * 8 < n { 0xff } else { 0 }).collect() };
+        let (zero, near, far) = (bits(0), bits(16), bits(200));
+        // The first query is closest to point 5, but the second is closer still.
+        let points = [(5, near.as_slice()), (9, far.as_slice())];
+        let query = [zero.as_slice(), near.as_slice()];
+        assert_eq!(match_descriptors(&query, &points), [(5, 1)]);
+        // Two points alike: no way to tell which.
+        let points = [(5, near.as_slice()), (6, near.as_slice())];
+        assert!(match_descriptors(&query, &points).is_empty());
+        assert!(match_descriptors(&query, &[]).is_empty());
+        assert!(match_descriptors(&[], &points).is_empty());
+    }
+
+    #[test]
     fn unequal_lengths_are_not_a_zero_distance_match() {
         let short = [0u8; 8];
         let mut long = [0u8; 32];
         long[8..].fill(0xff);
-        let d = hamming(&short, &long);
+        let d = hamming_distance(&short, &long);
         assert!(
             d > FUSE_HAMMING && d > MAX_TRIANGULATION_HAMMING && d > MAX_PROJECTION_HAMMING,
             "mixed-length Hamming was {d}, under the fusion and triangulation caps"

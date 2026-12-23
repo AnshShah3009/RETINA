@@ -180,6 +180,7 @@ fn the_detector_output_cv_slam_pairs_is_index_parallel() {
         image: tensor.clone(),
         keypoints,
         descriptors,
+        depths: Vec::new(),
         pose: cv_core::Pose::default(),
     };
     assert_parallel("detector output", &frame);

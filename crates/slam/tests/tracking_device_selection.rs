@@ -213,6 +213,7 @@ fn a_failed_frame_reaches_loss_reporting_on_a_gpu_machine() {
         .expect("image tensor"),
         keypoints: cv_core::KeyPoints::default(),
         descriptors: cv_core::Descriptors::default(),
+        depths: Vec::new(),
         pose: previous,
     });
 
