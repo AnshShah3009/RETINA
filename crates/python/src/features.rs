@@ -402,6 +402,10 @@ fn detect_and_compute<'py>(
 ///     scale_factor: size ratio between pyramid levels, 1.2 to 2.
 ///     n_levels: number of pyramid levels.
 ///     fast_threshold: threshold of the FAST detector; lower finds more.
+///     even_spread: spread the keypoints over the image and the pyramid instead of keeping the
+///         strongest as OpenCV does, which crowd together. Good for tracking and for camera
+///         poses. The value is the FAST threshold for parts of the image without a corner at
+///         `fast_threshold`; 7 is a good choice.
 ///
 /// Returns:
 ///     (keypoints, descriptors): KeyPoints and (N, 32) uint8 to match with the "hamming"
@@ -415,7 +419,7 @@ fn detect_and_compute<'py>(
 ///     >>> descriptors.shape == (len(keypoints), 32)
 ///     True
 #[pyfunction]
-#[pyo3(signature = (image, n_features=500, scale_factor=1.2, n_levels=8, fast_threshold=20))]
+#[pyo3(signature = (image, n_features=500, scale_factor=1.2, n_levels=8, fast_threshold=20, even_spread=None))]
 fn orb_detect_and_compute<'py>(
     py: Python<'py>,
     image: &Bound<'py, PyAny>,
@@ -423,6 +427,7 @@ fn orb_detect_and_compute<'py>(
     scale_factor: f32,
     n_levels: usize,
     fast_threshold: u8,
+    even_spread: Option<u8>,
 ) -> PyResult<Features<'py>> {
     let scales = cv_features::orb::MIN_SCALE_FACTOR..=cv_features::orb::MAX_SCALE_FACTOR;
     require(
@@ -437,11 +442,14 @@ fn orb_detect_and_compute<'py>(
         (1..=32).contains(&n_levels),
         "1 to 32",
     )?;
-    let orb = cv_features::Orb::new()
+    let mut orb = cv_features::Orb::new()
         .with_n_features_opt_in(n_features)
         .with_scale_factor(scale_factor)
         .with_n_levels(n_levels)
         .with_fast_threshold(fast_threshold);
+    if let Some(low_threshold) = even_spread {
+        orb = orb.with_even_spread(low_threshold);
+    }
     detect_and_compute(py, "orb_detect_and_compute", image, 32, |image| {
         let (device, group) = (compute_device()?, group()?);
         Ok(cv_features::orb::detect_and_compute_ctx(

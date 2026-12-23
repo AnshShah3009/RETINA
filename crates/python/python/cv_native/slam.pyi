@@ -11,6 +11,16 @@ class Slam:
     def process_frame(
         self, image: NDArray[np.uint8], depth: NDArray[np.float32] | None = None
     ) -> tuple[NDArray[np.float64], NDArray[np.int64]]: ...
+    def process_stereo(
+        self,
+        left: NDArray[np.uint8],
+        right: NDArray[np.uint8],
+        baseline: float,
+        max_disparity: int = 128,
+    ) -> tuple[NDArray[np.float64], NDArray[np.int64]]: ...
+    def trajectory(self) -> NDArray[np.float64]: ...
+    @property
+    def num_loops(self) -> int: ...
     @property
     def num_map_points(self) -> int: ...
     @property

@@ -81,6 +81,16 @@ translation/rotation RMSE.
 For a monocular estimate against a metric ground truth, `--align sim3` recovers
 the scale that the estimate is missing; the reported `scale` is that estimate.
 
+### SLAM on a TUM RGB-D sequence
+
+```bash
+cargo run --release -p cv-slam --example tum_slam -- /data/tum/rgbd_dataset_freiburg1_desk
+```
+
+Runs `cv_slam::Slam` on the sequence and prints the frames tracked, ATE, RPE and time
+per frame; `--mono` leaves the depth out, `--save <folder>` writes trajectories that
+`cv-bench trajectory` reads. Results are in [performance.md](performance.md).
+
 ### Reconstruction evaluation
 
 ```bash

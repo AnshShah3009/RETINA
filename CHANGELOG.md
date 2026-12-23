@@ -97,8 +97,24 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   `cv_native.geometry.registration_ransac`; `registration_gnc` in Python takes the loss.
 - `cv-3d`: `KDTree::nearest_within`.
 
+- `cv-slam`: `Slam::trajectory` returns the pose of every frame, corrected by the
+  adjustments and loops that came after it; `Tracker::depth_noise`; the example
+  `tum_slam` runs and scores TUM RGB-D sequences.
+- `cv_native.slam.Slam`: `process_stereo`, `trajectory` and `num_loops`.
+- `cv-features`: `Orb::with_even_spread` spreads keypoints over the image and the
+  pyramid, on the CPU and the GPU; `even_spread` in `features.orb_detect_and_compute`.
+- `cv-features`: `Vocabulary::nearest_words`, `BowDatabase::add_vector` and `entries`.
+- `cv-core`: `hamming_distance`, eight bytes at a time.
+
 ### Changed
 
+- `cv-slam` tracks TUM fr1/desk and fr1/room to the end, where it used to lose a
+  quarter and more than half of the frames, and with a smaller error. It uses 1000
+  evenly spread keypoints, weights reprojection errors by pyramid level and depth by its
+  noise. See [docs/performance.md](docs/performance.md#slam-on-tum-rgb-d).
+- ORB takes about a third of the time per frame on one thread, with the same result.
+- **Breaking:** `cv_slam::KeyFrame` has a new field, `depths`, and `Slam` can no longer
+  be written as a struct literal.
 - **Breaking:** `GNCOptimizer` loses `geometric_cost_threshold`, takes 100
   `gnc_iterations` by default, and `solve_registration` takes `&self`.
 - **Breaking:** `ComputeContext::hough_circles` takes the gray image, not an edge
@@ -197,6 +213,9 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- `cv_core::Pose::new` always makes a proper rotation. From a rounded matrix it kept a
+  quaternion that was not of unit length, and a pose converted back and forth, as in
+  bundle adjustment, grew or shrank a little more each time.
 - A program no longer crashes when it ends while NVIDIA's Vulkan driver compiles
   kernels in the background, on WGSL and CubeCL.
 - `registration_ransac_based_on_feature_matching` finds the alignment as often as

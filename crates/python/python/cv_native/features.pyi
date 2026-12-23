@@ -91,6 +91,7 @@ def orb_detect_and_compute(
     scale_factor: float = 1.2,
     n_levels: int = 8,
     fast_threshold: int = 20,
+    even_spread: int | None = None,
 ) -> tuple[KeyPoints, _U8]: ...
 def sift_detect_and_compute(
     image: _U8,

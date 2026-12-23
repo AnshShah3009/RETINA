@@ -1499,6 +1499,15 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | GNC returned the identity for clouds that start far apart. Its loss began at a fixed multiple of the maximum distance, so every pair had a weight of zero | matched pairs at 1, 50 and 5000 m | it starts from the least-squares fit, with the loss widened to the largest residual (Yang et al. 2020) |
 | ICP returned the step with the highest fitness. When some points stay without a pair, that can be the first step, so the answer was the starting pose | Open3D on partly overlapping clouds | the last pose is returned, with its own metrics |
 
+### Found by running SLAM on whole TUM sequences
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| `Pose::new` did not normalise the quaternion it made from a matrix: one rounded to f32 gave a length of 1 ± 1e-7, and every trip from pose to matrix and back doubled the deviation. After some twenty bundle adjustments single keyframes were metres away | fr3/long_office_household with a window of 20 keyframes: ATE 46 cm, all of it from a few keyframes | the quaternion is normalised in `Pose::new`; `crates/core/tests/pose_stays_a_rotation.rs` |
+| The tracker kept the 500 strongest corners, which bunched on a few objects, and searched the whole map with a ratio test as soon as one frame was missed: 26 % of fr1/desk and 59 % of fr1/room had no pose | `tum_slam` | evenly spread keypoints, a second search with a wider window, and the points of the last frame |
+| Bundle adjustment trusted a depth image to 2 mm at 1 m, ten times better than the sensor | ATE rose when depth was used at more sightings | `Tracker::depth_noise`, growing with the square of the distance |
+| Each time the loop search retrained its vocabulary it assigned every descriptor of every keyframe to a word twice, on one thread: a pause of up to 1 s | stage timers on fr1/room | assigned once, on several threads: 208 ms at worst |
+
 ## A crash after the last line of a program
 
 Now and then a program that used an NVIDIA GPU dies with a segmentation fault
