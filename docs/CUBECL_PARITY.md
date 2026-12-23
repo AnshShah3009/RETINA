@@ -27,7 +27,7 @@ GPU kernel is added or changed on either side.
 | `remap` | `remap` | same results, CubeCL faster. WGSL has no Lanczos filter |
 | `canny` | `canny` | same results, CubeCL about 14 times faster: WGSL floods the candidates on the host |
 | `hough_lines` | `hough_lines` | same results, about level |
-| `hough_circles` | `hough_circles` | CubeCL has the circles of the CPU backend. WGSL follows another rule and is about 60 times slower |
+| `hough_circles` | `hough_circles` | same results, those of `cv2.HoughCircles` bit for bit, and about level: 1.3 ms on CUDA and 2 to 3 ms on wgpu against 1.7 ms at 1080p. `hough_circles_gradient` takes all parameters |
 | `match_template` | `match_template` | same results, CubeCL faster |
 | `fast_detect`, `extract_keypoints` | same names | same results, about level |
 | `nms`, `nms_boxes` | same names | same results, CubeCL faster. WGSL takes at most 4096 boxes |

@@ -35,7 +35,7 @@ const BINS_PER_CELL: i32 = 10;
 const MAX_SIDE: usize = 1 << 18;
 
 /// Marks a candidate pixel above the upper Canny threshold.
-const STRONG: u32 = 1 << 31;
+pub(crate) const STRONG: u32 = 1 << 31;
 
 /// Circles in a row-major 8-bit image of `w * h` pixels, exactly as
 /// `cv2.HoughCircles(src, HOUGH_GRADIENT, ..)` returns them, with the votes that

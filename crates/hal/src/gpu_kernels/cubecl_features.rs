@@ -12,8 +12,11 @@ use cv_core::{
 };
 use rayon::prelude::*;
 
-use crate::context::{StereoMatchMethod, StereoMatchParams, TemplateMatchMethod};
+use crate::context::{
+    HoughCirclesParams, StereoMatchMethod, StereoMatchParams, TemplateMatchMethod,
+};
 use crate::cpu::canny_opencv::{CANNY_TG_SHIFT, canny_tg22, canny_thresholds};
+use crate::cpu::hough_gradient::{Candidate, Edges, Plan, STRONG};
 use crate::cpu::hough_standard::HoughLayout;
 use crate::cpu::template_match::{TemplateTerms, is_normed};
 use crate::gpu_kernels::ITEMS_PER_PASS;
@@ -1679,6 +1682,9 @@ const CANNY_TILE: usize = 32;
 /// Label of a pixel that is no edge candidate.
 const NO_LABEL: u32 = u32::MAX;
 
+/// Stands for an infinite or NaN pixel among the 8-bit ones.
+const NOT_FINITE: i32 = 256;
+
 mod edges {
     use super::*;
 
@@ -1740,6 +1746,153 @@ mod edges {
         }
     }
 
+    /// Stage the gradients of a tile at `(ox, oy)` and of the pixels next to it,
+    /// in rows of `CANNY_TILE + 2`: 3x3 Sobel of the 8-bit pixels. Outside the
+    /// image they are 0, and so is the magnitude.
+    ///
+    /// With `finite_only` they are 0 as well where a value under the filter is
+    /// infinite or NaN.
+    #[cube]
+    fn stage_gradients(
+        input: &Tensor<f32>,
+        gradients: &mut Shared<[u32]>,
+        ox: i32,
+        oy: i32,
+        width: i32,
+        height: i32,
+        #[comptime] finite_only: bool,
+    ) {
+        let edge = comptime!(CANNY_TILE + 4);
+        let inner = comptime!(CANNY_TILE + 2);
+        let mut pixels = Shared::<[i32]>::new_slice(comptime!(edge * edge));
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(edge * edge) {
+            let sx = pixels::replicate(ox - 2 + (i % edge) as i32, width);
+            let sy = pixels::replicate(oy - 2 + (i / edge) as i32, height);
+            let value = input[(sy * width + sx) as usize];
+            let mut pixel = pixels::quantize_u8(value);
+            if comptime!(finite_only) {
+                // On the bits: float comparisons may assume finite values.
+                let is_finite = (u32::reinterpret(value) & 0x7f80_0000u32) != 0x7f80_0000u32;
+                pixel = select(is_finite, pixel, NOT_FINITE);
+            }
+            pixels[i] = pixel;
+            i += TILE_UNITS;
+        }
+        sync_cube();
+
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(inner * inner) {
+            let x = ox - 1 + (i % inner) as i32;
+            let y = oy - 1 + (i / inner) as i32;
+            let mut packed = 0u32;
+            if x >= 0 && x < width && y >= 0 && y < height {
+                let a = (i / inner) * edge + i % inner;
+                let b = a + edge;
+                let c = b + edge;
+                let dx = (pixels[a + 2] - pixels[a])
+                    + 2 * (pixels[b + 2] - pixels[b])
+                    + (pixels[c + 2] - pixels[c]);
+                let dy = (pixels[c] + 2 * pixels[c + 1] + pixels[c + 2])
+                    - (pixels[a] + 2 * pixels[a + 1] + pixels[a + 2]);
+                packed = (u32::reinterpret(dx) & 0xffffu32) | (u32::reinterpret(dy) << 16u32);
+                if comptime!(finite_only) {
+                    let mut most = 0;
+                    #[unroll]
+                    for j in 0..3 {
+                        most = max(most, max(pixels[a + j], max(pixels[b + j], pixels[c + j])));
+                    }
+                    packed = select(most < NOT_FINITE, packed, 0u32);
+                }
+            }
+            gradients[i] = packed;
+            i += TILE_UNITS;
+        }
+        sync_cube();
+    }
+
+    /// What non-maximum suppression and the thresholds make of a pixel, whose
+    /// gradient is `gradients[at]`: 0 no candidate, 1 a weak one, 2 a strong one.
+    #[cube]
+    fn state(
+        gradients: &Shared<[u32]>,
+        at: usize,
+        low: i32,
+        high: i32,
+        #[comptime] l2: bool,
+    ) -> u32 {
+        let inner = comptime!(CANNY_TILE + 2);
+        let m = magnitude(gradients[at], l2);
+        let mut state = 0u32;
+        if m > low {
+            let (dx, dy) = unpack(gradients[at]);
+            let ax = dx.abs();
+            let ay = dy.abs() << comptime!(CANNY_TG_SHIFT as i32);
+            let tg22x = ax * comptime!(canny_tg22() as i32);
+            let tg67x = tg22x + (ax << comptime!(CANNY_TG_SHIFT as i32 + 1));
+            // The neighbour before and the one after along the gradient.
+            let mut before = at - inner;
+            let mut after = at + inner;
+            let mut diagonal = false;
+            if ay < tg22x {
+                before = at - 1;
+                after = at + 1;
+            } else if ay <= tg67x {
+                diagonal = true;
+                if (dx ^ dy) < 0 {
+                    before = at - inner + 1;
+                    after = at + inner - 1;
+                } else {
+                    before = at - inner - 1;
+                    after = at + inner + 1;
+                }
+            }
+            let next = magnitude(gradients[after], l2);
+            if m > magnitude(gradients[before], l2) && (m > next || (m == next && !diagonal)) {
+                state = select(m > high, 2u32, 1u32);
+            }
+        }
+        state
+    }
+
+    /// The edge candidates of an image as a list: the pixel, with the
+    /// [`STRONG`] bit if it is above the `high` threshold, and its gradient.
+    /// `candidates` has room for every pixel.
+    ///
+    /// These are the candidates of [`states_kernel`] with an L1 magnitude, but
+    /// for those next to an infinite or NaN value.
+    #[cube(launch_unchecked)]
+    pub fn candidates_kernel(
+        grid: Grid,
+        input: &Tensor<f32>,
+        count: &Tensor<Atomic<u32>>,
+        candidates: &mut Tensor<u32>,
+        width: i32,
+        height: i32,
+        low: i32,
+        high: i32,
+    ) {
+        let inner = comptime!(CANNY_TILE + 2);
+        let ox = (grid.cube_x() * comptime!(CANNY_TILE as u32)) as i32;
+        let oy = (grid.cube_y() * comptime!(CANNY_TILE as u32)) as i32;
+        let mut gradients = Shared::<[u32]>::new_slice(comptime!(inner * inner));
+        stage_gradients(input, &mut gradients, ox, oy, width, height, true);
+
+        let mut i = UNIT_POS as usize;
+        while i < comptime!(CANNY_TILE * CANNY_TILE) {
+            let at = (i / CANNY_TILE + 1) * inner + i % CANNY_TILE + 1;
+            let state = state(&gradients, at, low, high, false);
+            if state != 0u32 {
+                let x = ox + (i % CANNY_TILE) as i32;
+                let y = oy + (i / CANNY_TILE) as i32;
+                let slot = count[0].fetch_add(1u32) as usize * 2;
+                candidates[slot] = (y * width + x) as u32 | select(state == 2u32, STRONG, 0u32);
+                candidates[slot + 1] = gradients[at];
+            }
+            i += TILE_UNITS;
+        }
+    }
+
     /// Edge candidates of a tile and which of them are connected within it.
     ///
     /// The cube stages its pixels as 8-bit values, then their gradients, then
@@ -1757,77 +1910,20 @@ mod edges {
         high: i32,
         #[comptime] l2: bool,
     ) {
-        let edge = comptime!(CANNY_TILE + 4);
         let inner = comptime!(CANNY_TILE + 2);
         let ox = (grid.cube_x() * comptime!(CANNY_TILE as u32)) as i32;
         let oy = (grid.cube_y() * comptime!(CANNY_TILE as u32)) as i32;
-
-        let mut pixels = Shared::<[i32]>::new_slice(comptime!(edge * edge));
-        let mut i = UNIT_POS as usize;
-        while i < comptime!(edge * edge) {
-            let sx = pixels::replicate(ox - 2 + (i % edge) as i32, width);
-            let sy = pixels::replicate(oy - 2 + (i / edge) as i32, height);
-            pixels[i] = pixels::quantize_u8(input[(sy * width + sx) as usize]);
-            i += TILE_UNITS;
-        }
-        sync_cube();
-
-        // 3x3 Sobel. Outside the image the magnitude counts as 0.
         let mut gradients = Shared::<[u32]>::new_slice(comptime!(inner * inner));
-        let mut i = UNIT_POS as usize;
-        while i < comptime!(inner * inner) {
-            let x = ox - 1 + (i % inner) as i32;
-            let y = oy - 1 + (i / inner) as i32;
-            let mut packed = 0u32;
-            if x >= 0 && x < width && y >= 0 && y < height {
-                let a = (i / inner) * edge + i % inner;
-                let b = a + edge;
-                let c = b + edge;
-                let dx = (pixels[a + 2] - pixels[a])
-                    + 2 * (pixels[b + 2] - pixels[b])
-                    + (pixels[c + 2] - pixels[c]);
-                let dy = (pixels[c] + 2 * pixels[c + 1] + pixels[c + 2])
-                    - (pixels[a] + 2 * pixels[a + 1] + pixels[a + 2]);
-                packed = (u32::reinterpret(dx) & 0xffffu32) | (u32::reinterpret(dy) << 16u32);
-            }
-            gradients[i] = packed;
-            i += TILE_UNITS;
-        }
-        sync_cube();
+        stage_gradients(input, &mut gradients, ox, oy, width, height, false);
 
         let own = Shared::<[Atomic<u32>]>::new_slice(comptime!(CANNY_TILE * CANNY_TILE));
         let mut i = UNIT_POS as usize;
         while i < comptime!(CANNY_TILE * CANNY_TILE) {
             let at = (i / CANNY_TILE + 1) * inner + i % CANNY_TILE + 1;
-            let m = magnitude(gradients[at], l2);
+            let state = state(&gradients, at, low, high, l2);
             let mut label = NO_LABEL.runtime();
-            if m > low {
-                let (dx, dy) = unpack(gradients[at]);
-                let ax = dx.abs();
-                let ay = dy.abs() << comptime!(CANNY_TG_SHIFT as i32);
-                let tg22x = ax * comptime!(canny_tg22() as i32);
-                let tg67x = tg22x + (ax << comptime!(CANNY_TG_SHIFT as i32 + 1));
-                // The neighbour before and the one after along the gradient.
-                let mut before = at - inner;
-                let mut after = at + inner;
-                let mut diagonal = false;
-                if ay < tg22x {
-                    before = at - 1;
-                    after = at + 1;
-                } else if ay <= tg67x {
-                    diagonal = true;
-                    if (dx ^ dy) < 0 {
-                        before = at - inner + 1;
-                        after = at + inner - 1;
-                    } else {
-                        before = at - inner - 1;
-                        after = at + inner + 1;
-                    }
-                }
-                let next = magnitude(gradients[after], l2);
-                if m > magnitude(gradients[before], l2) && (m > next || (m == next && !diagonal)) {
-                    label = select(m > high, 0u32, i as u32 + 1);
-                }
+            if state != 0u32 {
+                label = select(state == 2u32, 0u32, i as u32 + 1);
             }
             own[i].store(label);
             i += TILE_UNITS;
@@ -3182,123 +3278,208 @@ mod hough {
         }
     }
 
-    /// Nearest integer to a coordinate, and whether an error of `margin` in it
-    /// could make that another one.
-    #[cube]
-    fn nearest(position: f32, margin: f32) -> (i32, bool) {
-        let whole = position.floor();
-        let rest = position - whole;
-        let up = select(rest > 0.5f32, 1, 0);
-        (whole as i32 + up, (rest - 0.5f32).abs() <= margin)
-    }
-
-    /// Votes of the edge pixels for the centres of circles through them: the
-    /// pixels at every distance `from..to` along the gradient, both ways. One
-    /// unit per edge pixel; `edges` is as for [`lines_kernel`].
+    /// Votes of the edge pixels for the centres of circles through them, one unit
+    /// per edge pixel and `from..to` of the radii.
     ///
-    /// Votes too close to call go to `doubtful` as `(pixel, distance,
-    /// gradient x, gradient y)`, a negative distance being one against the
-    /// gradient.
+    /// `rays` holds `[x, y, step x, step y]` for each, the position in the grid
+    /// of `width x height` cells and the step per pixel of radius, in 1024ths of
+    /// a cell. A ray goes both ways and ends where it leaves the grid.
     #[cube(launch_unchecked)]
     pub fn centres_kernel(
         grid: Grid,
-        image: &Tensor<f32>,
-        edges: &Tensor<u32>,
+        rays: &Tensor<u32>,
         votes: &Tensor<Atomic<u32>>,
-        doubtful: &mut Tensor<u32>,
-        num_doubtful: &Tensor<Atomic<u32>>,
         num_edges: usize,
-        width: i32,
-        height: i32,
+        width: u32,
+        height: u32,
         from: i32,
         to: i32,
-        capacity: u32,
     ) {
-        let at = grid.unit();
-        if at >= num_edges {
+        let own = grid.unit();
+        if own >= num_edges {
             terminate!();
         }
-        let pixel = edges[at * 2] as i32;
-        let x = pixel % width;
-        let y = pixel / width;
-        if x < 1 || x >= width - 1 || y < 1 || y >= height - 1 {
-            terminate!();
-        }
-        let gx = image[(pixel + 1) as usize] - image[(pixel - 1) as usize];
-        let gy = image[(pixel + width) as usize] - image[(pixel - width) as usize];
-        let size = (gx * gx + gy * gy).sqrt();
-        // Neither a flat neighbourhood nor an infinite or a NaN one points
-        // anywhere.
-        if size >= 1e-6f32 && size <= f32::MAX {
-            let nx = gx / size;
-            let ny = gy / size;
-            for step in from * 2..to * 2 {
-                let away = step / 2;
-                let radius = select(step % 2 == 0, away, -away);
-                let r = radius as f32;
-                let (cx, unsure_x) = nearest(x as f32 + nx * r, (x + away) as f32 * DOUBT);
-                let (cy, unsure_y) = nearest(y as f32 + ny * r, (y + away) as f32 * DOUBT);
-                if unsure_x || unsure_y {
-                    let slot = num_doubtful[0].fetch_add(1u32);
-                    if slot < capacity {
-                        let slot = slot as usize * 4;
-                        doubtful[slot] = pixel as u32;
-                        doubtful[slot + 1] = u32::reinterpret(radius);
-                        doubtful[slot + 2] = u32::reinterpret(gx);
-                        doubtful[slot + 3] = u32::reinterpret(gy);
-                    }
-                } else if cx >= 0 && cx < width && cy >= 0 && cy < height {
-                    votes[(cy * width + cx) as usize].fetch_add(1u32);
+        let start_x = i32::reinterpret(rays[own * 4]);
+        let start_y = i32::reinterpret(rays[own * 4 + 1]);
+        let along_x = i32::reinterpret(rays[own * 4 + 2]);
+        let along_y = i32::reinterpret(rays[own * 4 + 3]);
+        #[unroll]
+        for side in 0..2 {
+            let step_x = select(side == 0, along_x, -along_x);
+            let step_y = select(side == 0, along_y, -along_y);
+            let mut x = start_x + step_x * from;
+            let mut y = start_y + step_y * from;
+            let mut r = from;
+            while r < to {
+                // Negative ones become large.
+                let col = u32::reinterpret(x >> 10);
+                let row = u32::reinterpret(y >> 10);
+                if col < width && row < height {
+                    votes[(row * width + col) as usize].fetch_add(1u32);
+                    r += 1;
+                } else {
+                    // Outside, and there is no way back.
+                    r = to;
                 }
+                x += step_x;
+                y += step_y;
             }
         }
     }
 
-    /// How many edge pixels lie at every distance from `first` on, `num_radii`
-    /// of them, from each of the `centres`, which are pixel indices. One cube
-    /// per centre, which looks at the edges `from..to`.
+    /// Gather the cells that can be centres, as `(cell, votes)`: more votes than
+    /// `threshold` and a maximum of the row and the column, the first of equal
+    /// ones. Those of the first row and column never are.
     #[cube(launch_unchecked)]
-    pub fn radii_kernel(
+    pub fn peaks_kernel(
         grid: Grid,
-        edges: &Tensor<u32>,
+        votes: &Tensor<u32>,
+        count: &Tensor<Atomic<u32>>,
+        peaks: &mut Tensor<u32>,
+        width: usize,
+        height: usize,
+        threshold: u32,
+    ) {
+        let at = grid.unit();
+        if at >= width * height {
+            terminate!();
+        }
+        let own = votes[at];
+        if own <= threshold {
+            terminate!();
+        }
+        let x = at % width;
+        let y = at / width;
+        if x > 0 && y > 0 && own > votes[at - 1] && own > votes[at - width] {
+            let mut beaten = false;
+            if x + 1 < width {
+                beaten = own < votes[at + 1];
+            }
+            if y + 1 < height {
+                beaten = beaten || own < votes[at + width];
+            }
+            if !beaten {
+                let slot = count[0].fetch_add(1u32) as usize * 2;
+                peaks[slot] = at as u32;
+                peaks[slot + 1] = own;
+            }
+        }
+    }
+
+    /// The product rounded to an `f32`: a compiler may merge it with what
+    /// follows into one operation, but it cannot see through a mask that comes
+    /// from the host.
+    #[cube]
+    fn rounded(v: f32, all_bits: u32) -> f32 {
+        f32::reinterpret(u32::reinterpret(v) & all_bits)
+    }
+
+    /// Count the edge pixels in every bin of distance around the centres, one
+    /// cube per centre.
+    ///
+    /// `edges` is `[edges, 2]`, the positions by row. `centres` is
+    /// `[centres, 4]`: the bits of the position, and the edges in the rows that
+    /// the largest circle reaches, of which this launch looks at the
+    /// `from..to`th. `bin_starts` has the least squared distance of every bin,
+    /// so that the result does not depend on how exact the square root is, and
+    /// `scale` is the number of bins per pixel.
+    #[cube(launch_unchecked)]
+    pub fn distances_kernel(
+        grid: Grid,
+        edges: &Tensor<f32>,
         centres: &Tensor<u32>,
-        votes: &Tensor<Atomic<u32>>,
+        bin_starts: &Tensor<f32>,
+        counts: &Tensor<Atomic<u32>>,
         num_centres: usize,
-        width: i32,
-        first: i32,
-        num_radii: i32,
-        from: usize,
-        to: usize,
+        num_bins: i32,
+        min_radius: f32,
+        max_radius: f32,
+        scale: f32,
+        from: u32,
+        to: u32,
+        all_bits: u32,
     ) {
         let own = grid.cube();
         if own >= num_centres {
             terminate!();
         }
-        let centre = centres[own] as i32;
-        let cx = centre % width;
-        let cy = centre / width;
-        let last = first + num_radii - 1;
-        let mut at = from + UNIT_POS as usize;
-        while at < to {
-            let pixel = edges[at * 2] as i32;
-            let dx = (pixel % width - cx).abs();
-            let dy = (pixel / width - cy).abs();
-            if dx <= last && dy <= last {
-                let square = dx * dx + dy * dy;
-                let mut r = ((square as f32).sqrt() + 0.5f32).floor() as i32;
-                // No square root of an integer ends in a half, so whole numbers
-                // tell whether the rounded one is on the right side of it.
-                if square > r * r + r {
-                    r += 1;
-                } else if r > 0 && square <= r * r - r {
-                    r -= 1;
+        let cx = f32::reinterpret(centres[own * 4]);
+        let cy = f32::reinterpret(centres[own * 4 + 1]);
+        let first = centres[own * 4 + 2];
+        let end = min(centres[own * 4 + 3], first + to);
+        let least = rounded(min_radius * min_radius, all_bits);
+        let most = rounded(max_radius * max_radius, all_bits);
+        let mut at = first + from + UNIT_POS;
+        while at < end {
+            let dx = cx - edges[at as usize * 2];
+            let dy = cy - edges[at as usize * 2 + 1];
+            let square = rounded(dx * dx, all_bits) + rounded(dy * dy, all_bits);
+            if square >= least && square <= most {
+                let near = (square.sqrt() - min_radius) * scale;
+                let mut bin = clamp((near + 0.5f32) as i32, 0, num_bins - 1);
+                while bin < num_bins - 1 && square >= bin_starts[bin as usize + 1] {
+                    bin += 1;
                 }
-                if r >= first && r <= last {
-                    votes[own * num_radii as usize + (r - first) as usize].fetch_add(1u32);
+                while bin > 0 && square < bin_starts[bin as usize] {
+                    bin -= 1;
                 }
+                counts[own * num_bins as usize + bin as usize].fetch_add(1u32);
             }
-            at += CUBE_DIM as usize;
+            at += CUBE_DIM;
         }
+    }
+
+    /// The best radius for every centre, one unit each, and the number of edge
+    /// pixels it has: `(edge pixels, bits of the radius)` from row `base` on.
+    ///
+    /// That is the stretch of ten bins with the most for its length. `radii`
+    /// has the radius of a circle by its last bin. Clears `counts` for the next
+    /// centres.
+    #[cube(launch_unchecked)]
+    pub fn best_kernel(
+        grid: Grid,
+        counts: &mut Tensor<u32>,
+        radii: &Tensor<f32>,
+        output: &mut Tensor<u32>,
+        num_centres: usize,
+        num_bins: usize,
+        base: usize,
+        all_bits: u32,
+    ) {
+        let own = grid.unit();
+        if own >= num_centres {
+            terminate!();
+        }
+        let start = own * num_bins;
+        let mut score = 0u32;
+        let mut radius = 0.0f32;
+        // The first bin never ends a circle.
+        let mut last = num_bins as i32 - 1;
+        while last > 0 {
+            if counts[start + last as usize] == 0u32 {
+                last -= 1;
+            } else {
+                let from = max(last - 9, 0);
+                let mut count = 0u32;
+                for bin in from..last + 1 {
+                    count += counts[start + bin as usize];
+                }
+                let r = radii[last as usize];
+                let gain = rounded(count as f32 * radius, all_bits);
+                let have = rounded(score as f32 * r, all_bits);
+                if gain >= have || (radius == 0.0f32 && count >= score) {
+                    score = count;
+                    radius = r;
+                }
+                // The bin before the stretch is left out, as in OpenCV.
+                last = from - 2;
+            }
+        }
+        for bin in 0..num_bins {
+            counts[start + bin] = 0u32;
+        }
+        output[(base + own) * 2] = score;
+        output[(base + own) * 2 + 1] = u32::reinterpret(radius);
     }
 }
 
@@ -3471,52 +3652,59 @@ fn read_prefix(client: &Client, tensor: &TensorHandle, len: usize) -> crate::Res
     )
 }
 
-/// Votes for radii that [`hough_circles`] counts in one launch, 8 MiB to read
-/// back.
-const RADIUS_VOTES: usize = 1 << 21;
+/// List entries that are read along with their number. More take another read.
+const FIRST_READ: usize = 1 << 15;
 
-/// Largest radius of [`hough_circles`]: squared distances stay in an `i32`.
-const HOUGH_MAX_RADIUS: usize = 30_000;
+/// A list that a kernel fills in any order: how many entries it has, and the
+/// entries, two words each.
+struct PairList {
+    count: TensorHandle,
+    pairs: TensorHandle,
+}
 
-/// Circles through the edge pixels of an image, exactly as
-/// [`crate::context::ComputeContext::hough_circles`] on the CPU backend finds
-/// them.
+impl PairList {
+    /// Room for `capacity > 0` entries.
+    fn new(client: &Client, capacity: usize) -> crate::Result<Self> {
+        accumulator_len(client, "hough_circles", &[capacity, 2])?;
+        Ok(Self {
+            count: u32_tensor(client, vec![0], vec![1]),
+            pairs: proto::empty(client, vec![capacity, 2], u32_storage()),
+        })
+    }
+
+    fn read(self, client: &Client) -> crate::Result<Vec<[u32; 2]>> {
+        let read = |handles| {
+            client
+                .read(handles)
+                .map_err(|e| crate::Error::RuntimeError(format!("cubecl readback failed: {e:?}")))
+        };
+        let capacity = self.pairs.shape()[0];
+        let prefix = |len: usize| {
+            let rest = (capacity - len) * std::mem::size_of::<[u32; 2]>();
+            self.pairs.handle.clone().offset_end(rest as u64)
+        };
+        let ahead = capacity.min(FIRST_READ);
+        let mut bytes = read(vec![self.count.handle, prefix(ahead)])?;
+        let len = bytemuck::pod_read_unaligned::<u32>(&bytes[0][..4]) as usize;
+        if len > ahead {
+            bytes[1] = read(vec![prefix(len)])?.swap_remove(0);
+        }
+        Ok(bytemuck::pod_collect_to_vec(&bytes[1][..len * 8]))
+    }
+}
+
+/// Counts of edge pixels by distance that [`hough_circles`] keeps at once,
+/// 8 MiB.
+const MAX_COUNTS: usize = 1 << 21;
+
+/// [`hough_circles_gradient`] with the parameters of
+/// [`crate::context::ComputeContext::hough_circles`]: whole radii, votes that a
+/// circle must exceed, and otherwise the defaults of [`HoughCirclesParams`].
 ///
-/// * `input`: `[height, width]`; a pixel above 0 is an edge, and its gradient
-///   points to the centre or away from it
-/// * `threshold`: least number of edge pixels at the distance of the radius
+/// # Errors
 ///
-/// The WGSL kernel has another rule: it takes edges from a Sobel filter, votes
-/// for a centre and a radius at once and reports every local maximum.
-///
-/// Returns at most one circle for a centre, by rows. Edge pixels with an
-/// infinite or NaN neighbour have no gradient, where the CPU has them vote for
-/// the first column or row. From a radius of 2048 on, a distance that is within `f32`
-/// precision of a half may count for the next radius there.
-///
-/// # Example
-///
-/// ```
-/// use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
-/// use cv_hal::gpu_kernels::cubecl_features::hough_circles;
-/// use cv_hal::gpu_kernels::cubecl_proto::tensor_from_slice;
-///
-/// # fn main() -> cv_hal::Result<()> {
-/// let ctx = AdvancedContext::from_device(&cubecl::Device::Wgpu(Default::default()));
-/// // A ring of radius 6 around (12, 10), brighter outwards.
-/// let ring = |i: usize| {
-///     let r = ((i % 24) as f32 - 12.0).hypot((i / 24) as f32 - 10.0);
-///     if (r - 6.0).abs() < 1.5 { r } else { 0.0 }
-/// };
-/// let pixels: Vec<f32> = (0..24 * 21).map(ring).collect();
-/// let edges = tensor_from_slice(ctx.client(), &pixels, vec![21, 24])?;
-///
-/// let circles = hough_circles(&ctx, &edges, 3.0, 9.0, 20)?;
-/// assert_eq!(circles.len(), 1);
-/// assert_eq!((circles[0].cx, circles[0].cy, circles[0].r), (12.0, 10.0, 6.0));
-/// # Ok(())
-/// # }
-/// ```
+/// A radius that is negative or NaN, or an `input` that is no `[height, width]`
+/// image of `f32`.
 pub fn hough_circles(
     ctx: &AdvancedContext,
     input: &TensorHandle,
@@ -3524,169 +3712,255 @@ pub fn hough_circles(
     max_radius: f32,
     threshold: u32,
 ) -> crate::Result<Vec<HoughCircle>> {
+    let params = HoughCirclesParams::with_radii(min_radius, max_radius, threshold)?;
+    hough_circles_gradient(ctx, input, &params)
+}
+
+/// Circles in a gray image, exactly as `cv2.HoughCircles(.., HOUGH_GRADIENT, ..)`
+/// and [`crate::cpu::hough_gradient::hough_circles`] find them, the strongest
+/// first.
+///
+/// * `input`: `[height, width]`, rounded and saturated to 8 bits first. A pixel
+///   that is infinite or NaN, or next to one, is no edge
+///
+/// The GPU does what grows with the image, the votes and the radii. The host
+/// follows the edges, works out their directions with the arithmetic of the CPU
+/// backend, and sorts the circles.
+///
+/// # Errors
+///
+/// More than one channel, a `dp` or `min_dist` that is not positive, or an
+/// image too large for the buffers of the device.
+///
+/// # Example
+///
+/// ```
+/// use cv_hal::context::HoughCirclesParams;
+/// use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
+/// use cv_hal::gpu_kernels::cubecl_features::hough_circles_gradient;
+/// use cv_hal::gpu_kernels::cubecl_proto::tensor_from_slice;
+///
+/// # fn main() -> cv_hal::Result<()> {
+/// let ctx = AdvancedContext::from_device(&cubecl::Device::Wgpu(Default::default()));
+/// // A disk of radius 14 around (30, 40).
+/// let inside = |i: usize| ((i % 64) as i32 - 30).pow(2) + ((i / 64) as i32 - 40).pow(2) <= 196;
+/// let pixels: Vec<f32> = (0..64 * 64).map(|i| if inside(i) { 255.0 } else { 0.0 }).collect();
+/// let image = tensor_from_slice(ctx.client(), &pixels, vec![64, 64])?;
+///
+/// let params = HoughCirclesParams {
+///     acc_threshold: 12,
+///     min_radius: 5,
+///     max_radius: 30,
+///     ..Default::default()
+/// };
+/// let circles = hough_circles_gradient(&ctx, &image, &params)?;
+/// assert_eq!(circles.len(), 1);
+/// assert_eq!((circles[0].cx, circles[0].cy, circles[0].r), (30.5, 40.5, 14.7));
+/// # Ok(())
+/// # }
+/// ```
+pub fn hough_circles_gradient(
+    ctx: &AdvancedContext,
+    input: &TensorHandle,
+    params: &HoughCirclesParams,
+) -> crate::Result<Vec<HoughCircle>> {
     let client = ctx.client();
     let (h, w) = expect_gray(input, "hough_circles input")?;
-    let (min_r, max_r) = (min_radius.max(1.0) as usize, max_radius as usize);
-    if min_r >= max_r {
-        return Err(crate::Error::InvalidInput(
-            "hough_circles: min_radius must be less than max_radius".into(),
-        ));
-    }
-    if h * w == 0 {
+    // There is none without pixels.
+    let Some(plan) = Plan::new(params, w, h)? else {
         return Ok(Vec::new());
-    }
-    // Nothing is further apart than the corners.
-    let max_r = max_r.min((h as f64).hypot(w as f64) as usize + 1);
-    if max_r > HOUGH_MAX_RADIUS {
-        return Err(crate::Error::NotSupported(format!(
-            "hough_circles takes radii up to {HOUGH_MAX_RADIUS}, got {max_r}"
-        )));
-    }
-    let input = proto::packed(client, input);
-    let (edges, num_edges) = edge_pixels(client, &input, h * w)?;
-    if num_edges == 0 || min_r > max_r {
-        return Ok(Vec::new());
-    }
-
-    let votes = centre_votes(client, &input, (h, w), &edges, num_edges, min_r..max_r + 1)?;
-    let centres = centre_peaks(&votes, w, (threshold / 2).max(1));
-
-    let num_radii = max_r - min_r + 1;
-    let mut circles = Vec::new();
-    for centres in centres.chunks((RADIUS_VOTES / num_radii).max(1)) {
-        let counts = zeros(client, centres.len() * num_radii);
-        let on_device = u32_tensor(client, centres.to_vec(), vec![centres.len()]);
-        let pass = ITEMS_PER_PASS as usize * CUBE_DIM as usize;
-        for from in (0..num_edges).step_by(pass) {
-            let to = num_edges.min(from + pass);
-            launch::run(
-                client,
-                Kernel::new("hough::radii_kernel"),
-                to - from,
-                cube_per_item(centres.len()),
-                |cubes, grid| unsafe {
-                    hough::radii_kernel::launch_unchecked(
-                        client,
-                        cubes,
-                        CubeDim::new_1d(CUBE_DIM),
-                        grid,
-                        edges.clone().into_arg(),
-                        on_device.clone().into_arg(),
-                        counts.clone().into_arg(),
-                        centres.len(),
-                        w as i32,
-                        min_r as i32,
-                        num_radii as i32,
-                        from,
-                        to,
-                    )
-                },
-            );
-        }
-        let counts = proto::tensor_to_slice_u32(client, &counts)?;
-        for (&centre, counts) in centres.iter().zip(counts.chunks_exact(num_radii)) {
-            // The smallest of equal ones, and 0 if there is none.
-            let (mut score, mut radius) = (0, 0);
-            for (r, &count) in (min_r..).zip(counts) {
-                if count > score {
-                    (score, radius) = (count, r);
-                }
-            }
-            if score >= threshold {
-                let (x, y) = (centre as usize % w, centre as usize / w);
-                circles.push(HoughCircle::new(x as f32, y as f32, radius as f32, score));
-            }
-        }
-    }
-    Ok(circles)
-}
-
-/// Votes of [`hough::centres_kernel`] for every pixel, those in doubt cast with
-/// the arithmetic of the CPU backend.
-fn centre_votes(
-    client: &Client,
-    image: &TensorHandle,
-    (h, w): (usize, usize),
-    edges: &TensorHandle,
-    num_edges: usize,
-    radii: std::ops::Range<usize>,
-) -> crate::Result<Vec<u32>> {
-    let mut capacity = doubtful_capacity(num_edges.saturating_mul(2 * radii.len()));
-    let (votes, doubtful) = loop {
-        let votes = zeros(client, h * w);
-        let doubtful = proto::empty(client, vec![capacity, 4], u32_storage());
-        let count = u32_tensor(client, vec![0], vec![1]);
-        let pass = ITEMS_PER_PASS as usize / 2;
-        for from in radii.clone().step_by(pass) {
-            let to = radii.end.min(from + pass);
-            launch::run(
-                client,
-                Kernel::new("hough::centres_kernel"),
-                to - from,
-                cubes_for(num_edges),
-                |cubes, grid| unsafe {
-                    hough::centres_kernel::launch_unchecked(
-                        client,
-                        cubes,
-                        CubeDim::new_1d(CUBE_DIM),
-                        grid,
-                        image.clone().into_arg(),
-                        edges.clone().into_arg(),
-                        votes.clone().into_arg(),
-                        doubtful.clone().into_arg(),
-                        count.clone().into_arg(),
-                        num_edges,
-                        w as i32,
-                        h as i32,
-                        from as i32,
-                        to as i32,
-                        capacity as u32,
-                    )
-                },
-            );
-        }
-        let count = proto::tensor_to_slice_u32(client, &count)?[0] as usize;
-        if count <= capacity {
-            break (votes, read_prefix(client, &doubtful, 4 * count)?);
-        }
-        capacity = count;
     };
-
-    let mut votes = proto::tensor_to_slice_u32(client, &votes)?;
-    for &[pixel, radius, gx, gy] in doubtful.as_chunks::<4>().0 {
-        let (x, y) = (pixel as usize % w, pixel as usize / w);
-        let (gx, gy) = (f32::from_bits(gx), f32::from_bits(gy));
-        let size = (gx * gx + gy * gy).sqrt();
-        let r = radius as i32 as f32;
-        let cx = (x as f32 + gx / size * r).round() as i32;
-        let cy = (y as f32 + gy / size * r).round() as i32;
-        if (0..w as i32).contains(&cx) && (0..h as i32).contains(&cy) {
-            votes[cy as usize * w + cx as usize] += 1;
-        }
+    let edges = Edges::new(edge_candidates(client, input, (h, w), &plan)?, &plan);
+    if edges.places.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(votes)
+    let centres = circle_centres(client, &edges, &plan)?;
+    if centres.is_empty() || plan.num_bins < 2 {
+        return Ok(Vec::new());
+    }
+    Ok(plan.strongest(best_circles(client, &edges, &centres, &plan)?))
 }
 
-/// Pixels of an image `w` wide with `least` votes or more and no neighbour with
-/// more than their own.
-fn centre_peaks(votes: &[u32], w: usize, least: u32) -> Vec<u32> {
-    let h = votes.len() / w;
-    votes
-        .par_chunks(w)
-        .enumerate()
-        .flat_map_iter(|(y, row)| {
-            (0..w).filter_map(move |x| {
-                let own = row[x];
-                if own < least {
-                    return None;
-                }
-                let columns = x.saturating_sub(1)..(x + 2).min(w);
-                let beaten = (y.saturating_sub(1)..(y + 2).min(h)).any(|y| {
-                    let row = &votes[y * w..(y + 1) * w];
-                    row[columns.clone()].iter().any(|&other| other > own)
-                });
-                (!beaten).then_some((y * w + x) as u32)
-            })
-        })
-        .collect()
+/// The pixels that Canny keeps before it follows the edges.
+fn edge_candidates(
+    client: &Client,
+    input: &TensorHandle,
+    (h, w): (usize, usize),
+    plan: &Plan,
+) -> crate::Result<Vec<Candidate>> {
+    let list = PairList::new(client, h * w)?;
+    let input = proto::packed(client, input);
+    let threshold = |t: i64| t.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+    launch::run(
+        client,
+        Kernel::new("edges::candidates_kernel"),
+        1,
+        image_cubes(h, w, CANNY_TILE),
+        |cubes, grid| unsafe {
+            edges::candidates_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(TILE_UNITS as u32),
+                grid,
+                input.clone().into_arg(),
+                list.count.clone().into_arg(),
+                list.pairs.clone().into_arg(),
+                w as i32,
+                h as i32,
+                threshold(plan.canny.0),
+                threshold(plan.canny.1),
+            )
+        },
+    );
+    list.read(client)
+}
+
+/// The cells that can be centres.
+fn circle_centres(client: &Client, edges: &Edges, plan: &Plan) -> crate::Result<Vec<u32>> {
+    let num_edges = edges.rays.len();
+    let num_cells = accumulator_len(client, "hough_circles", &[plan.cols, plan.rows])?;
+    let votes = zeros(client, num_cells);
+    let rays = bytemuck::cast_slice(&edges.rays).to_vec();
+    let rays = u32_tensor(client, rays, vec![num_edges, 4]);
+    let radii = plan.min_radius..plan.max_radius + 1;
+    for from in radii.clone().step_by(ITEMS_PER_PASS as usize) {
+        let to = radii.end.min(from + ITEMS_PER_PASS as i32);
+        launch::run(
+            client,
+            Kernel::new("hough::centres_kernel"),
+            (to - from) as usize,
+            cubes_for(num_edges),
+            |cubes, grid| unsafe {
+                hough::centres_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(CUBE_DIM),
+                    grid,
+                    rays.clone().into_arg(),
+                    votes.clone().into_arg(),
+                    num_edges,
+                    plan.cols as u32,
+                    plan.rows as u32,
+                    from,
+                    to,
+                )
+            },
+        );
+    }
+
+    // No two maxima of a row are next to each other.
+    let list = PairList::new(client, plan.cols.div_ceil(2) * plan.rows)?;
+    launch::run(
+        client,
+        Kernel::new("hough::peaks_kernel"),
+        1,
+        cubes_for(num_cells),
+        |cubes, grid| unsafe {
+            hough::peaks_kernel::launch_unchecked(
+                client,
+                cubes,
+                CubeDim::new_1d(CUBE_DIM),
+                grid,
+                votes.clone().into_arg(),
+                list.count.clone().into_arg(),
+                list.pairs.clone().into_arg(),
+                plan.cols,
+                plan.rows,
+                plan.threshold,
+            )
+        },
+    );
+    let peaks = list.read(client)?;
+    Ok(peaks.into_iter().map(|[cell, _]| cell).collect())
+}
+
+/// The best circle around each centre.
+fn best_circles(
+    client: &Client,
+    edges: &Edges,
+    centres: &[u32],
+    plan: &Plan,
+) -> crate::Result<Vec<HoughCircle>> {
+    let num_bins = plan.num_bins;
+    let at_once = (MAX_COUNTS / num_bins).max(1).min(centres.len());
+    let counts = zeros(client, at_once * num_bins);
+    let output = proto::empty(client, vec![centres.len(), 2], u32_storage());
+    let radii: Vec<f32> = (0..num_bins).map(|bin| plan.radius(bin)).collect();
+    let radii = proto::tensor_from_slice(client, &radii, vec![num_bins])?;
+    let bin_starts = proto::tensor_from_slice(client, &plan.bin_starts(), vec![num_bins])?;
+    let places = edges.places.as_flattened();
+    let places = proto::tensor_from_slice(client, places, vec![edges.places.len(), 2])?;
+
+    let middles: Vec<[f32; 2]> = centres.iter().map(|&cell| plan.middle(cell)).collect();
+    for (i, middles) in middles.chunks(at_once).enumerate() {
+        let mut around = Vec::with_capacity(4 * middles.len());
+        let mut most = 0;
+        for &[x, y] in middles {
+            let near = edges.near(y, plan);
+            most = most.max(near.len());
+            around.extend([x.to_bits(), y.to_bits(), near.start as u32, near.end as u32]);
+        }
+        let around = u32_tensor(client, around, vec![middles.len(), 4]);
+        let pass = ITEMS_PER_PASS as usize * CUBE_DIM as usize;
+        for from in (0..most).step_by(pass) {
+            let to = most.min(from + pass);
+            launch::run(
+                client,
+                Kernel::new("hough::distances_kernel"),
+                to - from,
+                cube_per_item(middles.len()),
+                |cubes, grid| unsafe {
+                    hough::distances_kernel::launch_unchecked(
+                        client,
+                        cubes,
+                        CubeDim::new_1d(CUBE_DIM),
+                        grid,
+                        places.clone().into_arg(),
+                        around.clone().into_arg(),
+                        bin_starts.clone().into_arg(),
+                        counts.clone().into_arg(),
+                        middles.len(),
+                        num_bins as i32,
+                        plan.min_radius as f32,
+                        plan.max_radius as f32,
+                        plan.bins_per_pixel(),
+                        from as u32,
+                        to as u32,
+                        u32::MAX,
+                    )
+                },
+            );
+        }
+        launch::run(
+            client,
+            Kernel::new("hough::best_kernel"),
+            num_bins,
+            cubes_for(middles.len()),
+            |cubes, grid| unsafe {
+                hough::best_kernel::launch_unchecked(
+                    client,
+                    cubes,
+                    CubeDim::new_1d(CUBE_DIM),
+                    grid,
+                    counts.clone().into_arg(),
+                    radii.clone().into_arg(),
+                    output.clone().into_arg(),
+                    middles.len(),
+                    num_bins,
+                    i * at_once,
+                    u32::MAX,
+                )
+            },
+        );
+    }
+
+    let found = proto::tensor_to_slice_u32(client, &output)?;
+    let circle = |(&[x, y], &[score, radius]): (&[f32; 2], &[u32; 2])| {
+        HoughCircle::new(x, y, f32::from_bits(radius), score)
+    };
+    Ok(middles
+        .iter()
+        .zip(found.as_chunks().0)
+        .map(circle)
+        .collect())
 }

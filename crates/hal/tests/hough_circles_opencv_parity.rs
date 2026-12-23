@@ -1,5 +1,5 @@
 //! `hough_circles` against `cv2.HoughCircles(.., HOUGH_GRADIENT, ..)` 5.1.0, on
-//! the CPU and on the GPU, bit for bit.
+//! the CPU, in WGSL and in CubeCL, bit for bit.
 //!
 //! The backends used to have a rule each, and neither was OpenCV's. The CPU took
 //! every positive pixel for an edge and counted whole radii; the shader took
@@ -7,7 +7,10 @@
 //! every local maximum. On `Image::Disks` they found 159 and 5 circles where
 //! OpenCV finds 3.
 //!
-//! GPU parts are skipped when no adapter is available.
+//! The CubeCL kernels had the rule of that CPU backend.
+//!
+//! WGSL parts are skipped when no adapter is available. CubeCL takes part with
+//! `--features cubecl`, and on CUDA too with `--features cubecl-cuda`.
 
 use cv_core::{CpuTensor, HoughCircle, Tensor, TensorShape};
 use cv_hal::context::{ComputeContext, HoughCirclesParams};
@@ -106,6 +109,66 @@ fn gpu() -> Option<&'static GpuContext> {
         .ok()
 }
 
+/// What CubeCL finds, on every runtime that this build and machine offer.
+#[cfg(feature = "cubecl")]
+mod on_cubecl {
+    use super::HoughCirclesParams;
+    use cubecl::std::tensor::TensorHandle;
+    use cv_core::HoughCircle;
+    use cv_hal::Result;
+    use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
+    use cv_hal::gpu_kernels::cubecl_features as feat;
+    use cv_hal::gpu_kernels::cubecl_proto::tensor_from_slice;
+
+    type Found = Vec<(&'static str, Result<Vec<HoughCircle>>)>;
+
+    fn run(
+        (pixels, w, h): (&[f32], usize, usize),
+        find: impl Fn(&AdvancedContext, &TensorHandle) -> Result<Vec<HoughCircle>>,
+    ) -> Found {
+        let wgpu = cubecl::Device::Wgpu(Default::default());
+        let mut devices = vec![("CubeCL on wgpu", wgpu)];
+        match cubecl::Device::cuda(0) {
+            Ok(cuda) => devices.push(("CubeCL on CUDA", cuda)),
+            Err(e) => println!("CUDA not covered: {e}"),
+        }
+        let find = |(name, device)| {
+            let ctx = AdvancedContext::from_device(&device);
+            let img = tensor_from_slice(ctx.client(), pixels, vec![h, w]).unwrap();
+            (name, find(&ctx, &img))
+        };
+        devices.into_iter().map(find).collect()
+    }
+
+    pub fn gradient(img: (&[f32], usize, usize), params: &HoughCirclesParams) -> Found {
+        run(img, |ctx, img| {
+            feat::hough_circles_gradient(ctx, img, params)
+        })
+    }
+
+    pub fn radii(img: (&[f32], usize, usize), (low, high): (f32, f32), votes: u32) -> Found {
+        run(img, |ctx, img| {
+            feat::hough_circles(ctx, img, low, high, votes)
+        })
+    }
+}
+
+#[cfg(not(feature = "cubecl"))]
+mod on_cubecl {
+    use super::HoughCirclesParams;
+    use cv_core::HoughCircle;
+
+    type Found = Vec<(&'static str, cv_hal::Result<Vec<HoughCircle>>)>;
+
+    pub fn gradient(_: (&[f32], usize, usize), _: &HoughCirclesParams) -> Found {
+        Vec::new()
+    }
+
+    pub fn radii(_: (&[f32], usize, usize), _: (f32, f32), _: u32) -> Found {
+        Vec::new()
+    }
+}
+
 fn values(circles: &[HoughCircle]) -> Vec<(f32, f32, f32, u32)> {
     circles.iter().map(|c| (c.cx, c.cy, c.r, c.score)).collect()
 }
@@ -152,6 +215,9 @@ fn circles_are_those_of_opencv() {
                 hough_circles_gradient(gpu, &on_gpu, &params).unwrap(),
             ));
         }
+        for (runtime, found) in on_cubecl::gradient((floats.as_slice().unwrap(), w, h), &params) {
+            runs.push((runtime, found.unwrap()));
+        }
         for (backend, found) in runs {
             let label = format!("case {i}, {:?} on the {backend}", case.image);
             let first = values(&found[..found.len().min(4)]);
@@ -182,15 +248,22 @@ fn backends_use_the_defaults_of_opencv() {
         let found = gpu.hough_circles(&on_gpu, 5.0, 30.9, 12).unwrap();
         assert_eq!(values(&found), want, "GPU");
     }
+    for (runtime, found) in on_cubecl::radii((img.as_slice().unwrap(), w, h), (5.0, 30.9), 12) {
+        assert_eq!(values(&found.unwrap()), want, "{runtime}");
+    }
 }
 
-/// What both backends answer, which must be the same.
-fn on_both(pixels: &[f32], w: usize, h: usize, params: &HoughCirclesParams) -> Vec<HoughCircle> {
+/// What all backends answer, which must be the same.
+fn on_all(pixels: &[f32], w: usize, h: usize, params: &HoughCirclesParams) -> Vec<HoughCircle> {
     let found = hough_circles(pixels, w, h, params).unwrap();
     if let Some(gpu) = gpu() {
         let on_gpu = tensor(pixels.to_vec(), w, h).to_gpu_ctx(gpu).unwrap();
         let there = hough_circles_gradient(gpu, &on_gpu, params).unwrap();
         assert_eq!(values(&there), values(&found), "{w}x{h}, {params:?}");
+    }
+    for (runtime, there) in on_cubecl::gradient((pixels, w, h), params) {
+        let there = values(&there.unwrap());
+        assert_eq!(there, values(&found), "{runtime}: {w}x{h}, {params:?}");
     }
     found
 }
@@ -211,19 +284,19 @@ fn pixels_next_to_infinite_and_nan_ones_cast_no_vote() {
         // Alone it would be an edge around itself.
         let mut img = vec![0.0; w * h];
         img[18 * w + 20] = value;
-        assert_eq!(values(&on_both(&img, w, h, &params)), [], "{value}");
+        assert_eq!(values(&on_all(&img, w, h, &params)), [], "{value}");
         img = vec![100.0; w * h];
         (img[0], img[w * h - 1]) = (value, value);
-        assert_eq!(values(&on_both(&img, w, h, &params)), [], "{value}");
+        assert_eq!(values(&on_all(&img, w, h, &params)), [], "{value}");
 
         // It takes its neighbours from the edge of a disk, and no other.
         let mut img: Vec<f32> = disks(w, h, &[(20, 18, 13, 255)])
             .into_iter()
             .map(f32::from)
             .collect();
-        let whole = on_both(&img, w, h, &params);
+        let whole = on_all(&img, w, h, &params);
         img[18 * w + 33] = value;
-        let dented = on_both(&img, w, h, &params);
+        let dented = on_all(&img, w, h, &params);
         let best = |c: &[HoughCircle]| (c[0].cx, c[0].cy, c[0].r);
         assert_eq!(best(&whole), best(&dented), "{value}");
         let lost = whole[0].score - dented[0].score;
@@ -246,7 +319,7 @@ fn float_images_are_rounded_and_saturated() {
             _ => f32::from(v) + f32::from(n) / 255.0 * 0.98 - 0.49,
         })
         .collect();
-    let found = on_both(&near, w, h, &params);
+    let found = on_all(&near, w, h, &params);
     assert_eq!(hash(&found), CASES[15].hash);
 }
 
@@ -270,13 +343,13 @@ fn small_and_odd_sizes_agree() {
         (33, 65),
     ] {
         let img: Vec<f32> = noise(w * h, 7).into_iter().map(f32::from).collect();
-        found += on_both(&img, w, h, &all).len();
-        found += on_both(&img, w, h, &HoughCirclesParams { dp: 1.7, ..all }).len();
-        assert!(on_both(&vec![9.0; w * h], w, h, &all).is_empty());
+        found += on_all(&img, w, h, &all).len();
+        found += on_all(&img, w, h, &HoughCirclesParams { dp: 1.7, ..all }).len();
+        assert!(on_all(&vec![9.0; w * h], w, h, &all).is_empty());
     }
     assert!(found > 50, "{found}");
     for (w, h) in [(0, 0), (0, 5), (5, 0)] {
-        assert!(on_both(&[], w, h, &all).is_empty());
+        assert!(on_all(&[], w, h, &all).is_empty());
     }
 }
 
@@ -372,6 +445,9 @@ fn bad_parameters_are_errors() {
         if let Some((gpu, img)) = &on_gpu {
             assert!(hough_circles_gradient(gpu, img, &params).is_err());
         }
+        for (runtime, found) in on_cubecl::gradient((&[1.0; 30], 6, 5), &params) {
+            assert!(found.is_err(), "{runtime}: {params:?}");
+        }
     }
     assert!(hough_circles_u8(&[0; 30], 6, 6, &ok).is_err());
 
@@ -381,12 +457,18 @@ fn bad_parameters_are_errors() {
         if let Some((gpu, img)) = &on_gpu {
             assert!(gpu.hough_circles(img, low, high, 1).is_err());
         }
+        for (runtime, found) in on_cubecl::radii((&[1.0; 30], 6, 5), (low, high), 1) {
+            assert!(found.is_err(), "{runtime}: {low} to {high}");
+        }
     }
     // Radii without an end, and beyond the image.
     for (low, high) in [(1.0, f32::INFINITY), (1e30, 1e30), (9e8, f32::INFINITY)] {
         assert!(cpu.hough_circles(&img, low, high, 1).unwrap().is_empty());
         if let Some((gpu, img)) = &on_gpu {
             assert!(gpu.hough_circles(img, low, high, 1).unwrap().is_empty());
+        }
+        for (runtime, found) in on_cubecl::radii((&[1.0; 30], 6, 5), (low, high), 1) {
+            assert!(found.unwrap().is_empty(), "{runtime}: {low} to {high}");
         }
     }
 }
