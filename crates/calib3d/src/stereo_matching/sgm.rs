@@ -1,49 +1,71 @@
-#![allow(deprecated)]
+//! Semi-global matching (Hirschmüller, 2008).
+//!
+//! The cost of a match is the number of bits in which the census transforms of
+//! the two pixels differ. A census compares a pixel with its neighbours, so a
+//! difference in brightness or contrast between the cameras does not matter.
+//! Eight paths carry the costs across the image; then come the checks that
+//! `cv2.StereoSGBM` also makes: a unique minimum, agreement between the two
+//! images, and no small islands.
 
 use super::{DisparityMap, StereoMatcher, StereoMatcherCtx};
 use crate::Result;
-use cv_core::{Error, Tensor, storage::Storage};
-use cv_hal::compute::ComputeDevice;
-use cv_hal::tensor_ext::{TensorToCpu, TensorToGpu};
+use cv_core::Error;
 use cv_runtime::orchestrator::RuntimeRunner;
 use image::GrayImage;
 use rayon::prelude::*;
+use std::sync::Mutex;
 
-/// Half-width of the SAD window used by the CPU SGM path. Pixels within this
-/// many rows/columns of the image border have no full matching window, so the
-/// cost volume is left at zero there and they must be reported as invalid
-/// (NaN) rather than as a bogus `min_disparity`.
-const SGM_WINDOW_HALF: usize = 1;
+/// Largest `p2`: eight path costs must fit a 16-bit sum.
+const MAX_P2: u32 = 4000;
+/// Rows whose costs are held in memory together. A constant, so the result
+/// does not depend on the number of threads.
+const BAND: usize = 32;
+/// Rows beyond a band in which the vertical and diagonal paths settle.
+const LEAD: usize = 8;
+/// The difference in brightness that halves `p2`.
+const EDGE: i32 = 10;
+/// Memory for the cost volumes of the bands that run at the same time.
+const BUDGET: usize = 512 << 20;
 
-/// SGM stereo matcher
+/// Semi-global stereo matcher for rectified images.
+///
+/// A pixel without a trusted match is NaN in the result. That includes the
+/// columns next to the border that cannot be compared at every disparity of
+/// the range, as in OpenCV: the first `max_disparity` columns, and with a
+/// negative range the last `-min_disparity`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SgmMatcher {
     pub min_disparity: i32,
+    /// The last disparity that is tried.
     pub max_disparity: i32,
-    pub p1: u32,                // Penalty for disparity change of 1
-    pub p2: u32,                // Penalty for larger disparity changes
-    pub paths: Vec<(i32, i32)>, // Aggregation directions
+    /// Penalty for a change by one between neighbours, in differing census
+    /// bits (a pixel has 32).
+    pub p1: u32,
+    /// Penalty for a larger change, at least `p1` and at most 4000. An edge in
+    /// the left image lowers it, down to `p1`.
+    pub p2: u32,
+    /// By how many percent the second-best match must be worse than the best.
+    pub uniqueness_ratio: u32,
+    /// Largest allowed difference between the disparities found from the left
+    /// and from the right image. `None` skips this check.
+    pub max_left_right_difference: Option<u32>,
+    /// Islands of at most this many pixels are removed; 0 keeps them.
+    pub speckle_size: usize,
+    /// Largest step in disparity between the pixels of one island.
+    pub speckle_range: f32,
 }
 
 impl Default for SgmMatcher {
     fn default() -> Self {
-        // 8 directions: horizontal, vertical, and 4 diagonals
-        let paths = vec![
-            (1, 0),   // Right
-            (-1, 0),  // Left
-            (0, 1),   // Down
-            (0, -1),  // Up
-            (1, 1),   // Down-right
-            (-1, 1),  // Down-left
-            (1, -1),  // Up-right
-            (-1, -1), // Up-left
-        ];
-
         Self {
             min_disparity: 0,
             max_disparity: 64,
-            p1: 10,
-            p2: 120,
-            paths,
+            p1: 12,
+            p2: 60,
+            uniqueness_ratio: 5,
+            max_left_right_difference: Some(1),
+            speckle_size: 100,
+            speckle_range: 1.0,
         }
     }
 }
@@ -52,10 +74,7 @@ impl StereoMatcher for SgmMatcher {
     fn compute(&self, left: &GrayImage, right: &GrayImage) -> Result<DisparityMap> {
         let runner = cv_runtime::best_runner()
             .map(|(r, _)| r)
-            .unwrap_or_else(|_| {
-                // Fallback to CPU registry on error
-                cv_runtime::orchestrator::RuntimeRunner::Sync(cv_hal::DeviceId(0))
-            });
+            .unwrap_or_else(|_| RuntimeRunner::Sync(cv_hal::DeviceId(0)));
         self.compute_ctx(left, right, &runner)
     }
 }
@@ -67,81 +86,33 @@ impl StereoMatcherCtx for SgmMatcher {
         right: &GrayImage,
         group: &RuntimeRunner,
     ) -> Result<DisparityMap> {
-        if left.width() != right.width() || left.height() != right.height() {
+        if left.dimensions() != right.dimensions() {
             return Err(Error::DimensionMismatch(
                 "Left and right images must have the same dimensions".to_string(),
             ));
         }
-
-        let width = left.width() as usize;
-        let height = left.height() as usize;
-        let num_disparities = (self.max_disparity - self.min_disparity + 1) as usize;
-
-        // Check for GPU acceleration
-        if let Ok(ComputeDevice::Gpu(gpu)) = group.device()
-            && let Ok(res) = self.compute_gpu(gpu, left, right)
-        {
-            return Ok(res);
+        if self.p1 > self.p2 || self.p2 > MAX_P2 {
+            return Err(Error::InvalidInput(format!(
+                "SgmMatcher needs p1 <= p2 <= {MAX_P2}, got {} and {}",
+                self.p1, self.p2
+            )));
         }
-
-        // Only these columns can test every disparity in the range; the rest
-        // stay invalid.
-        let columns = self.testable_columns(width);
-        if columns.is_empty() || height <= 2 * SGM_WINDOW_HALF {
-            return Ok(DisparityMap::new(
-                left.width(),
-                left.height(),
-                self.min_disparity,
-                self.max_disparity,
-            ));
-        }
-
-        // Step 1: Compute pixel-wise matching costs (Census or SAD)
-        let cost_volume = self.compute_matching_costs(left, right);
-
-        // Step 2: Aggregate costs along multiple paths
-        let aggregated_costs =
-            self.aggregate_costs(&cost_volume, width, height, num_disparities, &columns);
-
-        // Step 3: Winner-take-all to select disparities
-        let mut disparity = DisparityMap::new(
+        let mut map = DisparityMap::new(
             left.width(),
             left.height(),
             self.min_disparity,
             self.max_disparity,
         );
-
+        let columns = self.testable_columns(left.width() as usize);
+        if self.max_disparity < self.min_disparity || columns.is_empty() || left.height() == 0 {
+            return Ok(map);
+        }
         group.run(|| {
-            disparity
-                .data
-                .par_chunks_mut(width)
-                .enumerate()
-                .for_each(|(y, row)| {
-                    for (x, px) in row.iter_mut().enumerate() {
-                        // Border pixels lack a full matching window: their cost
-                        // volume stays zero, so winner-take-all would report
-                        // `min_disparity` as a valid disparity. Leave them NaN
-                        // (invalid), matching DisparityMap::new's convention.
-                        if !columns.contains(&x)
-                            || y < SGM_WINDOW_HALF
-                            || y + SGM_WINDOW_HALF >= height
-                        {
-                            *px = f32::NAN;
-                            continue;
-                        }
-                        let best_d = self.find_best_disparity(
-                            &aggregated_costs,
-                            x,
-                            y,
-                            width,
-                            num_disparities,
-                        );
-                        *px = best_d as f32;
-                    }
-                });
+            Matching::new(self, left, right, columns).run(&mut map.data);
+            median3(&mut map);
+            super::filter_speckles(&mut map, self.speckle_size, self.speckle_range);
         });
-
-        Ok(disparity)
+        Ok(map)
     }
 }
 
@@ -162,414 +133,496 @@ impl SgmMatcher {
         self
     }
 
-    /// Columns whose matching window stays inside the right image at every
-    /// disparity of the range, the ones `cv2.StereoSGBM` reports too. Next to
-    /// the border the far end of the range has nothing to compare with, and
-    /// the cost of comparing nothing is zero, the best there is.
+    /// Columns whose match stays inside the right image at every disparity of
+    /// the range, the ones `cv2.StereoSGBM` reports too.
     fn testable_columns(&self, width: usize) -> std::ops::Range<usize> {
-        let half = SGM_WINDOW_HALF as i64;
-        let first = half + i64::from(self.max_disparity).max(0);
-        let end = width as i64 - half + i64::from(self.min_disparity).min(0);
+        let first = i64::from(self.max_disparity).max(0);
+        let end = width as i64 + i64::from(self.min_disparity).min(0);
         first as usize..end.max(first) as usize
     }
+}
 
-    fn compute_gpu(
-        &self,
-        gpu: &cv_hal::gpu::GpuContext,
-        left: &GrayImage,
+/// One pair of images with everything that the bands share.
+struct Matching<'a> {
+    options: &'a SgmMatcher,
+    left: &'a GrayImage,
+    columns: std::ops::Range<usize>,
+    /// Number of disparities.
+    count: usize,
+    census_left: Vec<u32>,
+    /// Every row back to front, so rising disparities lie side by side.
+    census_right: Vec<u32>,
+    /// `p2` by the difference in brightness between neighbours on a path.
+    p2: [i16; 256],
+}
+
+/// The costs of the paths at one row, `count + 2` for every column: the first
+/// and the last stay at [`FAR`], so a step outside the range is never the best.
+struct Paths {
+    costs: Vec<i16>,
+    /// The smallest cost of every column.
+    least: Vec<i16>,
+}
+
+/// What a thread needs to match a band.
+struct Buffers {
+    /// Matching costs and sums over the paths of the rows of the band.
+    costs: Vec<u8>,
+    sums: Vec<i16>,
+    /// The same for one row outside it, where the sums do not matter.
+    spare: (Vec<u8>, Vec<i16>),
+    /// The paths from the row above or below.
+    paths: [Paths; 3],
+    winners: Winners,
+}
+
+impl Buffers {
+    fn new(matching: &Matching) -> Self {
+        let (columns, count) = (matching.columns.len(), matching.count);
+        let row = columns * count;
+        let paths = || Paths::new(columns, count);
+        Self {
+            costs: vec![0; BAND * row],
+            sums: vec![0; BAND * row],
+            spare: (vec![0; row], vec![0; row]),
+            paths: [paths(), paths(), paths()],
+            winners: Winners::new(matching.left.width() as usize),
+        }
+    }
+}
+
+const FAR: i16 = 1 << 14;
+
+impl Paths {
+    fn new(columns: usize, count: usize) -> Self {
+        Self {
+            costs: vec![FAR; columns * (count + 2)],
+            least: vec![0; columns],
+        }
+    }
+}
+
+impl<'a> Matching<'a> {
+    fn new(
+        options: &'a SgmMatcher,
+        left: &'a GrayImage,
         right: &GrayImage,
-    ) -> cv_hal::Result<DisparityMap> {
-        use cv_hal::context::{ComputeContext, StereoMatchMethod, StereoMatchParams};
-        use cv_hal::tensor_ext::TensorCast;
-
-        let l_tensor = cv_core::CpuTensor::from_vec(
-            left.as_raw().to_vec(),
-            cv_core::TensorShape::new(1, left.height() as usize, left.width() as usize),
-        )
-        .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?;
-        let r_tensor = cv_core::CpuTensor::from_vec(
-            right.as_raw().to_vec(),
-            cv_core::TensorShape::new(1, right.height() as usize, right.width() as usize),
-        )
-        .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?;
-
-        let l_gpu = l_tensor.to_gpu_ctx(gpu)?;
-        let r_gpu = r_tensor.to_gpu_ctx(gpu)?;
-
-        let l_f32 = l_gpu.to_f32_ctx(gpu)?;
-        let r_f32 = r_gpu.to_f32_ctx(gpu)?;
-
-        let params = StereoMatchParams {
-            method: StereoMatchMethod::SemiGlobalMatching,
-            min_disparity: self.min_disparity,
-            // HAL treats num_disparities as a COUNT over the inclusive range
-            // (matching the CPU path's min..=max iteration).
-            num_disparities: self.max_disparity - self.min_disparity + 1,
-            block_size: 1, // SGM is pixel-wise usually
-        };
-
-        let res_gpu: Tensor<f32, cv_hal::storage::GpuStorage<f32>> =
-            gpu.stereo_match(&l_f32, &r_f32, &params)?;
-        let res_cpu = res_gpu.to_cpu_ctx(gpu)?;
-
-        Ok(DisparityMap {
-            data: res_cpu.storage.as_slice().unwrap().to_vec(),
-            width: left.width(),
-            height: left.height(),
-            min_disparity: self.min_disparity,
-            max_disparity: self.max_disparity,
-        })
-    }
-
-    fn compute_matching_costs(&self, left: &GrayImage, right: &GrayImage) -> Vec<u32> {
-        let width = left.width() as usize;
-        let height = left.height() as usize;
-        let num_disparities = (self.max_disparity - self.min_disparity + 1) as usize;
-        let left_data = left.as_raw();
-        let right_data = right.as_raw();
-
-        let mut costs = vec![0u32; width * height * num_disparities];
-
-        // Use simple SAD (Sum of Absolute Differences) over a small window
-        let half_window = SGM_WINDOW_HALF;
-
-        let row_stride = width * num_disparities;
-        costs
-            .par_chunks_mut(row_stride)
-            .enumerate()
-            .for_each(|(y, row_costs)| {
-                if y < half_window || y >= height - half_window {
-                    return;
-                }
-
-                for x in half_window..width - half_window {
-                    for (d_idx, d) in (self.min_disparity..=self.max_disparity).enumerate() {
-                        let mut cost = 0u32;
-
-                        for dy in -(half_window as i32)..=half_window as i32 {
-                            let ly = (y as i32 + dy) as usize;
-                            for dx in -(half_window as i32)..=half_window as i32 {
-                                let lx_i32 = x as i32 + dx;
-                                let rx_i32 = lx_i32 - d;
-                                if rx_i32 < 0 || rx_i32 >= width as i32 {
-                                    continue;
-                                }
-
-                                let lx = lx_i32 as usize;
-                                let rx = rx_i32 as usize;
-                                let left_val = left_data[ly * width + lx] as i32;
-                                let right_val = right_data[ly * width + rx] as i32;
-                                cost += (left_val - right_val).unsigned_abs();
-                            }
-                        }
-
-                        row_costs[x * num_disparities + d_idx] = cost;
-                    }
-                }
-            });
-
-        costs
-    }
-
-    fn aggregate_costs(
-        &self,
-        cost_volume: &[u32],
-        width: usize,
-        height: usize,
-        num_disparities: usize,
-        columns: &std::ops::Range<usize>,
-    ) -> Vec<u32> {
-        let mut aggregated = vec![0u32; width * height * num_disparities];
-        // Reused scratch buffer to avoid per-direction allocation churn.
-        let mut path_costs = vec![0u32; width * height * num_disparities];
-
-        // For each aggregation direction
-        for &(dx, dy) in &self.paths {
-            self.aggregate_along_path(
-                cost_volume,
-                &mut aggregated,
-                &mut path_costs,
-                width,
-                height,
-                num_disparities,
-                columns,
-                dx,
-                dy,
-            );
+        columns: std::ops::Range<usize>,
+    ) -> Self {
+        let mut census_right = census(right);
+        census_right
+            .par_chunks_mut(right.width() as usize)
+            .for_each(|row| row.reverse());
+        let (p1, p2) = (options.p1 as i16, options.p2 as i32);
+        Self {
+            options,
+            left,
+            columns,
+            count: (options.max_disparity - options.min_disparity) as usize + 1,
+            census_left: census(left),
+            census_right,
+            p2: std::array::from_fn(|step| ((p2 * EDGE / (EDGE + step as i32)) as i16).max(p1)),
         }
-
-        aggregated
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn aggregate_along_path(
-        &self,
-        cost_volume: &[u32],
-        aggregated: &mut [u32],
-        path_costs: &mut [u32],
-        width: usize,
-        height: usize,
-        num_disparities: usize,
-        columns: &std::ops::Range<usize>,
-        dx: i32,
-        dy: i32,
-    ) {
-        // Paths start at the edge of the testable columns, so the meaningless
-        // costs beyond it never reach a pixel inside.
-        let (first, end) = (columns.start as i32, columns.end as i32);
-        let (x_start, x_end, x_step) = if dx >= 0 {
-            (first, end, 1i32)
-        } else {
-            (end - 1, first - 1, -1i32)
-        };
-        let (y_start, y_end, y_step) = if dy >= 0 {
-            (0i32, height as i32, 1i32)
-        } else {
-            (height as i32 - 1, -1i32, -1i32)
-        };
-
-        let mut y = y_start;
-        while y != y_end {
-            let mut x = x_start;
-            while x != x_end {
-                let px = x - dx;
-                let py = y - dy;
-                let idx_base = (y as usize * width + x as usize) * num_disparities;
-
-                if px >= first && px < end && py >= 0 && py < height as i32 {
-                    let prev_idx = (py as usize * width + px as usize) * num_disparities;
-                    let mut prev_min = u32::MAX;
-                    for pd in 0..num_disparities {
-                        prev_min = prev_min.min(path_costs[prev_idx + pd]);
+    fn run(&self, out: &mut [f32]) {
+        let width = self.left.width() as usize;
+        let volume = BAND * self.columns.len() * self.count * 3;
+        let together = (BUDGET / volume).max(1);
+        // Fresh memory is expensive when many threads ask for it, so the bands
+        // hand theirs on.
+        let spare = Mutex::new(Vec::new());
+        for (part, rows) in out.chunks_mut(together * BAND * width).enumerate() {
+            rows.par_chunks_mut(BAND * width)
+                .enumerate()
+                .for_each(|(i, rows)| {
+                    let taken = spare.lock().ok().and_then(|mut spare| spare.pop());
+                    let mut buffers = taken.unwrap_or_else(|| Buffers::new(self));
+                    self.band((part * together + i) * BAND, rows, &mut buffers);
+                    if let Ok(mut spare) = spare.lock() {
+                        spare.push(buffers);
                     }
-                    if prev_min == u32::MAX {
-                        prev_min = 0;
-                    }
-                    let p2_base = prev_min.saturating_add(self.p2);
+                });
+        }
+    }
 
-                    for d in 0..num_disparities {
-                        let cd = cost_volume[idx_base + d];
-                        let l0 = path_costs[prev_idx + d];
-                        let l1 = if d > 0 {
-                            path_costs[prev_idx + d - 1].saturating_add(self.p1)
-                        } else {
-                            u32::MAX
-                        };
-                        let l2 = if d + 1 < num_disparities {
-                            path_costs[prev_idx + d + 1].saturating_add(self.p1)
-                        } else {
-                            u32::MAX
-                        };
-                        let best_prev = l0.min(l1).min(l2).min(p2_base);
-                        let lr = cd.saturating_add(best_prev.saturating_sub(prev_min));
-                        path_costs[idx_base + d] = lr;
-                        aggregated[idx_base + d] = aggregated[idx_base + d].saturating_add(lr);
-                    }
-                } else {
-                    for d in 0..num_disparities {
-                        let cd = cost_volume[idx_base + d];
-                        path_costs[idx_base + d] = cd;
-                        aggregated[idx_base + d] = aggregated[idx_base + d].saturating_add(cd);
-                    }
-                }
-
-                x += x_step;
+    /// The matching costs of row `y`: for every column all disparities.
+    fn costs(&self, y: usize, out: &mut [u8]) {
+        let width = self.left.width() as usize;
+        let left = &self.census_left[y * width..][..width];
+        let right = &self.census_right[y * width..][..width];
+        for (x, out) in self.columns.clone().zip(out.chunks_exact_mut(self.count)) {
+            // Column `x - d` of the right image, for the smallest `d`.
+            let first = (width - 1 - x) as i64 + i64::from(self.options.min_disparity);
+            let candidates = &right[first as usize..][..self.count];
+            for (out, candidate) in out.iter_mut().zip(candidates) {
+                *out = (left[x] ^ candidate).count_ones() as u8;
             }
-            y += y_step;
         }
     }
 
-    fn find_best_disparity(
+    /// Matches the rows of `out`, of which the first is `y0`.
+    fn band(&self, y0: usize, out: &mut [f32], buffers: &mut Buffers) {
+        let width = self.left.width() as usize;
+        let height = self.left.height() as usize;
+        let y1 = y0 + out.len() / width;
+        let row = self.columns.len() * self.count;
+        let Buffers {
+            costs,
+            sums,
+            spare,
+            paths,
+            winners,
+        } = buffers;
+        sums.fill(0);
+
+        // Down, with both paths along the row.
+        let start = y0.saturating_sub(LEAD);
+        for y in start..y1 {
+            let (costs, sums) = if y < y0 {
+                spare.1.fill(0);
+                (&mut spare.0[..], &mut spare.1[..])
+            } else {
+                let at = (y - y0) * row;
+                (&mut costs[at..][..row], &mut sums[at..][..row])
+            };
+            self.costs(y, costs);
+            let above = (y > start).then(|| y - 1);
+            self.across(y, above, costs, paths, sums);
+            if y >= y0 {
+                self.along(y, costs, sums);
+            }
+        }
+
+        // Up; a row is complete once these three paths have passed it.
+        let end = (y1 + LEAD).min(height);
+        for y in (y0..end).rev() {
+            let below = (y + 1 < end).then(|| y + 1);
+            if y >= y1 {
+                self.costs(y, &mut spare.0);
+                spare.1.fill(0);
+                let (costs, sums) = (&spare.0, &mut spare.1);
+                self.across(y, below, costs, paths, sums);
+            } else {
+                let at = (y - y0) * row;
+                let sums = &mut sums[at..][..row];
+                self.across(y, below, &costs[at..][..row], paths, sums);
+                self.select(sums, winners, &mut out[(y - y0) * width..][..width]);
+            }
+        }
+    }
+
+    /// Carries the three paths that come from the row `from` on to row `y`.
+    ///
+    /// A path is overwritten in place: the ones from the left go through the
+    /// columns backwards, so what they need is still there.
+    fn across(
         &self,
-        aggregated_costs: &[u32],
-        x: usize,
         y: usize,
-        width: usize,
-        num_disparities: usize,
-    ) -> i32 {
-        let idx_base = (y * width + x) * num_disparities;
-
-        let mut best_d = 0;
-        let mut min_cost = u32::MAX;
-
-        for d in 0..num_disparities {
-            let cost = aggregated_costs[idx_base + d];
-            if cost < min_cost {
-                min_cost = cost;
-                best_d = d;
+        from: Option<usize>,
+        costs: &[u8],
+        paths: &mut [Paths; 3],
+        sums: &mut [i16],
+    ) {
+        let width = self.left.width() as usize;
+        let row = |y: usize| &self.left.as_raw()[y * width..][..width][self.columns.clone()];
+        let (count, n) = (self.count, self.count + 2);
+        let pixels = row(y);
+        let columns = pixels.len();
+        let mut same = vec![FAR; n];
+        for (path, Paths { costs: all, least }) in paths.iter_mut().enumerate() {
+            for i in 0..columns {
+                let x = if path == 0 { columns - 1 - i } else { i };
+                let costs = &costs[x * count..][..count];
+                let sums = &mut sums[x * count..][..count];
+                // From the left, straight, from the right.
+                let source = (x + path).checked_sub(1).filter(|&s| s < columns);
+                let Some((from, source)) = from.zip(source) else {
+                    least[x] = begin(costs, &mut all[x * n..][..n], sums);
+                    continue;
+                };
+                let step = pixels[x].abs_diff(row(from)[source]);
+                let first = x.min(source) * n;
+                let (before, out) = match path {
+                    0 => all[first..][..2 * n].split_at_mut(n),
+                    1 => {
+                        let out = &mut all[first..][..n];
+                        same.copy_from_slice(out);
+                        (&mut same[..], out)
+                    }
+                    _ => {
+                        let (out, before) = all[first..][..2 * n].split_at_mut(n);
+                        (before, out)
+                    }
+                };
+                least[x] = self.extend((before, least[source]), step, costs, out, sums);
             }
         }
-
-        self.min_disparity + best_d as i32
     }
+
+    /// The two paths along row `y`.
+    fn along(&self, y: usize, costs: &[u8], sums: &mut [i16]) {
+        let width = self.left.width() as usize;
+        let pixels = &self.left.as_raw()[y * width..][..width][self.columns.clone()];
+        let (count, columns) = (self.count, pixels.len());
+        let mut before = vec![FAR; count + 2];
+        let mut now = before.clone();
+        for backwards in [false, true] {
+            let mut last = None;
+            for i in 0..columns {
+                let x = if backwards { columns - 1 - i } else { i };
+                let costs = &costs[x * count..][..count];
+                let sums = &mut sums[x * count..][..count];
+                let least = match last {
+                    Some((source, least)) => {
+                        let step = pixels[x].abs_diff(pixels[source]);
+                        self.extend((&before, least), step, costs, &mut now, sums)
+                    }
+                    None => begin(costs, &mut now, sums),
+                };
+                last = Some((x, least));
+                std::mem::swap(&mut before, &mut now);
+            }
+        }
+    }
+
+    /// Carries a path on by one pixel and adds it to the sums. Returns its
+    /// smallest cost.
+    #[inline(always)]
+    fn extend(
+        &self,
+        (before, least): (&[i16], i16),
+        step: u8,
+        costs: &[u8],
+        out: &mut [i16],
+        sums: &mut [i16],
+    ) -> i16 {
+        let n = costs.len();
+        let (p1, jump) = (self.options.p1 as i16, self.p2[usize::from(step)]);
+        let (lower, same, upper) = (&before[..n], &before[1..][..n], &before[2..][..n]);
+        let (out, sums) = (&mut out[1..][..n], &mut sums[..n]);
+        let mut smallest = i16::MAX;
+        for i in 0..n {
+            let change = lower[i].min(upper[i]) + p1;
+            let best = (same[i] - least).min(change - least).min(jump);
+            let cost = i16::from(costs[i]) + best;
+            out[i] = cost;
+            sums[i] += cost;
+            smallest = smallest.min(cost);
+        }
+        smallest
+    }
+
+    /// Picks the disparities of one row from the sums over all paths.
+    fn select(&self, sums: &[i16], winners: &mut Winners, out: &mut [f32]) {
+        let min = self.options.min_disparity;
+        let keep = 100 - self.options.uniqueness_ratio.min(99) as i32;
+        winners.cost.fill(i16::MAX);
+        for (x, sums) in self.columns.clone().zip(sums.chunks_exact(self.count)) {
+            let least = smallest(sums);
+            let best = position(sums, least);
+            let d = min + best as i32;
+
+            let matched = (x as i32 - d) as usize;
+            if least < winners.cost[matched] {
+                winners.cost[matched] = least;
+                winners.disparity[matched] = d;
+            }
+
+            // Another match nearly as good, that is not the neighbour.
+            let limit = i32::from(least) * 100;
+            let rivals = |part: &[i16]| i32::from(smallest(part)) * keep <= limit;
+            out[x] = if rivals(&sums[..best.saturating_sub(1)])
+                || rivals(sums.get(best + 2..).unwrap_or(&[]))
+            {
+                f32::NAN
+            } else {
+                d as f32 + offset(sums, best)
+            };
+        }
+        let Some(tolerance) = self.options.max_left_right_difference else {
+            return;
+        };
+        for x in self.columns.clone() {
+            // Both whole pixels around the match must point back.
+            let (low, high) = (out[x].floor(), out[x].ceil());
+            let agrees = |d: f32| {
+                let matched = x as i32 - d as i32;
+                winners.cost.get(matched as usize).is_none_or(|&cost| {
+                    cost == i16::MAX
+                        || (winners.disparity[matched as usize] - d as i32).unsigned_abs()
+                            <= tolerance
+                })
+            };
+            if !out[x].is_nan() && !agrees(low) && !agrees(high) {
+                out[x] = f32::NAN;
+            }
+        }
+    }
+}
+
+/// The best match of every column of the right image.
+struct Winners {
+    cost: Vec<i16>,
+    disparity: Vec<i32>,
+}
+
+impl Winners {
+    fn new(width: usize) -> Self {
+        Self {
+            cost: vec![i16::MAX; width],
+            disparity: vec![0; width],
+        }
+    }
+}
+
+fn smallest(sums: &[i16]) -> i16 {
+    sums.iter().fold(i16::MAX, |a, &b| a.min(b))
+}
+
+/// The first place of `value`, which is in `sums`.
+fn position(sums: &[i16], value: i16) -> usize {
+    const N: usize = 16;
+    let part = sums
+        .chunks(N)
+        .position(|part| part.iter().fold(false, |a, &s| a | (s == value)))
+        .unwrap_or(0)
+        * N;
+    part + sums[part..].iter().position(|&s| s == value).unwrap_or(0)
+}
+
+/// Starts a path.
+fn begin(costs: &[u8], out: &mut [i16], sums: &mut [i16]) -> i16 {
+    let mut smallest = i16::MAX;
+    for ((&cost, out), sum) in costs.iter().zip(&mut out[1..]).zip(sums) {
+        *out = i16::from(cost);
+        *sum += i16::from(cost);
+        smallest = smallest.min(i16::from(cost));
+    }
+    smallest
+}
+
+/// Where between whole disparities the minimum lies.
+fn offset(sums: &[i16], best: usize) -> f32 {
+    if best == 0 || best + 1 >= sums.len() {
+        return 0.0;
+    }
+    let [a, b, c] = [sums[best - 1], sums[best], sums[best + 1]].map(f32::from);
+    // Two lines of equal slope, the shape of a cost that counts differences.
+    let slope = (a - b).max(c - b);
+    if slope > 0.0 {
+        0.5 * (a - c) / slope
+    } else {
+        0.0
+    }
+}
+
+/// One bit for every second neighbour, like the fields of a chessboard, in a
+/// window of 9x7 pixels: is it darker? Beyond the border the outermost pixels
+/// repeat.
+fn census(image: &GrayImage) -> Vec<u32> {
+    const X: usize = 4;
+    const Y: i64 = 3;
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let row_at = |y: i64| {
+        let y = y.clamp(0, height as i64 - 1) as usize;
+        let row = &image.as_raw()[y * width..][..width];
+        let mut padded = vec![row[0]; width + 2 * X];
+        padded[X..][..width].copy_from_slice(row);
+        padded[X + width..].fill(row[width - 1]);
+        padded
+    };
+    let mut out = vec![0u32; width * height];
+    out.par_chunks_mut(width).enumerate().for_each(|(y, out)| {
+        let rows: Vec<Vec<u8>> = (-Y..=Y).map(|dy| row_at(y as i64 + dy)).collect();
+        let center = &rows[Y as usize][X..][..width];
+        let neighbours: Vec<&[u8]> = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(dy, row)| (0..=2 * X).map(move |dx| (dy, dx, row)))
+            .filter(|&(dy, dx, _)| (dy + dx) % 2 == 0)
+            .map(|(_, dx, row)| &row[dx..][..width])
+            .collect();
+        let mut bits = vec![0u8; width];
+        for eight in neighbours.chunks(8) {
+            bits.fill(0);
+            for neighbour in eight {
+                for ((bits, &n), &c) in bits.iter_mut().zip(*neighbour).zip(center) {
+                    *bits = (*bits << 1) | u8::from(n < c);
+                }
+            }
+            for (out, &bits) in out.iter_mut().zip(&bits) {
+                *out = (*out << 8) | u32::from(bits);
+            }
+        }
+    });
+    out
+}
+
+/// Replaces every disparity with the median of the 3x3 around it, in which a
+/// pixel without a disparity counts like the one in the middle.
+fn median3(map: &mut DisparityMap) {
+    const LANES: usize = 8;
+    let (width, height) = (map.width as usize, map.height as usize);
+    if width < 3 || height < 3 {
+        return;
+    }
+    let from = map.data.clone();
+    let inner = &mut map.data[width..(height - 1) * width];
+    inner
+        .par_chunks_mut(width)
+        .enumerate()
+        .for_each(|(y, out)| {
+            let rows: [&[f32]; 3] = std::array::from_fn(|dy| &from[(y + dy) * width..][..width]);
+            for (i, out) in out[1..width - 1].chunks_mut(LANES).enumerate() {
+                let x = i * LANES;
+                let n = out.len();
+                let middle = &rows[1][x + 1..][..n];
+                let mut v = [[0.0f32; LANES]; 9];
+                for (k, v) in v.iter_mut().enumerate() {
+                    let around = &rows[k / 3][x + k % 3..][..n];
+                    for ((v, &d), &m) in v.iter_mut().zip(around).zip(middle) {
+                        *v = if d.is_nan() { m } else { d };
+                    }
+                }
+                // Comparisons that leave the median in place 4 (Paeth, 1990).
+                for (a, b) in [
+                    (1, 2),
+                    (4, 5),
+                    (7, 8),
+                    (0, 1),
+                    (3, 4),
+                    (6, 7),
+                    (1, 2),
+                    (4, 5),
+                    (7, 8),
+                    (0, 3),
+                    (5, 8),
+                    (4, 7),
+                    (3, 6),
+                    (1, 4),
+                    (2, 5),
+                    (4, 7),
+                    (4, 2),
+                    (6, 4),
+                    (4, 2),
+                ] {
+                    let (low, high) = (v[a], v[b]);
+                    for l in 0..LANES {
+                        let swap = high[l] < low[l];
+                        v[a][l] = if swap { high[l] } else { low[l] };
+                        v[b][l] = if swap { low[l] } else { high[l] };
+                    }
+                }
+                // All nine are NaN where the middle is.
+                out.copy_from_slice(&v[4][..n]);
+            }
+        });
 }
 
 /// Compute stereo matching using Semi-Global Matching
 pub fn stereo_sgm(left: &GrayImage, right: &GrayImage, max_disparity: i32) -> Result<DisparityMap> {
-    let matcher = SgmMatcher::new().with_disparity_range(0, max_disparity);
-
-    matcher.compute(left, right)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use image::Luma;
-
-    fn create_test_stereo_pair() -> (GrayImage, GrayImage) {
-        let width = 64u32;
-        let height = 64u32;
-
-        let mut left = GrayImage::new(width, height);
-        let mut right = GrayImage::new(width, height);
-
-        // Create vertical stripes with disparity
-        for y in 0..height {
-            for x in 0..width {
-                let pattern = ((x / 8) % 2) * 200;
-                left.put_pixel(x, y, Luma([pattern as u8]));
-
-                // Shift pattern by 5 pixels for right image
-                let shifted_x = x.saturating_sub(5);
-                let right_pattern = ((shifted_x / 8) % 2) * 200;
-                right.put_pixel(x, y, Luma([right_pattern as u8]));
-            }
-        }
-
-        (left, right)
-    }
-
-    #[test]
-    fn test_sgm_matcher() {
-        let (left, right) = create_test_stereo_pair();
-
-        let matcher = SgmMatcher::new()
-            .with_disparity_range(0, 16)
-            .with_penalties(5, 60);
-
-        let disparity = matcher.compute(&left, &right).unwrap();
-
-        assert_eq!(disparity.width, left.width());
-        assert_eq!(disparity.height, left.height());
-
-        println!(
-            "SGM computed disparity map: {}x{}",
-            disparity.width, disparity.height
-        );
-
-        // Check that disparities are within expected range
-        let valid_count = disparity
-            .data
-            .iter()
-            .filter(|&&d| (0.0..=16.0).contains(&d))
-            .count();
-
-        assert!(valid_count > 0, "Should have valid disparities");
-    }
-
-    #[test]
-    fn test_sgm_border_pixels_are_invalid() {
-        let (left, right) = create_test_stereo_pair();
-        let matcher = SgmMatcher::new().with_disparity_range(0, 16);
-
-        // Force the CPU path explicitly: the border masking lives there.
-        let cpu_id = cv_runtime::registry()
-            .expect("device registry")
-            .default_cpu()
-            .id();
-        let runner = cv_runtime::orchestrator::RuntimeRunner::Sync(cpu_id);
-        let d = matcher.compute_ctx(&left, &right, &runner).unwrap();
-
-        let w = d.width as usize;
-        let h = d.height as usize;
-        // Border pixels lack a full matching window and must be NaN, never the
-        // bogus `min_disparity` that a zero cost volume would report.
-        for x in 0..w {
-            assert!(d.data[x].is_nan(), "top border x={} not NaN", x);
-            assert!(
-                d.data[(h - 1) * w + x].is_nan(),
-                "bottom border x={} not NaN",
-                x
-            );
-        }
-        for y in 0..h {
-            assert!(d.data[y * w].is_nan(), "left border y={} not NaN", y);
-            assert!(
-                d.data[y * w + w - 1].is_nan(),
-                "right border y={} not NaN",
-                y
-            );
-        }
-        // Pixels that can test every disparity up to 16 remain valid.
-        assert!(d.data[w + 17].is_finite(), "interior pixel should be valid");
-    }
-
-    #[test]
-    fn test_sgm_disparity_accuracy() {
-        // Create a synthetic stereo pair by shifting an image horizontally by
-        // exactly 5 pixels. SGM should recover disparity ~5 for most pixels.
-        let width = 80u32;
-        let height = 80u32;
-        let true_disparity = 5i32;
-
-        let mut left = GrayImage::new(width, height);
-        let mut right = GrayImage::new(width, height);
-
-        // Use a random-ish texture to give the matcher plenty of signal.
-        // Simple pseudo-random via a linear congruential generator.
-        let mut rng: u32 = 42;
-        for y in 0..height {
-            for x in 0..width {
-                rng = rng.wrapping_mul(1103515245).wrapping_add(12345);
-                let val = ((rng >> 16) % 256) as u8;
-                left.put_pixel(x, y, Luma([val]));
-            }
-        }
-
-        // Right image is the left image shifted right by `true_disparity` pixels.
-        // disparity = left_x - right_x, so if a feature at left_x appears at
-        // right_x = left_x - true_disparity in the right image, then:
-        // right(x, y) = left(x + true_disparity, y)
-        for y in 0..height {
-            for x in 0..width {
-                let sx = x as i32 + true_disparity;
-                let val = if sx >= 0 && sx < width as i32 {
-                    left.get_pixel(sx as u32, y)[0]
-                } else {
-                    0
-                };
-                right.put_pixel(x, y, Luma([val]));
-            }
-        }
-
-        let matcher = SgmMatcher::new()
-            .with_disparity_range(0, 16)
-            .with_penalties(10, 120);
-
-        let disparity_map = matcher.compute(&left, &right).unwrap();
-
-        // Check interior pixels (excluding borders where the matching window
-        // and the shift itself create boundary artifacts).
-        let margin = 10usize;
-        let mut correct = 0usize;
-        let mut total = 0usize;
-
-        for y in margin..(height as usize - margin) {
-            for x in margin..(width as usize - margin) {
-                let d = disparity_map.data[y * width as usize + x];
-                total += 1;
-                if (d - true_disparity as f32).abs() <= 1.0 {
-                    correct += 1;
-                }
-            }
-        }
-
-        let accuracy = correct as f64 / total as f64;
-        assert!(
-            accuracy > 0.7,
-            "SGM disparity accuracy too low: {:.1}% of interior pixels within 1 of true disparity {}",
-            accuracy * 100.0,
-            true_disparity
-        );
-    }
+    SgmMatcher::new()
+        .with_disparity_range(0, max_disparity)
+        .compute(left, right)
 }

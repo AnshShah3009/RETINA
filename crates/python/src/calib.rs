@@ -42,8 +42,16 @@ macro_rules! with_lens {
     };
 }
 
-fn camera(obj: &Bound<'_, PyAny>, (width, height): (u32, u32)) -> PyResult<CameraIntrinsics> {
-    let [fx, fy, cx, cy] = pinhole("camera_matrix", obj)?;
+fn camera(obj: &Bound<'_, PyAny>, size: (u32, u32)) -> PyResult<CameraIntrinsics> {
+    read_camera("camera_matrix", obj, size)
+}
+
+pub fn read_camera(
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+    (width, height): (u32, u32),
+) -> PyResult<CameraIntrinsics> {
+    let [fx, fy, cx, cy] = pinhole(name, obj)?;
     Ok(CameraIntrinsics::new(fx, fy, cx, cy, width, height))
 }
 
@@ -190,46 +198,66 @@ fn corner_subpix<'py>(
 
 // ── Calibration ──────────────────────────────────────────────────────────────
 
-type Views<const D: usize> = Vec<Vec<nalgebra::Point<f64, D>>>;
+pub type Views<const D: usize> = Vec<Vec<nalgebra::Point<f64, D>>>;
+
+/// What a camera saw in every view.
+pub fn read_images(name: &str, points: &Bound<'_, PyAny>, least: usize) -> PyResult<Views<2>> {
+    let mut images: Views<2> = Vec::new();
+    for (i, points) in points.try_iter()?.enumerate() {
+        images.push(points_f64(&format!("{name}[{i}]"), &points?)?);
+    }
+    let views = images.len();
+    let expected = if least == 1 {
+        "at least 1 view".into()
+    } else {
+        format!("at least {least} views")
+    };
+    require(name, views, views >= least, &expected)?;
+    Ok(images)
+}
+
+/// The pattern of every view, from one for all or one for each.
+pub fn read_boards(object_points: &Bound<'_, PyAny>, views: usize) -> PyResult<Views<3>> {
+    let one_board = object_points
+        .cast::<PyUntypedArray>()
+        .is_ok_and(|a| a.ndim() == 2);
+    if one_board {
+        let board = points_f64("object_points", object_points)?;
+        flat("object_points", &board)?;
+        return Ok(vec![board; views]);
+    }
+    let mut boards: Views<3> = Vec::new();
+    for (i, points) in object_points.try_iter()?.enumerate() {
+        let name = format!("object_points[{i}]");
+        let board = points_f64(&name, &points?)?;
+        flat(&name, &board)?;
+        boards.push(board);
+    }
+    let expected = format!("one array for all views or {views} of them");
+    let n = boards.len();
+    require("object_points", n, n == views, &expected)?;
+    Ok(boards)
+}
+
+/// Every view must have as many pixels as its pattern has points.
+pub fn same_points(name: &str, images: &Views<2>, boards: &Views<3>) -> PyResult<()> {
+    for (i, (image, board)) in images.iter().zip(boards).enumerate() {
+        same_length(&format!("{name}[{i}]"), image.len(), board.len())?;
+    }
+    Ok(())
+}
 
 /// The matching points of every view.
 fn read_views(
     object_points: &Bound<'_, PyAny>,
     image_points: &Bound<'_, PyAny>,
 ) -> PyResult<(Views<3>, Views<2>)> {
-    let mut image: Views<2> = Vec::new();
-    for (i, points) in image_points.try_iter()?.enumerate() {
-        image.push(points_f64(&format!("image_points[{i}]"), &points?)?);
-    }
-    let views = image.len();
-    require("image_points", views, views >= 3, "at least 3 views")?;
-
-    let one_board = object_points
-        .cast::<PyUntypedArray>()
-        .is_ok_and(|a| a.ndim() == 2);
-    let mut object: Views<3> = Vec::new();
-    if one_board {
-        let board = points_f64("object_points", object_points)?;
-        flat("object_points", &board)?;
-        object = vec![board; views];
-    } else {
-        for (i, points) in object_points.try_iter()?.enumerate() {
-            let name = format!("object_points[{i}]");
-            let board = points_f64(&name, &points?)?;
-            flat(&name, &board)?;
-            object.push(board);
-        }
-        let boards = object.len();
-        let expected = format!("one array for all views or {views} of them");
-        require("object_points", boards, boards == views, &expected)?;
-    }
-    for (i, (object, image)) in object.iter().zip(&image).enumerate() {
-        same_length(&format!("image_points[{i}]"), image.len(), object.len())?;
-    }
+    let image = read_images("image_points", image_points, 3)?;
+    let object = read_boards(object_points, image.len())?;
+    same_points("image_points", &image, &object)?;
     Ok((object, image))
 }
 
-/// Refuse a pattern that calibration cannot use.
 fn flat(name: &str, board: &[Point3<f64>]) -> PyResult<()> {
     require(name, board.len(), board.len() >= 4, "at least 4 points")?;
     match board.iter().position(|p| p.z.abs() > 1e-9) {

@@ -15,6 +15,7 @@ python -c "import cv_native; print(cv_native.__version__)"
 | `features` | FAST, Harris, Shi-Tomasi, ORB, SIFT, AKAZE, BRIEF, LBD; matching |
 | `geometry` | `PointCloud`, `TriangleMesh`, `KDTree`, `TSDFVolume`; normals, registration, reconstruction |
 | `calib` | chessboards, camera and fisheye calibration, undistortion, PnP, homography, epipolar geometry, triangulation |
+| `stereo` | calibration and rectification of two cameras, disparity maps, points from disparities |
 | `slam` | RGB-D, stereo and monocular SLAM |
 | `sfm` | structure from motion: cameras and points from the features of a series of images |
 | `optimize` | factor graphs, iSAM2, Nelder-Mead, conjugate gradients |

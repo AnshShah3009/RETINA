@@ -21,6 +21,7 @@ from . import (
     sfm,
     signal,
     slam,
+    stereo,
     video,
 )
 from ._native import __version__
@@ -38,5 +39,6 @@ __all__ = [
     "sfm",
     "signal",
     "slam",
+    "stereo",
     "video",
 ]

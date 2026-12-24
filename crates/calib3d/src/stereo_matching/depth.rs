@@ -4,7 +4,8 @@
 
 use super::{DisparityMap, StereoParams};
 use cv_core::{CameraIntrinsics, Error, PointCloudf64 as PointCloud, project_point};
-use nalgebra::{Point2, Point3};
+use nalgebra::{Matrix4, Point2, Point3, Vector4};
+use rayon::prelude::*;
 
 /// Compute depth map from disparity map
 pub fn disparity_to_depth(disparity: &DisparityMap, params: &StereoParams) -> Vec<Option<f64>> {
@@ -17,7 +18,7 @@ pub fn disparity_to_depth(disparity: &DisparityMap, params: &StereoParams) -> Ve
 
             // Filter invalid disparities. The matchers scan the inclusive range
             // min_disparity..=max_disparity, so max_disparity is valid.
-            let depth = if d < 0.5 || d > (disparity.max_disparity as f32) {
+            let depth = if d <= 0.0 || d > (disparity.max_disparity as f32) {
                 None
             } else {
                 params.disparity_to_depth(d as f64)
@@ -61,7 +62,7 @@ pub fn disparity_to_pointcloud(
             let d = disparity.get(x, y);
 
             // Skip invalid disparities (matchers scan inclusive min..=max)
-            if d < 0.5 || d > (disparity.max_disparity as f32) {
+            if d <= 0.0 || d > (disparity.max_disparity as f32) {
                 continue;
             }
 
@@ -84,6 +85,30 @@ pub fn disparity_to_pointcloud(
     }
 
     PointCloud::new(points).with_colors(colors)
+}
+
+/// The point of every pixel of a disparity map in the frame of the rectified
+/// left camera, `cv2.reprojectImageTo3D`, row by row. `q` comes from
+/// [`stereo_rectify`](crate::stereo_rectify).
+///
+/// A pixel without a disparity, or with one that puts it at infinity, is NaN.
+pub fn reproject_disparity(disparity: &DisparityMap, q: &Matrix4<f64>) -> Vec<[f32; 3]> {
+    let width = (disparity.width as usize).max(1);
+    let mut points = vec![[f32::NAN; 3]; disparity.data.len()];
+    points
+        .par_chunks_mut(width)
+        .zip(disparity.data.par_chunks(width))
+        .enumerate()
+        .for_each(|(y, (points, row))| {
+            for (x, (point, &d)) in points.iter_mut().zip(row).enumerate() {
+                let p = q * Vector4::new(x as f64, y as f64, f64::from(d), 1.0);
+                let at = [p.x / p.w, p.y / p.w, p.z / p.w].map(|v| v as f32);
+                if at.iter().all(|v| v.is_finite()) {
+                    *point = at;
+                }
+            }
+        });
+    points
 }
 
 /// Reproject 3D point to image coordinates

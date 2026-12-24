@@ -1539,6 +1539,15 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | `find_chessboard_corners` took the convex hull of everything that looked like an inner corner for the outline of the board, and one homography for its shape. One such thing elsewhere in the image, or a lens, and there was no board | OpenCV's sample photos `left01.jpg` to `left14.jpg`: 0 of 13 found. The tests drew a board on an empty background | the grid grows from corner to corner along edges that are dark on one side and bright on the other: 13 of 13, with OpenCV's corners after refinement |
 | `Ransac`, `LMedS`, `Prosac` and `estimate_usac` drew other samples in every call, so the same data gave another essential matrix each time | review for the binding | a fixed seed, as in OpenCV |
 
+### Found by matching stereo images from Python
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| `SgmMatcher` compared 3x3 blocks by their brightness, gave whole pixels, and called every pixel a match, also what only one camera sees. 49 % of its disparities were off by more than one pixel, and 90 % when the exposure differed between the cameras | the Middlebury training set, next to `cv2.StereoSGBM`. The tests used one shifted image | rewritten: census cost, sub-pixel minimum, uniqueness, left-right check, speckle filter; `crates/calib3d/tests/sgm.rs` |
+| `stereo_calibrate_planar` averaged the poses between two separately calibrated cameras | OpenCV's 13 sample pairs: reprojection error 0.245 pixels, `cv2.stereoCalibrate` 0.215 | one least-squares problem over both cameras; `crates/calib3d/tests/stereo_calibration.rs` |
+| `BlockMatcher` marked a pixel without a match with -1, which is also a disparity when the range is negative | review for the binding | NaN, as `DisparityMap` documents |
+| `stereo_rectify_matrices` and `fisheye_stereo_rectify` ignore the lenses, so the rectified images could show empty borders or cut the scene | review for the binding | `stereo_rectify` and `stereo_rectify_fisheye` |
+
 ## A crash after the last line of a program
 
 Now and then a program that used an NVIDIA GPU dies with a segmentation fault
