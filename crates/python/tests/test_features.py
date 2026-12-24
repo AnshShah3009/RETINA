@@ -165,6 +165,13 @@ def test_sift_options():
     assert len(features.sift_detect_and_compute(SCENE, upsample=False)[0]) < len(everything)
 
 
+def test_root_sift_is_the_root_of_the_shares():
+    _, plain = features.sift_detect_and_compute(SCENE)
+    _, root = features.sift_detect_and_compute(SCENE, root=True)
+    share = plain / plain.sum(axis=1, keepdims=True, dtype=np.float64)
+    np.testing.assert_allclose(root, np.minimum(512 * np.sqrt(share), 255), atol=0.51)
+
+
 def describe_brief(image):
     points = features.gftt_detect(image, 400, 0.005)
     return features.brief_compute(image, points)

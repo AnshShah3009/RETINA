@@ -59,7 +59,7 @@ const POSE_GRAPH_ITERATIONS: usize = 30;
 
 /// Iterations of the adjustments of a corrected map. It starts further from its optimum
 /// than a map that has only gained a view.
-const ADJUSTMENT_ITERATIONS: usize = 50;
+pub(super) const ADJUSTMENT_ITERATIONS: usize = 50;
 
 /// Observations a correction may cost, as a share of all.
 const MAX_LOST: f64 = 0.01;
@@ -126,6 +126,57 @@ pub(super) fn close_loops(
         retire_landmarks(est);
     }
     agreeing.len()
+}
+
+/// Match each view that only one of two maps has with those that only the other has,
+/// unless that was done before. `known` are the pairs that all maps were made from.
+pub(super) fn verify_crossing(
+    one: &Est,
+    other: &Est,
+    known: &BTreeSet<(usize, usize)>,
+    seen_pairs: &mut LoopPairs,
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+    config: &MapperConfig,
+) {
+    if !config.loop_closure {
+        return;
+    }
+    let new: Vec<_> = pairs_across(one, other)
+        .filter(|pair| !known.contains(pair) && !seen_pairs.contains_key(pair))
+        .collect();
+    let new: Vec<_> = new
+        .into_par_iter()
+        .map(|(lo, hi)| ((lo, hi), verify_pair(lo, hi, views, intrinsics, config).1))
+        .collect();
+    seen_pairs.extend(new);
+}
+
+/// What [`verify_crossing`] found for two maps.
+pub(super) fn crossing<'a>(
+    one: &Est,
+    other: &Est,
+    seen_pairs: &'a LoopPairs,
+) -> Vec<&'a VerifiedPair> {
+    pairs_across(one, other)
+        .filter_map(|pair| seen_pairs.get(&pair)?.as_ref())
+        .collect()
+}
+
+/// The pairs `(lower view, higher view)` of a view that only one of the maps has and one
+/// that only the other has.
+fn pairs_across(one: &Est, other: &Est) -> impl Iterator<Item = (usize, usize)> {
+    let only = |a: &Est, b: &Est| -> Vec<usize> {
+        let mut views = a.views_of_cam.clone();
+        views.retain(|&v| b.cam_of_view[v].is_none());
+        views.sort_unstable();
+        views
+    };
+    let (ours, theirs) = (only(one, other), only(other, one));
+    ours.into_iter().flat_map(move |a| {
+        let theirs = theirs.clone();
+        theirs.into_iter().map(move |b| (a.min(b), a.max(b)))
+    })
 }
 
 /// Whether the matches of a verified pair of views may be fused.
