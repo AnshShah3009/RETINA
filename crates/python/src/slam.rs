@@ -157,15 +157,18 @@ impl Slam {
     /// A camera that finds no way back into the map goes on in a new part of it, until it
     /// recognises a place of the old one. Poses can only be compared within a part.
     ///
+    /// Waits for loops that are still being closed, see `finish`.
+    ///
     /// Returns:
     ///     (poses, parts), one entry for each call of `process_frame` and `process_stereo`:
     ///     world-to-camera transforms, (N, 4, 4) float64, and the part of the map each is in,
     ///     (N,) int64. A frame that got no pose is all NaN, in part -1.
     #[allow(clippy::type_complexity)]
     fn trajectory<'py>(
-        &self,
+        &mut self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyArray3<f64>>, Bound<'py, PyArray1<i64>>)> {
+        self.finish(py)?;
         let places = self.inner.trajectory();
         let mut poses = Vec::with_capacity(16 * places.len());
         let mut parts = Vec::with_capacity(places.len());
@@ -185,6 +188,18 @@ impl Slam {
         }
         let poses = PyArray1::from_vec(py, poses).reshape([places.len(), 4, 4])?;
         Ok((poses, PyArray1::from_vec(py, parts)))
+    }
+
+    /// Wait until the loops that have been found are closed.
+    ///
+    /// Loops are closed in the background, and the map is corrected some frames after the
+    /// one that came back to a known place. More frames can follow.
+    fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
+        let inner = &mut self.inner;
+        run(py, "Slam.finish", || {
+            inner.finish();
+            Ok(())
+        })
     }
 
     /// Number of loops closed and parts of the map joined so far.

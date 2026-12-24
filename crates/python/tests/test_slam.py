@@ -89,6 +89,7 @@ def test_stereo_tracking_and_the_trajectory():
     np.testing.assert_allclose(poses[:12], returned, atol=0.03)
     assert np.isnan(poses[12]).all()
     assert parts.dtype == np.int64 and parts.tolist() == [0] * 12 + [-1]
+    assert tracker.finish() is None
     assert tracker.num_loops == 0
 
 

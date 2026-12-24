@@ -116,16 +116,16 @@ is what the ORB-SLAM2 paper reports (arXiv:1610.06475), not a measurement of our
 | --- | ---: | ---: | ---: | ---: | ---: |
 | fr1/xyz | 2.7 cm | 1.04 cm | 1.04 cm (1.02 to 1.05) | all | not in the table |
 | fr1/desk | 4.2 cm, 426 of 573 frames | 2.1 cm (1.8 to 3.3) | 1.7 cm (1.6 to 1.9) | all | 1.6 cm |
-| fr1/room | 9.9 cm, 554 of 1352 frames | 6.2 cm (3.6 to 9.4) | 5.1 cm (3.7 to 6.1) | all | 4.7 cm |
+| fr1/room | 9.9 cm, 554 of 1352 frames | 6.2 cm (3.6 to 9.4) | 5.1 cm (3.7 to 6.0) | all | 4.7 cm |
 | fr3/long_office_household | not measured | 1.1 cm (one run) | 1.1 cm (one run) | all 2488 | 1.0 cm |
 
 | images only | 22 December | 23 December | now | frames tracked |
 | --- | ---: | ---: | ---: | ---: |
 | fr1/xyz | 1.3 cm | 1.0 cm | 1.0 cm | 99 % |
 | fr1/desk | lost after 42 of 613 frames | 3.1 cm (1.7 to 5.0) | 3.0 cm (1.8 to 4.2) | 99 to 100 % |
-| fr1/room | lost after 340 of 1362 frames | 54 cm (19 to 85) | 10.5 cm (8.4 to 12.8) | 99 to 100 % |
-| fr3/long_office_household, from frame 0 | not measured | 2.3 cm | 2.5 cm | 2565 of 2585 |
-| fr3/long_office_household, from frame 13 | not measured | 49 cm | 3.1 cm | 99 % |
+| fr1/room | lost after 340 of 1362 frames | 54 cm (19 to 85) | 10.6 cm (8.7 to 15.9) | 99 to 100 % |
+| fr3/long_office_household, from frame 0 | not measured | 2.3 cm | 2.4 cm | 2565 of 2585 |
+| fr3/long_office_household, from frame 13 | not measured | 49 cm | 3.0 cm | 99 % |
 
 With depth, all are close to ORB-SLAM2. The gain on fr1/room is in the bad starts: from
 frames 0 to 30 the mean went from 4.8 to 5.3 cm, from frames 3 to 33 it went from 7.6 to
@@ -133,20 +133,38 @@ frames 0 to 30 the mean went from 4.8 to 5.3 cm, from frames 3 to 33 it went fro
 frames 23 and 33 are worse (4.2 and 4.1 cm instead of 2.9 and 1.8). The lens of the first
 series is corrected on the features (`Tracker::lens`).
 
-This costs time. Side by side on mains power, 12 threads, fr1/room from frame 0, one run
-each:
+Side by side on mains power, 12 threads, fr1/room from frame 0, one run each. "Keeping
+the scale" is the state after the work on accuracy, "now" the one after loops moved to the
+background and the searches of the tracker to several threads:
 
 | ms per frame | mean | median | 95 % | longest |
 | --- | ---: | ---: | ---: | ---: |
 | RGB-D, 23 December | 21 | 13 | 65 | 173 |
-| RGB-D, now | 32 | 16 | 105 | 277 |
+| RGB-D, keeping the scale | 32 | 16 | 105 | 277 |
+| RGB-D, now | 14 | 11 | 35 | 81 |
 | images only, 23 December | 29 | 14 | 76 | 769 |
-| images only, now | 46 | 23 | 121 | 782 |
+| images only, keeping the scale | 46 | 23 | 121 | 782 |
+| images only, now | 25 | 16 | 61 | 184 |
 
-The images are 30 ms apart. Most frames are done in time, but on average neither keeps
-up with the camera on this sequence. On battery in the quiet power profile the means are
-40 and 59 ms. The longest frame without depth is the adjustment of the whole map after a
-loop; it can take 3 s in fr3/long_office_household.
+With `--live` the images come when the camera took them, 30 ms apart. The pose is then
+known 11 ms after the image with depth (median; 95 %: 38 ms, longest 81 ms) and 33 ms
+after it without (95 %: 642 ms, longest 893 ms). The delays build up in fast turns, where
+every other frame is a keyframe and takes longer than the camera leaves. In
+fr3/long_office_household the longest frame without depth takes 275 ms instead of 3 s.
+
+### Loops in the background
+
+A search for a loop gets a copy of the map, which takes 1.5 ms, and runs on half as many
+threads as tracking has. If it finds one, it corrects the poses in the copy. Without
+depth, a second job then adjusts the whole map. The outcome is carried over into the map a
+number of frames later that depends only on the number of keyframes. What has been added
+since then follows the last keyframe of the copy, so runs are reproducible. The errors are
+those of a tracker that waits for its loops (`--wait-for-loops`): 10.6 instead of 10.5 cm
+on fr1/room without depth over the eight starts, and 5.1 cm with depth either way.
+
+Doing it all in one job was worse without depth, 11.5 to 13.3 cm depending on the delay:
+the camera went on along the drift for up to 70 frames, and the next keyframes found the
+same loop again.
 
 ### When the camera is covered
 
@@ -186,7 +204,7 @@ What brought this about, in the order of what it was worth:
 - **No pose from accidental matches.** Tracking takes a coarse pose at once only if 40 %
   of its matches agree with it. Otherwise it searches again, and another pose has to see
   1.2 times as many map points to replace the one nearer to the prediction.
-- **Speed**: ORB on one thread went from 27 to 10 ms per frame (vector instructions
+- **Speed** (see above for the latest): ORB on one thread went from 27 to 10 ms per frame (vector instructions
   for FAST, the pyramid and the descriptor, all bit-identical to before). The longest
   frame went from 950 to 208 ms, since the loop search assigns each keyframe to its
   visual words once and on several threads, and one distance between descriptors

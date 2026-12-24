@@ -1,4 +1,4 @@
-use crate::loop_closure::LoopClosure;
+use crate::loop_closure;
 use crate::mapping::MapExt;
 use crate::stereo::{self, StereoRig};
 use crate::types::{FeatureDepth, KeyFrame, Lens, MapPoint, WorldMap};
@@ -11,7 +11,7 @@ use cv_features::{Descriptors, Orb, detect_and_compute_ctx};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::cpu::CpuBackend;
 use cv_runtime::orchestrator::ResourceGroup;
-use nalgebra::{Matrix3x4, Point2, Point3, Vector3};
+use nalgebra::{Matrix3x4, Point2, Point3, Similarity3, Vector3};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
@@ -485,14 +485,14 @@ impl Tracker {
 
     /// Follow the newest keyframe, which is the current frame, after a loop
     /// has moved it.
-    pub(crate) fn apply_correction(&mut self, closure: &LoopClosure, map: &WorldMap) {
+    pub(crate) fn apply_correction(&mut self, motion: &Similarity3<f64>, map: &WorldMap) {
         for frame in [&mut self.current_frame, &mut self.last_frame] {
             if let Some(f) = frame {
-                f.pose = closure.correct(&f.pose);
+                f.pose = loop_closure::moved(&f.pose, motion);
             }
         }
         if let Some(v) = &mut self.velocity {
-            v.translation *= closure.correction.scaling();
+            v.translation *= motion.scaling();
         }
         if let Some(kf) = map.keyframes.last() {
             let kf = kf.read().unwrap_or_else(|e| e.into_inner());
@@ -600,18 +600,33 @@ impl Tracker {
         local: Option<&[usize]>,
         predicted: &Pose,
     ) -> Option<Fit> {
-        let searches: [&dyn Fn() -> Option<Coarse>; 3] = [
+        let searches: [&(dyn Fn() -> Option<Coarse> + Sync); 3] = [
             &|| self.coarse_by_projection(frame, map, local, predicted, PREDICTED_SEARCH_RADIUS),
             &|| self.coarse_by_projection(frame, map, local, predicted, WIDE_SEARCH_RADIUS),
             &|| self.coarse_by_last_points(frame),
         ];
+        let fit = |pose: &Pose| self.fit(frame, map, part, local, pose);
+        let first = searches[0]();
+        if let Some(coarse) = first.as_ref().filter(|c| c.agreement >= SURE_AGREEMENT) {
+            return Some(fit(&coarse.pose)).filter(|fit| fit.count() >= MIN_TRACKED_INLIERS);
+        }
+        // All at the same time, but taken in this order.
+        let with_fit = |coarse: Coarse| (coarse.agreement >= SURE_AGREEMENT, fit(&coarse.pose));
+        let (predicted, ((first, second), third)) = rayon::join(
+            || fit(predicted),
+            || {
+                rayon::join(
+                    || rayon::join(|| first.map(with_fit), || searches[1]().map(with_fit)),
+                    || searches[2]().map(with_fit),
+                )
+            },
+        );
         let mut best: Option<Fit> = None;
-        for coarse in searches.iter().filter_map(|search| search()) {
-            let sure = coarse.agreement >= SURE_AGREEMENT;
+        let mut predicted = Some(predicted);
+        for (sure, fit) in [first, second, third].into_iter().flatten() {
             if best.is_none() && !sure {
-                best = Some(self.fit(frame, map, part, local, predicted));
+                best = predicted.take();
             }
-            let fit = self.fit(frame, map, part, local, &coarse.pose);
             let clearly_more = |than: &Fit| fit.count() as f64 > CLEARLY_MORE * than.count() as f64;
             if best.as_ref().is_none_or(clearly_more) {
                 best = Some(fit);
@@ -1432,7 +1447,7 @@ fn add_keyframe(
         frame.descriptors.clone(),
     );
     kf.part = tracked.part;
-    kf.depths = frame.depths.clone();
+    kf.depths = Arc::new(frame.depths.clone());
 
     for (&mi, &qi) in tracked.map_indices.iter().zip(&tracked.query_indices) {
         let mut p = map.points[mi].write().unwrap_or_else(|p| p.into_inner());

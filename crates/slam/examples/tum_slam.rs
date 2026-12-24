@@ -16,6 +16,8 @@
 //!   that was returned at the time;
 //! * **RPE**: root mean square drift over one second;
 //! * keyframes, map points, loops closed, and time per frame without decoding.
+//!   Without `--live` the frames follow each other at once, and the work in the background
+//!   has less time than it would have with a camera.
 //!
 //! The ground truth is only used for the score. The first camera series was
 //! recorded with a lens that distorts, which the tracker corrects.
@@ -27,7 +29,7 @@ use cv_runtime::orchestrator::{GroupPolicy, ResourceGroup};
 use cv_slam::Slam;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 USAGE: tum_slam <sequence folder>... [options]
@@ -40,6 +42,10 @@ USAGE: tum_slam <sequence folder>... [options]
     --cut <n>            leave out 100 frames after every n, as if the camera had
                          been covered for three seconds
     --no-loops           turn loop closure off
+    --wait-for-loops     let each frame wait until its loop is closed, instead of closing
+                         it in the background
+    --live               hand each image over when the camera would, and say how long it
+                         then took until its pose was known
     --undistort-images   resample the images without the distortion of the lens
                          instead of telling the tracker about it
     --ignore-lens        do neither
@@ -63,6 +69,8 @@ struct Options {
     skip: usize,
     cut: Option<usize>,
     loops: bool,
+    wait_for_loops: bool,
+    live: bool,
     lens: LensUse,
     save: Option<PathBuf>,
     verbose: bool,
@@ -77,6 +85,8 @@ fn main() {
         skip: 0,
         cut: None,
         loops: true,
+        wait_for_loops: false,
+        live: false,
         lens: LensUse::Features,
         save: None,
         verbose: false,
@@ -97,6 +107,8 @@ fn main() {
             "--frames" => options.frames = number(),
             "--skip" => options.skip = number(),
             "--no-loops" => options.loops = false,
+            "--wait-for-loops" => options.wait_for_loops = true,
+            "--live" => options.live = true,
             "--undistort-images" => options.lens = LensUse::Images,
             "--ignore-lens" => options.lens = LensUse::Ignore,
             "--verbose" => options.verbose = true,
@@ -265,10 +277,11 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
     if !options.loops {
         slam.loop_closer = None;
     }
+    slam.loops_in_background = !options.wait_for_loops;
 
     let mut tracked: Vec<Tracked> = Vec::new();
     let mut milliseconds = Vec::with_capacity(frames.len());
-    for (i, (time, image, depth)) in frames.iter().enumerate() {
+    let load = |(_, image, depth): &(f64, PathBuf, Option<PathBuf>)| -> Result<_, String> {
         let mut grey = image::open(image).map_err(|e| text(&e))?.to_luma8();
         let mut metres: Option<Vec<f32>> = match depth {
             Some(path) => {
@@ -281,28 +294,55 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
             grey = undistort.image(&grey);
             metres = metres.map(|d| undistort.depth(&d));
         }
-
-        let start = Instant::now();
-        let result = match &metres {
-            Some(depth) => slam.process_image_with_depth(&grey, depth),
-            None => slam.process_image(&grey),
-        };
-        milliseconds.push(start.elapsed().as_secs_f64() * 1e3);
-        match result {
-            Ok((pose, _)) => {
-                let live = pose.inverse();
-                tracked.push(Tracked {
-                    time: *time,
-                    live,
-                    last: live,
-                    part: 0,
-                });
+        Ok((grey, metres))
+    };
+    // How long after it was taken the pose of each image was known.
+    let mut delays = Vec::new();
+    std::thread::scope(|scope| -> Result<(), String> {
+        // Reading and decoding the files is not part of the camera's time.
+        let (send, images) = std::sync::mpsc::sync_channel(8);
+        let (frames, load) = (&frames, &load);
+        scope.spawn(move || {
+            for frame in frames {
+                if send.send(load(frame)).is_err() {
+                    return;
+                }
             }
-            Err(e) if options.verbose => println!("  frame {i} at {time:.3}: {e}"),
-            Err(_) => {}
+        });
+        let mut first = None;
+        for (i, ((time, ..), image)) in frames.iter().zip(images).enumerate() {
+            let (grey, metres) = image?;
+            let (began, first_time) = *first.get_or_insert_with(|| (Instant::now(), *time));
+            let taken = began + Duration::from_secs_f64((time - first_time).max(0.0));
+            if options.live {
+                std::thread::sleep(taken.saturating_duration_since(Instant::now()));
+            }
+            let start = Instant::now();
+            let result = match &metres {
+                Some(depth) => slam.process_image_with_depth(&grey, depth),
+                None => slam.process_image(&grey),
+            };
+            milliseconds.push(start.elapsed().as_secs_f64() * 1e3);
+            match result {
+                Ok((pose, _)) => {
+                    let live = pose.inverse();
+                    tracked.push(Tracked {
+                        time: *time,
+                        live,
+                        last: live,
+                        part: 0,
+                    });
+                }
+                Err(e) if options.verbose => println!("  frame {i} at {time:.3}: {e}"),
+                Err(_) => {}
+            }
+            if options.live {
+                delays.push(taken.elapsed().as_secs_f64() * 1e3);
+            }
         }
-    }
-
+        Ok(())
+    })?;
+    slam.finish();
     for (t, last) in tracked.iter_mut().zip(slam.trajectory().iter().flatten()) {
         t.last = last.world_to_camera.inverse();
         t.part = last.part;
@@ -373,6 +413,18 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
         at(0.95),
         at(1.0),
     );
+
+    if options.live {
+        delays.sort_by(f64::total_cmp);
+        let at = |q: f64| delays[((delays.len() - 1) as f64 * q) as usize];
+        println!(
+            "{:32} pose known after ms median {:.1} p95 {:.1} max {:.0}",
+            "",
+            at(0.5),
+            at(0.95),
+            at(1.0)
+        );
+    }
 
     if let Some(folder) = &options.save {
         std::fs::create_dir_all(folder).map_err(|e| text(&e))?;

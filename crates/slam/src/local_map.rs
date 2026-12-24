@@ -11,7 +11,6 @@ use nalgebra::{
     Matrix2, Matrix2x3, Matrix3, Matrix6, Point2, Point3, UnitQuaternion, Vector2, Vector3, Vector6,
 };
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 /// Largest Hamming distance (of 256 bits) accepted for a projection match.
@@ -162,21 +161,9 @@ pub(crate) fn match_by_projection(
         .iter()
         .map(|d| Point2::new(d.keypoint.x, d.keypoint.y))
         .collect();
-    // Cell size is the search radius. A disk of that radius overlaps the
-    // projection's cell and its neighbours; one further cell covers a bin
-    // that rounded across a boundary. The radius test still drops anything
-    // outside the disk, so those extra cells are not Hamming'd. An equal
-    // Hamming keeps the lower keypoint index, which is what a forward scan
-    // kept.
-    let grid = (radius.is_finite() && radius > 0.0).then(|| {
-        let mut bins: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-        for (qi, kp) in kps.iter().enumerate() {
-            bins.entry(projection_bin(kp.x, kp.y, radius))
-                .or_default()
-                .push(qi);
-        }
-        bins
-    });
+    // An equal Hamming distance keeps the lower keypoint index, which is what a forward
+    // scan kept.
+    let grid = FeatureGrid::new(&kps, radius);
     let mut best_for_query: Vec<Option<(u32, usize)>> = vec![None; kps.len()];
     for i in 0..points.map_or(map.points.len(), <[usize]>::len) {
         let mi = points.map_or(i, |ids| ids[i]);
@@ -191,25 +178,16 @@ pub(crate) fn match_by_projection(
         // the pose refinement's reprojection test do that job instead.
         let mut best = (u32::MAX, usize::MAX);
         if let Some(grid) = &grid {
-            let (cx, cy) = projection_bin(uv.x, uv.y, radius);
-            for dy in -2..=2 {
-                for dx in -2..=2 {
-                    let key = (cx.saturating_add(dx), cy.saturating_add(dy));
-                    let Some(cell) = grid.get(&key) else {
-                        continue;
-                    };
-                    for &qi in cell {
-                        consider_projection_candidate(
-                            qi,
-                            uv,
-                            r2,
-                            &kps,
-                            &p.descriptor,
-                            &descriptors.descriptors[qi].data,
-                            &mut best,
-                        );
-                    }
-                }
+            for &qi in grid.rows_near(&uv).flatten() {
+                consider_projection_candidate(
+                    qi,
+                    uv,
+                    r2,
+                    &kps,
+                    &p.descriptor,
+                    &descriptors.descriptors[qi].data,
+                    &mut best,
+                );
             }
         } else {
             for qi in 0..kps.len() {
@@ -239,8 +217,83 @@ pub(crate) fn match_by_projection(
         .collect()
 }
 
-fn projection_bin(x: f64, y: f64, cell: f64) -> (i32, i32) {
-    ((x / cell).floor() as i32, (y / cell).floor() as i32)
+/// Features by where they are in the image, in square cells of the search radius.
+struct FeatureGrid {
+    radius: f64,
+    corner: Point2<f64>,
+    columns: usize,
+    rows: usize,
+    /// Where each cell begins in `features`, row by row, and where the last one ends.
+    starts: Vec<usize>,
+    features: Vec<usize>,
+}
+
+/// More cells than this are not worth it: the radius is tiny or a feature far away.
+const MAX_GRID_CELLS: f64 = 1e5;
+
+impl FeatureGrid {
+    /// `None` if there is nothing to gain from a grid.
+    fn new(features: &[Point2<f64>], radius: f64) -> Option<Self> {
+        let finite = |f: &Point2<f64>| f.x.is_finite() && f.y.is_finite();
+        if !(radius.is_finite() && radius > 0.0) || !features.iter().all(finite) {
+            return None;
+        }
+        let first = *features.first()?;
+        let (low, high) = features
+            .iter()
+            .fold((first, first), |(low, high), f| (low.inf(f), high.sup(f)));
+        let size = (high - low) / radius;
+        if (size.x + 1.0) * (size.y + 1.0) > MAX_GRID_CELLS {
+            return None;
+        }
+        let (columns, rows) = (size.x as usize + 1, size.y as usize + 1);
+        let cell = |f: &Point2<f64>| {
+            let at = (f - low) / radius;
+            (at.y as usize).min(rows - 1) * columns + (at.x as usize).min(columns - 1)
+        };
+        let mut starts = vec![0; columns * rows + 1];
+        for f in features {
+            starts[cell(f) + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let mut next = starts.clone();
+        let mut sorted = vec![0; features.len()];
+        for (i, f) in features.iter().enumerate() {
+            let at = &mut next[cell(f)];
+            sorted[*at] = i;
+            *at += 1;
+        }
+        Some(Self {
+            radius,
+            corner: low,
+            columns,
+            rows,
+            starts,
+            features: sorted,
+        })
+    }
+
+    /// All features within the radius of `at`, and some more.
+    fn rows_near(&self, at: &Point2<f64>) -> impl Iterator<Item = &[usize]> {
+        let at = (at - self.corner) / self.radius;
+        // A little wider than the radius, for what is lost in rounding.
+        let cells = |at: f64, n: usize| {
+            let (low, high) = ((at - 1.000_001).max(0.0), at + 1.000_001);
+            let end = if high < 0.0 {
+                0
+            } else {
+                (high as usize).saturating_add(1).min(n)
+            };
+            (low as usize).min(end)..end
+        };
+        let (columns, rows) = (cells(at.x, self.columns), cells(at.y, self.rows));
+        rows.map(move |row| {
+            let row = row * self.columns;
+            &self.features[self.starts[row + columns.start]..self.starts[row + columns.end]]
+        })
+    }
 }
 
 /// Radius gate, then Hamming. Equal distances keep the lower keypoint index.
@@ -1160,31 +1213,27 @@ pub(crate) fn fuse_points(
     if kf_index >= map.keyframes.len() || map.points.is_empty() {
         return 0;
     }
-    let (pose, kf_id, features, linked): (
-        Pose,
-        u64,
-        Vec<(Point2<f64>, Vec<u8>)>,
-        Vec<Option<u64>>,
-    ) = {
+    let (pose, kf_id, features, linked) = {
         let kf = map.keyframes[kf_index]
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let features = kf
-            .descriptors
-            .descriptors
-            .iter()
-            .map(|d| (Point2::new(d.keypoint.x, d.keypoint.y), d.data.clone()))
-            .collect();
         (
             keyframe_world_to_camera(&kf.pose),
             kf.id,
-            features,
+            Arc::clone(&kf.descriptors),
             kf.map_points.clone(),
         )
     };
     if features.is_empty() {
         return 0;
     }
+    let features = &features.descriptors;
+    let at: Vec<Point2<f64>> = features
+        .iter()
+        .map(|d| Point2::new(d.keypoint.x, d.keypoint.y))
+        .collect();
+    let grid = FeatureGrid::new(&at, FUSE_PX);
+    let all: Vec<usize> = (0..features.len()).collect();
 
     let mut seen_here = vec![false; map.points.len()];
     for id in linked.iter().flatten() {
@@ -1208,24 +1257,24 @@ pub(crate) fn fuse_points(
         let Some(uv) = project(k, &pose, &point.world_pos.coords.cast::<f64>()) else {
             continue;
         };
-        let descriptor = point.descriptor.clone();
-        drop(point);
         let mut best: Option<Cand> = None;
-        for (fi, (kp, desc)) in features.iter().enumerate() {
+        let near = grid.iter().flat_map(|grid| grid.rows_near(&uv));
+        let near = near.chain(grid.is_none().then_some(all.as_slice()));
+        for &fi in near.flatten() {
             if linked.get(fi).copied().flatten() == Some(pi as u64) {
                 continue;
             }
-            let dist = (kp - uv).norm();
+            let dist = (at[fi] - uv).norm();
             if dist > FUSE_PX {
                 continue;
             }
-            let ham = hamming_distance(&descriptor, desc);
+            let ham = hamming_distance(&point.descriptor, &features[fi].data);
             if ham > FUSE_HAMMING {
                 continue;
             }
             let better = match &best {
                 None => true,
-                Some(b) => ham < b.ham || (ham == b.ham && dist < b.dist),
+                Some(b) => (ham, dist, fi) < (b.ham, b.dist, b.feat),
             };
             if better {
                 best = Some(Cand {
@@ -1476,6 +1525,39 @@ mod tests {
             MAX_PROJECTION_HAMMING,
         ] {
             assert!(d > cap, "mixed-length Hamming was {d}, not above {cap}");
+        }
+    }
+
+    /// Whatever the radius, the grid leaves out nothing that is within it.
+    #[test]
+    fn the_grid_finds_every_feature_within_the_radius() {
+        let at = |i: usize| {
+            let turn = i as f64 * 2.399_963;
+            let far = 3.0 * (i as f64).sqrt();
+            Point2::new(320.0 + far * turn.cos(), 240.0 + far * turn.sin())
+        };
+        let mut features: Vec<_> = (0..400).map(at).collect();
+        // On the borders between cells, too.
+        features.extend((0..40).map(|i| Point2::new(200.0 + 5.0 * i as f64, 235.0)));
+        for radius in [3.0, 5.0, 20.0, 60.0, 1000.0] {
+            let grid = FeatureGrid::new(&features, radius).expect("a grid");
+            let far_away = [Point2::new(-900.0, 240.0), Point2::new(320.0, 1e7)];
+            let on_a_border = (0..80).map(|i| Point2::new(195.0 + 5.0 * i as f64, 240.0));
+            for query in (0..500).map(at).chain(on_a_border).chain(far_away) {
+                let within = |i: &usize| (features[*i] - query).norm() <= radius;
+                let mut found: Vec<usize> = grid.rows_near(&query).flatten().copied().collect();
+                found.sort_unstable();
+                found.retain(within);
+                let expected: Vec<usize> = (0..features.len()).filter(within).collect();
+                assert_eq!(found, expected, "radius {radius}, around {query}");
+            }
+        }
+        assert!(FeatureGrid::new(&features, 0.0).is_none());
+        assert!(FeatureGrid::new(&[], 5.0).is_none());
+        for useless in [Point2::new(f64::NAN, 0.0), Point2::new(1e12, 0.0)] {
+            features.push(useless);
+            assert!(FeatureGrid::new(&features, 5.0).is_none(), "{useless}");
+            features.pop();
         }
     }
 

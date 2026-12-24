@@ -45,6 +45,11 @@ pub struct Slam {
     /// [`Tracker::track_local_map`] too, so that a returning camera at least
     /// finds the old points by their projection.
     pub loop_closer: Option<LoopCloser>,
+    /// Look for loops and close them on other threads, so that no frame waits for it. The
+    /// map is corrected some frames after the one that came back, always the same number
+    /// for the same images. On by default. Off, a loop is closed before the frame that
+    /// completes it returns, which can take seconds in a large map without depth.
+    pub loops_in_background: bool,
     /// Every frame so far, `None` if it got no pose.
     frames: Vec<Option<FramePlace>>,
 }
@@ -84,6 +89,7 @@ impl Slam {
             tracker,
             intrinsics,
             loop_closer: Some(LoopCloser::new()),
+            loops_in_background: true,
             frames: Vec::new(),
         }
     }
@@ -94,7 +100,8 @@ impl Slam {
     /// cleared.
     ///
     /// The poses returned at the time are what a robot can act on; this is the
-    /// better record of the path, and what trajectory benchmarks score.
+    /// better record of the path, and what trajectory benchmarks score. After the last
+    /// frame, call [`Slam::finish`] first: a loop may still be closing.
     pub fn trajectory(&self) -> Vec<Option<Place>> {
         let pose = |frame: &FramePlace| {
             let keyframe = frame.keyframe.upgrade()?;
@@ -107,6 +114,27 @@ impl Slam {
             .iter()
             .map(|frame| frame.as_ref().and_then(pose))
             .collect()
+    }
+
+    /// Wait for the work in the background and take it over into the map. Without it,
+    /// the last loops may be missing. More frames can follow.
+    pub fn finish(&mut self) {
+        let Some(closer) = &mut self.loop_closer else {
+            return;
+        };
+        if self.loops_in_background {
+            closer.finish(&mut self.tracker, &mut self.map);
+        } else {
+            // It may have been turned off a moment ago.
+            closer.wait(&mut self.tracker, &mut self.map);
+        }
+    }
+
+    /// Correct the map before the next frame if a loop has been closed in the background.
+    fn start_frame(&mut self) {
+        if let Some(closer) = &mut self.loop_closer {
+            closer.step(&mut self.tracker, &mut self.map);
+        }
     }
 
     /// Close a loop if there is one, and note where the frame was.
@@ -134,6 +162,10 @@ impl Slam {
         let Some(closer) = &mut self.loop_closer else {
             return tracked;
         };
+        if self.loops_in_background {
+            closer.start(&self.tracker, &self.map);
+            return tracked;
+        }
         let (pose, indices) = tracked;
         // Closing merges points and renumbers the rest; the features they were
         // tracked by stay.
@@ -171,6 +203,7 @@ impl Slam {
             Tensor::from_vec(image.to_vec(), shape).map_err(|e| e.to_string())?;
 
         // Front-end tracking
+        self.start_frame();
         let res = self.tracker.process_frame(&tensor, &mut self.map);
         self.finish_frame(res)
     }
@@ -198,6 +231,7 @@ impl Slam {
         let depth: Tensor<f32, CpuStorage<f32>> =
             Tensor::from_vec(depth.to_vec(), shape).map_err(|e| e.to_string())?;
 
+        self.start_frame();
         let res = self
             .tracker
             .process_frame_with_depth(&tensor, &depth, &mut self.map);
@@ -218,6 +252,7 @@ impl Slam {
                 .map_err(|e| e.to_string())
         };
         let (left, right) = (tensor(left)?, tensor(right)?);
+        self.start_frame();
         let res = self
             .tracker
             .process_stereo_frame(&left, &right, rig, &mut self.map);
