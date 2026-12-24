@@ -28,7 +28,7 @@
 //!    one observation per view per track. This is the same shape the
 //!    `cv-localization` TUM benchmark harness uses for its map builder.
 //!
-//! 4. **Initialization.** A seed pair is chosen from the verified pairs that
+//! 4. **Initialization.** Seed pairs are chosen from the verified pairs that
 //!    have the most inliers *and* the most points that survive triangulation
 //!    (in front of both cameras, above a parallax floor, reprojecting tightly).
 //!    The relative pose is the one pair verification found. Pairs with a depth
@@ -40,9 +40,13 @@
 //!
 //! 5. **Incremental registration.** Every view that sees enough landmarks is placed
 //!    with [`cv_calib3d::solve_pnp_ransac`]. More landmarks are then searched for
-//!    where that pose projects them. The view with the most support, counted in
-//!    landmarks of known depth, is added, and the others are placed again in the
-//!    grown map. After every registration, all tracks that now have at least two registered observations and no 3D point
+//!    where that pose projects them. Where this gives no clear answer, the view is also
+//!    placed by its verified pairs with registered views: each leaves only the distance
+//!    open, which landmarks and matches with other views give. The confidence in a pose
+//!    is the number of landmarks of known depth that agree with it, times the share of
+//!    the matches with registered views that do. The view with the most is added, and
+//!    the others are placed again in the grown map. After every registration, all
+//!    tracks that now have at least two registered observations and no 3D point
 //!    yet are triangulated from their widest-baseline registered pair and
 //!    filtered by cheirality, parallax and reprojection error.
 //!
@@ -51,9 +55,24 @@
 //!    neighbours, and their landmarks. All other cameras that see these landmarks
 //!    take part with fixed poses. A global adjustment follows every `ba_every`
 //!    registrations and at the end. Both use a robust kernel, and then drop the
-//!    observations that still do not fit.
+//!    observations that still do not fit. Landmarks that only two views see have
+//!    next to no influence on the cameras.
 //!
-//! 7. **Output.** [`Reconstruction`] holds the cameras in ascending view order,
+//! 7. **Loops.** A new view is also matched with the registered views that are far from
+//!    it in the sequence. Where the map agrees, the tracks are merged. Where several
+//!    neighbouring views show the same drift, a pose graph spreads it over the map and
+//!    a global adjustment follows. A correction that costs observations is undone.
+//!
+//! 8. **Revision.** Once no view can be added, every view is taken out of the map and
+//!    placed again, now with views on all sides of it. It keeps the new pose if that is
+//!    clearly the more confident one.
+//!
+//! 9. **Several seeds.** A map that registers all views and explains the matches between
+//!    them is final. Otherwise further ones are grown, first from seeds outside of all
+//!    that are there. The one that explains most of the images is kept, and extended by
+//!    the others where a view that both have shows how they lie to each other.
+//!
+//! 10. **Output.** [`Reconstruction`] holds the cameras in ascending view order,
 //!    the 3D points in creation order and each point's surviving observations.
 //!    [`MappingReport`] says which views registered and, for the ones that did
 //!    not, why.
@@ -105,6 +124,20 @@ use rayon::prelude::*;
 
 use cv_optimize::bundle_adjustment::{BundleOptions, BundleProblem};
 use cv_optimize::robust_kernel::RobustKernel;
+
+mod loops;
+mod partners;
+mod parts;
+mod placement;
+mod revision;
+#[cfg(test)]
+mod test_scene;
+use loops::{LoopPairs, close_loops, fuse_observation, merge_observation_into_track, track_owners};
+use partners::{
+    agreeing, confidence, explained, limits, other_motions, partners_of, place_by_pairs,
+};
+use parts::join;
+use revision::revise_views;
 
 /// A single input view: its keypoints, their descriptors and the image size.
 ///
@@ -234,18 +267,17 @@ pub struct MapperConfig {
     /// 2D-3D correspondences, instead of relying only on track membership.
     /// Without this, registration cannot reach past the verified pair graph.
     pub map_matching: bool,
-    /// Reconnect a newly registered view to earlier views it revisits.
-    /// A sequential mapper only links temporal neighbours, so a trajectory that
-    /// returns to somewhere it has already been leaves the second visit as a
-    /// separate island.
+    /// Link a newly registered view to the views that see the same place at another
+    /// time, and take out of the map the drift that such a link shows.
     pub loop_closure: bool,
     /// Minimum index separation for two views to count as a revisit rather than
     /// ordinary sequential mapping.
     pub loop_closure_min_gap: usize,
-    /// Reject a loop whose observations disagree with the map, which is what a
-    /// wrong epipolar hypothesis looks like even when it matches confidently.
+    /// Do not take a loop as it is if its matches disagree with the map. Either they are
+    /// wrong, or the map has drifted: it is then corrected, if neighbouring views find
+    /// the same drift.
     pub loop_closure_gnc: bool,
-    /// Reprojection budget (pixels) for accepting a loop.
+    /// Largest median reprojection error, in pixels, of a loop that agrees with the map.
     pub loop_closure_max_px: f64,
     /// Lowe ratio applied when matching a query view against the map.
     ///
@@ -286,19 +318,23 @@ pub struct MapperConfig {
     pub max_homography_ratio: f64,
     /// Once a pair is verified, match its remaining keypoints along the epipolar lines.
     pub guided_matching: bool,
-    /// Minimum inliers for a pair to count as verified.
+    /// Minimum inliers for a pair to count as verified, with those that guided matching
+    /// adds.
     pub min_pair_inliers: usize,
     /// Minimum inliers for a pair to be considered as a seed.
     pub min_seed_inliers: usize,
     /// Minimum number of cleanly triangulating correspondences for a pair to be
     /// considered as a seed (the same score used to rank candidate seeds).
     pub min_seed_points: usize,
-    /// Number of best-scoring seed candidates actually evaluated.
+    /// Number of seeds after which one inside a map that was already grown is not tried
+    /// any more.
     pub seed_candidates: usize,
     /// Number of candidate seeds for which the full incremental registration is
     /// attempted. Two-view initialization is ill-conditioned whenever the seed
-    /// parallax is small, so several seeds are tried and the one that registers
-    /// the most views wins. `1` disables the retry.
+    /// parallax is small, and a map can end before it reaches all views. So several
+    /// seeds are tried until a map has all views and agrees with their matches. The
+    /// one that explains most wins, and the others extend it where they can. `1`
+    /// disables this.
     pub seed_hypotheses: usize,
     /// Force a specific seed pair, bypassing the ranking. `None` lets the mapper
     /// choose. Useful for reproducing a run or for diagnosing initialization.
@@ -361,18 +397,9 @@ impl Default for MapperConfig {
             min_pair_matches: 20,
             f_ransac_threshold_px: 1.5,
             map_matching: true,
-            // On by default: fusing 13 loops on TUM fr1_xyz matches the
-            // no-loop-closure accuracy (1.64 cm vs 1.56 cm centre RMSE) and
-            // still registers 44/45, and on fr1_desk it changes nothing
-            // because no loop passes the consistency gate. See
-            // docs/performance.md for the sweep that chose the 2.0 px budget.
             loop_closure: true,
             loop_closure_min_gap: 10,
             loop_closure_gnc: true,
-            // Swept on TUM fr1_xyz (45 views). 2.0 px fuses 13 loops and matches
-            // the no-loop-closure accuracy (1.64 cm vs 1.56 cm centre RMSE) while
-            // still registering 44/45; looser budgets fuse more but distort.
-            // See docs/performance.md.
             loop_closure_max_px: 2.0,
             map_ratio: 0.75,
             f_ransac_iters: 500,
@@ -529,8 +556,8 @@ pub struct MappingReport {
     pub pair_diagnostics: Vec<(usize, usize, usize, Option<usize>)>,
     /// Per seed candidate: `(view a, view b, scoring correspondences)`. The score
     /// is the number of correspondences that triangulate cleanly in the
-    /// candidate's own gauge; only the first [`MapperConfig::seed_hypotheses`]
-    /// entries are actually run.
+    /// candidate's own gauge; at most [`MapperConfig::seed_hypotheses`] of them
+    /// are run.
     pub seed_diagnostics: Vec<(usize, usize, usize)>,
     /// The `(view, view)` seed pair, when one was found.
     pub seed: Option<(usize, usize)>,
@@ -548,7 +575,7 @@ pub struct MappingReport {
     /// Number of successful local `bundle_adjust` calls (rejected/failed calls are
     /// not counted).
     pub local_ba_runs: usize,
-    /// Views that were reconnected to earlier views by loop closure.
+    /// Views that were linked by a loop to views further away in the sequence.
     pub loop_closures: usize,
     /// Per-view outcome, ascending by view index.
     pub outcomes: Vec<ViewOutcome>,
@@ -585,10 +612,9 @@ fn progress(args: std::fmt::Arguments<'_>) {
 /// Two-view initialization is only as good as the seed pair: with a small
 /// parallax its relative pose can be badly wrong and no amount of downstream
 /// work repairs it.
-/// The mapper therefore evaluates the best `seed_hypotheses` candidate seeds by
-/// running the whole incremental registration for each and keeping the one that
-/// registers the most views. The run stops early as soon as a hypothesis
-/// registers every view.
+/// The mapper therefore grows a map from up to `seed_hypotheses` seeds, and stops early
+/// as soon as one has every view and explains the matches between them. It keeps the one
+/// that explains most, and joins the others to it where it is certain how they lie.
 pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperConfig) -> Mapping {
     let n = views.len();
     progress(format_args!("map_views: {n} views"));
@@ -676,38 +702,74 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
         };
     }
 
-    // ---- 5. Try the best seed hypotheses, keep the one that registers most ----
-    let mut best: Option<Hypothesis> = None;
+    // ---- 5. Grow a map from several seeds, and join them to the best ----
+    let mut parts: Vec<Hypothesis> = Vec::new();
     let mut loop_pairs = LoopPairs::new();
-    for seed in candidates.iter().take(config.seed_hypotheses.max(1)) {
-        report.seed_hypotheses_tried += 1;
-        let hypothesis = run_incremental(
-            seed,
-            &tracks,
-            &verified,
-            &mut loop_pairs,
-            views,
-            intrinsics,
-            config,
-        );
-        let is_better = match &best {
-            None => true,
-            Some(current) => {
-                hypothesis.est.poses.len() > current.est.poses.len()
-                    || (hypothesis.est.poses.len() == current.est.poses.len()
-                        && hypothesis.est.points.len() > current.est.points.len())
-            }
+    let mut seeds = candidates;
+    while parts.len() < config.seed_hypotheses.max(1) {
+        let Some(next) = next_seed(&seeds, &parts, config) else {
+            break;
         };
-        if is_better {
-            best = Some(hypothesis);
+        let seed = seeds.remove(next);
+        report.seed_hypotheses_tried += 1;
+        let start = start_from_seed(&seed, &tracks, views, intrinsics, config);
+        let mut part =
+            run_incremental(start, &verified, &mut loop_pairs, views, intrinsics, config);
+        if revise_views(&mut part.est, &verified, views, intrinsics, config) > 0 {
+            part = run_incremental(part, &verified, &mut loop_pairs, views, intrinsics, config);
         }
-        if best
-            .as_ref()
-            .is_some_and(|current| current.est.poses.len() == n)
-        {
+        part.judge(&verified, views, intrinsics, config);
+        let done = part.settled && part.est.poses.len() == n;
+        parts.push(part);
+        if done {
             break;
         }
     }
+    // The one that explains most of the images first; the sort keeps the first of equals.
+    parts.sort_by_key(|part| std::cmp::Reverse(part.explained));
+    let mut parts = parts.into_iter();
+    let best = parts.next().map(|mut best| {
+        let mut others: Vec<Hypothesis> = parts.filter(|part| part.settled).collect();
+        // Whatever is joined can bring the next one into reach.
+        let mut at = 0;
+        while let Some(other) = others.get(at) {
+            let mut joined = best.clone();
+            let new = join(
+                &mut joined.est,
+                &other.est,
+                &verified,
+                views,
+                intrinsics,
+                config,
+            );
+            if new.is_empty() {
+                at += 1;
+                continue;
+            }
+            for &view in &new {
+                joined.outcomes[view].clone_from(&other.outcomes[view]);
+            }
+            others.remove(at);
+            if refine(&mut joined.est, views, intrinsics, config) {
+                joined.ba_runs += 1;
+            }
+            joined = run_incremental(
+                joined,
+                &verified,
+                &mut loop_pairs,
+                views,
+                intrinsics,
+                config,
+            );
+            joined.judge(&verified, views, intrinsics, config);
+            // A wrong join contradicts matches that agreed with the map before.
+            if joined.settled || (!best.settled && joined.explained > best.explained) {
+                best = joined;
+                at = 0;
+            }
+        }
+        best
+    });
     let Some(best) = best else {
         report.outcomes = (0..n)
             .map(|view| ViewOutcome {
@@ -729,13 +791,14 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
         mut outcomes,
         ba_runs,
         local_ba_runs,
-        loop_closures: _,
+        loop_closures,
         seed,
+        ..
     } = best;
     report.seed = Some((seed.a, seed.b));
     report.ba_runs = ba_runs;
     report.local_ba_runs = local_ba_runs;
-    report.loop_closures = best.loop_closures;
+    report.loop_closures = loop_closures;
 
     // ---- 6. Report remaining failures ----
     let mut final_corr = track_correspondences(&est);
@@ -799,6 +862,7 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
 }
 
 /// The result of one seed hypothesis.
+#[derive(Clone)]
 struct Hypothesis {
     est: Est,
     outcomes: Vec<Option<ViewOutcome>>,
@@ -806,30 +870,56 @@ struct Hypothesis {
     local_ba_runs: usize,
     loop_closures: usize,
     seed: SeedChoice,
+    /// How many observations of landmarks and matches of verified pairs agree with it.
+    explained: usize,
+    /// Whether enough of the matches between its views do to rely on it.
+    settled: bool,
 }
 
-/// Initialize from one seed and register every view that becomes reachable, the one
-/// with the most support first.
-fn run_incremental(
+impl Hypothesis {
+    /// Count what agrees with the map as it is now.
+    fn judge(
+        &mut self,
+        verified: &[VerifiedPair],
+        views: &[View],
+        intrinsics: &CameraIntrinsics,
+        config: &MapperConfig,
+    ) {
+        let (agree, matches) = explained(&self.est, verified, views, intrinsics, config);
+        self.explained = self.est.point_obs.iter().map(Vec::len).sum::<usize>() + agree;
+        self.settled = agree as f64 >= SETTLED * matches as f64;
+    }
+}
+
+/// Share of the matches between its views that has to agree with a map to rely on it: to
+/// try no other seed if it has all views, or to join it to a better one.
+const SETTLED: f64 = 0.9;
+
+/// The best seed that lies outside of all `parts`. If there is none, the best one left,
+/// as long as no more than [`MapperConfig::seed_candidates`] were tried.
+fn next_seed(seeds: &[SeedChoice], parts: &[Hypothesis], config: &MapperConfig) -> Option<usize> {
+    let covered = |view: usize| parts.iter().any(|p| p.est.cam_of_view[view].is_some());
+    let more = !seeds.is_empty() && parts.len() < config.seed_candidates.max(1);
+    seeds
+        .iter()
+        .position(|seed| !covered(seed.a) && !covered(seed.b))
+        .or(more.then_some(0))
+}
+
+/// The map of a seed pair. The world frame is its first camera.
+fn start_from_seed(
     seed: &SeedChoice,
     tracks: &[Vec<(usize, usize)>],
-    verified: &[VerifiedPair],
-    loop_pairs: &mut LoopPairs,
     views: &[View],
     intrinsics: &CameraIntrinsics,
     config: &MapperConfig,
 ) -> Hypothesis {
-    let n = views.len();
-    let mut outcomes: Vec<Option<ViewOutcome>> = vec![None; n];
-    let mut ba_runs = 0usize;
-    let mut loop_closures = 0usize;
-    let mut local_ba_runs = 0usize;
-
-    // ---- Initialization: the world frame is the seed's first camera ----
-    let mut est = Est::new(n, tracks.to_vec());
+    let mut est = Est::new(views.len(), tracks.to_vec());
     est.add_camera(seed.a, Pose::identity());
     est.add_camera(seed.b, seed.pose_b);
+    triangulate_new_tracks(&mut est, views, intrinsics, config);
 
+    let mut outcomes = vec![None; views.len()];
     for view in [seed.a, seed.b] {
         outcomes[view] = Some(ViewOutcome {
             view,
@@ -839,7 +929,38 @@ fn run_incremental(
             failure: None,
         });
     }
-    triangulate_new_tracks(&mut est, views, intrinsics, config);
+    Hypothesis {
+        est,
+        outcomes,
+        ba_runs: 0,
+        local_ba_runs: 0,
+        loop_closures: 0,
+        seed: *seed,
+        explained: 0,
+        settled: false,
+    }
+}
+
+/// Register every view that becomes reachable from `map`, the one with the most support
+/// first, and adjust the result.
+fn run_incremental(
+    map: Hypothesis,
+    verified: &[VerifiedPair],
+    loop_pairs: &mut LoopPairs,
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+    config: &MapperConfig,
+) -> Hypothesis {
+    let n = views.len();
+    let Hypothesis {
+        mut est,
+        mut outcomes,
+        mut ba_runs,
+        mut local_ba_runs,
+        mut loop_closures,
+        seed,
+        ..
+    } = map;
 
     // ---- Incremental registration ----
     // Every pass registers the view with the most support. A view with little is easily
@@ -861,13 +982,17 @@ fn run_incremental(
         let mut try_views = |some: &[usize], corr: &[Vec<(usize, usize)>]| {
             let attempts: Vec<_> = some
                 .par_iter()
-                .filter(|&&v| corr[v].len() >= config.min_pnp_correspondences)
-                .map(|&v| (v, place_view(&est, v, &corr[v], views, intrinsics, config)))
+                .map(|&v| {
+                    let entries = &corr[v];
+                    let placed = place_view(&est, v, entries, verified, views, intrinsics, config);
+                    (v, placed)
+                })
                 .collect();
             for (view, attempt) in attempts {
                 match attempt {
                     Ok(placement) => {
-                        let better = |(_, b): &(usize, Placement)| placement.support > b.support;
+                        let better =
+                            |(_, b): &(usize, Placement)| placement.confidence > b.confidence;
                         if best.as_ref().is_none_or(better) {
                             best = Some((view, placement));
                         }
@@ -884,7 +1009,7 @@ fn run_incremental(
                 }
             }
             best.as_ref()
-                .is_some_and(|(_, b)| b.support >= SOLID_SUPPORT)
+                .is_some_and(|(_, b)| b.confidence >= SOLID_CONFIDENCE)
         };
         // The views the tracks link best, then the others, then those that only their
         // descriptors link to the map: only as far as is needed for a solid one.
@@ -909,16 +1034,7 @@ fn run_incremental(
         // now span two registered views. Without this the track graph is frozen at
         // whatever the seed's pair graph contained and the map can never grow beyond
         // it.
-        extend_tracks_for_view(&mut est, v, verified, views);
-        if close_loops(&mut est, v, verified, loop_pairs, views, intrinsics, config) > 0 {
-            loop_closures += 1;
-            // A fusion moves landmarks, which invalidates poses PnP already estimated.
-            // Without re-optimising, the next view is registered against moved points
-            // and the error compounds along the sequence.
-            if refine(&mut est, views, intrinsics, config) {
-                ba_runs += 1;
-            }
-        }
+        extend_tracks_for_view(&mut est, v, verified, views, intrinsics, config);
         triangulate_new_tracks(&mut est, views, intrinsics, config);
         if config.retriangulate {
             add_sightings(&mut est, views, intrinsics, config);
@@ -926,6 +1042,16 @@ fn run_incremental(
         since_ba += 1;
         if refine_local(&mut est, v, views, intrinsics, config) {
             local_ba_runs += 1;
+        }
+        // Once the view has landmarks of its own, they can be compared with those of the
+        // place it has come back to.
+        if close_loops(&mut est, v, verified, loop_pairs, views, intrinsics, config) > 0 {
+            loop_closures += 1;
+            // A fusion moves landmarks. The next view is to be registered against a map
+            // that has settled.
+            if refine(&mut est, views, intrinsics, config) {
+                ba_runs += 1;
+            }
         }
         if config.ba_every > 0 && since_ba >= config.ba_every {
             if refine(&mut est, views, intrinsics, config) {
@@ -949,7 +1075,9 @@ fn run_incremental(
         ba_runs,
         local_ba_runs,
         loop_closures,
-        seed: *seed,
+        seed,
+        explained: 0,
+        settled: false,
     }
 }
 
@@ -978,6 +1106,7 @@ fn finish_outcomes(mut outcomes: Vec<Option<ViewOutcome>>, n: usize) -> Vec<View
 /// Cameras are indexed by *registration order* (`cam_of_view` maps a view index
 /// to that camera index); points are indexed by creation order. Both are plain
 /// vectors, so nothing depends on hash-map iteration order.
+#[derive(Clone)]
 struct Est {
     /// World-to-camera pose per registered camera, in registration order.
     poses: Vec<Pose>,
@@ -1253,9 +1382,16 @@ struct VerifiedPair {
     /// Pose of `b` in the frame of `a` (`x_b = R x_a + t`, `t` of length 1).
     /// `None` when the pair has no baseline or does not determine it.
     pose_b: Option<Pose>,
+    /// Quite different poses that explain nearly as many of the inliers, see
+    /// [`other_motions`].
+    other_poses_b: Vec<Pose>,
     /// Homography-vs-essential model-selection decision for this pair.
     model: PairModelDiagnostic,
 }
+
+/// Inliers a pair needs before the search along the epipolar lines adds those that the
+/// ratio test dropped. Only then does [`MapperConfig::min_pair_inliers`] apply.
+const MIN_FIRST_INLIERS: usize = 15;
 
 /// Match, ratio-test, cross-check and RANSAC-verify one pair.
 ///
@@ -1313,12 +1449,13 @@ fn verify_pair(
         return (match_count, None);
     }
 
+    let min_inliers = config.min_pair_inliers.max(8);
     let two_view = TwoViewConfig {
         epipolar_threshold_px: config.f_ransac_threshold_px,
         homography_threshold_px: config.h_ransac_threshold_px,
         essential_iterations: config.f_ransac_iters,
         homography_iterations: config.h_ransac_iters,
-        min_inliers: config.min_pair_inliers.max(8),
+        min_inliers: min_inliers.min(MIN_FIRST_INLIERS),
         max_simpler_model_ratio: config.max_homography_ratio,
         seed: pair_seed(a, b),
         ..TwoViewConfig::default()
@@ -1334,15 +1471,15 @@ fn verify_pair(
         .zip(geometry.inliers.iter())
         .filter_map(|(&pair, &is_inlier)| if is_inlier { Some(pair) } else { None })
         .collect();
-    if inliers.len() < config.min_pair_inliers.max(8) {
-        return (match_count, None);
-    }
 
     let k_inv = intrinsics.inverse_matrix();
     let f = k_inv.transpose() * geometry.essential * k_inv;
     // The matches of a camera that only turns say nothing about its epipolar lines.
     if config.guided_matching && geometry.model != TwoViewModel::PureRotation {
         add_guided_matches(&mut inliers, &f, va, vb, config);
+    }
+    if inliers.len() < min_inliers {
+        return (match_count, None);
     }
 
     // Diagnostic: RMS Sampson error of the inliers under the fitted model.
@@ -1390,19 +1527,22 @@ fn verify_pair(
         planar: geometry.model != TwoViewModel::General,
     };
 
-    (
-        match_count,
-        Some(VerifiedPair {
-            a,
-            b,
-            inliers,
-            epipolar_rmse_px,
-            pose_b: geometry.pose.filter(|pose| {
-                geometry.model != TwoViewModel::PureRotation && pose_is_finite(pose)
-            }),
-            model,
-        }),
-    )
+    let pose_b = geometry
+        .pose
+        .filter(|pose| geometry.model != TwoViewModel::PureRotation && pose_is_finite(pose));
+    let mut pair = VerifiedPair {
+        a,
+        b,
+        inliers,
+        epipolar_rmse_px,
+        pose_b,
+        other_poses_b: Vec::new(),
+        model,
+    };
+    if let (Some(pose), Some(homography)) = (pose_b, geometry.homography) {
+        pair.other_poses_b = other_motions(&pair, &pose, &homography, views, intrinsics, config);
+    }
+    (match_count, Some(pair))
 }
 
 /// How much closer than the next best keypoint on the same epipolar line a guided
@@ -1713,8 +1853,7 @@ const SEED_PARALLAX_DEG: f64 = 10.0;
 /// inliers is scored by how
 /// many of its correspondences triangulate into a finite point that is in front
 /// of both cameras, has at least `min_parallax_deg` parallax and reprojects
-/// within `max_reproj_px` in both. Candidates are ranked by that score and the
-/// list is truncated to `seed_candidates`.
+/// within `max_reproj_px` in both. Candidates are ranked by that score.
 ///
 /// Ranking by *matches* would be a trap here: the pairs with the most inliers are
 /// the near-duplicate pairs with the smallest baseline, and those are exactly the
@@ -1728,7 +1867,7 @@ const SEED_PARALLAX_DEG: f64 = 10.0;
 /// Even so, the score is measured *in the candidate's own gauge*, so a wrong
 /// relative pose can look self-consistent. That is why
 /// [`map_views`] runs the full incremental registration for several candidates
-/// and keeps the one that registers the most views.
+/// and keeps the one that explains most.
 fn seed_candidates(
     verified: &[VerifiedPair],
     views: &[View],
@@ -1796,11 +1935,7 @@ fn seed_candidates(
             .then_with(|| (left.b - left.a).cmp(&(right.b - right.a)))
             .then_with(|| left.a.cmp(&right.a))
     });
-    let mut ordered: Vec<SeedChoice> = chosen
-        .into_iter()
-        .map(|(_, choice)| choice)
-        .take(config.seed_candidates.max(1))
-        .collect();
+    let mut ordered: Vec<SeedChoice> = chosen.into_iter().map(|(_, choice)| choice).collect();
 
     if let Some(forced) = forced {
         // Put the requested seed first and drop the duplicate.
@@ -1886,278 +2021,6 @@ fn seed_from_pair(
 // Triangulation
 // ---------------------------------------------------------------------------
 
-/// Decide whether a verified loop is consistent enough to fuse.
-///
-/// A loop that passes descriptor matching and essential-matrix RANSAC can
-/// still be wrong: a repetitive facade yields many confident matches along the
-/// wrong epipolar geometry, and fusing one bends the whole reconstruction with
-/// no later stage able to undo it. Measured on TUM fr1_xyz, fusing every
-/// verified loop grew the map from 6,438 to 11,060 points and halved
-/// camera-centre error (4.6 -> 3.4 cm) but pushed pose-aware rotation error
-/// from 1.62 to 2.30 degrees and cost two registrations - the signature of some
-/// loops helping and others bending the map.
-///
-/// Once both endpoints are registered the map already has landmarks for their
-/// shared keypoints, so the loop can be tested directly: project each landmark
-/// into the other view and compare against the observation the loop claims.
-/// A loop is accepted when the bulk of those agree. One that only agrees after
-/// discarding most of its matches is the wrong epipolar hypothesis wearing a
-/// confident inlier count, and is rejected.
-fn loop_is_consistent(
-    view_a: usize,
-    view_b: usize,
-    inliers: &[(usize, usize)],
-    est: &Est,
-    views: &[View],
-    intrinsics: &CameraIntrinsics,
-    config: &MapperConfig,
-) -> bool {
-    if !config.loop_closure_gnc {
-        return true;
-    }
-    // Nothing to contradict until both endpoints have a pose.
-    let (Some(cam_a), Some(cam_b)) = (est.cam_of_view[view_a], est.cam_of_view[view_b]) else {
-        return true;
-    };
-    let (Some(pose_a), Some(pose_b)) = (est.poses.get(cam_a), est.poses.get(cam_b)) else {
-        return true;
-    };
-
-    // Index (view, keypoint) -> landmark once. Scanning the map per
-    // correspondence would be O(landmarks x inliers) for every candidate loop.
-    let mut owner: std::collections::HashMap<(usize, usize), usize> =
-        std::collections::HashMap::with_capacity(est.point_obs.len() * 2);
-    for (landmark, obs) in est.point_obs.iter().enumerate() {
-        for &(v, kp) in obs {
-            owner.insert((v, kp), landmark);
-        }
-    }
-
-    let mut residuals: Vec<f64> = Vec::new();
-    for &(ka, kb) in inliers {
-        // The landmark must already be in the map for either endpoint, else the
-        // loop is merely new information and cannot contradict anything.
-        let Some(&landmark) = owner.get(&(view_a, ka)) else {
-            continue;
-        };
-        let Some(&pt) = est.points.get(landmark) else {
-            continue;
-        };
-        let Some(kp) = views[view_b].keypoints.get(kb) else {
-            continue;
-        };
-        let world = pose_a.rotation * pt.coords + pose_a.translation;
-        let target = pose_b.rotation * pt.coords + pose_b.translation;
-        if world[2] <= 0.0 || target[2] <= 0.0 {
-            continue;
-        }
-        let projected = Point2::new(
-            intrinsics.fx * target[0] / target[2] + intrinsics.cx,
-            intrinsics.fy * target[1] / target[2] + intrinsics.cy,
-        );
-        let observed = Point2::new(kp.x, kp.y);
-        residuals.push((projected - observed).norm());
-    }
-
-    // Too little evidence to reject a loop on: a view that is nearly all
-    // new content is not suspicious, it is just new.
-    if residuals.len() < 8 {
-        return true;
-    }
-    residuals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median = residuals[residuals.len() / 2];
-    let agreeing = residuals
-        .iter()
-        .filter(|&&r| r <= config.loop_closure_max_px)
-        .count();
-    median <= config.loop_closure_max_px && agreeing * 2 >= residuals.len()
-}
-
-/// What [`verify_pair`] found for each pair of views looked at by [`close_loops`]. It
-/// does not depend on the map, so all seed hypotheses share it.
-type LoopPairs = std::collections::HashMap<(usize, usize), Option<VerifiedPair>>;
-
-/// Loop closure: reconnect a newly registered view to an earlier one it revisits.
-///
-/// A sequential mapper only ever matches a view to its temporal neighbours, so a
-/// trajectory that returns to somewhere it has already been leaves the second
-/// visit as a separate island — the map spans an open chain, not a loop. This is
-/// the mechanism that bridges them, and it is the piece a mapping pipeline needs
-/// to cover a site rather than a corridor.
-///
-/// The bar is deliberately the same a temporal pair must clear: descriptors must
-/// match, cross-check, pass ratio, and survive two-view verification.
-/// A loop that cannot be verified is ignored rather than fused, because fusing a
-/// wrong loop bends the entire reconstruction and no later stage can undo it.
-///
-/// Returns the number of earlier views this one was successfully linked to.
-fn close_loops(
-    est: &mut Est,
-    view: usize,
-    verified: &[VerifiedPair],
-    seen_pairs: &mut LoopPairs,
-    views: &[View],
-    intrinsics: &CameraIntrinsics,
-    config: &MapperConfig,
-) -> usize {
-    if !config.loop_closure {
-        return 0;
-    }
-    // Only a view with a real separation in time can be a revisit; a view linked
-    // to its immediate neighbour is ordinary sequential mapping.
-    let mut linked = 0usize;
-    let pairs: Vec<(usize, usize)> = (0..view)
-        .filter(|&o| est.cam_of_view[o].is_some() && view - o > config.loop_closure_min_gap)
-        .map(|other| (other, view))
-        .filter(|&(lo, hi)| {
-            !verified.iter().any(|p| p.a == lo && p.b == hi)
-                && config.pair_selection.may_link(lo, hi)
-        })
-        .collect();
-    let new: Vec<_> = pairs
-        .par_iter()
-        .filter(|pair| !seen_pairs.contains_key(*pair))
-        .map(|&(lo, hi)| ((lo, hi), verify_pair(lo, hi, views, intrinsics, config).1))
-        .collect();
-    seen_pairs.extend(new);
-
-    for (lo, hi) in pairs {
-        let Some(Some(pair)) = seen_pairs.get(&(lo, hi)) else {
-            continue;
-        };
-        if pair.inliers.len() < config.min_pair_inliers.max(8) {
-            continue;
-        }
-        if !loop_is_consistent(
-            pair.a,
-            pair.b,
-            &pair.inliers,
-            est,
-            views,
-            intrinsics,
-            config,
-        ) {
-            continue;
-        }
-        // Verified: fuse the loop by attaching each view's observations to the
-        // track its partner's observation already belongs to.
-        //
-        // `verified` is immutable here, so the loop is NOT added to the pair
-        // graph that later views are built from. The fusion therefore only
-        // affects triangulation and bundle adjustment from this point on, and
-        // the next view is registered against landmarks that a loop has since
-        // moved. Re-optimising globally after a fusion is what would recover the
-        // registrations it currently costs - see the sweep in docs/performance.md.
-        let (owner_view, other_view) = (lo, hi);
-        let mut owner: std::collections::HashMap<(usize, usize), usize> =
-            std::collections::HashMap::new();
-        for (track, obs) in est.track_obs.iter().enumerate() {
-            for &(v, kp) in obs {
-                owner.insert((v, kp), track);
-            }
-        }
-        for &(ka, kb) in &pair.inliers {
-            let (mine, theirs) = if owner_view == lo { (ka, kb) } else { (kb, ka) };
-            // Both endpoints are already registered, so both nodes are usually
-            // on the graph already — and when they sit on different tracks the
-            // correspondence is refused rather than duplicating a keypoint; see
-            // `fuse_observation`.
-            fuse_observation(est, &mut owner, (owner_view, mine), (other_view, theirs));
-        }
-        linked += 1;
-    }
-    linked
-}
-
-/// Fuse one verified correspondence into the track graph.
-///
-/// `left` and `right` are the two `(view, keypoint)` observations that a
-/// verified match asserts are the same 3D point. Afterwards both sit on one
-/// track: the track that already holds `left`, the track that already holds
-/// `right`, or a fresh track when neither node is on the graph yet. `owner` is
-/// the node-to-track index built from [`Est::track_obs`]; it is kept up to date
-/// here so a caller can fuse a whole correspondence set with one borrow of it.
-///
-/// Returns `true` when an observation actually reached a track.
-///
-/// A correspondence whose two nodes already sit on **different** tracks is
-/// refused. Attaching the node to the second track — what the two call sites
-/// used to do — leaves one keypoint on two tracks, and [`triangulate_new_tracks`]
-/// then gives each track its own landmark, so bundle adjustment fits a single 2D
-/// measurement to two different 3D points and counts it twice in the cost. On an
-/// 18-view synthetic orbit that left 79 keypoints shared between two landmarks
-/// and 39 landmarks whose observations were not ascending by view.
-///
-/// Fusing the two tracks instead of refusing would need to retire one of their
-/// landmarks, and `Est` cannot represent that: `points`, `point_obs` and
-/// `point_tracks` are parallel and indexed by landmark, and
-/// `point_tracks[landmark]` has to name a live track. A map that has already
-/// decided two keypoints are different points is therefore left alone.
-fn fuse_observation(
-    est: &mut Est,
-    owner: &mut std::collections::HashMap<(usize, usize), usize>,
-    left: (usize, usize),
-    right: (usize, usize),
-) -> bool {
-    match (owner.get(&left).copied(), owner.get(&right).copied()) {
-        // Both already on the graph. Either they share a track, in which case
-        // there is nothing to fuse, or the map has deliberately kept them apart
-        // and the correspondence is refused (see above).
-        (Some(_), Some(_)) => false,
-        (Some(track), None) => merge_observation_into_track(est, owner, track, right),
-        (None, Some(track)) => merge_observation_into_track(est, owner, track, left),
-        (None, None) => {
-            // A new track with no 3D point yet; `triangulate_new_tracks` fills
-            // the per-landmark vectors in once it reaches two registered views,
-            // which keeps them parallel to `points`. Built before it is pushed
-            // so a correspondence whose two nodes share a view cannot leave a
-            // one-observation track behind — the two views of a verified pair
-            // always differ, but a half-built track is not worth the risk.
-            let mut observations = Vec::with_capacity(2);
-            for node in [left, right] {
-                if !observations.iter().any(|&(view, _)| view == node.0) {
-                    observations.push(node);
-                }
-            }
-            if observations.len() < 2 {
-                return false;
-            }
-            let track = est.track_obs.len();
-            est.track_obs.push(observations.clone());
-            est.track_point.push(None);
-            for node in observations {
-                owner.insert(node, track);
-            }
-            true
-        }
-    }
-}
-
-/// Put `node` on `track`, keeping the track's observations ascending by view.
-///
-/// A track is one 3D point, so it holds at most one observation per view: a view
-/// that already contributes to it cannot contribute again, and `false` is
-/// returned. Inserting in view order rather than appending matters because the
-/// two callers attach views from both ends — a loop closure attaches an earlier
-/// view, sequential registration attaches a later one — while
-/// [`Reconstruction::observations`] documents ascending order and
-/// `build_tracks` produces it.
-fn merge_observation_into_track(
-    est: &mut Est,
-    owner: &mut std::collections::HashMap<(usize, usize), usize>,
-    track: usize,
-    node: (usize, usize),
-) -> bool {
-    let observations = &mut est.track_obs[track];
-    if observations.iter().any(|&(view, _)| view == node.0) {
-        return false;
-    }
-    let position = observations.partition_point(|&(view, _)| view < node.0);
-    observations.insert(position, node);
-    owner.insert(node, track);
-    true
-}
-
 /// A view that could be registered.
 struct Placement {
     pose: Pose,
@@ -2165,13 +2028,48 @@ struct Placement {
     inliers: usize,
     /// `(landmark, keypoint)` pairs that agree with the pose.
     placed: Vec<(usize, usize)>,
-    /// How well they determine it, see [`support`].
-    support: f64,
+    /// How far the pose can be relied on, see [`confidence`].
+    confidence: f64,
 }
 
-/// Find the pose of `view` from its correspondences with the map, or say why there is
-/// none and how many inliers there were.
+/// Find the pose of `view` from its correspondences with the map and its pairs with
+/// registered views, or say why there is none and how many inliers there were.
 fn place_view(
+    est: &Est,
+    view: usize,
+    entries: &[(usize, usize)],
+    verified: &[VerifiedPair],
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+    config: &MapperConfig,
+) -> std::result::Result<Placement, (RegistrationFailure, usize)> {
+    let partners = partners_of(est, view, verified, views, intrinsics);
+    let limits = limits(intrinsics, config);
+    let judged = |mut placement: Placement| {
+        placement.confidence =
+            confidence(est, &placement.pose, &placement.placed, &partners, limits);
+        placement
+    };
+    let by_landmarks =
+        place_by_landmarks(est, view, entries, views, intrinsics, config).map(judged);
+    let clear = |p: &Placement| p.confidence >= SOLID_CONFIDENCE;
+    let by_pairs = match by_landmarks.as_ref().is_ok_and(clear) {
+        true => None,
+        false => place_by_pairs(est, view, entries, &partners, views, intrinsics, config),
+    };
+    let placement = match (by_landmarks, by_pairs.map(judged)) {
+        (Ok(a), Some(b)) if b.confidence > a.confidence => b,
+        (Err(_), Some(b)) => b,
+        (by_landmarks, _) => by_landmarks?,
+    };
+    if placement.confidence < MIN_CONFIDENCE {
+        return Err((RegistrationFailure::TooFewInliers, placement.inliers));
+    }
+    Ok(placement)
+}
+
+/// Find the pose of `view` from its correspondences with the map alone.
+fn place_by_landmarks(
     est: &Est,
     view: usize,
     entries: &[(usize, usize)],
@@ -2179,6 +2077,9 @@ fn place_view(
     intrinsics: &CameraIntrinsics,
     config: &MapperConfig,
 ) -> std::result::Result<Placement, (RegistrationFailure, usize)> {
+    if entries.len() < config.min_pnp_correspondences {
+        return Err((RegistrationFailure::InsufficientCorrespondences, 0));
+    }
     let object: Vec<Point3<f64>> = entries.iter().map(|&(p, _)| est.points[p]).collect();
     let image: Vec<Point2<f64>> = entries
         .iter()
@@ -2210,12 +2111,11 @@ fn place_view(
         return Err((RegistrationFailure::TooFewInliers, inliers));
     }
     let (pose, placed) = guided_registration(est, view, pose, placed, views, intrinsics, config);
-    let support = support(est, &placed);
     Ok(Placement {
         pose,
         inliers,
         placed,
-        support,
+        confidence: 0.0,
     })
 }
 
@@ -2243,65 +2143,92 @@ fn support(est: &Est, placed: &[(usize, usize)]) -> f64 {
 /// in degrees.
 const SUPPORT_PARALLAX_DEG: f64 = 5.0;
 
-/// Views that are placed at once, unless none of them gets [`SOLID_SUPPORT`].
+/// Views that are placed at once, unless none of them gets [`SOLID_CONFIDENCE`].
 const VIEWS_PER_PASS: usize = 8;
 
-/// [`support`] with which a view is registered without looking for a better one.
-const SOLID_SUPPORT: f64 = 40.0;
+/// Confidence with which a view is registered without looking for a better one.
+const SOLID_CONFIDENCE: f64 = 40.0;
+
+/// Confidence that a pose needs. Below it, more poses are wrong than right.
+const MIN_CONFIDENCE: f64 = 4.0;
 
 /// Search radii of [`guided_registration`] in pixels: around where a first pose
 /// projects a landmark, and once that pose has been improved.
 const GUIDED_RADII_PX: [f64; 2] = [20.0, 6.0];
 
-/// Look for more landmarks in a view whose pose is roughly known, and improve the pose
-/// with them. Returns the pose and the `(landmark, keypoint)` pairs that agree with it.
+/// Looks for landmarks in a view whose pose is roughly known.
 ///
 /// Matching by descriptor alone needs a match to be much better than the next best in
 /// the whole image, which few are after a fast turn. Near the place where the pose
 /// projects a landmark there are only a handful of keypoints to choose from.
-fn guided_registration(
-    est: &Est,
+struct LandmarkSearch<'a> {
+    est: &'a Est,
+    views: &'a [View],
     view: usize,
-    pose: Pose,
-    placed: Vec<(usize, usize)>,
-    views: &[View],
-    intrinsics: &CameraIntrinsics,
-    config: &MapperConfig,
-) -> (Pose, Vec<(usize, usize)>) {
-    let query = &views[view];
-    let kind = DescriptorKind::of(&query.descriptors).match_type();
-    let descriptor =
-        |view: usize, keypoint: usize| views[view].descriptors.descriptors.get(keypoint);
-    // From the landmark as any registered view saw it.
-    let distance = |landmark: usize, keypoint: usize| -> Option<f32> {
-        let query = descriptor(view, keypoint)?;
-        est.point_obs[landmark]
+    /// The landmarks of the views that see the same as this one.
+    candidates: Vec<usize>,
+    /// Descriptor distance up to which a match is taken for right.
+    furthest: f32,
+}
+
+impl<'a> LandmarkSearch<'a> {
+    /// `placed` are `(landmark, keypoint)` pairs that are known to be right. Without any
+    /// there is nothing to go by.
+    fn new(
+        est: &'a Est,
+        view: usize,
+        placed: &[(usize, usize)],
+        views: &'a [View],
+    ) -> Option<Self> {
+        let mut search = Self {
+            est,
+            views,
+            view,
+            candidates: Vec::new(),
+            furthest: 0.0,
+        };
+        // What a right match looks like here, whatever kind of descriptor it is.
+        let mut known: Vec<f32> = placed
+            .iter()
+            .filter_map(|&(l, k)| search.distance(l, k))
+            .collect();
+        if known.is_empty() {
+            return None;
+        }
+        known.sort_by(f32::total_cmp);
+        search.furthest = known[(known.len() - 1) * 9 / 10];
+
+        // Any landmarks of other views could be hidden behind what is in front of the
+        // camera.
+        let mut near = vec![false; views.len()];
+        for &(landmark, _) in placed {
+            for &(view, _) in &est.point_obs[landmark] {
+                near[view] = true;
+            }
+        }
+        search.candidates = (0..est.points.len())
+            .filter(|&l| est.point_obs[l].iter().any(|&(view, _)| near[view]))
+            .collect();
+        Some(search)
+    }
+
+    /// Descriptor distance of a keypoint from the landmark as any registered view saw it.
+    fn distance(&self, landmark: usize, keypoint: usize) -> Option<f32> {
+        let query = &self.views[self.view];
+        let kind = DescriptorKind::of(&query.descriptors).match_type();
+        let descriptor =
+            |view: usize, keypoint: usize| self.views[view].descriptors.descriptors.get(keypoint);
+        let query = descriptor(self.view, keypoint)?;
+        self.est.point_obs[landmark]
             .iter()
             .filter_map(|&(view, keypoint)| Some(kind.distance(descriptor(view, keypoint)?, query)))
             .min_by(f32::total_cmp)
-    };
-    // What a right match looks like here, whatever kind of descriptor it is.
-    let mut known: Vec<f32> = placed.iter().filter_map(|&(l, k)| distance(l, k)).collect();
-    if known.is_empty() {
-        return (pose, placed);
     }
-    known.sort_by(f32::total_cmp);
-    let furthest = known[(known.len() - 1) * 9 / 10];
 
-    // The landmarks of the views that see the same as this one. Any others could be
-    // hidden behind what is in front of the camera.
-    let mut near = vec![false; views.len()];
-    for &(landmark, _) in &placed {
-        for &(view, _) in &est.point_obs[landmark] {
-            near[view] = true;
-        }
-    }
-    let candidates: Vec<usize> = (0..est.points.len())
-        .filter(|&l| est.point_obs[l].iter().any(|&(view, _)| near[view]))
-        .collect();
-
-    let mut best = (pose, placed);
-    for radius in GUIDED_RADII_PX {
+    /// The `(landmark, keypoint)` pairs within `radius` pixels of where `pose` projects
+    /// the landmark.
+    fn near(&self, pose: &Pose, radius: f64, intrinsics: &CameraIntrinsics) -> Vec<(usize, usize)> {
+        let query = &self.views[self.view];
         let bin = |p: &Point2<f64>| ((p.x / radius).floor() as i32, (p.y / radius).floor() as i32);
         let mut bins: std::collections::HashMap<(i32, i32), Vec<usize>> =
             std::collections::HashMap::new();
@@ -2311,8 +2238,8 @@ fn guided_registration(
         // The closest landmark keeps the keypoint.
         let mut taken: std::collections::BTreeMap<usize, (f32, usize)> =
             std::collections::BTreeMap::new();
-        for &landmark in &candidates {
-            let Some(at) = project_world(&best.0, intrinsics, &est.points[landmark]) else {
+        for &landmark in &self.candidates {
+            let Some(at) = project_world(pose, intrinsics, &self.est.points[landmark]) else {
                 continue;
             };
             let (x, y) = bin(&at);
@@ -2321,20 +2248,40 @@ fn guided_registration(
                 .filter_map(|(dx, dy)| bins.get(&(x.saturating_add(dx), y.saturating_add(dy))))
                 .flatten()
                 .filter(|&&k| (query.keypoints[k].pt() - at).norm() <= radius)
-                .filter_map(|&k| Some((distance(landmark, k)?, k)))
+                .filter_map(|&k| Some((self.distance(landmark, k)?, k)))
                 .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            if let Some((d, keypoint)) = closest.filter(|(d, _)| *d <= furthest) {
+            if let Some((d, keypoint)) = closest.filter(|(d, _)| *d <= self.furthest) {
                 let slot = taken.entry(keypoint).or_insert((d, landmark));
                 if d < slot.0 {
                     *slot = (d, landmark);
                 }
             }
         }
-        let pairs: Vec<(usize, usize)> = taken.iter().map(|(&k, &(_, l))| (l, k)).collect();
+        taken.iter().map(|(&k, &(_, l))| (l, k)).collect()
+    }
+}
+
+/// Look for more landmarks in a view whose pose is roughly known, and improve the pose
+/// with them. Returns the pose and the `(landmark, keypoint)` pairs that agree with it.
+fn guided_registration(
+    est: &Est,
+    view: usize,
+    pose: Pose,
+    placed: Vec<(usize, usize)>,
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+    config: &MapperConfig,
+) -> (Pose, Vec<(usize, usize)>) {
+    let Some(search) = LandmarkSearch::new(est, view, &placed, views) else {
+        return (pose, placed);
+    };
+    let mut best = (pose, placed);
+    for radius in GUIDED_RADII_PX {
+        let pairs = search.near(&best.0, radius, intrinsics);
         let object: Vec<Point3<f64>> = pairs.iter().map(|&(l, _)| est.points[l]).collect();
         let image: Vec<Point2<f64>> = pairs
             .iter()
-            .map(|&(_, k)| query.keypoints[k].pt())
+            .map(|&(_, k)| views[view].keypoints[k].pt())
             .collect();
         let Ok((pose, inliers)) = solve_pnp_ransac(
             &object,
@@ -2388,35 +2335,32 @@ fn attach_matches(est: &mut Est, view: usize, placed: &[(usize, usize)]) {
 /// incident on `view` and, for each inlier match, attaches the partner
 /// observation to the track that already holds this one (creating a track when
 /// the partner has none yet).
-fn extend_tracks_for_view(est: &mut Est, view: usize, verified: &[VerifiedPair], views: &[View]) {
-    // Which track currently owns a given (view, keypoint) node, if any.
-    let mut owner: std::collections::HashMap<(usize, usize), usize> =
-        std::collections::HashMap::new();
-    for (track, obs) in est.track_obs.iter().enumerate() {
-        for &(v, kp) in obs {
-            owner.insert((v, kp), track);
-        }
-    }
-
-    for pair in verified {
-        let partner = if pair.a == view {
-            Some(pair.b)
-        } else if pair.b == view {
-            Some(pair.a)
-        } else {
-            None
-        };
-        let Some(partner) = partner else { continue };
-
+fn extend_tracks_for_view(
+    est: &mut Est,
+    view: usize,
+    verified: &[VerifiedPair],
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+    config: &MapperConfig,
+) {
+    let mut owner = track_owners(est);
+    for pair in verified.iter().filter(|p| p.a == view || p.b == view) {
         for &(ka, kb) in &pair.inliers {
-            let (mine, theirs) = if pair.a == view { (ka, kb) } else { (kb, ka) };
             // A track created here has no 3D point yet; `triangulate_new_tracks`
             // fills the per-landmark vectors in when it reaches two registered
             // views, which keeps them parallel to `points`.
-            fuse_observation(est, &mut owner, (view, mine), (partner, theirs));
+            fuse_observation(
+                est,
+                &mut owner,
+                (pair.a, ka),
+                (pair.b, kb),
+                views,
+                intrinsics,
+                config.max_reproj_px,
+            );
         }
     }
-    let _ = views;
+    retire_landmarks(est);
 }
 
 /// Triangulate every track that has no 3D point yet and at least two registered
@@ -2752,6 +2696,12 @@ fn refine(
 /// that lose influence.
 const HUBER_PX: f64 = 1.5;
 
+/// Weight of the observations of a landmark that only two views see. Any keypoint near
+/// the epipolar line gives such a landmark a place, so a wrong match is not found out,
+/// and many of them bend the map. This small, they follow the cameras, and only move
+/// one that nothing else holds.
+const TWO_VIEW_WEIGHT: f64 = 1e-3;
+
 /// Adjust the `free` cameras and `landmarks` to all observations of these landmarks,
 /// then drop the observations that are still more than
 /// [`MapperConfig::max_reproj_px`] off, and with them the landmarks that fewer than
@@ -2792,10 +2742,18 @@ fn adjust(
     }
     for &landmark in landmarks {
         let point = problem.add_point(est.points[landmark]);
+        let weight = if est.point_obs[landmark].len() < 3 {
+            TWO_VIEW_WEIGHT
+        } else {
+            1.0
+        };
         for &(view, keypoint) in &est.point_obs[landmark] {
             if let Some(camera) = est.cam_of_view[view] {
                 let pixel = views[view].keypoints[keypoint].pt();
                 problem.add_observation(slot[camera], point, pixel);
+                if let Some(added) = problem.observations.last_mut() {
+                    added.weight = weight;
+                }
             }
         }
     }
@@ -3218,7 +3176,7 @@ mod tests {
     }
 
     /// Keypoints of one camera looking at `points`, for a world-to-camera pose.
-    fn project_view(
+    pub(super) fn project_view(
         points: &[Point3<f64>],
         pose_cw: &Pose,
         intrinsics: &CameraIntrinsics,
@@ -3233,13 +3191,14 @@ mod tests {
             .collect()
     }
 
-    fn synthetic_pair(a: usize, b: usize, inliers: usize) -> VerifiedPair {
+    pub(super) fn synthetic_pair(a: usize, b: usize, inliers: usize) -> VerifiedPair {
         VerifiedPair {
             a,
             b,
             inliers: (0..inliers).map(|i| (i, i)).collect(),
             epipolar_rmse_px: 0.0,
             pose_b: Some(Pose::new(Matrix3::identity(), -Vector3::x())),
+            other_poses_b: Vec::new(),
             model: PairModelDiagnostic {
                 a,
                 b,
@@ -3733,7 +3692,8 @@ mod tests {
         // (view 0, kp 0) <-> (view 1, kp 0), which already sits on two tracks.
         let verified = vec![synthetic_pair(0, 1, 1)];
 
-        extend_tracks_for_view(&mut est, 1, &verified, &views);
+        let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+        extend_tracks_for_view(&mut est, 1, &verified, &views, &k, &MapperConfig::default());
         assert_tracks_are_well_formed(&est);
 
         let mut owner: std::collections::HashMap<(usize, usize), usize> =
@@ -3824,7 +3784,7 @@ mod tests {
 
     /// Cameras on a line, 0.25 apart, that all see the same 60 points, with the
     /// landmarks and the poses as they are in truth.
-    fn exact_map(n: usize) -> (Est, Vec<View>, CameraIntrinsics) {
+    pub(super) fn exact_map(n: usize) -> (Est, Vec<View>, CameraIntrinsics) {
         let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
         let points: Vec<Point3<f64>> = (0..60)
             .map(|i| {
@@ -3863,6 +3823,35 @@ mod tests {
         est.point_obs = tracks;
         est.points = points;
         (est, views, k)
+    }
+
+    /// Two rays nearly always meet somewhere, so a landmark of two views fits well even if
+    /// the matches behind it are wrong. It must not turn the cameras.
+    #[test]
+    fn landmarks_of_two_views_do_not_bend_the_map() {
+        let (mut est, mut views, k) = exact_map(5);
+        let truth = est.poses.clone();
+        for p in 0..60 {
+            // The last view is a little off all of these, always to the same side.
+            let mut keypoints = Vec::new();
+            for view in [3, 4] {
+                let mut keypoint = views[view].keypoints[p];
+                keypoint.y += 3.0 * (view as f64 - 3.0);
+                keypoints.push((view, views[view].keypoints.len()));
+                views[view].keypoints.push(keypoint);
+            }
+            est.point_tracks.push(est.track_obs.len());
+            est.track_point.push(Some(est.points.len()));
+            est.points.push(est.points[p]);
+            est.point_obs.push(keypoints.clone());
+            est.track_obs.push(keypoints);
+        }
+        assert!(refine(&mut est, &views, &k, &MapperConfig::default()));
+        for (pose, truth) in est.poses.iter().zip(&truth) {
+            let turn = (pose.rotation * truth.rotation.inverse()).angle();
+            let shift = (pose.translation - truth.translation).norm();
+            assert!(turn < 1e-4 && shift < 1e-3, "{turn} rad, {shift}");
+        }
     }
 
     /// The window sees nothing wrong with standing a little beside the map; the
@@ -4025,5 +4014,99 @@ mod tests {
         add_guided_matches(&mut matches, &f, &a, &b, &MapperConfig::default());
         matches.sort_unstable();
         assert_eq!(matches, [(0, 0), (1, 2), (2, 1)]);
+    }
+
+    /// Views 0 and 1 of a scene of which `unlike` points look different in view 1, and
+    /// of the others all but `clear` look like another one.
+    fn hard_pair(clear: usize, unlike: usize) -> Vec<View> {
+        let scene = test_scene::Scene::new(2);
+        let mut views = scene.views;
+        let n = scene.points.len();
+        for (v, view) in views.iter_mut().enumerate() {
+            let of = |i: usize| view.descriptors.descriptors[i].data.clone();
+            let mut data: Vec<Vec<u8>> = (0..n).map(of).collect();
+            for i in (clear..n - unlike).step_by(2) {
+                data[i + 1] = data[i].clone();
+            }
+            for bytes in data.iter_mut().skip(n - unlike) {
+                bytes
+                    .iter_mut()
+                    .for_each(|byte| *byte ^= if v == 1 { 0xff } else { 0 });
+            }
+            for (descriptor, data) in view.descriptors.descriptors.iter_mut().zip(data) {
+                descriptor.data = data;
+            }
+        }
+        views
+    }
+
+    /// Few matches are much better than the next best one. The epipolar lines that these
+    /// give find the others.
+    #[test]
+    fn a_pair_is_judged_with_its_guided_matches() {
+        let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+        let inliers = |views: &[View], guided_matching: bool| {
+            let config = MapperConfig {
+                guided_matching,
+                ..MapperConfig::default()
+            };
+            verify_pair(0, 1, views, &k, &config)
+                .1
+                .map(|p| p.inliers.len())
+        };
+        let views = hard_pair(24, 0);
+        assert_eq!(inliers(&views, false), None);
+        assert!(inliers(&views, true).is_some_and(|n| n > 60));
+        // Nothing else fits these lines, so the clear matches remain too few.
+        assert_eq!(inliers(&hard_pair(24, 126), true), None);
+    }
+
+    #[test]
+    fn seeds_outside_of_all_maps_come_first() {
+        let seed = |a, b| SeedChoice {
+            a,
+            b,
+            pose_b: Pose::identity(),
+            score: 0.0,
+        };
+        let config = MapperConfig::default();
+        let scene = test_scene::Scene::new(6);
+        let part = Hypothesis {
+            est: scene.map(&[0, 1, 2]),
+            outcomes: Vec::new(),
+            ba_runs: 0,
+            local_ba_runs: 0,
+            loop_closures: 0,
+            seed: seed(0, 1),
+            explained: 0,
+            settled: true,
+        };
+        let seeds = [seed(1, 2), seed(2, 3), seed(3, 4)];
+        assert_eq!(next_seed(&seeds, &[], &config), Some(0));
+        assert_eq!(
+            next_seed(&seeds, std::slice::from_ref(&part), &config),
+            Some(2)
+        );
+        assert_eq!(next_seed(&seeds[..2], &[part], &config), Some(0));
+        assert_eq!(next_seed(&[], &[], &config), None);
+    }
+
+    #[test]
+    fn the_number_of_threads_does_not_change_the_map() {
+        let scene = test_scene::Scene::new(8);
+        let map = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| map_views(&scene.views, &scene.k, &MapperConfig::default()))
+                .reconstruction
+        };
+        let (one, four) = (map(1), map(4));
+        assert_eq!(one.cameras.len(), 8);
+        for (a, b) in one.cameras.iter().zip(&four.cameras) {
+            assert_eq!((a.0, a.1.matrix()), (b.0, b.1.matrix()));
+        }
+        assert_eq!(one.points, four.points);
     }
 }
