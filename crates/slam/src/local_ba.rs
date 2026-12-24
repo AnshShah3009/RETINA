@@ -20,9 +20,10 @@ use crate::local_map::feature_sigma;
 use crate::types::{FeatureDepth, WorldMap};
 use cv_core::{CameraIntrinsics, FrameConvention, Pose, TypedPose};
 use nalgebra::{
-    DMatrix, DVector, Matrix2x3, Matrix3, Matrix3x6, Matrix6, Matrix6x3, Point2, Point3, Rotation3,
-    Vector2, Vector3, Vector6,
+    DMatrix, DVector, Matrix2x3, Matrix2x6, Matrix3, Matrix6, Matrix6x3, Point2, Point3, Rotation3,
+    SMatrix, Vector2, Vector3, Vector6,
 };
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 /// Huber threshold (pixels): the 95% chi-square bound for 2 DOF at 1 px noise.
@@ -226,6 +227,114 @@ fn rms(k: &CameraIntrinsics, poses: &[Pose], pts: &[Vector3<f64>], obs: &[Obs]) 
     if n == 0 { 0.0 } else { (s / n as f64).sqrt() }
 }
 
+/// `a * b`, written out: at these sizes the general product of nalgebra takes several times
+/// as long.
+#[inline(always)]
+fn product<const N: usize, const K: usize, const M: usize>(
+    a: &SMatrix<f64, N, K>,
+    b: &SMatrix<f64, K, M>,
+) -> SMatrix<f64, N, M> {
+    let mut out = SMatrix::<f64, N, M>::zeros();
+    for col in 0..M {
+        for k in 0..K {
+            let by = b[(k, col)];
+            for row in 0..N {
+                out[(row, col)] += a[(row, k)] * by;
+            }
+        }
+    }
+    out
+}
+
+/// The normal equations at the present poses and points.
+struct Linear {
+    /// Of each optimised camera.
+    h_cc: Vec<Matrix6<f64>>,
+    b_c: Vec<Vector6<f64>>,
+    /// Of each point.
+    v_p: Vec<Matrix3<f64>>,
+    b_p: Vec<Vector3<f64>>,
+    /// Between the two: one for each observation, then one for each depth. `None` if the
+    /// camera is fixed or the point is behind it.
+    w_blocks: Vec<Option<Matrix6x3<f64>>>,
+}
+
+fn linearise(
+    k: &CameraIntrinsics,
+    poses: &[Pose],
+    pts: &[Vector3<f64>],
+    obs: &[Obs],
+    depths: &[DepthRef],
+    cam_param: &[Option<usize>],
+) -> Linear {
+    let n_opt = cam_param.iter().flatten().count();
+    let mut h_cc = vec![Matrix6::<f64>::zeros(); n_opt];
+    let mut b_c = vec![Vector6::<f64>::zeros(); n_opt];
+    let mut v_p = vec![Matrix3::<f64>::zeros(); pts.len()];
+    let mut b_p = vec![Vector3::<f64>::zeros(); pts.len()];
+    let mut w_blocks = Vec::with_capacity(obs.len() + depths.len());
+    let rotations: Vec<Matrix3<f64>> = poses.iter().map(Pose::rotation_matrix).collect();
+    for o in obs {
+        let x = &pts[o.point];
+        let Some((r, c)) = residual(k, &poses[o.cam], x, &o.uv) else {
+            w_blocks.push(None);
+            continue;
+        };
+        let r = r / o.sigma;
+        let w = huber_weight(r.norm());
+        let jp = Matrix2x3::new(
+            k.fx / c.z,
+            0.0,
+            -k.fx * c.x / (c.z * c.z),
+            0.0,
+            k.fy / c.z,
+            -k.fy * c.y / (c.z * c.z),
+        ) / o.sigma;
+        let r_mat = &rotations[o.cam];
+        let j_point = product(&jp, r_mat);
+        let jpt_w = w * j_point.transpose();
+        v_p[o.point] += product(&jpt_w, &j_point);
+        b_p[o.point] -= product(&jpt_w, &r);
+        w_blocks.push(cam_param[o.cam].map(|ci| {
+            // Camera update: R <- exp(w) R, t <- t + v. This is jp * [-skew(R x), I].
+            let rx = r_mat * x;
+            let (a, b, e, f) = (jp.m11, jp.m13, jp.m22, jp.m23);
+            #[rustfmt::skip]
+            let j_cam = Matrix2x6::new(
+                b * rx.y, a * rx.z - b * rx.x, -a * rx.y, a, 0.0, b,
+                f * rx.y - e * rx.z, -f * rx.x, e * rx.x, 0.0, e, f,
+            );
+            let jct_w = w * j_cam.transpose();
+            h_cc[ci] += product(&jct_w, &j_cam);
+            b_c[ci] -= product(&jct_w, &r);
+            product(&jct_w, &j_point)
+        }));
+    }
+    for d in depths {
+        let Some((r, g_point, g_cam)) =
+            depth_jac(k, &poses[d.cam], &pts[d.point], d.z_meas, d.weight)
+        else {
+            w_blocks.push(None);
+            continue;
+        };
+        let w = huber_weight(r.abs());
+        v_p[d.point] += w * g_point * g_point.transpose();
+        b_p[d.point] -= w * g_point * r;
+        w_blocks.push(cam_param[d.cam].map(|ci| {
+            h_cc[ci] += w * g_cam * g_cam.transpose();
+            b_c[ci] -= w * g_cam * r;
+            w * g_cam * g_point.transpose()
+        }));
+    }
+    Linear {
+        h_cc,
+        b_c,
+        v_p,
+        b_p,
+        w_blocks,
+    }
+}
+
 /// Adjust the newest `window` keyframes and every map point they observe.
 ///
 /// Keyframes outside the window that observe those points are held fixed, and
@@ -375,15 +484,24 @@ pub fn local_bundle_adjust(
         return None;
     }
 
-    // Observations of each point, for the Schur complement. Kept as an index
-    // list so a map with no depth runs the same reductions as before.
-    let mut obs_of_point: Vec<Vec<usize>> = vec![Vec::new(); pts.len()];
-    for (i, o) in obs.iter().enumerate() {
-        obs_of_point[o.point].push(i);
+    // Which observations and depths, of an optimised camera, are of each point, and which
+    // of each camera, in the order of the points: the entries of `w_blocks` below.
+    let mut of_point: Vec<Vec<usize>> = vec![Vec::new(); pts.len()];
+    let entries = || {
+        let of_obs = obs.iter().map(|o| (o.cam, o.point));
+        of_obs.chain(depths.iter().map(|d| (d.cam, d.point)))
+    };
+    for (i, (cam, point)) in entries().enumerate() {
+        if cam_param[cam].is_some() {
+            of_point[point].push(i);
+        }
     }
-    let mut depth_of_point: Vec<Vec<usize>> = vec![Vec::new(); pts.len()];
-    for (di, d) in depths.iter().enumerate() {
-        depth_of_point[d.point].push(di);
+    let of_entry: Vec<(usize, usize)> = entries()
+        .map(|(cam, point)| (cam_param[cam].unwrap_or(usize::MAX), point))
+        .collect();
+    let mut of_camera: Vec<Vec<usize>> = vec![Vec::new(); n_opt];
+    for &i in of_point.iter().flatten() {
+        of_camera[of_entry[i].0].push(i);
     }
 
     let rms_before = rms(k, &poses, &pts, &obs);
@@ -392,132 +510,66 @@ pub fn local_bundle_adjust(
     let mut lambda = 1e-3;
     let nc = 6 * n_opt;
 
-    for _ in 0..iterations {
-        // Per-observation Jacobians and weighted residuals.
-        let mut h_cc = DMatrix::<f64>::zeros(nc, nc);
-        let mut b_c = DVector::<f64>::zeros(nc);
-        let mut v_p = vec![Matrix3::<f64>::zeros(); pts.len()];
-        let mut b_p = vec![Vector3::<f64>::zeros(); pts.len()];
-        // W blocks, one per observation of an optimised camera.
-        let mut w_blocks: Vec<Option<Matrix6x3<f64>>> = vec![None; obs.len()];
-        // Depth cross terms, optimised cameras only, parallel to `depths`.
-        let mut depth_w: Vec<Option<(usize, Matrix6x3<f64>)>> = vec![None; depths.len()];
-        for (i, o) in obs.iter().enumerate() {
-            let pose = &poses[o.cam];
-            let Some((r, c)) = residual(k, pose, &pts[o.point], &o.uv) else {
-                continue;
-            };
-            let r = r / o.sigma;
-            let w = huber_weight(r.norm());
-            let jp = Matrix2x3::new(
-                k.fx / c.z,
-                0.0,
-                -k.fx * c.x / (c.z * c.z),
-                0.0,
-                k.fy / c.z,
-                -k.fy * c.y / (c.z * c.z),
-            ) / o.sigma;
-            let r_mat = pose.rotation_matrix();
-            let j_point = jp * r_mat;
-            v_p[o.point] += w * j_point.transpose() * j_point;
-            b_p[o.point] -= w * j_point.transpose() * r;
-            if let Some(ci) = cam_param[o.cam] {
-                // Camera update: R <- exp(w) R, t <- t + v.
-                let rx = r_mat * pts[o.point];
-                let mut dc = Matrix3x6::<f64>::zeros();
-                dc.fixed_view_mut::<3, 3>(0, 0).copy_from(&(-skew(&rx)));
-                dc.fixed_view_mut::<3, 3>(0, 3)
-                    .copy_from(&Matrix3::identity());
-                let j_cam = jp * dc;
-                let hcc: Matrix6<f64> = w * j_cam.transpose() * j_cam;
-                let bc: Vector6<f64> = -w * j_cam.transpose() * r;
-                let mut blk = h_cc.view_mut((6 * ci, 6 * ci), (6, 6));
-                blk += hcc;
-                let mut bblk = b_c.rows_mut(6 * ci, 6);
-                bblk += bc;
-                w_blocks[i] = Some(w * j_cam.transpose() * j_point);
-            }
-        }
-        for (di, d) in depths.iter().enumerate() {
-            let Some((r, g_point, g_cam)) =
-                depth_jac(k, &poses[d.cam], &pts[d.point], d.z_meas, d.weight)
-            else {
-                continue;
-            };
-            let w = huber_weight(r.abs());
-            v_p[d.point] += w * g_point * g_point.transpose();
-            b_p[d.point] -= w * g_point * r;
-            if let Some(ci) = cam_param[d.cam] {
-                let hcc: Matrix6<f64> = w * g_cam * g_cam.transpose();
-                let bc: Vector6<f64> = -w * g_cam * r;
-                let mut blk = h_cc.view_mut((6 * ci, 6 * ci), (6, 6));
-                blk += hcc;
-                let mut bblk = b_c.rows_mut(6 * ci, 6);
-                bblk += bc;
-                depth_w[di] = Some((ci, w * g_cam * g_point.transpose()));
-            }
-        }
+    let mut linear: Option<Linear> = None;
 
-        // Damped Schur complement.
-        let mut s = h_cc.clone();
+    for _ in 0..iterations {
+        // After a rejected step nothing has moved.
+        let Linear {
+            h_cc,
+            b_c,
+            v_p,
+            b_p,
+            w_blocks,
+        } = linear.get_or_insert_with(|| linearise(k, &poses, &pts, &obs, &depths, &cam_param));
+        let mut s = DMatrix::<f64>::zeros(nc, nc);
+        let mut rhs = DVector::<f64>::zeros(nc);
+        for (c, (h, b)) in h_cc.iter().zip(b_c.iter()).enumerate() {
+            s.fixed_view_mut::<6, 6>(6 * c, 6 * c).copy_from(h);
+            rhs.fixed_rows_mut::<6>(6 * c).copy_from(b);
+        }
         for d in 0..nc {
             s[(d, d)] *= 1.0 + lambda;
             s[(d, d)] += 1e-9;
         }
-        let mut rhs = b_c.clone();
-        let mut v_inv = vec![Matrix3::<f64>::zeros(); pts.len()];
-        for p in 0..pts.len() {
-            let mut v = v_p[p];
-            for d in 0..3 {
-                v[(d, d)] = v[(d, d)] * (1.0 + lambda) + 1e-9;
-            }
-            let Some(vi) = v.try_inverse() else {
-                continue;
-            };
-            v_inv[p] = vi;
-            let ob = &obs_of_point[p];
-            for &a in ob {
-                let Some(wa) = w_blocks[a] else { continue };
-                let ca = cam_param[obs[a].cam].expect("w block implies optimised camera");
-                let wa_vi = wa * vi;
-                let mut r = rhs.rows_mut(6 * ca, 6);
-                r -= wa_vi * b_p[p];
-                for &b in ob {
-                    let Some(wb) = w_blocks[b] else { continue };
-                    let cb = cam_param[obs[b].cam].expect("w block implies optimised camera");
-                    let mut blk = s.view_mut((6 * ca, 6 * cb), (6, 6));
-                    blk -= wa_vi * wb.transpose();
+        let v_inv: Vec<Matrix3<f64>> = v_p
+            .iter()
+            .map(|v| {
+                let mut v = *v;
+                for d in 0..3 {
+                    v[(d, d)] = v[(d, d)] * (1.0 + lambda) + 1e-9;
                 }
-                for &di in &depth_of_point[p] {
-                    let Some((cb, wb)) = depth_w[di] else {
-                        continue;
-                    };
-                    let mut blk = s.view_mut((6 * ca, 6 * cb), (6, 6));
-                    blk -= wa_vi * wb.transpose();
+                v.try_inverse().unwrap_or_else(Matrix3::zeros)
+            })
+            .collect();
+        // One row of blocks for each camera, up to the diagonal: the matrix is symmetric.
+        // Every block sums over the points in their order, whatever the threads do.
+        let rows: Vec<(DMatrix<f64>, Vector6<f64>)> = of_camera
+            .par_iter()
+            .enumerate()
+            .map(|(ca, entries)| {
+                let mut row = s.view((6 * ca, 0), (6, 6 * (ca + 1))).into_owned();
+                let mut r: Vector6<f64> = rhs.fixed_rows::<6>(6 * ca).into_owned();
+                for &a in entries {
+                    let Some(wa) = &w_blocks[a] else { continue };
+                    let p = of_entry[a].1;
+                    let wa_vi = product(wa, &v_inv[p]);
+                    r -= product(&wa_vi, &b_p[p]);
+                    for &b in &of_point[p] {
+                        let cb = of_entry[b].0;
+                        if let (true, Some(wb)) = (cb <= ca, &w_blocks[b]) {
+                            let mut block = row.fixed_view_mut::<6, 6>(0, 6 * cb);
+                            block -= product(&wa_vi, &wb.transpose());
+                        }
+                    }
                 }
-            }
-            for &di in &depth_of_point[p] {
-                let Some((ca, wa)) = depth_w[di] else {
-                    continue;
-                };
-                let wa_vi = wa * vi;
-                let mut r = rhs.rows_mut(6 * ca, 6);
-                r -= wa_vi * b_p[p];
-                for &b in ob {
-                    let Some(wb) = w_blocks[b] else { continue };
-                    let cb = cam_param[obs[b].cam].expect("w block implies optimised camera");
-                    let mut blk = s.view_mut((6 * ca, 6 * cb), (6, 6));
-                    blk -= wa_vi * wb.transpose();
-                }
-                for &dj in &depth_of_point[p] {
-                    let Some((cb, wb)) = depth_w[dj] else {
-                        continue;
-                    };
-                    let mut blk = s.view_mut((6 * ca, 6 * cb), (6, 6));
-                    blk -= wa_vi * wb.transpose();
-                }
-            }
+                (row, r)
+            })
+            .collect();
+        for (ca, (row, r)) in rows.iter().enumerate() {
+            s.view_mut((6 * ca, 0), row.shape()).copy_from(row);
+            rhs.fixed_rows_mut::<6>(6 * ca).copy_from(r);
         }
+        s.fill_upper_triangle_with_lower_triangle();
         let Some(dc) = s
             .clone()
             .cholesky()
@@ -528,21 +580,13 @@ pub fn local_bundle_adjust(
             continue;
         };
 
-        // Back-substitute the points.
         let mut new_pts = pts.clone();
         for p in 0..pts.len() {
             let mut rhs_p = b_p[p];
-            for &a in &obs_of_point[p] {
-                if let Some(wa) = w_blocks[a] {
-                    let ca = cam_param[obs[a].cam].expect("optimised");
-                    let dca: Vector6<f64> = dc.fixed_rows::<6>(6 * ca).into_owned();
-                    rhs_p -= wa.transpose() * dca;
-                }
-            }
-            for &di in &depth_of_point[p] {
-                if let Some((ca, wa)) = depth_w[di] {
-                    let dca: Vector6<f64> = dc.fixed_rows::<6>(6 * ca).into_owned();
-                    rhs_p -= wa.transpose() * dca;
+            for &a in &of_point[p] {
+                if let Some(wa) = &w_blocks[a] {
+                    let step: Vector6<f64> = dc.fixed_rows::<6>(6 * of_entry[a].0).into_owned();
+                    rhs_p -= product(&wa.transpose(), &step);
                 }
             }
             new_pts[p] += v_inv[p] * rhs_p;
@@ -557,10 +601,12 @@ pub fn local_bundle_adjust(
             }
         }
         let new_cost = robust_cost(k, &new_poses, &new_pts, &obs, &depths);
+
         if new_cost < cost {
             let converged = (cost - new_cost) < 1e-6 * cost;
             poses = new_poses;
             pts = new_pts;
+            linear = None;
             cost = new_cost;
             lambda = (lambda / 10.0).max(1e-9);
             if converged {

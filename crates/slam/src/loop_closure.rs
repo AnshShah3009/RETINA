@@ -7,10 +7,12 @@
 //!    ([`cv_features::retrieval`]), leaving out those that already share map
 //!    points with the new one or with its neighbours.
 //! 2. *Verification*: the new keyframe is located by PnP against the map
-//!    points around the candidate. Similar words are only a hint; a loop needs
-//!    [`LoopCloser::min_inliers`] points that agree on one pose. In a
-//!    monocular map the ratio between the depths of the same corners in the
-//!    old and the new part of the map is the drift in scale.
+//!    points around the candidate, or the candidate against those around the
+//!    new keyframe. Similar words are only a hint; a loop needs
+//!    [`LoopCloser::min_inliers`] points that agree on one pose, in more than a
+//!    strip at the border of the image. In a monocular map the ratio between
+//!    the depths of the same corners in the old and the new part of the map is
+//!    the drift in scale.
 //! 3. *Pose graph*: the keyframes that share map points keep their relative
 //!    poses as well as they can while the loop closes, over rigid motions or,
 //!    for a monocular map, similarities ([`cv_optimize::pose_graph`]).
@@ -21,7 +23,9 @@
 //!
 //! If the place is in another part of the map, one that was made before tracking was
 //! lost (see [`WorldMap`]), there is no drift to spread: the later part moves as a
-//! whole to where the place says it is.
+//! whole to where the place says it is. The first keyframes of a part are compared with
+//! the last ones before it, whatever they look like. Two parts that are joined there
+//! are one path, and a loop that closes later takes out the drift of both.
 //!
 //! The candidate search with an inverted file and the grouping by shared points
 //! follow Gálvez-López and Tardós, "Bags of Binary Words for Fast Place
@@ -55,13 +59,14 @@ use crate::local_map::{self, keyframe_world_to_camera};
 use crate::tracking::Tracker;
 use crate::types::{KeyFrame, WorldMap};
 use cv_calib3d::solve_pnp_ransac;
-use cv_core::{CameraIntrinsics, Pose};
+use cv_core::{CameraIntrinsics, Pose, hamming_distance};
 use cv_features::retrieval::{BowDatabase, BowVector, Vocabulary};
 use cv_optimize::bundle_adjustment::{BundleOptions, BundleProblem};
 use cv_optimize::pose_graph::{PoseGraph, SimilarityGraph};
 use cv_optimize::robust_kernel::RobustKernel;
 use nalgebra::{
-    Matrix2x3, Matrix2x6, Matrix6, Point2, Point3, SMatrix, Similarity3, Translation3, Vector3,
+    Matrix2, Matrix2x3, Matrix2x6, Matrix6, Point2, Point3, SMatrix, Similarity3, Translation3,
+    Vector2, Vector3,
 };
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -70,23 +75,65 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 /// Map points two keyframes must share to be neighbours: enough to have been
 /// tracked from one to the other.
 const MIN_SHARED: usize = 15;
-/// Matches needed to try a pose, and inliers needed to go on with it.
+/// Matches needed to try a pose, and points that have to agree on it in the end.
 const MIN_MATCHES: usize = 15;
+/// Matches that must agree on the first pose. Between places that have nothing in
+/// common, chance gives up to 8. This pose only starts the search: a loop needs
+/// [`LoopCloser::min_inliers`]. An RGB-D map has several times the points of a
+/// monocular one, and more of them agree in a place that is right.
+const MIN_COARSE_INLIERS: usize = 10;
+const MIN_COARSE_INLIERS_WITH_DEPTH: usize = 15;
+/// If fewer agree, but this many, the neighbours of the keyframe are matched as well.
+const PROMISING: usize = 5;
+/// Few matches are right after a large change of view. With one in six, this many
+/// tries draw three right ones three times out of four, and the next keyframe tries
+/// again.
+const RANSAC_ITERATIONS: usize = 300;
+/// Keyframes next to the candidate that are matched as well.
+const MATCHED_NEIGHBOURS: usize = 5;
 /// Search radius (pixels) around a point projected with the first pose.
 const GUIDED_RADIUS: f64 = 8.0;
 /// Reprojection error (pixels) of an inlier.
 const INLIER_PX: f64 = 2.447;
+/// How wide the inliers are spread in the image, at least: the standard deviation across
+/// the narrowest direction, as the tangent of an angle. The first view into a known place
+/// is a strip at the border of the image, which has many corners that agree on a wrong
+/// pose. This is a strip 14 degrees wide; a few frames later the camera sees more.
+const MIN_SPREAD: f64 = 0.07;
+/// Two keyframes that find each other by different points have to find the same
+/// rotation, up to this angle (radians, four degrees). Where they did not, the poses
+/// were ten degrees off as often as not.
+const MAX_DISAGREEMENT: f64 = 0.07;
 /// Corners with a depth on both sides that are needed to measure the scale.
 const MIN_SCALE_PAIRS: usize = 10;
+/// The logarithm of the scale has to be known to 0.3. The map of a tracker about to get
+/// lost has points in all depths, and that is the map another part has to be joined to.
+const MIN_SCALE_INFORMATION: f64 = 1.0 / (0.3 * 0.3);
+/// How well the depth of the view before and after a gap tells the scale: to 0.5.
+const GUESSED_SCALE_INFORMATION: f64 = 1.0 / (0.5 * 0.5);
 /// Vocabulary size, training sample and k-medians iterations.
 const WORDS: usize = 256;
 const TRAINING_DESCRIPTORS: usize = 2048;
 const TRAINING_ITERATIONS: usize = 5;
 /// Keyframes before the first vocabulary is trained. A loop needs more anyway.
 const MIN_KEYFRAMES: usize = 8;
-const POSE_GRAPH_ITERATIONS: usize = 30;
+/// How many keyframes after a loss of tracking are compared with those before it, and
+/// which ones: the last can be the blurred one that was too much for the tracker.
+const GAP_KEYFRAMES: usize = 20;
+const GAP_STEPS: [usize; 3] = [1, 4, 8];
+/// Weight of the edges between neighbouring keyframes of a monocular map. The points
+/// along the way are counted in every edge between two of the keyframes that see them,
+/// some ten times over, and the drift of a map that lost its scale is far larger than
+/// they promise.
+const CHAIN_TRUST: f64 = 0.01;
+const POSE_GRAPH_ITERATIONS: usize = 10;
+/// The adjustment of the whole map ends when a step gains less than this part of the
+/// cost. What remains then is far below the error of the map.
+const REFINE_TOLERANCE: f64 = 1e-4;
 /// Spread of the logarithm of the depth of a triangulated point.
 const LOG_DEPTH_SIGMA: f64 = 0.05;
+/// A point closer than this part of the median depth says nothing about a pose.
+const NEAREST: f64 = 0.1;
 /// Stiffness of a pose graph edge in a direction its points do not fix, as a
 /// part of what they would give at best.
 const MIN_STIFFNESS: f64 = 1e-3;
@@ -127,8 +174,9 @@ impl LoopClosure {
 /// the map wherever it happens to project, which hides a small drift and leaves
 /// the keyframes before it bent.
 pub struct LoopCloser {
-    /// Points that must agree on the pose of a returning keyframe. Lower finds
-    /// more loops and risks a wrong one, which ruins the map.
+    /// Points that must agree on the pose of a returning keyframe, half as many
+    /// again if nothing confirms it. Lower finds more loops and risks a wrong one,
+    /// which ruins the map.
     pub min_inliers: usize,
     /// Candidates verified for each keyframe.
     pub max_candidates: usize,
@@ -166,15 +214,61 @@ struct Link {
     information: SMatrix<f64, 7, 7>,
 }
 
+/// An edge of the pose graph with what was measured: `nodes[from]^-1 * nodes[to]`.
+#[derive(Clone, Copy)]
+struct Edge {
+    from: usize,
+    to: usize,
+    measured: Similarity3<f64>,
+    information: SMatrix<f64, 7, 7>,
+}
+
+/// What it takes to accept a place.
+#[derive(Clone, Copy)]
+struct Demands {
+    min_inliers: usize,
+    /// A monocular map: the scale has to be found too.
+    monocular: bool,
+    /// The place is the one where tracking was lost a moment ago. It is worth more
+    /// effort, its points may be bad, and a guess will do if they do not tell the scale.
+    at_a_gap: bool,
+}
+
+/// A keyframe that was found in another place of the map.
+struct Located {
+    keyframe: usize,
+    /// The keyframe of the place.
+    around: usize,
+    /// Camera of `keyframe` to the world, by the points of the place. Its scale is
+    /// their unit of length in the unit that `keyframe` has now.
+    pose: Similarity3<f64>,
+    /// What the points say about the logarithm of that scale. Zero: nothing.
+    scale_information: f64,
+    /// (map point of the place, feature of `keyframe`).
+    pairs: Vec<(usize, usize)>,
+    /// All points of the place.
+    points: Vec<usize>,
+}
+
 /// A verified candidate.
 struct Verified {
     matched: usize,
-    /// Camera of the new keyframe to the world, by the old part of the map.
-    pose: Similarity3<f64>,
-    /// (map point, feature of the new keyframe).
-    pairs: Vec<(usize, usize)>,
-    /// The points around the candidate.
-    around: Vec<usize>,
+    query: usize,
+    /// One of the two, in the place of the other.
+    found: Located,
+}
+
+impl Verified {
+    /// The motion that takes the map around `query` to where the old part of the map
+    /// says it is.
+    fn onto_old(&self, map: &WorldMap) -> Similarity3<f64> {
+        let node = to_node(&world_to_camera(map, self.found.keyframe));
+        if self.found.keyframe == self.query {
+            self.found.pose * node.inverse()
+        } else {
+            node * self.found.pose.inverse()
+        }
+    }
 }
 
 impl Default for LoopCloser {
@@ -190,7 +284,7 @@ impl LoopCloser {
         Self {
             min_inliers: 40,
             max_candidates: 3,
-            refine_iterations: 40,
+            refine_iterations: 25,
             closures: Vec::new(),
             links: Vec::new(),
             index: None,
@@ -245,39 +339,71 @@ impl LoopCloser {
         let query = n - 1;
         let covisible = Covisibility::new(map);
         let monocular = !map.points.iter().any(|p| read(p).depth_m.is_some());
-        let found = self
-            .candidates(map, &covisible, query)
+        let demands = Demands {
+            min_inliers: self.min_inliers,
+            monocular,
+            at_a_gap: false,
+        };
+        let at_a_gap = Demands {
+            min_inliers: self.min_inliers.div_ceil(2),
+            at_a_gap: true,
+            ..demands
+        };
+        let verify = |c, demands| verify(&k, map, &covisible, query, c, demands);
+        let found = before_the_gap(map, query)
             .into_iter()
-            .find_map(|c| verify(&k, map, &covisible, query, c, monocular, self.min_inliers))?;
+            .find_map(|c| verify(c, at_a_gap))
+            .or_else(|| {
+                self.candidates(map, &covisible, query)
+                    .into_iter()
+                    .find_map(|c| verify(c, demands))
+            })?;
+        let closure = self.close(&k, map, &covisible, &found, monocular)?;
+        tracker.apply_correction(&closure, map);
+        self.closures.push(closure.clone());
+        Some(closure)
+    }
 
+    /// Correct the map by a verified loop.
+    fn close(
+        &mut self,
+        k: &CameraIntrinsics,
+        map: &mut WorldMap,
+        covisible: &Covisibility,
+        found: &Verified,
+        monocular: bool,
+    ) -> Option<LoopClosure> {
+        let query = found.query;
         let before = to_node(&world_to_camera(map, query));
         let joined = map.part_of(query) != map.part_of(found.matched);
-        let (correction, link) = if joined {
-            join_parts(&k, map, &found, query)
+        let closing = closing_edge(k, map, &found.found);
+        let correction = if joined {
+            join_parts(map, found)
         } else {
-            correct_map(&k, map, &self.links, &found, query, monocular)?
+            correct_map(k, map, &self.links, &closing, query, monocular)?
         };
-        self.links.push(link);
-        let merged_points = merge_sides(&k, map, &covisible, &found, query);
+        self.links.push(Link {
+            from: closing.from,
+            to: closing.to,
+            information: closing.information,
+        });
+        let merged_points = merge_sides(k, map, covisible, found);
 
-        let correction = if monocular && refine_map(&k, map, query, self.refine_iterations) {
+        let correction = if monocular && refine_map(k, map, query, self.refine_iterations) {
             let refined = to_node(&world_to_camera(map, query)).isometry;
             Similarity3::from_isometry(refined, correction.scaling()) * before.inverse()
         } else {
             correction
         };
 
-        let closure = LoopClosure {
+        Some(LoopClosure {
             keyframe: query as u64,
             matched: found.matched as u64,
-            inliers: found.pairs.len(),
+            inliers: found.found.pairs.len(),
             correction,
             merged_points,
             joined,
-        };
-        tracker.apply_correction(&closure, map);
-        self.closures.push(closure.clone());
-        Some(closure)
+        })
     }
 
     fn update_index(&mut self, map: &WorldMap) {
@@ -383,6 +509,26 @@ fn slices(descriptors: &cv_features::Descriptors) -> Vec<&[u8]> {
         .collect()
 }
 
+/// If `query` is one of the first keyframes of a part of the map: the last keyframes
+/// of the part before it, which is not joined to it yet. The camera saw them a moment
+/// ago, so they are worth a try whatever they look like, and fewer points are enough.
+fn before_the_gap(map: &WorldMap, query: usize) -> Vec<usize> {
+    let part = map.part_of(query);
+    let first = (0..=query)
+        .rev()
+        .take_while(|&i| map.part_of(i) == part)
+        .last()
+        .unwrap_or(query);
+    if query - first >= GAP_KEYFRAMES {
+        return Vec::new();
+    }
+    GAP_STEPS
+        .iter()
+        .filter_map(|s| first.checked_sub(*s))
+        .filter(|&i| map.part_of(i) != part)
+        .collect()
+}
+
 fn world_to_camera(map: &WorldMap, keyframe: usize) -> Pose {
     keyframe_world_to_camera(&read(&map.keyframes[keyframe]).pose)
 }
@@ -443,6 +589,18 @@ impl Covisibility {
             .map(|(b, _)| *b)
     }
 
+    /// `keyframe` and some of its neighbours, evenly from the one that shares the
+    /// most points with it to the one that shares the fewest: the nearest ones show
+    /// hardly anything else.
+    fn views_around(&self, map: &WorldMap, keyframe: usize) -> Vec<usize> {
+        let mut near: Vec<usize> = self.neighbours(map, keyframe).collect();
+        near.sort_by_key(|&i| (std::cmp::Reverse(self.count(map, keyframe, i)), i));
+        let step = near.len().div_ceil(MATCHED_NEIGHBOURS).max(1);
+        std::iter::once(keyframe)
+            .chain(near.into_iter().step_by(step))
+            .collect()
+    }
+
     /// The points `keyframe` and its neighbours observe, in map order.
     fn points_around(&self, map: &WorldMap, keyframe: usize) -> Vec<usize> {
         let mut ids: Vec<usize> = std::iter::once(keyframe)
@@ -462,92 +620,242 @@ impl Covisibility {
     }
 }
 
-/// Locate keyframe `query` in the part of the map around `candidate`.
+/// Find keyframe `query` in the part of the map around `candidate`, or the other way
+/// round: which of the two has the better points depends on how the camera moved
+/// there. A part of the map ends where the tracker ran out of points, so its last
+/// keyframes can only be found in what comes later. Elsewhere the two have to agree, and
+/// one without the other needs half as many points again.
 fn verify(
     k: &CameraIntrinsics,
     map: &WorldMap,
     covisible: &Covisibility,
     query: usize,
     candidate: usize,
-    monocular: bool,
-    min_inliers: usize,
+    demands: Demands,
 ) -> Option<Verified> {
-    let kf = read(&map.keyframes[query]);
-    let coarse = {
-        let old = read(&map.keyframes[candidate]);
+    let there = locate(k, map, covisible, query, candidate, demands);
+    let back = locate(k, map, covisible, candidate, query, demands);
+    let mut demands = demands;
+    if !demands.at_a_gap {
+        if let (Some(there), Some(back)) = (&there, &back) {
+            let turn = |l: &Located| {
+                let around = to_node(&world_to_camera(map, l.around)).isometry.rotation;
+                around.inverse() * l.pose.isometry.rotation
+            };
+            if (turn(there) * turn(back)).angle() > MAX_DISAGREEMENT {
+                return None;
+            }
+        } else {
+            demands.min_inliers += demands.min_inliers / 2;
+        }
+    }
+    let accepted = |l: Located| Some(l).filter(|l| is_enough(k, map, l, demands));
+    let found = there
+        .and_then(accepted)
+        .or_else(|| back.and_then(accepted))?;
+    Some(Verified {
+        matched: candidate,
+        query,
+        found,
+    })
+}
+
+/// Whether what agrees on the place of a keyframe is enough for a loop.
+fn is_enough(k: &CameraIntrinsics, map: &WorldMap, l: &Located, demands: Demands) -> bool {
+    let kf = read(&map.keyframes[l.keyframe]);
+    l.pairs.len() >= demands.min_inliers
+        && spread(k, &kf.descriptors, &l.pairs) >= MIN_SPREAD
+        && (l.scale_information > 0.0 || !demands.monocular)
+}
+
+/// The features of `keyframe` that look like a map point observed by one of
+/// `around`, each with the most similar one: `(map point, feature)`.
+///
+/// Each keyframe of `around` is matched for itself. All their points together
+/// would hold the same corner several times, which the ratio test takes for doubt.
+fn matches_around(map: &WorldMap, keyframe: &KeyFrame, around: &[usize]) -> Vec<(usize, usize)> {
+    let query = slices(&keyframe.descriptors);
+    let mut best: Vec<Option<(u32, usize)>> = vec![None; query.len()];
+    for &i in around {
+        let old = read(&map.keyframes[i]);
         let with_point: Vec<(usize, &[u8])> = old
             .map_points
             .iter()
-            .zip(&old.descriptors.descriptors)
-            .filter_map(|(p, d)| p.map(|p| (p as usize, d.data.as_slice())))
+            .enumerate()
+            .filter_map(|(f, p)| p.map(|_| (f, old.descriptors.descriptors[f].data.as_slice())))
             .collect();
-        let pairs = local_map::match_descriptors(&slices(&kf.descriptors), &with_point);
-        if pairs.len() < MIN_MATCHES {
-            return None;
+        for (f, q) in local_map::match_descriptors(&query, &with_point) {
+            let distance = hamming_distance(&old.descriptors.descriptors[f].data, query[q]);
+            if let Some(point) = old.map_points[f]
+                && best[q].is_none_or(|(d, _)| distance < d)
+            {
+                best[q] = Some((distance, point as usize));
+            }
         }
-        let (object, image) = correspondences(map, &kf.descriptors, &pairs);
-        let (pose, inliers) = solve_pnp_ransac(&object, &image, k, None, 3.0, 200).ok()?;
-        if inliers.iter().filter(|ok| **ok).count() < MIN_MATCHES {
-            return None;
-        }
-        pose
-    };
+    }
+    let pair = |(q, b): (usize, Option<(u32, usize)>)| b.map(|(_, point)| (point, q));
+    best.into_iter().enumerate().filter_map(pair).collect()
+}
 
-    // With a pose, the neighbours of the candidate can take part too, and a
-    // point competes only with the features near its projection.
-    let around = covisible.points_around(map, candidate);
-    let pairs = local_map::match_by_projection(
-        k,
-        &kf.descriptors,
-        map,
-        Some(&around),
-        &coarse,
-        GUIDED_RADIUS,
-    );
-    let seen = local_map::sightings(map, &kf.descriptors, &kf.depths, &pairs);
-    let (pose, inliers) = local_map::refine_pose(k, &coarse, &seen, INLIER_PX);
-    let pairs: Vec<(usize, usize)> = pairs
-        .into_iter()
-        .zip(inliers)
-        .filter_map(|(p, ok)| ok.then_some(p))
-        .collect();
-    if pairs.len() < min_inliers {
+/// The pose of `keyframe`, which is near `pose`, by those of `points` that it sees, and
+/// these as `(map point, feature)`. A point competes only with the features near its
+/// projection.
+fn find_near(
+    k: &CameraIntrinsics,
+    map: &WorldMap,
+    keyframe: &KeyFrame,
+    points: &[usize],
+    pose: &Pose,
+) -> (Pose, Vec<(usize, usize)>) {
+    let features = &keyframe.descriptors;
+    let pairs = local_map::match_by_projection(k, features, map, Some(points), pose, GUIDED_RADIUS);
+    let seen = local_map::sightings(map, features, &keyframe.depths, &pairs);
+    let (pose, inliers) = local_map::refine_pose(k, pose, &seen, INLIER_PX);
+    let agree = pairs.into_iter().zip(inliers);
+    (pose, agree.filter_map(|(p, ok)| ok.then_some(p)).collect())
+}
+
+/// The pose of `keyframe` by the points that the keyframes `around` observe, and how
+/// many of the matches agree on it. `None` if there are too few matches.
+fn coarse_pose(
+    k: &CameraIntrinsics,
+    map: &WorldMap,
+    keyframe: &KeyFrame,
+    around: &[usize],
+) -> Option<(Pose, usize)> {
+    let pairs = matches_around(map, keyframe, around);
+    if pairs.len() < MIN_MATCHES {
+        return None;
+    }
+    let (object, image) = correspondences(map, &keyframe.descriptors, &pairs);
+    let (pose, inliers) =
+        solve_pnp_ransac(&object, &image, k, None, 3.0, RANSAC_ITERATIONS).ok()?;
+    Some((pose, inliers.iter().filter(|ok| **ok).count()))
+}
+
+/// Locate keyframe `keyframe` in the part of the map around `around`. This is what the
+/// points say; whether to believe it is up to [`verify`].
+fn locate(
+    k: &CameraIntrinsics,
+    map: &WorldMap,
+    covisible: &Covisibility,
+    keyframe: usize,
+    around: usize,
+    demands: Demands,
+) -> Option<Located> {
+    let kf = read(&map.keyframes[keyframe]);
+    // Most candidates are wrong, and the keyframe alone is enough to see that. If it has
+    // too few points to tell, or tells little, its neighbours are asked too.
+    let least = if demands.monocular {
+        MIN_COARSE_INLIERS
+    } else {
+        MIN_COARSE_INLIERS_WITH_DEPTH
+    };
+    let views = covisible.views_around(map, around);
+    let mut coarse = coarse_pose(k, map, &kf, &views[..1]);
+    let undecided = |n| (PROMISING..least).contains(&n);
+    if demands.at_a_gap || coarse.is_none_or(|(_, n)| undecided(n)) {
+        coarse = coarse_pose(k, map, &kf, &views);
+    }
+    let (coarse, _) = coarse.filter(|(_, n)| *n >= least)?;
+
+    // With a pose, all the points around there can take part.
+    let points = covisible.points_around(map, around);
+    let (pose, pairs) = find_near(k, map, &kf, &points, &coarse);
+    if pairs.len() < MIN_MATCHES {
         return None;
     }
 
-    let scale = if monocular {
-        let now = keyframe_world_to_camera(&kf.pose);
-        let depth = |pose: &Pose, point: usize| {
-            pose.transform_point(&read(&map.points[point]).world_pos.cast())
-                .z
-        };
-        let mut logs: Vec<f64> = pairs
-            .iter()
-            .filter_map(|&(old, feature)| {
-                let new = kf.map_points.get(feature).copied().flatten()? as usize;
-                let ratio = depth(&pose, old) / depth(&now, new);
-                (ratio.is_finite() && ratio > 0.0).then(|| ratio.ln())
-            })
-            .collect();
-        if logs.len() < MIN_SCALE_PAIRS {
-            return None;
+    let mut scale = None;
+    if demands.monocular {
+        scale = measure_scale(map, &kf, &pose, &pairs);
+        if scale.is_none() && demands.at_a_gap {
+            scale = guess_scale(map, keyframe, &pose, &pairs);
         }
-        logs.sort_by(f64::total_cmp);
-        let median = logs[logs.len() / 2];
-        let close = logs.iter().filter(|l| (*l - median).abs() < 0.1).count();
-        if 2 * close < logs.len() {
-            return None;
-        }
-        median.exp()
-    } else {
-        1.0
-    };
-    Some(Verified {
-        matched: candidate,
-        pose: Similarity3::from_isometry(to_node(&pose).isometry, scale),
-        pairs,
+    }
+    let (scale, scale_information) = scale.unwrap_or((1.0, 0.0));
+    Some(Located {
+        keyframe,
         around,
+        pose: Similarity3::from_isometry(to_node(&pose).isometry, scale),
+        scale_information,
+        pairs,
+        points,
     })
+}
+
+/// The unit of the place of `pairs` in that of `keyframe`, which is at `pose` there: how
+/// much deeper the same corners are in its own part of the map. With it the information
+/// about its logarithm. `None` if they do not tell.
+fn measure_scale(
+    map: &WorldMap,
+    keyframe: &KeyFrame,
+    pose: &Pose,
+    pairs: &[(usize, usize)],
+) -> Option<(f64, f64)> {
+    let own = keyframe_world_to_camera(&keyframe.pose);
+    let logs: Vec<f64> = pairs
+        .iter()
+        .filter_map(|&(there, feature)| {
+            let here = keyframe.map_points.get(feature).copied().flatten()? as usize;
+            let ratio = depth_from(map, pose, there) / depth_from(map, &own, here);
+            (ratio.is_finite() && ratio > 0.0).then(|| ratio.ln())
+        })
+        .collect();
+    if logs.len() < MIN_SCALE_PAIRS {
+        return None;
+    }
+    let n = logs.len() as f64;
+    let middle = median(logs.clone())?;
+    // The standard deviation, if half of the pairs may be anything.
+    let sigma = 1.4826 * median(logs.iter().map(|l| (l - middle).abs()).collect())?;
+    let information = n / sigma.max(LOG_DEPTH_SIGMA).powi(2);
+    (information >= MIN_SCALE_INFORMATION).then(|| (middle.exp(), information))
+}
+
+/// The same, if the two parts of the map have hardly a corner in common: what a camera
+/// sees a moment later is about as deep.
+fn guess_scale(
+    map: &WorldMap,
+    keyframe: usize,
+    pose: &Pose,
+    pairs: &[(usize, usize)],
+) -> Option<(f64, f64)> {
+    let there = median(pairs.iter().map(|p| depth_from(map, pose, p.0)).collect())?;
+    let here = local_map::keyframe_median_depth(map, keyframe)?;
+    let scale = there / here;
+    (scale.is_finite() && scale > 0.0).then_some((scale, GUESSED_SCALE_INFORMATION))
+}
+
+fn depth_from(map: &WorldMap, pose: &Pose, point: usize) -> f64 {
+    pose.transform_point(&read(&map.points[point]).world_pos.cast())
+        .z
+}
+
+fn median(mut values: Vec<f64>) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    values.get(values.len() / 2).copied()
+}
+
+/// The standard deviation of the features in `pairs` across the direction in which they
+/// are spread the least, as the tangent of an angle.
+fn spread(
+    k: &CameraIntrinsics,
+    features: &cv_features::Descriptors,
+    pairs: &[(usize, usize)],
+) -> f64 {
+    let at = |&(_, feature): &(usize, usize)| {
+        let kp = features.descriptors[feature].keypoint;
+        Vector2::new(kp.x / k.fx, kp.y / k.fy)
+    };
+    let n = pairs.len().max(1) as f64;
+    let mean = pairs.iter().map(at).sum::<Vector2<f64>>() / n;
+    let covariance = pairs
+        .iter()
+        .map(|p| (at(p) - mean) * (at(p) - mean).transpose())
+        .sum::<Matrix2<f64>>()
+        / n;
+    covariance.symmetric_eigenvalues().min().max(0.0).sqrt()
 }
 
 fn correspondences(
@@ -570,8 +878,11 @@ fn correspondences(
 /// How well one observation of a point at `p`, in the frame of the camera that
 /// moves, ties that camera down: `J' J` of its pixel position by a small motion
 /// (translation, rotation) of the camera, for an error of one pixel.
-fn observation_information(k: &CameraIntrinsics, p: &Vector3<f64>) -> Matrix6<f64> {
-    if p.z <= 0.0 {
+///
+/// `depth` is that of the points around it. One that is much closer is a mistake, and
+/// would outweigh all the others together.
+fn observation_information(k: &CameraIntrinsics, p: &Vector3<f64>, depth: f64) -> Matrix6<f64> {
+    if p.z <= NEAREST * depth {
         return Matrix6::zeros();
     }
     let (x, y, z) = (p.x, p.y, p.z);
@@ -605,42 +916,62 @@ fn edge_information(
     info
 }
 
-/// What the recognised points say about how `query` lies to the old keyframe.
-fn closing_link(k: &CameraIntrinsics, map: &WorldMap, found: &Verified, query: usize) -> Link {
+/// The information of an edge whose second keyframe gets a unit of its own, `scale` of
+/// the present ones long: a small motion of it is measured in that unit.
+fn in_units_of(scale: f64, mut information: SMatrix<f64, 7, 7>) -> SMatrix<f64, 7, 7> {
+    for i in 0..3 {
+        for j in 0..7 {
+            information[(i, j)] *= scale;
+            information[(j, i)] *= scale;
+        }
+    }
+    information
+}
+
+/// What the recognised points say about how the two keyframes lie to each other. The
+/// information is in the unit of the place where the keyframe was found.
+fn closing_edge(k: &CameraIntrinsics, map: &WorldMap, found: &Located) -> Edge {
     let located = from_node(&found.pose);
+    let depth = local_map::keyframe_median_depth(map, found.around).unwrap_or(1.0);
     let sum = found
         .pairs
         .iter()
         .map(|&(point, _)| {
             let p = located.transform_point(&read(&map.points[point]).world_pos.cast());
-            observation_information(k, &p.coords)
+            observation_information(k, &p.coords, depth)
         })
         .sum();
-    let depth = local_map::keyframe_median_depth(map, found.matched).unwrap_or(1.0);
-    Link {
-        from: found.matched,
-        to: query,
-        information: edge_information(k, &sum, found.pairs.len(), depth),
+    let mut information = edge_information(k, &sum, found.pairs.len(), depth);
+    information[(6, 6)] = found.scale_information;
+    Edge {
+        from: found.around,
+        to: found.keyframe,
+        measured: to_node(&world_to_camera(map, found.around)).inverse() * found.pose,
+        information,
     }
 }
 
 /// Move the later of two parts of the map to where `found` says it is, and make
-/// them one. Returns the motion of `query`.
-fn join_parts(
-    k: &CameraIntrinsics,
-    map: &WorldMap,
-    found: &Verified,
-    query: usize,
-) -> (Similarity3<f64>, Link) {
-    let link = closing_link(k, map, found, query);
-    let onto = found.pose * to_node(&world_to_camera(map, query)).inverse();
-    let (here, there) = (map.part_of(query), map.part_of(found.matched));
+/// them one. Returns the motion of the newest keyframe.
+fn join_parts(map: &WorldMap, found: &Verified) -> Similarity3<f64> {
+    let onto = found.onto_old(map);
+    let (here, there) = (map.part_of(found.query), map.part_of(found.matched));
     let (stays, moves, motion) = if there < here {
         (there, here, onto)
     } else {
         (here, there, onto.inverse())
     };
-    let moving = map.keyframes_of(moves);
+    move_part(map, moves, stays, &motion);
+    if stays == here {
+        Similarity3::identity()
+    } else {
+        motion
+    }
+}
+
+/// Move everything in one part of the map, and make it belong to another.
+fn move_part(map: &WorldMap, part: usize, to: usize, motion: &Similarity3<f64>) {
+    let moving = map.keyframes_of(part);
     for p in &map.points {
         let mut p = write(p);
         if moving.binary_search(&(p.born_kf as usize)).is_ok() {
@@ -651,14 +982,8 @@ fn join_parts(
         let node = motion * to_node(&world_to_camera(map, i));
         let mut kf = write(&map.keyframes[i]);
         kf.pose = crate::tracking::keyframe_pose(&from_node(&node));
-        kf.part = stays;
+        kf.part = to;
     }
-    let of_query = if stays == here {
-        Similarity3::identity()
-    } else {
-        motion
-    };
-    (of_query, link)
 }
 
 /// The keyframes that a correction in the part of `query` must not move: the first
@@ -672,7 +997,7 @@ fn held(map: &WorldMap, query: usize) -> Vec<bool> {
 }
 
 /// Spread the disagreement over the keyframes, and move every point with the
-/// keyframe that created it. Returns the motion of `query`.
+/// keyframe that created it. Returns the motion of the newest keyframe.
 ///
 /// An edge is as stiff in each direction as the points behind it make it. The
 /// overlap at a loop is often a strip at the border of the image, which fixes
@@ -681,10 +1006,10 @@ fn correct_map(
     k: &CameraIntrinsics,
     map: &WorldMap,
     earlier: &[Link],
-    found: &Verified,
+    closing: &Edge,
     query: usize,
     monocular: bool,
-) -> Option<(Similarity3<f64>, Link)> {
+) -> Option<Similarity3<f64>> {
     let nodes: Vec<Similarity3<f64>> = (0..map.keyframes.len())
         .map(|i| to_node(&world_to_camera(map, i)))
         .collect();
@@ -692,6 +1017,7 @@ fn correct_map(
     let mut edges = Vec::new();
     for i in 0..nodes.len() {
         let w2c = world_to_camera(map, i);
+        let depth = local_map::keyframe_median_depth(map, i).unwrap_or(1.0);
         // The keyframes before this one, with the points both see.
         let mut shared: BTreeMap<usize, (Matrix6<f64>, usize)> = BTreeMap::new();
         for id in read(&map.keyframes[i]).map_points.iter().flatten() {
@@ -699,7 +1025,8 @@ fn correct_map(
                 continue;
             };
             let p = read(p);
-            let info = observation_information(k, &w2c.transform_point(&p.world_pos.cast()).coords);
+            let seen = w2c.transform_point(&p.world_pos.cast()).coords;
+            let info = observation_information(k, &seen, depth);
             for &(j, _) in &p.observations {
                 if (j as usize) < i {
                     let (sum, n) = shared.entry(j as usize).or_insert((Matrix6::zeros(), 0));
@@ -708,7 +1035,6 @@ fn correct_map(
                 }
             }
         }
-        let depth = local_map::keyframe_median_depth(map, i).unwrap_or(1.0);
         let mut add = |j: usize, (sum, n): &(Matrix6<f64>, usize)| {
             edges.push(Link {
                 from: j,
@@ -727,13 +1053,20 @@ fn correct_map(
         }
     }
     edges.extend_from_slice(earlier);
-    let mut edges: Vec<(Link, Similarity3<f64>)> = edges
+    let trust = if monocular { CHAIN_TRUST } else { 1.0 };
+    let mut edges: Vec<Edge> = edges
         .into_iter()
-        .map(|e| (e, between(e.from, e.to)))
+        .map(|e| Edge {
+            information: e.information * trust,
+            measured: between(e.from, e.to),
+            from: e.from,
+            to: e.to,
+        })
         .collect();
-
-    let closing = closing_link(k, map, found, query);
-    edges.push((closing, nodes[found.matched].inverse() * found.pose));
+    edges.push(Edge {
+        information: in_units_of(closing.measured.scaling(), closing.information),
+        ..*closing
+    });
 
     let held = held(map, query);
     let corrected: Vec<Similarity3<f64>> = if monocular {
@@ -744,8 +1077,8 @@ fn correct_map(
         for i in (0..nodes.len()).filter(|i| held[*i]) {
             graph.set_fixed(i);
         }
-        for (e, z) in edges {
-            graph.add_edge(e.from, e.to, z, e.information, RobustKernel::None);
+        for e in &edges {
+            graph.add_edge(e.from, e.to, e.measured, e.information, RobustKernel::None);
         }
         graph.optimize(POSE_GRAPH_ITERATIONS).ok()?;
         (0..nodes.len()).map(|i| graph.nodes[&i]).collect()
@@ -757,9 +1090,9 @@ fn correct_map(
         for i in (0..nodes.len()).filter(|i| held[*i]) {
             graph.set_fixed(i);
         }
-        for (e, z) in edges {
+        for e in edges {
             let info = e.information.fixed_view::<6, 6>(0, 0).into_owned();
-            graph.add_edge(e.from, e.to, z.isometry, info);
+            graph.add_edge(e.from, e.to, e.measured.isometry, info);
         }
         graph.optimize(POSE_GRAPH_ITERATIONS).ok()?;
         (0..nodes.len())
@@ -781,7 +1114,7 @@ fn correct_map(
             p.world_pos = (m * p.world_pos.cast::<f64>()).cast();
         }
     }
-    Some((moves[query], closing))
+    Some(moves[query])
 }
 
 /// Link the corners that both sides of the loop observe, and return how many
@@ -790,33 +1123,69 @@ fn merge_sides(
     k: &CameraIntrinsics,
     map: &mut WorldMap,
     covisible: &Covisibility,
-    found: &Verified,
-    query: usize,
+    verified: &Verified,
 ) -> usize {
     let before = map.points.len();
-    for &(old, feature) in &found.pairs {
-        let new = read(&map.keyframes[query]).map_points[feature];
-        match new {
-            Some(new) => local_map::merge_into(map, old, new as usize),
-            None if read(&map.points[old])
-                .observations
+    let found = &verified.found;
+    link(map, found.keyframe, &found.pairs);
+    // The keyframes next to the two see the same place, and more of it. Each has to
+    // agree on a pose with the points of the other side, like the first one.
+    let sides = [
+        (found.keyframe, found.points.clone()),
+        (found.around, covisible.points_around(map, found.keyframe)),
+    ];
+    for (side, points) in sides {
+        let near: Vec<usize> = std::iter::once(side)
+            .chain(covisible.neighbours(map, side))
+            .collect();
+        for i in near {
+            let alive: Vec<usize> = points
                 .iter()
-                .all(|o| o.0 != query as u64) =>
-            {
-                write(&map.points[old])
-                    .observations
-                    .push((query as u64, feature));
-                write(&map.keyframes[query]).map_points[feature] = Some(old as u64);
+                .copied()
+                .filter(|&p| !read(&map.points[p]).observations.is_empty())
+                .collect();
+            let pose = world_to_camera(map, i);
+            let (_, pairs) = find_near(k, map, &read(&map.keyframes[i]), &alive, &pose);
+            if pairs.len() >= MIN_MATCHES {
+                link(map, i, &pairs);
             }
-            None => {}
         }
-    }
-    for i in std::iter::once(query).chain(covisible.neighbours(map, query)) {
-        local_map::fuse_points(k, map, i, &found.around);
     }
     // Zero: only the points that have been merged into another.
     local_map::cull_under_observed(map, 0);
     before - map.points.len()
+}
+
+/// Make features of a keyframe observations of map points: `(map point, feature)`. A
+/// feature that has another point shows that the two are one. The older one stays.
+fn link(map: &mut WorldMap, keyframe: usize, pairs: &[(usize, usize)]) {
+    let id = keyframe as u64;
+    for &(point, feature) in pairs {
+        let own = read(&map.keyframes[keyframe]).map_points[feature];
+        let known = read(&map.points[point])
+            .observations
+            .iter()
+            .any(|o| o.0 == id);
+        match own.map(|own| own as usize) {
+            Some(own) if own == point => {}
+            // The keyframe sees both, so they are two corners.
+            Some(_) if known => {}
+            Some(own) => {
+                let age = |i: usize| read(&map.points[i]).created_at;
+                let (old, new) = if age(own) < age(point) {
+                    (own, point)
+                } else {
+                    (point, own)
+                };
+                local_map::merge_into(map, old, new);
+            }
+            None if !known => {
+                write(&map.points[point]).observations.push((id, feature));
+                write(&map.keyframes[keyframe]).map_points[feature] = Some(point as u64);
+            }
+            None => {}
+        }
+    }
 }
 
 /// Adjust all keyframes and points in the part of the map around `query` to all
@@ -867,6 +1236,7 @@ fn refine_map(k: &CameraIntrinsics, map: &WorldMap, query: usize, iterations: us
     let options = BundleOptions {
         max_iterations: iterations,
         kernel: RobustKernel::Huber(INLIER_PX),
+        cost_tolerance: REFINE_TOLERANCE,
         ..BundleOptions::default()
     };
     match problem.solve(&options) {
@@ -896,7 +1266,7 @@ fn refine_map(k: &CameraIntrinsics, map: &WorldMap, query: usize, iterations: us
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::{Isometry3, UnitQuaternion, Vector6};
+    use nalgebra::{Isometry3, SVector, UnitQuaternion, Vector6};
 
     #[test]
     fn information_of_an_observation_matches_finite_differences() {
@@ -918,11 +1288,31 @@ mod tests {
             j.set_column(c, &((pixel(step) - pixel(-step)) / (2.0 * h)));
         }
         let expected = j.transpose() * j;
-        let got = observation_information(&k, &p.coords);
+        let got = observation_information(&k, &p.coords, p.z);
         assert!((got - expected).norm() < 1e-6 * expected.norm());
         assert_eq!(
-            observation_information(&k, &Vector3::new(0.0, 0.0, -1.0)),
+            observation_information(&k, &Vector3::new(0.0, 0.0, -1.0), 1.0),
             Matrix6::zeros()
         );
+        // A false point right in front of the camera would outweigh everything.
+        assert_eq!(
+            observation_information(&k, &Vector3::new(0.0, 0.0, 0.1), 2.0),
+            Matrix6::zeros()
+        );
+    }
+
+    /// The pixels do not care in which unit the camera moved.
+    #[test]
+    fn information_follows_the_unit_of_the_keyframe() {
+        let k = CameraIntrinsics::new(300.0, 280.0, 160.0, 120.0, 320, 240);
+        let sum = observation_information(&k, &Vector3::new(0.7, -0.4, 2.5), 2.5);
+        let information = edge_information(&k, &sum, 1, 2.5);
+        let scale = 40.0;
+        let own = SVector::<f64, 7>::from([0.01, -0.02, 0.03, 0.004, 0.005, -0.006, 0.1]);
+        let mut present = own;
+        present.fixed_rows_mut::<3>(0).scale_mut(scale);
+        let cost = present.dot(&(information * present));
+        let got = own.dot(&(in_units_of(scale, information) * own));
+        assert!((got / cost - 1.0).abs() < 1e-12, "{got} {cost}");
     }
 }

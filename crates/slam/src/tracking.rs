@@ -3,7 +3,8 @@ use crate::mapping::MapExt;
 use crate::stereo::{self, StereoRig};
 use crate::types::{FeatureDepth, KeyFrame, Lens, MapPoint, WorldMap};
 use crate::{depth_refine, local_ba, local_map};
-use cv_calib3d::{recover_pose_from_essential, solve_pnp_ransac, triangulate_points};
+use cv_calib3d::two_view::{TwoViewConfig, TwoViewModel, estimate_two_view_geometry};
+use cv_calib3d::{solve_pnp_ransac, triangulate_points};
 use cv_core::storage::CpuStorage;
 use cv_core::{CameraIntrinsics, KeyPoints, Pose, Tensor, storage::Storage};
 use cv_features::{Descriptors, Orb, detect_and_compute_ctx};
@@ -95,19 +96,34 @@ const MONO_KEYFRAME_MIN_BASELINE_RATIO: f64 = 0.02;
 /// one, and the next keyframe can use the corners of this one.
 const MONO_KEYFRAME_FEW_TRACKED_RATIO: f64 = 0.6;
 /// Keyframes before the newest one that a monocular keyframe is triangulated
-/// against. With 3 the map thins out in fast turns: on TUM fr1/desk the camera got
-/// lost in one of four runs, and the mean error was 15 cm instead of 3.
-const MONO_TRIANGULATION_NEIGHBOURS: usize = 8;
+/// against. In a fast turn there is one every other frame, and only the older ones
+/// are far enough away to tell the depth of anything.
+const MONO_TRIANGULATION_NEIGHBOURS: usize = 20;
 /// Search radius (pixels) around a map point projected with the
 /// constant-velocity prediction.
 const PREDICTED_SEARCH_RADIUS: f64 = 20.0;
 /// The same when that finds too little: the camera has changed its motion, or
 /// a frame is missing.
 const WIDE_SEARCH_RADIUS: f64 = 60.0;
+/// A coarse pose is taken without looking further if this fraction of its matches
+/// agree with it. On TUM fr1/desk a wider search then found over 10 % more points in one
+/// of 789 frames, and below it in 56 of 419.
+const SURE_AGREEMENT: f64 = 0.4;
+/// RANSAC samples for a coarse pose, and for a second attempt if that is not sure. When
+/// one match in ten is right, one sample in 1000 has three right ones.
+const COARSE_SAMPLES: usize = 100;
+const UNSURE_SAMPLES: usize = 1000;
+/// How many times the map points of a pose nearer to the prediction another one must see
+/// to be preferred. The counts of two searches that found the same pose often differ by a
+/// tenth, and so do those of two poses if the frame shows little but a wall far away.
+const CLEARLY_MORE: f64 = 1.2;
 /// Search radius (pixels) around a map point projected with the coarse pose.
 const REFINE_SEARCH_RADIUS: f64 = 5.0;
 /// Default [`Tracker::local_ba_window`].
 const LOCAL_BA_WINDOW: usize = 10;
+/// How many times as many keyframes are optimised without depth, where they are closer
+/// together and nothing but the older ones holds the scale.
+const MONO_LOCAL_BA_FACTOR: usize = 2;
 /// Levenberg-Marquardt iterations per local bundle adjustment.
 const LOCAL_BA_ITERATIONS: usize = 15;
 /// Reprojection error (pixels) of a tracked map point in the final pose.
@@ -131,7 +147,7 @@ pub struct Tracker {
     /// consecutive frames are tracked, and after tracking is lost.
     pub velocity: Option<Pose>,
     /// Keyframes optimised by the local bundle adjustment that runs after each
-    /// new keyframe; 0 disables it.
+    /// new keyframe, and twice as many without depth; 0 disables it.
     ///
     /// Monocular adjustment minimises reprojection error, then removes the
     /// scale gauge. RGB-D adjustment adds the creating keyframe's depth as a
@@ -189,6 +205,28 @@ struct MapTrack {
     query_indices: Vec<usize>,
 }
 
+/// A pose that is roughly right, from RANSAC.
+struct Coarse {
+    pose: Pose,
+    /// The fraction of the matches that agree with it.
+    agreement: f64,
+}
+
+/// The map points a frame sees around a coarse pose, and the pose refined on them.
+struct Fit {
+    pose: Pose,
+    /// `(map index, descriptor index)`.
+    pairs: Vec<(usize, usize)>,
+    /// Which of `pairs` are within [`TRACK_INLIER_PX`] of the pose.
+    inliers: Vec<bool>,
+}
+
+impl Fit {
+    fn count(&self) -> usize {
+        self.inliers.iter().filter(|ok| **ok).count()
+    }
+}
+
 impl Tracker {
     pub fn new(group: Arc<ResourceGroup>, intrinsics: CameraIntrinsics) -> Self {
         Self {
@@ -216,7 +254,7 @@ impl Tracker {
     ///
     /// * Empty map: two-view initialisation. The first frame is stored as the
     ///   reference (and becomes the world origin) and `Err` is returned; a later
-    ///   frame with enough parallax initialises the map by essential matrix,
+    ///   frame with enough parallax initialises the map by two-view geometry,
     ///   pose recovery and triangulation, and returns its pose. Monocular scale
     ///   is arbitrary: the initialisation baseline has length 1.
     /// * Non-empty map: tracked against the map (see `track_against_map`).
@@ -339,11 +377,15 @@ impl Tracker {
                     );
                 }
             }
-            if self.local_ba_window > 0
+            let ba_window = match depth {
+                Some(_) => self.local_ba_window,
+                None => MONO_LOCAL_BA_FACTOR * self.local_ba_window,
+            };
+            if ba_window > 0
                 && local_ba::local_bundle_adjust(
                     &self.intrinsics,
                     map,
-                    self.local_ba_window,
+                    ba_window,
                     1,
                     LOCAL_BA_ITERATIONS,
                 )
@@ -474,14 +516,15 @@ impl Tracker {
     ///
     /// 1. Coarse pose: while tracking, map points are projected with the
     ///    constant-velocity prediction and matched within
-    ///    [`PREDICTED_SEARCH_RADIUS`], then PnP-RANSAC. If that fails, within
-    ///    [`WIDE_SEARCH_RADIUS`], and then the points of the last frame by
-    ///    descriptor alone. Without a prediction (after initialisation or
-    ///    loss), or if all of that fails, every map point is matched by
-    ///    descriptor alone (relocalisation).
+    ///    [`PREDICTED_SEARCH_RADIUS`], then PnP-RANSAC. If that is not sure,
+    ///    also within [`WIDE_SEARCH_RADIUS`], and the points of the last frame
+    ///    by descriptor alone; see [`Self::track_near_prediction`]. Without a
+    ///    prediction (after initialisation or loss), or if all of that fails,
+    ///    every map point is matched by descriptor alone (relocalisation).
     /// 2. Fine pose: every map point is projected again with the coarse pose
     ///    and matched within [`REFINE_SEARCH_RADIUS`]; the pose is refined on
-    ///    those matches, keeping those within [`TRACK_INLIER_PX`].
+    ///    those matches, keeping those within [`TRACK_INLIER_PX`] (see
+    ///    [`fine_pose`]).
     ///
     /// Step 2 is what lets the tracked set follow a growing map: a global
     /// descriptor match with a ratio test drops every point that has a
@@ -495,43 +538,29 @@ impl Tracker {
         if frame.descriptors.is_empty() {
             return Err("no features detected in the frame".to_string());
         }
-        let k = &self.intrinsics;
         let mut part = map
             .keyframes
             .len()
             .checked_sub(1)
             .map_or(0, |i| map.part_of(i));
-        let mut local = self.local_points(map).or_else(|| map.points_of(part));
-        let coarse = match self.predicted_pose().and_then(|p| {
-            [PREDICTED_SEARCH_RADIUS, WIDE_SEARCH_RADIUS]
-                .into_iter()
-                .find_map(|r| self.coarse_by_projection(frame, map, local.as_deref(), &p, r))
-                .or_else(|| self.coarse_by_last_points(frame))
-        }) {
-            Some(pose) => pose,
+        let local = self.local_points(map).or_else(|| map.points_of(part));
+        let near = self
+            .predicted_pose()
+            .and_then(|p| self.track_near_prediction(frame, map, part, local.as_deref(), &p));
+        let fit = match near {
+            Some(fit) => fit,
             None => {
                 // This pose can be anywhere in the map.
-                let (pose, found) = self.coarse_by_descriptors(device, frame, map)?;
+                let (coarse, found) = self.coarse_by_descriptors(device, frame, map)?;
                 part = found;
-                local = map.points_of(part);
-                pose
+                self.fit(frame, map, part, map.points_of(part).as_deref(), &coarse)
             }
         };
-
-        let pairs = local_map::match_by_projection(
-            k,
-            &frame.descriptors,
-            map,
-            local.as_deref(),
-            &coarse,
-            REFINE_SEARCH_RADIUS,
-        );
-        let (pose, inliers) = if pairs.len() >= MIN_TRACKED_INLIERS {
-            let seen = local_map::sightings(map, &frame.descriptors, &frame.depths, &pairs);
-            local_map::refine_pose(k, &coarse, &seen, TRACK_INLIER_PX)
-        } else {
-            (coarse, vec![false; pairs.len()])
-        };
+        let Fit {
+            pose,
+            pairs,
+            inliers,
+        } = fit;
         let (mut map_indices, mut query_indices) = (Vec::new(), Vec::new());
         for (&(mi, qi), &ok) in pairs.iter().zip(&inliers) {
             if ok {
@@ -555,6 +584,76 @@ impl Tracker {
         })
     }
 
+    /// The pose near the predicted one, or near the last frame, that sees most of the
+    /// map. `None` if there is none with [`MIN_TRACKED_INLIERS`].
+    ///
+    /// When the camera turned further than the search window reaches, only wrong matches
+    /// are in the window, and [`MIN_TRACKED_INLIERS`] of a few hundred agree with some
+    /// wrong pose. So a coarse pose is only taken at its word if many of its matches
+    /// agree. Otherwise all searches are made, and the map decides between them and the
+    /// prediction itself. If it does not decide clearly, the camera moved as before.
+    fn track_near_prediction(
+        &self,
+        frame: &TrackingFrame<CpuStorage<u8>>,
+        map: &WorldMap,
+        part: usize,
+        local: Option<&[usize]>,
+        predicted: &Pose,
+    ) -> Option<Fit> {
+        let searches: [&dyn Fn() -> Option<Coarse>; 3] = [
+            &|| self.coarse_by_projection(frame, map, local, predicted, PREDICTED_SEARCH_RADIUS),
+            &|| self.coarse_by_projection(frame, map, local, predicted, WIDE_SEARCH_RADIUS),
+            &|| self.coarse_by_last_points(frame),
+        ];
+        let mut best: Option<Fit> = None;
+        for coarse in searches.iter().filter_map(|search| search()) {
+            let sure = coarse.agreement >= SURE_AGREEMENT;
+            if best.is_none() && !sure {
+                best = Some(self.fit(frame, map, part, local, predicted));
+            }
+            let fit = self.fit(frame, map, part, local, &coarse.pose);
+            let clearly_more = |than: &Fit| fit.count() as f64 > CLEARLY_MORE * than.count() as f64;
+            if best.as_ref().is_none_or(clearly_more) {
+                best = Some(fit);
+            }
+            if sure {
+                break;
+            }
+        }
+        best.filter(|fit| fit.count() >= MIN_TRACKED_INLIERS)
+    }
+
+    /// Match the map points around their projection with `coarse`, and refine the pose
+    /// on those matches (see [`fine_pose`]). `part` is the part of the map they are in.
+    fn fit(
+        &self,
+        frame: &TrackingFrame<CpuStorage<u8>>,
+        map: &WorldMap,
+        part: usize,
+        local: Option<&[usize]>,
+        coarse: &Pose,
+    ) -> Fit {
+        let k = &self.intrinsics;
+        let pairs = local_map::match_by_projection(
+            k,
+            &frame.descriptors,
+            map,
+            local,
+            coarse,
+            REFINE_SEARCH_RADIUS,
+        );
+        let (pose, inliers) = if pairs.len() >= MIN_TRACKED_INLIERS {
+            fine_pose(k, frame, map, part, coarse, &pairs)
+        } else {
+            (*coarse, vec![false; pairs.len()])
+        };
+        Fit {
+            pose,
+            pairs,
+            inliers,
+        }
+    }
+
     /// Coarse pose from map points matched around their predicted projection.
     fn coarse_by_projection(
         &self,
@@ -563,7 +662,7 @@ impl Tracker {
         local: Option<&[usize]>,
         predicted: &Pose,
         radius: f64,
-    ) -> Option<Pose> {
+    ) -> Option<Coarse> {
         let pairs = local_map::match_by_projection(
             &self.intrinsics,
             &frame.descriptors,
@@ -576,15 +675,13 @@ impl Tracker {
         if object.len() < 2 * MIN_TRACKED_INLIERS {
             return None;
         }
-        let (pose, inliers) =
-            solve_pnp_ransac(&object, &image, &self.intrinsics, None, 3.0, 100).ok()?;
-        (inliers.iter().filter(|&&b| b).count() >= MIN_TRACKED_INLIERS).then_some(pose)
+        coarse_pose(&self.intrinsics, &object, &image)
     }
 
     /// Coarse pose from the points of the last tracked frame, matched by
     /// descriptor alone. They are few and all different, so this still works
     /// after a jump that leaves the points outside any search window.
-    fn coarse_by_last_points(&self, frame: &TrackingFrame<CpuStorage<u8>>) -> Option<Pose> {
+    fn coarse_by_last_points(&self, frame: &TrackingFrame<CpuStorage<u8>>) -> Option<Coarse> {
         let points: Vec<_> = self
             .tracked_points
             .iter()
@@ -611,9 +708,7 @@ impl Tracker {
         if object.len() < MIN_TRACKED_INLIERS {
             return None;
         }
-        let (pose, inliers) =
-            solve_pnp_ransac(&object, &image, &self.intrinsics, None, 3.0, 200).ok()?;
-        (inliers.iter().filter(|&&b| b).count() >= MIN_TRACKED_INLIERS).then_some(pose)
+        coarse_pose(&self.intrinsics, &object, &image)
     }
 
     /// Coarse pose from every map point matched by descriptor alone (no pose
@@ -1038,6 +1133,25 @@ fn correspondences(
         .unzip()
 }
 
+/// RANSAC over matches of which many may be wrong.
+fn coarse_pose(
+    k: &CameraIntrinsics,
+    object: &[Point3<f64>],
+    image: &[Point2<f64>],
+) -> Option<Coarse> {
+    let solve = |samples| {
+        let (pose, inliers) = solve_pnp_ransac(object, image, k, None, 3.0, samples).ok()?;
+        let agree = inliers.iter().filter(|ok| **ok).count();
+        (agree >= MIN_TRACKED_INLIERS).then(|| Coarse {
+            pose,
+            agreement: agree as f64 / object.len() as f64,
+        })
+    };
+    solve(COARSE_SAMPLES)
+        .filter(|c| c.agreement >= SURE_AGREEMENT)
+        .or_else(|| solve(UNSURE_SAMPLES))
+}
+
 /// Birth ids of `indices`, so the list can be translated after culling
 /// compacts the map. A point culling removes simply disappears from the result.
 fn birth_ids(map: &WorldMap, indices: &[usize]) -> Vec<u64> {
@@ -1081,6 +1195,39 @@ fn maintain_map(k: &CameraIntrinsics, map: &mut WorldMap, nearby: Option<&[usize
         };
     }
     local_map::cull_under_observed(map, 3);
+}
+
+/// The pose of `frame`, in this part of the map, that agrees best with its
+/// `(map index, descriptor index)` pairs, and which of them agree.
+///
+/// Without depth, how well the depth of a map point is known counts too, and so do the
+/// features that no point accounts for: in a fast turn few of the old points are left,
+/// in a corner of the image, and the new view has none yet.
+fn fine_pose(
+    k: &CameraIntrinsics,
+    frame: &TrackingFrame<CpuStorage<u8>>,
+    map: &WorldMap,
+    part: usize,
+    coarse: &Pose,
+    pairs: &[(usize, usize)],
+) -> (Pose, Vec<bool>) {
+    let mut seen = local_map::sightings(map, &frame.descriptors, &frame.depths, pairs);
+    if !frame.depths.is_empty() {
+        return local_map::refine_pose(k, coarse, &seen, TRACK_INLIER_PX);
+    }
+    for (sighting, &(point, _)) in seen.iter_mut().zip(pairs) {
+        sighting.spread = local_map::point_spread(k, map, point);
+    }
+    let (pose, inliers) = local_map::refine_pose(k, coarse, &seen, TRACK_INLIER_PX);
+    if inliers.iter().filter(|ok| **ok).count() < MIN_TRACKED_INLIERS {
+        return (pose, inliers);
+    }
+    let mut mapped = vec![false; frame.descriptors.len()];
+    for (&(_, feature), _) in pairs.iter().zip(&inliers).filter(|(_, ok)| **ok) {
+        mapped[feature] = true;
+    }
+    let rays = local_map::unmapped_rays(k, map, &frame.descriptors, &mapped, &pose, part);
+    local_map::refine_pose_with_rays(k, &pose, &seen, &rays, TRACK_INLIER_PX)
 }
 
 /// Whether a tracked frame should become a keyframe.
@@ -1331,9 +1478,10 @@ struct TwoViewInit {
     points: Vec<(usize, usize, Point3<f64>)>,
 }
 
-/// Two-view initialisation: match, essential matrix by RANSAC, pose recovery
-/// by cheirality, triangulation, and per-point checks (positive depth in both
-/// views, reprojection error, triangulation angle).
+/// Two-view initialisation: match, relative pose, triangulation, and per-point
+/// checks (positive depth in both views, reprojection error, triangulation angle).
+/// There is no pose, and so no map, when the camera has only turned, or when the
+/// matches are on one plane and do not tell which of its two motions is the right one.
 fn two_view_init(
     device: &ComputeDevice,
     k: &CameraIntrinsics,
@@ -1375,23 +1523,32 @@ fn two_view_init(
         .map(|m| kp(frame, m.query_idx))
         .collect();
 
-    let (e, inliers) = essential_ransac_5point(&pts_ref, &pts_cur, k, 1.0, 500)
-        .ok_or_else(|| fail("essential matrix: RANSAC found no model".into(), false))?;
-    let idx: Vec<usize> = (0..inliers.len()).filter(|&i| inliers[i]).collect();
-    if idx.len() < MIN_INIT_POINTS {
+    let config = TwoViewConfig {
+        min_inliers: MIN_INIT_POINTS,
+        ..TwoViewConfig::default()
+    };
+    let geometry = estimate_two_view_geometry(&pts_ref, &pts_cur, k, k, &config)
+        .map_err(|e| fail(format!("two-view geometry: {e}"), false))?
+        .ok_or_else(|| {
+            fail(
+                format!("no motion explains {MIN_INIT_POINTS} of the matches"),
+                false,
+            )
+        })?;
+    if geometry.model == TwoViewModel::PureRotation {
+        return Err(fail("the camera has only turned".into(), false));
+    }
+    let Some(pose) = geometry.pose else {
         return Err(fail(
-            format!(
-                "{} essential-matrix inliers, need {}",
-                idx.len(),
-                MIN_INIT_POINTS
-            ),
+            "the matches lie on a plane, which two motions explain".into(),
             false,
         ));
-    }
+    };
+    let idx: Vec<usize> = (0..pts_ref.len())
+        .filter(|&i| geometry.inliers[i])
+        .collect();
     let in_ref: Vec<Point2<f64>> = idx.iter().map(|&i| pts_ref[i]).collect();
     let in_cur: Vec<Point2<f64>> = idx.iter().map(|&i| pts_cur[i]).collect();
-    let pose = recover_pose_from_essential(&e, &in_ref, &in_cur, k)
-        .map_err(|e| fail(format!("pose recovery: {e}"), false))?;
 
     let normalize = |p: &Point2<f64>| Point2::new((p.x - k.cx) / k.fx, (p.y - k.cy) / k.fy);
     let n_ref: Vec<Point2<f64>> = in_ref.iter().map(normalize).collect();
@@ -1459,88 +1616,6 @@ fn two_view_init(
         ));
     }
     Ok(TwoViewInit { pose, points })
-}
-
-/// Essential matrix (`x2ᵀ E x1 = 0`, pixel inputs) by RANSAC over Nistér's
-/// 5-point solver, scored by Sampson distance.
-///
-/// Not `cv_calib3d::find_essential_mat_ransac`: that drives the 8-point
-/// solver, which is degenerate when the correspondences are (near-)planar. On
-/// the synthetic wall-and-boxes scene, where most features sit on the back
-/// wall, it returned 70/82 "inliers" for a baseline ~55 degrees away from the
-/// true one, and only 30 points survived triangulation. The 5-point solver has
-/// no planar degeneracy: 81/82 inliers, baseline within ~5 degrees, all 81
-/// points triangulated.
-fn essential_ransac_5point(
-    pts1: &[Point2<f64>],
-    pts2: &[Point2<f64>],
-    k: &CameraIntrinsics,
-    threshold_px: f64,
-    iterations: usize,
-) -> Option<(nalgebra::Matrix3<f64>, Vec<bool>)> {
-    let n = pts1.len();
-    if n < 5 || pts2.len() != n {
-        return None;
-    }
-    let norm = |p: &Point2<f64>| Vector3::new((p.x - k.cx) / k.fx, (p.y - k.cy) / k.fy, 1.0);
-    let n1: Vec<Vector3<f64>> = pts1.iter().map(norm).collect();
-    let n2: Vec<Vector3<f64>> = pts2.iter().map(norm).collect();
-    let f = 0.5 * (k.fx + k.fy);
-    let thr = (threshold_px / f).powi(2);
-    let sampson = |e: &nalgebra::Matrix3<f64>, a: &Vector3<f64>, b: &Vector3<f64>| {
-        let ea = e * a;
-        let etb = e.transpose() * b;
-        let num = b.dot(&ea).powi(2);
-        let den = ea.x * ea.x + ea.y * ea.y + etb.x * etb.x + etb.y * etb.y;
-        if den > 0.0 { num / den } else { f64::INFINITY }
-    };
-
-    // Deterministic sampling, so a sequence tracks the same way every run.
-    let mut state: u64 = 0x9e37_79b9_7f4a_7c15 ^ n as u64;
-    let mut next = || {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (state >> 33) as usize
-    };
-    let mut best: Option<(nalgebra::Matrix3<f64>, Vec<bool>, usize, f64)> = None;
-    for _ in 0..iterations {
-        let mut sample = [0usize; 5];
-        let mut filled = 0;
-        while filled < 5 {
-            let c = next() % n;
-            if !sample[..filled].contains(&c) {
-                sample[filled] = c;
-                filled += 1;
-            }
-        }
-        let s1: Vec<[f64; 2]> = sample.iter().map(|&i| [n1[i].x, n1[i].y]).collect();
-        let s2: Vec<[f64; 2]> = sample.iter().map(|&i| [n2[i].x, n2[i].y]).collect();
-        let Ok(models) = cv_calib3d::EssentialSolver::estimate_5point(&s1, &s2) else {
-            continue;
-        };
-        for e in models {
-            let mut mask = vec![false; n];
-            let mut count = 0;
-            let mut cost = 0.0;
-            for i in 0..n {
-                let d = sampson(&e, &n1[i], &n2[i]);
-                if d < thr {
-                    mask[i] = true;
-                    count += 1;
-                    cost += d;
-                }
-            }
-            let better = match &best {
-                None => count > 0,
-                Some((_, _, c, s)) => count > *c || (count == *c && cost < *s),
-            };
-            if better {
-                best = Some((e, mask, count, cost));
-            }
-        }
-    }
-    best.map(|(e, mask, _, _)| (e, mask))
 }
 
 /// Insert the two initialisation keyframes and their triangulated points.
@@ -1846,7 +1921,7 @@ fn convert_to_cpu<S: Storage<u8> + cv_core::StorageFactory<u8> + 'static>(
 mod two_view_map_tests {
     use super::*;
     use cv_core::{Descriptor, KeyPoint};
-    use nalgebra::Point3;
+    use nalgebra::{Point3, UnitQuaternion};
 
     fn frame(descriptors: &[(f64, f64, u8)]) -> TrackingFrame<CpuStorage<u8>> {
         let mut descs = Descriptors::new();
@@ -1932,5 +2007,235 @@ mod two_view_map_tests {
             "the reference keyframe must link its feature to exactly one point"
         );
         assert_links(&map);
+    }
+
+    /// The initialisation from `points` seen from the origin and from a camera that
+    /// turned by `turn` and went to `centre`, with half a pixel of noise. Each point has
+    /// its own descriptor.
+    fn init_from(
+        points: &[Vector3<f64>],
+        turn: Vector3<f64>,
+        centre: Vector3<f64>,
+    ) -> (Pose, Result<TwoViewInit, InitFailure>) {
+        let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+        let r = UnitQuaternion::from_scaled_axis(turn);
+        let pose = Pose::from_quat_translation(r, -(r * centre));
+        let mut state = 1u64;
+        let mut random = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        let descriptors: Vec<Vec<u8>> = (0..points.len())
+            .map(|_| (0..32).map(|_| random() as u8).collect())
+            .collect();
+        let mut seen_from = |pose: &Pose| {
+            let mut frame = frame(&[]);
+            for (x, data) in points.iter().zip(&descriptors) {
+                let c = pose.rotation * x + pose.translation;
+                let mut noise = || {
+                    (0..12)
+                        .map(|_| random() as f64 / 2f64.powi(31))
+                        .sum::<f64>()
+                };
+                let (du, dv) = (0.5 * (noise() - 6.0), 0.5 * (noise() - 6.0));
+                let at = KeyPoint::new(k.fx * c.x / c.z + k.cx + du, k.fy * c.y / c.z + k.cy + dv);
+                frame.descriptors.push(Descriptor::new(data.clone(), at));
+            }
+            frame
+        };
+        let (reference, current) = (seen_from(&Pose::identity()), seen_from(&pose));
+        let device = cpu_device().expect("a CPU");
+        (pose, two_view_init(&device, &k, &reference, &current))
+    }
+
+    /// `n` points on a slanted wall three metres away.
+    fn wall(n: usize) -> Vec<Vector3<f64>> {
+        let place = |i: usize, step: f64| (i as f64 * step) % 1.0 - 0.5;
+        (0..n)
+            .map(|i| {
+                let (x, y) = (3.0 * place(i, 0.618_034), 2.2 * place(i, 0.754_878));
+                Vector3::new(x, y, 3.0 + 0.4 * x)
+            })
+            .collect()
+    }
+
+    /// The motion of a camera in front of a wall comes out right, or not at all: the
+    /// wall alone has a second one.
+    #[test]
+    fn a_map_does_not_start_with_the_wrong_motion_of_a_wall() {
+        let mut started = 0;
+        for i in 0..12 {
+            let angle = i as f64 * std::f64::consts::TAU / 12.0;
+            let mut points = wall(150);
+            // On every other one there is something in front of the wall.
+            if i % 2 == 0 {
+                points.extend(wall(20).iter().map(|x| x * 0.7));
+            }
+            let (truth, init) = init_from(
+                &points,
+                Vector3::new(0.02, -0.06, 0.01),
+                0.4 * Vector3::new(angle.cos(), angle.sin(), 0.2),
+            );
+            let Ok(init) = init else {
+                continue;
+            };
+            started += 1;
+            let off = init.pose.translation.angle(&truth.translation).to_degrees();
+            assert!(off < 10.0, "{i}: the direction is {off:.1} degrees off");
+        }
+        assert!(started >= 6, "{started} of 12 started");
+    }
+
+    #[test]
+    fn a_map_does_not_start_from_a_turn() {
+        for i in 0..6 {
+            let points: Vec<_> = wall(200)
+                .iter()
+                .enumerate()
+                .map(|(j, x)| x * (0.5 + (j as f64 * 0.37) % 1.0))
+                .collect();
+            let turn = Vector3::new(0.02 * i as f64, 0.1, 0.0);
+            let (_, init) = init_from(&points, turn, Vector3::zeros());
+            assert!(
+                init.is_err(),
+                "{i}: a map from a camera that has only turned"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod prediction_tests {
+    use super::*;
+    use cv_core::{Descriptor, KeyPoint};
+
+    /// A map, and what a frame at `truth` sees of it, tracked from a prediction at the
+    /// origin.
+    struct Scene {
+        /// State of a xorshift generator.
+        random: u64,
+        k: CameraIntrinsics,
+        map: WorldMap,
+        seen: Descriptors,
+    }
+
+    impl Scene {
+        fn new() -> Self {
+            Self {
+                random: 7,
+                k: CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480),
+                map: WorldMap::new(),
+                seen: Descriptors::new(),
+            }
+        }
+
+        fn bits(&mut self) -> u64 {
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            self.random
+        }
+
+        /// Between -1 and 1.
+        fn number(&mut self) -> f64 {
+            (self.bits() >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        }
+
+        /// `n` map points that the frame sees where a camera at `pose` would, moved by up
+        /// to `scatter` pixels.
+        fn add(&mut self, n: usize, pose: &Pose, scatter: f64) {
+            for _ in 0..n {
+                let z = 2.0 + self.number();
+                let at = Vector3::new(z * 0.5 * self.number(), z * 0.35 * self.number(), z);
+                let descriptor: Vec<u8> = (0..4).flat_map(|_| self.bits().to_le_bytes()).collect();
+                let uv = local_map::project(&self.k, pose, &at).expect("in front");
+                let (dx, dy) = (scatter * self.number(), scatter * self.number());
+                let seen = KeyPoint::new(uv.x + dx, uv.y + dy);
+                self.seen.push(Descriptor::new(descriptor.clone(), seen));
+                let id = self.map.points.len() as u64;
+                let point = MapPoint::new(id, at.cast::<f32>().into(), descriptor);
+                self.map.points.push(Arc::new(RwLock::new(point)));
+            }
+        }
+
+        /// `last`: the points the last frame was tracked with.
+        fn track(mut self, last: std::ops::Range<usize>) -> Result<MapTrack, String> {
+            let group = ResourceGroup::new(
+                "prediction",
+                cv_hal::DeviceId(0),
+                1,
+                None,
+                cv_runtime::orchestrator::GroupPolicy::default(),
+            )
+            .expect("resource group");
+            let mut tracker = Tracker::new(Arc::new(group), self.k);
+            let frame = |descriptors: Descriptors| TrackingFrame {
+                image: Tensor::from_vec(vec![0u8; 16], cv_core::TensorShape::new(1, 4, 4))
+                    .expect("image tensor"),
+                keypoints: KeyPoints {
+                    keypoints: descriptors.descriptors.iter().map(|d| d.keypoint).collect(),
+                },
+                descriptors,
+                depths: Vec::new(),
+                pose: Pose::identity(),
+            };
+            tracker.state = TrackingState::Tracking;
+            tracker.current_frame = Some(frame(Descriptors::new()));
+            tracker.tracked_points = self.map.points[last].to_vec();
+            let device = cpu_device()?;
+            tracker.track_against_map(&device, &frame(self.seen), &mut self.map)
+        }
+    }
+
+    fn pose(yaw_deg: f64, x: f64) -> Pose {
+        let turn = nalgebra::Rotation3::from_euler_angles(0.0, yaw_deg.to_radians(), 0.0);
+        Pose::new(*turn.matrix(), Vector3::new(x, 0.0, 0.0))
+    }
+
+    fn assert_near(found: &Pose, truth: &Pose) {
+        let off = found.compose(&truth.inverse());
+        let (metres, degrees) = (off.translation.norm(), off.rotation.angle().to_degrees());
+        assert!(
+            metres < 0.005 && degrees < 0.1,
+            "{metres:.3} m and {degrees:.2} degrees off"
+        );
+    }
+
+    /// The camera turned by 45 pixels. Nothing right is within 20 pixels of the
+    /// prediction, but 20 wrong matches there agree with each other.
+    #[test]
+    fn a_few_matches_that_agree_near_the_prediction_do_not_hide_a_fast_turn() {
+        let truth = pose(5.0, 0.02);
+        let mut scene = Scene::new();
+        scene.add(80, &truth, 0.0);
+        scene.add(20, &pose(0.5, 0.0), 0.0);
+        scene.add(50, &Pose::identity(), 14.0);
+        let tracked = scene.track(80..150).expect("tracked");
+        assert_near(&tracked.pose, &truth);
+        assert!(tracked.map_indices.len() >= 80);
+    }
+
+    /// The points of the last frame agree with a pose far from the prediction, all of
+    /// them. `near` points agree with a pose near it, but they are few of the matches
+    /// there.
+    fn track_between(near: usize, far: usize) -> MapTrack {
+        let mut scene = Scene::new();
+        scene.add(near, &pose(0.5, 0.01), 0.0);
+        scene.add(far, &pose(5.0, 0.0), 0.0);
+        scene.add(2 * near, &Pose::identity(), 14.0);
+        scene.track(near..near + far).expect("tracked")
+    }
+
+    #[test]
+    fn a_weak_pose_near_the_prediction_is_kept_if_no_other_sees_more() {
+        assert_near(&track_between(40, 25).pose, &pose(0.5, 0.01));
+    }
+
+    #[test]
+    fn a_pose_far_from_the_prediction_must_see_clearly_more() {
+        assert_near(&track_between(40, 44).pose, &pose(0.5, 0.01));
+        assert_near(&track_between(40, 60).pose, &pose(5.0, 0.0));
     }
 }

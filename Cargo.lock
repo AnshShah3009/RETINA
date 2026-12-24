@@ -2175,6 +2175,7 @@ dependencies = [
  "futures",
  "image",
  "nalgebra",
+ "rayon",
 ]
 
 [[package]]

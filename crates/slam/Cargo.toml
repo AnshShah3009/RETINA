@@ -17,6 +17,7 @@ cv-hal = { workspace = true }
 cv-runtime = { workspace = true }
 cv-optimize = { workspace = true }
 nalgebra = { workspace = true }
+rayon = { workspace = true }
 image = { workspace = true }
 
 [dev-dependencies]

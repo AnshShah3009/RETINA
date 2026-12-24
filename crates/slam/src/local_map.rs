@@ -4,11 +4,13 @@
 //! culling of the points that produces.
 
 use crate::mapping::MapExt;
-use crate::types::{FeatureDepth, MapPoint, WorldMap};
-use cv_calib3d::triangulate_points;
+use crate::types::{FeatureDepth, KeyFrame, MapPoint, WorldMap};
 use cv_core::{CameraIntrinsics, KeyPoint, Pose, TypedPose, hamming_distance};
 use cv_features::Descriptors;
-use nalgebra::{Matrix3, Matrix3x4, Matrix6, Point2, Point3, UnitQuaternion, Vector3, Vector6};
+use nalgebra::{
+    Matrix2, Matrix2x3, Matrix3, Matrix6, Point2, Point3, UnitQuaternion, Vector2, Vector3, Vector6,
+};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -22,11 +24,18 @@ const MAX_TRIANGULATION_HAMMING: u32 = 50;
 const TRIANGULATION_RATIO: f64 = 0.8;
 /// Epipolar distance (pixels) for a keyframe-to-keyframe candidate.
 const EPIPOLAR_PX: f64 = 2.0;
-/// Reprojection error (pixels) a new map point may have in either keyframe.
-const TRIANGULATION_REPROJ_PX: f64 = 2.0;
-/// Minimum angle between the two viewing rays of a new map point. Below this
-/// the depth is too poorly constrained to be worth adding.
-const MIN_TRIANGULATION_PARALLAX_DEG: f64 = 1.0;
+/// Reprojection error a new map point may have in the keyframes that show it, in
+/// standard deviations (see [`feature_sigma`]).
+const TRIANGULATION_REPROJ_SIGMAS: f64 = 2.0;
+/// Smallest angle between the two viewing rays of a new map point that are furthest
+/// apart, in standard deviations of that angle. Below it the depth is unknown.
+const MIN_PARALLAX_SIGMAS: f64 = 2.0;
+/// The same for a thing at the median depth of the scene in that direction. The noise
+/// makes the measured angle of a point larger or smaller, and where most angles are
+/// near [`MIN_PARALLAX_SIGMAS`], those that pass are the ones it made larger. Such
+/// points are too close, all of them, and the scale of the map follows. This angle does
+/// not depend on the noise of the point.
+const MIN_USUAL_PARALLAX_SIGMAS: f64 = 6.0;
 /// Projection window in which a map point and a keyframe feature are the same
 /// corner. Wider than the triangulation check: fusion runs after the pose is
 /// known, and a duplicate's own error is what it is absorbing.
@@ -266,6 +275,29 @@ pub(crate) struct Sighting {
     /// See [`feature_sigma`].
     pub sigma: f64,
     pub depth: Option<FeatureDepth>,
+    /// Covariance of `point`; zero if it counts as known.
+    pub spread: Matrix3<f64>,
+}
+
+impl Sighting {
+    /// Turns a reprojection error seen from `pose`, in units of `sigma`, into one with
+    /// unit covariance, where that of the feature and that of the point count together.
+    fn whitening(&self, k: &CameraIntrinsics, pose: &Pose) -> Matrix2<f64> {
+        let c = pose.rotation * self.point + pose.translation;
+        if c.z <= 1e-9 || self.spread == Matrix3::zeros() {
+            return Matrix2::identity();
+        }
+        let j = projection_jacobian(k, &c) / self.sigma * pose.rotation_matrix();
+        let covariance = Matrix2::identity() + j * self.spread * j.transpose();
+        let information = covariance.try_inverse().and_then(|i| i.cholesky());
+        information.map_or_else(Matrix2::identity, |c| c.l().transpose())
+    }
+}
+
+/// How the projection of a point moves with the point, in camera coordinates.
+fn projection_jacobian(k: &CameraIntrinsics, c: &Vector3<f64>) -> Matrix2x3<f64> {
+    let (fx, fy) = (k.fx / c.z, k.fy / c.z);
+    Matrix2x3::new(fx, 0.0, -fx * c.x / c.z, 0.0, fy, -fy * c.y / c.z)
 }
 
 /// Residuals in standard deviations, with their Huber thresholds: the 95 %
@@ -282,12 +314,31 @@ pub(crate) fn refine_pose(
     sightings: &[Sighting],
     threshold: f64,
 ) -> (Pose, Vec<bool>) {
-    let error = |pose: &Pose, s: &Sighting| reprojection_px(k, pose, &s.point, &s.uv) / s.sigma;
+    refine_pose_with_rays(k, initial, sightings, &[], threshold)
+}
+
+/// [`refine_pose`] that also uses features without a map point.
+pub(crate) fn refine_pose_with_rays(
+    k: &CameraIntrinsics,
+    initial: &Pose,
+    sightings: &[Sighting],
+    rays: &[Ray],
+    threshold: f64,
+) -> (Pose, Vec<bool>) {
+    let whiten: Vec<Matrix2<f64>> = sightings.iter().map(|s| s.whitening(k, initial)).collect();
+    let error = |pose: &Pose, s: &Sighting, whiten: &Matrix2<f64>| {
+        project(k, pose, &s.point).map_or(f64::INFINITY, |q| (whiten * (q - s.uv)).norm() / s.sigma)
+    };
     let agree = |pose: &Pose| -> Vec<bool> {
         sightings
             .iter()
-            .map(|s| error(pose, s) < threshold)
+            .zip(&whiten)
+            .map(|(s, w)| error(pose, s, w) < threshold)
             .collect()
+    };
+    let rays_agree = |pose: &Pose, round: usize| -> Vec<bool> {
+        let within = RAY_GATES[round.min(RAY_GATES.len() - 1)];
+        rays.iter().map(|r| r.error(k, pose) < within).collect()
     };
     let huber = |r: f64, at: f64| if r <= at { r * r } else { at * (2.0 * r - at) };
     let depth_error = |c: &Vector3<f64>, d: &FeatureDepth| {
@@ -296,33 +347,43 @@ pub(crate) fn refine_pose(
     };
     // A wrong match far off must not pull at all, so only what agrees counts,
     // with some room for the pose to improve.
-    let cost = |pose: &Pose, used: &[bool]| -> f64 {
-        let of = |s: &Sighting| {
+    let cost = |pose: &Pose, used: &[bool], used_rays: &[bool]| -> f64 {
+        let of = |s: &Sighting, w: &Matrix2<f64>| {
             let c = pose.rotation * s.point + pose.translation;
             let depth = s
                 .depth
                 .map_or(0.0, |d| huber(depth_error(&c, &d).0.abs(), HUBER_DEPTH));
-            huber(error(pose, s).min(1e6), HUBER_PIXEL) + depth
+            huber(error(pose, s, w).min(1e6), HUBER_PIXEL) + depth
         };
-        sightings
+        let points: f64 = sightings
             .iter()
+            .zip(&whiten)
             .zip(used)
             .filter(|(_, u)| **u)
-            .map(|(s, _)| of(s))
-            .sum()
+            .map(|((s, w), _)| of(s, w))
+            .sum();
+        let rays: f64 = rays
+            .iter()
+            .zip(used_rays)
+            .filter(|(_, u)| **u)
+            .map(|(r, _)| r.weight * huber(r.error(k, pose).min(1e6), HUBER_PIXEL))
+            .sum();
+        points + rays
     };
     let mut pose = *initial;
     let mut inliers = agree(&pose);
-    for _ in 0..4 {
+    let mut ray_inliers = rays_agree(&pose, 0);
+    for round in 0..4 {
         if inliers.iter().filter(|ok| **ok).count() < 6 {
             break;
         }
         let mut lambda = 1e-4;
-        let mut now = cost(&pose, &inliers);
+        let mut now = cost(&pose, &inliers, &ray_inliers);
         for _ in 0..10 {
             let mut h = Matrix6::<f64>::zeros();
             let mut g = Vector6::<f64>::zeros();
-            for (s, _) in sightings.iter().zip(&inliers).filter(|(_, ok)| **ok) {
+            let used = sightings.iter().zip(&whiten).zip(&inliers);
+            for ((s, whiten), _) in used.filter(|(_, ok)| **ok) {
                 let turned = pose.rotation * s.point;
                 let c = turned + pose.translation;
                 if c.z <= 1e-9 {
@@ -338,9 +399,12 @@ pub(crate) fn refine_pose(
                 let (fx, fy) = (k.fx / s.sigma, k.fy / s.sigma);
                 let rx = fx * c.x / c.z + (k.cx - s.uv.x) / s.sigma;
                 let ry = fy * c.y / c.z + (k.cy - s.uv.y) / s.sigma;
-                let w = (HUBER_PIXEL / rx.hypot(ry)).min(1.0);
-                add(Vector3::new(fx, 0.0, -fx * c.x / c.z) / c.z, rx, w);
-                add(Vector3::new(0.0, fy, -fy * c.y / c.z) / c.z, ry, w);
+                let ju = Vector3::new(fx, 0.0, -fx * c.x / c.z) / c.z;
+                let jv = Vector3::new(0.0, fy, -fy * c.y / c.z) / c.z;
+                let r = whiten * Vector2::new(rx, ry);
+                let w = (HUBER_PIXEL / r.x.hypot(r.y)).min(1.0);
+                add(ju * whiten.m11 + jv * whiten.m12, r.x, w);
+                add(ju * whiten.m21 + jv * whiten.m22, r.y, w);
                 if let Some(d) = &s.depth {
                     let (r, scale) = depth_error(&c, d);
                     add(
@@ -348,6 +412,16 @@ pub(crate) fn refine_pose(
                         r,
                         (HUBER_DEPTH / r.abs()).min(1.0),
                     );
+                }
+            }
+            for (ray, _) in rays.iter().zip(&ray_inliers).filter(|(_, ok)| **ok) {
+                let Some(parts) = ray.residuals(k, &pose) else {
+                    continue;
+                };
+                let w = ray.weight * (HUBER_PIXEL / parts[0].0.hypot(parts[1].0)).min(1.0);
+                for (r, j) in parts {
+                    h += w * j * j.transpose();
+                    g += w * r * j;
                 }
             }
             for i in 0..6 {
@@ -361,7 +435,7 @@ pub(crate) fn refine_pose(
                 turn * pose.rotation,
                 pose.translation + step.fixed_rows::<3>(3),
             );
-            let then = cost(&next, &inliers);
+            let then = cost(&next, &inliers, &ray_inliers);
             if then < now {
                 let done = now - then < 1e-6 * now;
                 (pose, now, lambda) = (next, then, lambda * 0.1);
@@ -375,13 +449,203 @@ pub(crate) fn refine_pose(
                 }
             }
         }
-        let next = agree(&pose);
-        if next == inliers {
+        let next = (agree(&pose), rays_agree(&pose, round + 1));
+        if next.0 == inliers && next.1 == ray_inliers {
             break;
         }
-        inliers = next;
+        (inliers, ray_inliers) = next;
     }
     (pose, inliers)
+}
+
+/// Largest [`Ray::error`] that counts, by round: far at first, because the pose may be
+/// some way off.
+const RAY_GATES: [f64; 3] = [10.0, 5.0, 2.0];
+/// The keyframes that [`unmapped_rays`] uses, counted back from the newest one.
+const RAY_KEYFRAMES: [usize; 5] = [1, 2, 4, 8, 16];
+/// The search window for a feature in one of them, in pixels: this much, and twice what
+/// the way between the cameras moves a thing at the median depth...
+const RAY_SEARCH_PX: f64 = 20.0;
+/// ...but at most this much.
+const RAY_SEARCH_MAX_PX: f64 = 100.0;
+/// The smallest depth that such a feature may have, over the median depth.
+const RAY_NEAREST: f64 = 0.2;
+
+/// A feature of a frame that a keyframe shows too, where no map point says how far
+/// away it is. It still holds the direction of the camera, which a few map points in a
+/// corner of the image do not.
+pub(crate) struct Ray {
+    /// The keyframe, and the feature in it as a normalised homogeneous point.
+    from: Pose,
+    old: Vector3<f64>,
+    /// The feature in the frame, likewise.
+    new: Vector3<f64>,
+    /// Standard deviation in pixels of the two together.
+    sigma: f64,
+    /// The smallest depth in the keyframe that is considered.
+    nearest: f64,
+    /// One over the number of keyframes that show the feature.
+    weight: f64,
+}
+
+impl Ray {
+    /// How far the feature is from where the frame, at `pose`, can see the thing that
+    /// the keyframe shows, whose distance is free between [`Ray::nearest`] and
+    /// infinity. Up to two residuals in standard deviations with their gradients
+    /// for the update of [`refine_pose`]: across the epipolar line, and beyond an end
+    /// of the visible part of it. The second one is what tells a camera that turns
+    /// from one that moves.
+    fn residuals(&self, k: &CameraIntrinsics, pose: &Pose) -> Option<[(f64, Vector6<f64>); 2]> {
+        let across = pose.rotation * self.from.rotation.inverse();
+        // Along the ray, over its depth in the keyframe: `far + t / depth`.
+        let far = across * self.old;
+        let centre = -(across * self.from.translation);
+        let t = pose.translation + centre;
+        let near = far + t / self.nearest;
+        if far.z <= 0.05 || near.z <= 0.05 {
+            return None;
+        }
+        let px = |c: &Vector3<f64>| Vector2::new(k.fx * c.x / c.z, k.fy * c.y / c.z);
+        let uv = Vector2::new(k.fx * self.new.x, k.fy * self.new.y);
+        let (from, to) = (px(&far), px(&near));
+        let length = (to - from).norm();
+        // On a segment of less than a hundredth of a pixel every place is the same.
+        let along = if length > 0.01 {
+            (to - from) / length
+        } else {
+            Vector2::x()
+        };
+        let place = (uv - from).dot(&along).clamp(0.0, length);
+        // Inverse depth of that place: `from + place * along` is `px(far + rho * t)`.
+        let share = if length > 0.01 { place / length } else { 0.0 };
+        let rho = share * far.z / (far.z * share + near.z * (1.0 - share)) / self.nearest;
+        let c = far + rho * t;
+        let r = px(&c) - uv;
+        let jacobian = projection_jacobian(k, &c);
+        let gradient = |n: Vector2<f64>| {
+            let row = jacobian.transpose() * n;
+            let w = far.cross(&row) + rho * centre.cross(&row);
+            let v = rho * row;
+            Vector6::new(w.x, w.y, w.z, v.x, v.y, v.z) / self.sigma
+        };
+        let side = Vector2::new(-along.y, along.x);
+        let at_end = place <= 0.0 || place >= length;
+        let end = if at_end {
+            (r.dot(&along) / self.sigma, gradient(along))
+        } else {
+            (0.0, Vector6::zeros())
+        };
+        Some([(r.dot(&side) / self.sigma, gradient(side)), end])
+    }
+
+    fn error(&self, k: &CameraIntrinsics, pose: &Pose) -> f64 {
+        self.residuals(k, pose)
+            .map_or(f64::INFINITY, |[a, b]| a.0.hypot(b.0))
+    }
+}
+
+/// Pairs of features of a frame (those that are not `mapped`) and of the last
+/// keyframes that no map point accounts for. They are found by descriptor in a wide
+/// window around where a turn alone would move them, so that they do not depend on
+/// the position in `pose`.
+pub(crate) fn unmapped_rays(
+    k: &CameraIntrinsics,
+    map: &WorldMap,
+    frame: &Descriptors,
+    mapped: &[bool],
+    pose: &Pose,
+    part: usize,
+) -> Vec<Ray> {
+    let norm = |kp: &KeyPoint| Vector3::new((kp.x - k.cx) / k.fx, (kp.y - k.cy) / k.fy, 1.0);
+    let same_part = map.keyframes_of(part);
+    let in_keyframe = |&back: &usize| -> Vec<(usize, Ray)> {
+        let Some(&kf) = same_part
+            .len()
+            .checked_sub(back)
+            .and_then(|i| same_part.get(i))
+        else {
+            return Vec::new();
+        };
+        let Some(median) = keyframe_median_depth(map, kf) else {
+            return Vec::new();
+        };
+        let kf = map.keyframes[kf].read().unwrap_or_else(|e| e.into_inner());
+        let from = keyframe_world_to_camera(&kf.pose);
+        let baseline = (pose.inverse().translation - from.inverse().translation).norm();
+        let radius = (RAY_SEARCH_PX + 2.0 * k.fx * baseline / median).min(RAY_SEARCH_MAX_PX);
+        let turn = pose.rotation * from.rotation.inverse();
+        let old: Vec<(usize, Point2<f64>)> = (0..kf.map_points.len())
+            .filter(|&i| kf.map_points[i].is_none())
+            .filter_map(|i| {
+                let c = turn * norm(&kf.descriptors.descriptors[i].keypoint);
+                let at = Point2::new(k.fx * c.x / c.z + k.cx, k.fy * c.y / c.z + k.cy);
+                (c.z > 0.1).then_some((i, at))
+            })
+            .collect();
+        let mut best_for_old = vec![(u32::MAX, usize::MAX); old.len()];
+        let mut found = Vec::new();
+        for (qi, q) in frame
+            .descriptors
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !mapped[*i])
+        {
+            let (mut best, mut second, mut at) = (u32::MAX, u32::MAX, usize::MAX);
+            for (oi, (ti, uv)) in old.iter().enumerate() {
+                let (dx, dy) = (uv.x - q.keypoint.x, uv.y - q.keypoint.y);
+                if dx * dx + dy * dy > radius * radius {
+                    continue;
+                }
+                let h = hamming_distance(&q.data, &kf.descriptors.descriptors[*ti].data);
+                if h < best {
+                    (second, best, at) = (best, h, oi);
+                } else if h < second {
+                    second = h;
+                }
+                if h < best_for_old[oi].0 {
+                    best_for_old[oi] = (h, qi);
+                }
+            }
+            if best <= MAX_TRIANGULATION_HAMMING
+                && f64::from(best) < TRIANGULATION_RATIO * f64::from(second)
+            {
+                found.push((qi, at));
+            }
+        }
+        found
+            .into_iter()
+            .filter(|&(qi, oi)| best_for_old[oi].1 == qi)
+            .map(|(qi, oi)| {
+                let (new, old) = (
+                    &frame.descriptors[qi].keypoint,
+                    &kf.descriptors.descriptors[old[oi].0].keypoint,
+                );
+                let ray = Ray {
+                    from,
+                    old: norm(old),
+                    new: norm(new),
+                    sigma: feature_sigma(new).hypot(feature_sigma(old)),
+                    nearest: RAY_NEAREST * median,
+                    weight: 1.0,
+                };
+                (qi, ray)
+            })
+            .collect()
+    };
+    // Each ray with the feature of the frame it goes through.
+    let found: Vec<Vec<(usize, Ray)>> = RAY_KEYFRAMES.par_iter().map(in_keyframe).collect();
+    let mut keyframes = vec![0usize; frame.len()];
+    for (feature, _) in found.iter().flatten() {
+        keyframes[*feature] += 1;
+    }
+    found
+        .into_iter()
+        .flatten()
+        .map(|(feature, ray)| Ray {
+            weight: 1.0 / keyframes[feature] as f64,
+            ..ray
+        })
+        .collect()
 }
 
 /// The sightings behind `(map index, descriptor index)` pairs, in order.
@@ -400,9 +664,37 @@ pub(crate) fn sightings(
                 uv: Point2::new(kp.x, kp.y),
                 sigma: feature_sigma(kp),
                 depth: depths.get(feature).copied().flatten(),
+                spread: Matrix3::zeros(),
             }
         })
         .collect()
+}
+
+/// How well the features that show a point determine its position, as a covariance.
+/// The keyframes count as exact. A point with a measured depth counts as known.
+pub(crate) fn point_spread(k: &CameraIntrinsics, map: &WorldMap, point: usize) -> Matrix3<f64> {
+    let p = read_point(map, point);
+    if p.depth_m.is_some() {
+        return Matrix3::zeros();
+    }
+    let x = p.world_pos.coords.cast::<f64>();
+    let mut h = Matrix3::<f64>::zeros();
+    for &(kf, feature) in &p.observations {
+        let Some(kf) = map.keyframes.get(kf as usize) else {
+            continue;
+        };
+        let kf = kf.read().unwrap_or_else(|e| e.into_inner());
+        let sigma = feature_sigma(&kf.descriptors.descriptors[feature].keypoint);
+        let r = kf.pose.rotation.cast::<f64>().transpose();
+        let c = r * (x - kf.pose.position.coords.cast::<f64>());
+        if c.z <= 1e-9 {
+            continue;
+        }
+        let j = projection_jacobian(k, &c) / sigma * r;
+        // Without parallax the distance is only known to be of this order.
+        h += j.transpose() * j + Matrix3::identity() / c.norm_squared();
+    }
+    h.try_inverse().unwrap_or_else(Matrix3::zeros)
 }
 
 /// Median depth of the map points a keyframe observes, in its own camera.
@@ -525,25 +817,197 @@ fn skew(t: &Vector3<f64>) -> Matrix3<f64> {
     Matrix3::new(0.0, -t.z, t.y, t.z, 0.0, -t.x, -t.y, t.x, 0.0)
 }
 
-fn projection_matrix(pose: &Pose) -> Matrix3x4<f64> {
-    let mut p = Matrix3x4::zeros();
-    p.fixed_view_mut::<3, 3>(0, 0)
-        .copy_from(&pose.rotation_matrix());
-    p.fixed_view_mut::<3, 1>(0, 3).copy_from(&pose.translation);
-    p
+/// Features of `new` and `old` that no map point has yet and that look alike:
+/// `(new feature, old feature)`. Both poses are known, so each feature competes
+/// only with those on its epipolar line; the best Hamming match must pass a ratio
+/// test against the second best on the line.
+fn epipolar_matches(k: &CameraIntrinsics, new: &KeyFrame, old: &KeyFrame) -> Vec<(usize, usize)> {
+    let f = 0.5 * (k.fx + k.fy);
+    let epi_thr = (EPIPOLAR_PX / f).powi(2);
+    let norm = |x: f64, y: f64| Vector3::new((x - k.cx) / k.fx, (y - k.cy) / k.fy, 1.0);
+    let new_pose = keyframe_world_to_camera(&new.pose);
+    let old_pose = keyframe_world_to_camera(&old.pose);
+    // Relative pose old -> new, and its essential matrix.
+    let r = new_pose.rotation_matrix() * old_pose.rotation_matrix().transpose();
+    let t = new_pose.translation - r * old_pose.translation;
+    let e = skew(&t) * r;
+
+    let free = |m: &Vec<Option<u64>>, i: usize| m.get(i).is_some_and(|x| x.is_none());
+    let old_free: Vec<(usize, Vector3<f64>, f64)> = old
+        .descriptors
+        .descriptors
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| free(&old.map_points, *i))
+        .map(|(i, d)| {
+            let xt = norm(d.keypoint.x, d.keypoint.y);
+            let ea_xy2 = essential_xy2(&e, &xt);
+            (i, xt, ea_xy2)
+        })
+        .collect();
+    let ea_xy2_max = old_free.iter().map(|(_, _, ea)| *ea).fold(0.0, f64::max);
+    // Best old feature for each new one; then each old feature is
+    // kept by its closest new feature.
+    let mut best_for_old: Vec<Option<(u32, usize)>> = vec![None; old.descriptors.descriptors.len()];
+    for (qi, dq) in new.descriptors.descriptors.iter().enumerate() {
+        if !free(&new.map_points, qi) {
+            continue;
+        }
+        let xq = norm(dq.keypoint.x, dq.keypoint.y);
+        let l = e.transpose() * xq;
+        let lxy2 = l.x * l.x + l.y * l.y;
+        let mut best = (u32::MAX, usize::MAX);
+        let mut second = u32::MAX;
+        for (ti, xt, ea_xy2) in &old_free {
+            let num = xt.dot(&l).powi(2);
+            if sampson_rejected_for_every_candidate(num, ea_xy2_max, lxy2, epi_thr) {
+                continue;
+            }
+            if sampson_precomputed(xt, &l, *ea_xy2) > epi_thr {
+                continue;
+            }
+            let d = hamming_distance(&dq.data, &old.descriptors.descriptors[*ti].data);
+            if d < best.0 {
+                second = best.0;
+                best = (d, *ti);
+            } else if d < second {
+                second = d;
+            }
+        }
+        if best.0 > MAX_TRIANGULATION_HAMMING {
+            continue;
+        }
+        if second != u32::MAX && best.0 as f64 > TRIANGULATION_RATIO * second as f64 {
+            continue;
+        }
+        let slot = &mut best_for_old[best.1];
+        if slot.is_none_or(|(d, _)| best.0 < d) {
+            *slot = Some((best.0, qi));
+        }
+    }
+    best_for_old
+        .iter()
+        .enumerate()
+        .filter_map(|(ti, s)| s.map(|(_, qi)| (qi, ti)))
+        .collect()
+}
+
+/// A feature of a keyframe that may show a new map point.
+struct View {
+    keyframe: usize,
+    feature: usize,
+    pose: Pose,
+    centre: Vector3<f64>,
+    uv: Point2<f64>,
+    /// See [`feature_sigma`].
+    sigma: f64,
+}
+
+impl View {
+    fn new(keyframe: &KeyFrame, feature: usize) -> Self {
+        let kp = &keyframe.descriptors.descriptors[feature].keypoint;
+        Self {
+            keyframe: keyframe.id as usize,
+            feature,
+            pose: keyframe_world_to_camera(&keyframe.pose),
+            centre: keyframe.pose.position.cast::<f64>().coords,
+            uv: Point2::new(kp.x, kp.y),
+            sigma: feature_sigma(kp),
+        }
+    }
+
+    fn sees(&self, k: &CameraIntrinsics, x: &Vector3<f64>) -> bool {
+        reprojection_px(k, &self.pose, x, &self.uv) <= TRIANGULATION_REPROJ_SIGMAS * self.sigma
+    }
+}
+
+/// The point closest to the viewing rays, then the one with the smallest squared
+/// reprojection error over `views`.
+fn triangulate_views(k: &CameraIntrinsics, views: &[&View]) -> Option<Vector3<f64>> {
+    let mut a = Matrix3::<f64>::zeros();
+    let mut b = Vector3::<f64>::zeros();
+    for v in views {
+        let ray = Vector3::new((v.uv.x - k.cx) / k.fx, (v.uv.y - k.cy) / k.fy, 1.0);
+        let ray = (v.pose.rotation.inverse() * ray).normalize();
+        let across = Matrix3::identity() - ray * ray.transpose();
+        a += across;
+        b += across * v.centre;
+    }
+    let mut x = a.try_inverse()? * b;
+    for _ in 0..5 {
+        let mut h = Matrix3::<f64>::zeros();
+        let mut g = Vector3::<f64>::zeros();
+        for v in views {
+            let c = v.pose.rotation * x + v.pose.translation;
+            if c.z <= 1e-9 {
+                return None;
+            }
+            let j = projection_jacobian(k, &c) / v.sigma * v.pose.rotation_matrix();
+            let r = Vector2::new(
+                k.fx * c.x / c.z + k.cx - v.uv.x,
+                k.fy * c.y / c.z + k.cy - v.uv.y,
+            ) / v.sigma;
+            h += j.transpose() * j;
+            g += j.transpose() * r;
+        }
+        x -= h.try_inverse()? * g;
+    }
+    x.iter().all(|c| c.is_finite()).then_some(x)
+}
+
+/// The largest angle between the rays from two of the views to `x`, in standard
+/// deviations of that angle.
+fn widest_parallax(k: &CameraIntrinsics, x: &Vector3<f64>, views: &[&View]) -> f64 {
+    let mut widest = 0.0f64;
+    for (i, a) in views.iter().enumerate() {
+        for b in &views[..i] {
+            let sigma = a.sigma.hypot(b.sigma) / k.fx;
+            widest = widest.max((x - a.centre).angle(&(x - b.centre)) / sigma);
+        }
+    }
+    widest
+}
+
+/// The point that `new` shows, from the features of other keyframes that look like it,
+/// and those of them that agree on it. Each of them gives a point together with `new`,
+/// and the one that most of the others agree with wins.
+fn triangulate_track<'a>(
+    k: &CameraIntrinsics,
+    new: &'a View,
+    others: &'a [View],
+) -> Option<(Vector3<f64>, Vec<&'a View>)> {
+    let mut best: Option<(usize, f64, Vec<&View>)> = None;
+    for other in others {
+        let Some(x) = triangulate_views(k, &[new, other]) else {
+            continue;
+        };
+        if !new.sees(k, &x) || !other.sees(k, &x) {
+            continue;
+        }
+        let agree: Vec<&View> = others.iter().filter(|v| v.sees(k, &x)).collect();
+        let angle = (x - new.centre).angle(&(x - other.centre));
+        if best
+            .as_ref()
+            .is_none_or(|b| (agree.len(), angle) > (b.0, b.1))
+        {
+            best = Some((agree.len(), angle, agree));
+        }
+    }
+    let (_, _, mut views) = best?;
+    views.push(new);
+    let x = triangulate_views(k, &views)?;
+    views.iter().all(|v| v.sees(k, &x)).then_some((x, views))
 }
 
 /// Monocular map extension: triangulate new map points between the newest
 /// keyframe and up to `neighbours` keyframes before it, from features that
-/// neither keyframe has linked to a map point yet. Returns the map indices of
+/// no keyframe has linked to a map point yet. Returns the map indices of
 /// the created points.
 ///
-/// Candidates are searched along the epipolar line (both poses are known), so
-/// each feature competes only with features that are geometrically possible;
-/// the best Hamming match must pass a ratio test against the second best on
-/// the line. A pair becomes a map point only if its triangulation lies in
-/// front of both cameras, reprojects within [`TRIANGULATION_REPROJ_PX`] in
-/// both, and its rays meet at more than [`MIN_TRIANGULATION_PARALLAX_DEG`].
+/// A feature is looked for in all these keyframes (see [`epipolar_matches`]), and
+/// all that agree on the point observe it from the start. It must reproject within
+/// [`TRIANGULATION_REPROJ_SIGMAS`] in each of them, lie in front of them, and have
+/// enough parallax: see [`MIN_PARALLAX_SIGMAS`] and [`MIN_USUAL_PARALLAX_SIGMAS`].
 pub(crate) fn triangulate_new_points(
     k: &CameraIntrinsics,
     map: &mut WorldMap,
@@ -552,161 +1016,72 @@ pub(crate) fn triangulate_new_points(
     let Some(new_idx) = map.keyframes.len().checked_sub(1) else {
         return Vec::new();
     };
-    let f = 0.5 * (k.fx + k.fy);
-    let epi_thr = (EPIPOLAR_PX / f).powi(2);
-    let norm = |x: f64, y: f64| Vector3::new((x - k.cx) / k.fx, (y - k.cy) / k.fy, 1.0);
-
-    let new_kf = std::sync::Arc::clone(&map.keyframes[new_idx]);
-    let mut created = Vec::new();
+    let Some(usual_depth) = keyframe_median_depth(map, new_idx) else {
+        return Vec::new();
+    };
+    let new_kf = Arc::clone(&map.keyframes[new_idx]);
+    let new = new_kf.read().unwrap_or_else(|e| e.into_inner());
+    // For each feature of the new keyframe, those of the others that look like it.
+    let mut tracks: Vec<Vec<View>> = (0..new.map_points.len()).map(|_| Vec::new()).collect();
     let same_part = map.keyframes_of(map.part_of(new_idx));
-    for old_idx in same_part.into_iter().rev().skip(1).take(neighbours) {
-        let old_kf = std::sync::Arc::clone(&map.keyframes[old_idx]);
-        let Some(old_depth) = keyframe_median_depth(map, old_idx) else {
-            continue;
-        };
-        let (pairs, new_pose, old_pose, new_id, old_id) = {
-            let new = new_kf.read().unwrap_or_else(|e| e.into_inner());
-            let old = old_kf.read().unwrap_or_else(|e| e.into_inner());
-            let new_pose = keyframe_world_to_camera(&new.pose);
-            let old_pose = keyframe_world_to_camera(&old.pose);
-            // Too short a baseline for this pair to triangulate anything.
-            let baseline = (new.pose.position - old.pose.position).norm() as f64;
-            if baseline / old_depth < 0.01 {
-                continue;
-            }
-            // Relative pose old -> new, and its essential matrix.
-            let r = new_pose.rotation_matrix() * old_pose.rotation_matrix().transpose();
-            let t = new_pose.translation - r * old_pose.translation;
-            let e = skew(&t) * r;
-
-            let free = |m: &Vec<Option<u64>>, i: usize| m.get(i).is_some_and(|x| x.is_none());
-            let old_free: Vec<(usize, Vector3<f64>, f64)> = old
-                .descriptors
-                .descriptors
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| free(&old.map_points, *i))
-                .map(|(i, d)| {
-                    let xt = norm(d.keypoint.x, d.keypoint.y);
-                    let ea_xy2 = essential_xy2(&e, &xt);
-                    (i, xt, ea_xy2)
-                })
-                .collect();
-            let ea_xy2_max = old_free.iter().map(|(_, _, ea)| *ea).fold(0.0, f64::max);
-            // Best old feature for each new one; then each old feature is
-            // kept by its closest new feature.
-            let mut best_for_old: Vec<Option<(u32, usize)>> =
-                vec![None; old.descriptors.descriptors.len()];
-            for (qi, dq) in new.descriptors.descriptors.iter().enumerate() {
-                if !free(&new.map_points, qi) {
-                    continue;
-                }
-                let xq = norm(dq.keypoint.x, dq.keypoint.y);
-                let l = e.transpose() * xq;
-                let lxy2 = l.x * l.x + l.y * l.y;
-                let mut best = (u32::MAX, usize::MAX);
-                let mut second = u32::MAX;
-                for (ti, xt, ea_xy2) in &old_free {
-                    let num = xt.dot(&l).powi(2);
-                    if sampson_rejected_for_every_candidate(num, ea_xy2_max, lxy2, epi_thr) {
-                        continue;
-                    }
-                    if sampson_precomputed(xt, &l, *ea_xy2) > epi_thr {
-                        continue;
-                    }
-                    let d = hamming_distance(&dq.data, &old.descriptors.descriptors[*ti].data);
-                    if d < best.0 {
-                        second = best.0;
-                        best = (d, *ti);
-                    } else if d < second {
-                        second = d;
-                    }
-                }
-                if best.0 > MAX_TRIANGULATION_HAMMING {
-                    continue;
-                }
-                if second != u32::MAX && best.0 as f64 > TRIANGULATION_RATIO * second as f64 {
-                    continue;
-                }
-                let slot = &mut best_for_old[best.1];
-                if slot.is_none_or(|(d, _)| best.0 < d) {
-                    *slot = Some((best.0, qi));
-                }
-            }
-            let pairs: Vec<(usize, usize)> = best_for_old
-                .iter()
-                .enumerate()
-                .filter_map(|(ti, s)| s.map(|(_, qi)| (ti, qi)))
-                .collect();
-            (pairs, new_pose, old_pose, new.id, old.id)
-        };
-        if pairs.is_empty() {
-            continue;
-        }
-
-        let (pts_old, pts_new, n_old, n_new, desc) = {
-            let new = new_kf.read().unwrap_or_else(|e| e.into_inner());
-            let old = old_kf.read().unwrap_or_else(|e| e.into_inner());
-            let px = |d: &Descriptors, i: usize| {
-                let kp = d.descriptors[i].keypoint;
-                Point2::new(kp.x, kp.y)
+    let others: Vec<usize> = same_part
+        .into_iter()
+        .rev()
+        .skip(1)
+        .take(neighbours)
+        .collect();
+    let new_view: &KeyFrame = &new;
+    let matches: Vec<Vec<(usize, View)>> = others
+        .par_iter()
+        .map(|&old_idx| {
+            let Some(old_depth) = keyframe_median_depth(map, old_idx) else {
+                return Vec::new();
             };
-            let pts_old: Vec<Point2<f64>> = pairs
-                .iter()
-                .map(|&(ti, _)| px(&old.descriptors, ti))
-                .collect();
-            let pts_new: Vec<Point2<f64>> = pairs
-                .iter()
-                .map(|&(_, qi)| px(&new.descriptors, qi))
-                .collect();
-            let to_n = |p: &Point2<f64>| Point2::new((p.x - k.cx) / k.fx, (p.y - k.cy) / k.fy);
-            let n_old: Vec<Point2<f64>> = pts_old.iter().map(to_n).collect();
-            let n_new: Vec<Point2<f64>> = pts_new.iter().map(to_n).collect();
-            let desc: Vec<Vec<u8>> = pairs
-                .iter()
-                .map(|&(_, qi)| new.descriptors.descriptors[qi].data.clone())
-                .collect();
-            (pts_old, pts_new, n_old, n_new, desc)
-        };
-        let Ok(tri) = triangulate_points(
-            &projection_matrix(&old_pose),
-            &projection_matrix(&new_pose),
-            &n_old,
-            &n_new,
-        ) else {
+            let old = map.keyframes[old_idx]
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            // Too short a baseline for this pair to triangulate anything.
+            let baseline = (new_view.pose.position - old.pose.position).norm() as f64;
+            if baseline / old_depth < 0.01 {
+                return Vec::new();
+            }
+            epipolar_matches(k, new_view, &old)
+                .into_iter()
+                .map(|(qi, ti)| (qi, View::new(&old, ti)))
+                .collect()
+        })
+        .collect();
+    for (qi, view) in matches.into_iter().flatten() {
+        tracks[qi].push(view);
+    }
+    let mut found = Vec::new();
+    for (qi, track) in tracks.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+        let first = View::new(&new, qi);
+        let Some((x, views)) = triangulate_track(k, &first, track) else {
             continue;
         };
-
-        let c_old = old_pose.inverse().translation;
-        let c_new = new_pose.inverse().translation;
-        let cos_min = MIN_TRIANGULATION_PARALLAX_DEG.to_radians().cos();
-        let mut new_w = new_kf.write().unwrap_or_else(|e| e.into_inner());
-        let mut old_w = old_kf.write().unwrap_or_else(|e| e.into_inner());
-        for (j, x) in tri.iter().enumerate() {
-            let x = x.coords;
-            if !(x.x.is_finite() && x.y.is_finite() && x.z.is_finite()) {
-                continue;
-            }
-            if reprojection_px(k, &old_pose, &x, &pts_old[j]) > TRIANGULATION_REPROJ_PX
-                || reprojection_px(k, &new_pose, &x, &pts_new[j]) > TRIANGULATION_REPROJ_PX
-            {
-                // Also rejects points behind either camera.
-                continue;
-            }
-            let (a, b) = (x - c_old, x - c_new);
-            if a.dot(&b) / (a.norm() * b.norm()) > cos_min {
-                continue;
-            }
-            let (ti, qi) = pairs[j];
-            let idx = map.points.len();
-            let mut mp = MapPoint::new(idx as u64, Point3::from(x.cast::<f32>()), desc[j].clone());
-            mp.observations.push((old_id, ti));
-            mp.observations.push((new_id, qi));
-            map.add_point(mp);
-            old_w.map_points[ti] = Some(idx as u64);
-            new_w.map_points[qi] = Some(idx as u64);
-            created.push(idx);
+        let usual = first.centre + (x - first.centre).normalize() * usual_depth;
+        if widest_parallax(k, &x, &views) < MIN_PARALLAX_SIGMAS
+            || widest_parallax(k, &usual, &views) < MIN_USUAL_PARALLAX_SIGMAS
+        {
+            continue;
         }
+        let seen: Vec<_> = views.iter().map(|v| (v.keyframe, v.feature)).collect();
+        found.push((x, new.descriptors.descriptors[qi].data.clone(), seen));
+    }
+    drop(new);
+
+    let mut created = Vec::new();
+    for (x, descriptor, seen) in found {
+        let idx = map.points.len();
+        let mut mp = MapPoint::new(idx as u64, Point3::from(x.cast::<f32>()), descriptor);
+        for (kf, feature) in seen {
+            let mut kf_w = map.keyframes[kf].write().unwrap_or_else(|e| e.into_inner());
+            kf_w.map_points[feature] = Some(idx as u64);
+            mp.observations.push((kf as u64, feature));
+        }
+        map.add_point(mp);
+        created.push(idx);
     }
     created
 }
@@ -1095,10 +1470,13 @@ mod tests {
         let mut long = [0u8; 32];
         long[8..].fill(0xff);
         let d = hamming_distance(&short, &long);
-        assert!(
-            d > FUSE_HAMMING && d > MAX_TRIANGULATION_HAMMING && d > MAX_PROJECTION_HAMMING,
-            "mixed-length Hamming was {d}, under the fusion and triangulation caps"
-        );
+        for cap in [
+            FUSE_HAMMING,
+            MAX_TRIANGULATION_HAMMING,
+            MAX_PROJECTION_HAMMING,
+        ] {
+            assert!(d > cap, "mixed-length Hamming was {d}, not above {cap}");
+        }
     }
 
     /// Two in-window keypoints with the same descriptor sit in different
@@ -1317,6 +1695,303 @@ mod tests {
                         "the gate dropped a point whose Sampson distance is {exact} (threshold {thr})"
                     );
                 }
+            }
+        }
+    }
+
+    /// Things in a room, a camera that sees them with noise, and a map of what it saw.
+    struct Room {
+        k: CameraIntrinsics,
+        things: Vec<Vector3<f64>>,
+        looks: Vec<Vec<u8>>,
+        random: Box<dyn FnMut() -> f64>,
+        map: WorldMap,
+    }
+
+    impl Room {
+        /// Three metres deep in the mean. The map has the first `known` things.
+        fn new(things: usize, known: usize) -> Self {
+            let mut state = 7u64;
+            let mut random: Box<dyn FnMut() -> f64> = Box::new(move || {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as f64 / 2f64.powi(31)
+            });
+            let things: Vec<_> = (0..things)
+                .map(|_| {
+                    let z = 2.0 + 2.0 * random();
+                    Vector3::new(z * (random() - 0.5), 0.8 * z * (random() - 0.5), z)
+                })
+                .collect();
+            let mut look = || (0..32).map(|_| (256.0 * random()) as u8).collect();
+            let looks: Vec<Vec<u8>> = things.iter().map(|_| look()).collect();
+            let mut map = WorldMap::new();
+            for (x, look) in things.iter().zip(&looks).take(known) {
+                map.add_point(MapPoint::new(0, x.cast::<f32>().into(), look.clone()));
+            }
+            Self {
+                k: CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480),
+                things,
+                looks,
+                random,
+                map,
+            }
+        }
+
+        /// What the camera sees: feature `i` is thing `i`, on the pyramid level where a
+        /// pixel has the size `sigma`.
+        fn see(&mut self, pose: &Pose, sigma: f64) -> Descriptors {
+            let mut frame = Descriptors::new();
+            for (x, look) in self.things.iter().zip(&self.looks) {
+                let uv = project(&self.k, pose, x).expect("in front of the camera");
+                let mut noise = || (0..12).map(|_| (self.random)()).sum::<f64>() - 6.0;
+                let mut at = KeyPoint::new(uv.x + sigma * noise(), uv.y + sigma * noise());
+                at.size = 31.0 * sigma;
+                frame.push(Descriptor::new(look.clone(), at));
+            }
+            frame
+        }
+
+        /// Make a keyframe of it, linked to the points of the map at the start.
+        fn keep(&mut self, pose: &Pose, frame: Descriptors, known: usize) {
+            let id = self.map.keyframes.len() as u64;
+            let c2w = pose.inverse();
+            let typed = TypedPose::new(
+                Point3::from(c2w.translation.cast::<f32>()),
+                c2w.rotation_matrix().cast::<f32>(),
+                FrameConvention::opencv(),
+            );
+            let mut kf = KeyFrame::new(id, typed, KeyPoints { keypoints: vec![] }, frame);
+            kf.map_points = vec![None; self.things.len()];
+            for (i, link) in kf.map_points.iter_mut().enumerate().take(known) {
+                *link = Some(i as u64);
+                write_point(&self.map, i).observations.push((id, i));
+            }
+            self.map.keyframes.push(Arc::new(RwLock::new(kf)));
+        }
+
+        /// The median of how many times too far away the new points are, seen from the
+        /// origin.
+        fn depth_ratio(&self, created: &[usize]) -> f64 {
+            let mut ratios: Vec<f64> = created
+                .iter()
+                .map(|&i| {
+                    let p = read_point(&self.map, i);
+                    let thing = p.observations[0].1;
+                    f64::from(p.world_pos.z) / self.things[thing].z
+                })
+                .collect();
+            ratios.sort_by(f64::total_cmp);
+            ratios[ratios.len() / 2]
+        }
+    }
+
+    fn moved(x: f64) -> Pose {
+        Pose::new(Matrix3::identity(), Vector3::new(-x, 0.0, 0.0))
+    }
+
+    /// While the camera has hardly moved, noise decides which points seem to have
+    /// parallax, and those are too close.
+    #[test]
+    fn new_points_wait_until_their_depth_is_not_a_matter_of_luck() {
+        let known = 40;
+        let mut room = Room::new(500, known);
+        for x in [0.0, 0.04] {
+            let frame = room.see(&moved(x), 2.0);
+            room.keep(&moved(x), frame, known);
+        }
+        let k = room.k;
+        let created = triangulate_new_points(&k, &mut room.map, 20);
+        assert!(
+            created.is_empty() || (room.depth_ratio(&created) - 1.0).abs() < 0.05,
+            "{} points at {:.2} times their depth",
+            created.len(),
+            room.depth_ratio(&created)
+        );
+
+        let frame = room.see(&moved(0.2), 2.0);
+        room.keep(&moved(0.2), frame, known);
+        let created = triangulate_new_points(&k, &mut room.map, 20);
+        assert!(created.len() > 100, "{} points", created.len());
+        let ratio = room.depth_ratio(&created);
+        assert!((ratio - 1.0).abs() < 0.05, "{ratio:.2} times their depth");
+        assert_links(&room.map);
+    }
+
+    /// All keyframes that show a new point observe it, but not one that has something
+    /// else there that looks the same.
+    #[test]
+    fn a_new_point_is_seen_by_every_keyframe_that_agrees() {
+        let known = 20;
+        let mut room = Room::new(120, known);
+        let k = room.k;
+        for i in 0..5 {
+            let pose = moved(0.1 * i as f64);
+            let mut frame = room.see(&pose, 1.0);
+            if i == 2 {
+                for d in &mut frame.descriptors[known..] {
+                    d.keypoint.x += 15.0;
+                }
+            }
+            room.keep(&pose, frame, known);
+        }
+        let created = triangulate_new_points(&k, &mut room.map, 20);
+        assert!(created.len() > 60, "{} points", created.len());
+        let (mut seen, mut wrong) = (0, 0);
+        for &i in &created {
+            let p = read_point(&room.map, i);
+            wrong += usize::from(p.observations.iter().any(|&(kf, _)| kf == 2));
+            seen += p.observations.len();
+        }
+        // Noise makes a few of the right ones disagree.
+        assert!(wrong * 20 < created.len(), "{wrong} of {}", created.len());
+        assert!(seen as f64 > 3.0 * created.len() as f64, "{seen}");
+        assert_links(&room.map);
+    }
+
+    /// How many degrees off the pose of a frame is, without and with the features that
+    /// have no map point, when the points that are left are in a corner of the image. One
+    /// in `wrong` of the other features is something else that looks the same.
+    fn turn_error(wrong: usize) -> (f64, f64) {
+        let known = 12;
+        let mut room = Room::new(300, known);
+        let k = room.k;
+        for (i, x) in room.things.iter_mut().take(known).enumerate() {
+            *x = Vector3::new(-0.45 + 0.02 * (i % 4) as f64, 0.02 * (i / 4) as f64, 1.0) * 3.0;
+            write_point(&room.map, i).world_pos = Point3::from(x.cast::<f32>());
+        }
+        let frame = room.see(&Pose::identity(), 1.0);
+        room.keep(&Pose::identity(), frame, known);
+        let turn = UnitQuaternion::from_euler_angles(0.01, 0.05, -0.02);
+        let truth = Pose::from_quat_translation(turn, Vector3::new(0.03, 0.02, 0.0));
+        let start = Pose::from_quat_translation(
+            UnitQuaternion::from_euler_angles(0.004, -0.004, 0.004) * turn,
+            truth.translation,
+        );
+        let pairs: Vec<_> = (0..known).map(|i| (i, i)).collect();
+        let off = |pose: Pose| (pose.rotation * turn.inverse()).angle().to_degrees();
+
+        let (mut without, mut with) = (0.0, 0.0);
+        for _ in 0..8 {
+            let mut frame = room.see(&truth, 1.0);
+            for i in (known..frame.len()).step_by(wrong) {
+                let (sin, cos) = (i as f64).sin_cos();
+                frame.descriptors[i].keypoint.x += 12.0 * cos;
+                frame.descriptors[i].keypoint.y += 12.0 * sin;
+            }
+            let seen = sightings(&room.map, &frame, &[], &pairs);
+            let mapped: Vec<bool> = (0..frame.len()).map(|i| i < known).collect();
+            let rays = unmapped_rays(&k, &room.map, &frame, &mapped, &start, 0);
+            assert!(rays.len() > 200, "{} rays", rays.len());
+            without += off(refine_pose(&k, &start, &seen, 5.0).0) / 8.0;
+            with += off(refine_pose_with_rays(&k, &start, &seen, &rays, 5.0).0) / 8.0;
+        }
+        (without, with)
+    }
+
+    #[test]
+    fn features_without_a_point_hold_the_direction_of_the_camera() {
+        for wrong in [usize::MAX, 10] {
+            let (without, with) = turn_error(wrong);
+            assert!(
+                with < 0.1 * without,
+                "{with:.3} degrees off, {without:.3} without them"
+            );
+        }
+    }
+
+    /// A point seen from almost one place only may be anywhere along the ray, and says
+    /// nothing about the way of the camera along it.
+    #[test]
+    fn a_point_of_unknown_depth_does_not_pull_the_camera() {
+        let known = 60;
+        let mut room = Room::new(known, known);
+        let k = room.k;
+        for x in [0.0, 0.01, 0.3] {
+            let frame = room.see(&moved(x), 1.0);
+            room.keep(&moved(x), frame, known);
+        }
+        // Half of the points were not seen from the side, and are too close.
+        for i in 0..known / 2 {
+            let mut p = write_point(&room.map, i);
+            p.observations.retain(|&(kf, _)| kf != 2);
+            p.world_pos = Point3::from(0.8 * p.world_pos.coords);
+        }
+        let truth = moved(0.15);
+        let frame = room.see(&truth, 1.0);
+        let pairs: Vec<_> = (0..known).map(|i| (i, i)).collect();
+        let mut seen = sightings(&room.map, &frame, &[], &pairs);
+        let off = |seen: &[Sighting]| {
+            let pose = refine_pose(&k, &truth, seen, 50.0).0;
+            (pose.inverse().translation - truth.inverse().translation).norm()
+        };
+        let without = off(&seen);
+        for (s, &(point, _)) in seen.iter_mut().zip(&pairs) {
+            s.spread = point_spread(&k, &room.map, point);
+        }
+        let with = off(&seen);
+        assert!(
+            with < 0.01 && with < 0.3 * without,
+            "{with:.4} m off, {without:.4} m if the points count as known"
+        );
+    }
+
+    /// A feature that is where the frame sees the thing has no residual, and beside it
+    /// the gradients are those of finite differences: next to the epipolar line, beyond
+    /// infinity, and closer than anything can be.
+    #[test]
+    fn the_gradients_of_a_ray_match_finite_differences() {
+        let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+        let pose = |r: [f64; 3], t: [f64; 3]| {
+            Pose::from_quat_translation(
+                UnitQuaternion::from_euler_angles(r[0], r[1], r[2]),
+                Vector3::from(t),
+            )
+        };
+        let from = pose([0.1, -0.2, 0.05], [0.2, 0.1, -0.3]);
+        let at = pose([0.12, -0.1, 0.02], [0.05, 0.12, -0.2]);
+        let old = Vector3::new(0.3, -0.2, 1.0);
+        let seen = |inverse_depth: f64| {
+            let across = at.rotation * from.rotation.inverse();
+            let t = at.translation - across * from.translation;
+            let c = across * old + inverse_depth * t;
+            c / c.z
+        };
+        let ray = |new| Ray {
+            from,
+            old,
+            new,
+            sigma: 1.5,
+            nearest: 0.5,
+            weight: 1.0,
+        };
+        for inverse_depth in [0.0, 0.5, 2.0] {
+            assert!(ray(seen(inverse_depth)).error(&k, &at) < 1e-9);
+        }
+
+        for inverse_depth in [0.5, -1.0, 3.0] {
+            let ray = ray(seen(inverse_depth) + Vector3::new(1.0, -2.0, 0.0) / 500.0);
+            let half = |pose: &Pose| 0.5 * ray.error(&k, pose).powi(2);
+            assert!(half(&at) > 0.1);
+            let [a, b] = ray.residuals(&k, &at).unwrap();
+            let gradient = a.0 * a.1 + b.0 * b.1;
+            for i in 0..6 {
+                let moved = |by: f64| {
+                    let mut d = Vector6::zeros();
+                    d[i] = by;
+                    let turn = UnitQuaternion::from_scaled_axis(d.fixed_rows::<3>(0).into_owned());
+                    Pose::from_quat_translation(
+                        turn * at.rotation,
+                        at.translation + d.fixed_rows::<3>(3),
+                    )
+                };
+                let numeric = (half(&moved(1e-6)) - half(&moved(-1e-6))) / 2e-6;
+                assert!(
+                    (numeric - gradient[i]).abs() < 1e-4 * gradient.norm(),
+                    "{inverse_depth} {i}: {numeric} but {}",
+                    gradient[i]
+                );
             }
         }
     }
