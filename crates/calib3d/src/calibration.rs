@@ -4,7 +4,7 @@
 //! and refinement of calibration results through iterative optimization.
 
 use crate::Result;
-use crate::calibration_solver::{self, Camera, Fixed};
+use crate::calibration_solver::{self, Camera, Fixed, Views};
 use cv_core::{
     CameraIntrinsics, Distortion, ExtendedDistortion, FisheyeDistortion, LensModel, Pose,
 };
@@ -123,7 +123,7 @@ pub fn calibrate_camera_planar_with_options(
 }
 
 /// Bound on the refinement, which stops by itself when it has converged.
-const MAX_ITERATIONS: usize = 300;
+pub(crate) const MAX_ITERATIONS: usize = 300;
 
 /// The start of [`calibrate_camera_planar_with_options`], without distortion.
 fn closed_form_calibration(
@@ -437,8 +437,8 @@ pub fn calibrate_camera_fisheye(
     let mut best: Option<CameraCalibrationResult<FisheyeDistortion>> = None;
     let mut failure = None;
     for (intrinsics, lens) in starts {
-        let attempt = fisheye_extrinsics(object_points, image_points, &intrinsics, &lens).and_then(
-            |extrinsics| {
+        let attempt =
+            board_poses(object_points, image_points, &intrinsics, &lens).and_then(|extrinsics| {
                 let start = CameraCalibrationResult {
                     intrinsics,
                     extrinsics,
@@ -446,8 +446,7 @@ pub fn calibrate_camera_fisheye(
                     rms_reprojection_error: f64::INFINITY,
                 };
                 refine_calibration(&start, object_points, image_points, &fixed, MAX_ITERATIONS)
-            },
-        );
+            });
         match attempt {
             Ok(result) if is_valid_camera_calibration(&result) => {
                 if best.as_ref().is_none_or(|b| {
@@ -468,15 +467,15 @@ pub fn calibrate_camera_fisheye(
 }
 
 /// The pose of every planar view under a given fisheye camera.
-fn fisheye_extrinsics(
+pub(crate) fn board_poses<L: LensModel>(
     object_points: &[Vec<Point3<f64>>],
     image_points: &[Vec<Point2<f64>>],
     intrinsics: &CameraIntrinsics,
-    lens: &FisheyeDistortion,
+    lens: &L,
 ) -> Result<Vec<Pose>> {
     if intrinsics.try_inverse_matrix().is_none() {
         return Err(cv_core::Error::InvalidInput(
-            "calibrate_camera_fisheye: the initial camera has no focal length".into(),
+            "the camera has no focal length".into(),
         ));
     }
     object_points
@@ -701,7 +700,7 @@ pub fn refine_camera_calibration_iterative_with_options(
 
 /// The parameters that `options` fixes. The lens entries fit the models whose
 /// coefficients start with k1, k2, p1, p2, k3.
-fn fixed_parameters(options: &CameraCalibrationOptions) -> Fixed {
+pub(crate) fn fixed_parameters(options: &CameraCalibrationOptions) -> Fixed {
     let mut fixed = Fixed {
         focal: options.fix_focal_length,
         aspect: options
@@ -770,8 +769,10 @@ fn refine_calibration<L: LensModel>(
             lens: initial.distortion,
             poses: initial.extrinsics.clone(),
         },
-        object_points,
-        image_points,
+        Views {
+            object: object_points,
+            image: image_points,
+        },
         fixed,
         max_iters,
     );
@@ -986,7 +987,7 @@ fn extrinsics_from_homography(k_inv: &Matrix3<f64>, h: &Matrix3<f64>) -> Result<
 
 /// Compute RMS reprojection error, accounting for lens distortion when present.
 #[allow(clippy::type_complexity)]
-fn compute_rms_reprojection<L: LensModel>(
+pub(crate) fn compute_rms_reprojection<L: LensModel>(
     intrinsics: &CameraIntrinsics,
     extrinsics: &[Pose],
     distortion: &L,

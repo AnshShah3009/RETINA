@@ -107,10 +107,12 @@ pub use multiview::{
 
 pub mod stereo;
 pub use stereo::{
-    StereoCalibrationFileReport, StereoCalibrationResult, StereoRectifyMatrices,
-    stereo_calibrate_from_chessboard_files, stereo_calibrate_from_chessboard_files_with_options,
-    stereo_calibrate_from_chessboard_images, stereo_calibrate_from_chessboard_images_with_options,
-    stereo_calibrate_planar, stereo_calibrate_planar_with_options, stereo_rectify_matrices,
+    StereoCalibrationFileReport, StereoCalibrationResult, StereoRectification,
+    StereoRectifyMatrices, StereoRectifyOptions, stereo_calibrate_from_chessboard_files,
+    stereo_calibrate_from_chessboard_files_with_options, stereo_calibrate_from_chessboard_images,
+    stereo_calibrate_from_chessboard_images_with_options, stereo_calibrate_lens,
+    stereo_calibrate_planar, stereo_calibrate_planar_with_options, stereo_rectify,
+    stereo_rectify_fisheye, stereo_rectify_matrices,
 };
 
 pub mod stereo_matching;

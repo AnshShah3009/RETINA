@@ -17,6 +17,12 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   be dropped.
 - `cv_sfm::mapper` joins maps that share a view at a fast turn but hardly a landmark in it,
   by a vote of all their landmarks on the scale.
+- `cv_native.stereo`: depth from two cameras in Python. Stereo calibration and
+  rectification for perspective and fisheye lenses, semi-global matching, and points from
+  a disparity map.
+- `cv-calib3d`: `stereo_calibrate_lens` for any lens model, with fixed or refined cameras;
+  `stereo_rectify` and `stereo_rectify_fisheye`, which fit the view to the lenses as
+  `cv2.stereoRectify` does; `reproject_disparity` and `filter_speckles`.
 - `cv_native.calib`: calibration in Python. Chessboards, camera and fisheye calibration,
   undistortion, PnP, homography, fundamental and essential matrix, triangulation.
 - `cv_native.sfm`: structure from motion in Python. `map_views` takes what the feature
@@ -164,6 +170,21 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - `cv-core`: `hamming_distance`, eight bytes at a time.
 
 ### Changed
+
+- **Breaking:** `cv_calib3d::SgmMatcher` is new. It compares census transforms, gives
+  disparities with fractions, and reports NaN where it does not trust a match. On 27
+  Middlebury scenes that played no part in choosing its parameters, 4.6 % of its disparities
+  are off by more than one pixel (the best mode of `cv2.StereoSGBM`: 6.3 %). It leaves more
+  pixels out, 8 % against 5 %, mostly on surfaces with little texture;
+  `uniqueness_ratio: 0` fills most of them. On the 2014 training set it went from 49 % wrong
+  in 540 ms to 9.5 % in 15 ms. `p1` and `p2` now count differing census bits, and the field
+  `paths` is gone: there are always eight.
+- **Breaking:** `BlockMatcher` reports NaN instead of -1 for a pixel without a match. With a
+  negative range -1 is also a disparity. `disparity_to_depth` and `disparity_to_pointcloud`
+  accept every positive disparity, no longer only those from 0.5.
+- `stereo_calibrate_planar` and the functions built on it fit both cameras and the pose
+  between them to all points at once. `StereoCalibrationResult` has the new field
+  `rms_reprojection_error`.
 
 - `cv-slam` closes loops in the background, and no frame waits for it any more. The map is
   corrected a fixed number of frames after a loop was found, so results stay

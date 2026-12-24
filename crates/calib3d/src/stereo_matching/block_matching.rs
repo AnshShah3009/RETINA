@@ -10,7 +10,9 @@ use image::GrayImage;
 use rayon::prelude::*;
 use wide::*;
 
-/// Block matching stereo matcher
+/// Block matching stereo matcher.
+///
+/// A pixel without a match is NaN in the result.
 pub struct BlockMatcher {
     pub block_size: usize,
     pub min_disparity: i32,
@@ -133,7 +135,7 @@ impl StereoMatcherCtx for BlockMatcher {
                         return;
                     }
                     for x in half_block..width - half_block {
-                        let best_disparity = self.find_best_disparity(
+                        row[x as usize] = self.find_best_disparity(
                             left_data,
                             right_data,
                             width_usize,
@@ -143,7 +145,6 @@ impl StereoMatcherCtx for BlockMatcher {
                             &sat_l,
                             &sat_r,
                         );
-                        row[x as usize] = best_disparity as f32;
                     }
                 });
         });
@@ -236,15 +237,25 @@ impl BlockMatcher {
             .as_slice()
             .ok_or_else(|| cv_hal::Error::MemoryError("Failed to get CPU slice".into()))?
             .to_vec();
-        // The kernel writes -1 where the window does not fit; `DisparityMap`
-        // has NaN there, and -1 only for a pixel that was searched in vain.
+        // The kernel writes -1, which can also be a disparity, where it had
+        // nothing to compare: in the frame that the window does not cover and
+        // in columns whose matches all lie outside the right image.
         let half = window / 2;
+        let last = (width - 1 - half) as i64;
+        let matched = |x: usize| {
+            let (x, half) = (x as i64, half as i64);
+            let first = (x - last).max(i64::from(self.min_disparity));
+            (half..=last).contains(&x) && first <= (x - half).min(i64::from(self.max_disparity))
+        };
         for (y, row) in data.chunks_exact_mut(width).enumerate() {
             if y < half || y >= height - half {
                 row.fill(f32::NAN);
-            } else {
-                row[..half].fill(f32::NAN);
-                row[width - half..].fill(f32::NAN);
+                continue;
+            }
+            for (x, d) in row.iter_mut().enumerate() {
+                if !matched(x) {
+                    *d = f32::NAN;
+                }
             }
         }
 
@@ -268,12 +279,12 @@ impl BlockMatcher {
         half_block: i32,
         sat_l: &[u64],
         sat_r: &[u64],
-    ) -> i32 {
+    ) -> f32 {
         // Clamp disparity search so all right-image accesses stay in-bounds.
         let min_valid = (x + half_block - (width as i32 - 1)).max(self.min_disparity);
         let max_valid = (x - half_block).min(self.max_disparity);
         if min_valid > max_valid {
-            return -1;
+            return f32::NAN;
         }
 
         let mut best_disparity = self.min_disparity;
@@ -297,9 +308,9 @@ impl BlockMatcher {
         // Uniqueness check
         if second_best_cost < best_cost * (1.0 + self.uniqueness_ratio) {
             // Ambiguous match
-            -1
+            f32::NAN
         } else {
-            best_disparity
+            best_disparity as f32
         }
     }
 
@@ -531,11 +542,6 @@ impl BlockMatcher {
             return;
         }
         if min_d > max_d {
-            for y in half..h - half {
-                for x in half..w - half {
-                    out[y * w + x] = -1.0;
-                }
-            }
             return;
         }
 
@@ -619,7 +625,7 @@ impl BlockMatcher {
                     }
                     for x in half..w - half {
                         out_row[x] = if !tested[x] {
-                            -1.0
+                            f32::NAN
                         } else {
                             let best_cost = best[x] as f32 / count;
                             let second_cost = if second[x] == u64::MAX {
@@ -628,7 +634,7 @@ impl BlockMatcher {
                                 second[x] as f32 / count
                             };
                             if second_cost < best_cost * (1.0 + uniq) {
-                                -1.0
+                                f32::NAN
                             } else {
                                 best_d[x] as f32
                             }
@@ -748,7 +754,6 @@ mod tests {
                 let max_valid = (x - half).min(max_d);
                 let idx = (y as usize) * stride + x as usize;
                 if min_valid > max_valid {
-                    out[idx] = -1.0;
                     continue;
                 }
                 let mut best_d = min_d;
@@ -778,7 +783,7 @@ mod tests {
                     }
                 }
                 out[idx] = if second < best_cost * (1.0 + uniqueness_ratio) {
-                    -1.0
+                    f32::NAN
                 } else {
                     best_d as f32
                 };

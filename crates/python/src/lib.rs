@@ -17,6 +17,7 @@ mod runtime;
 mod sfm;
 mod signal;
 mod slam;
+mod stereo;
 mod video;
 
 use pyo3::prelude::*;
@@ -37,6 +38,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     submodule(m, "geometry", geometry::register)?;
     submodule(m, "calib", calib::register)?;
     submodule(m, "slam", slam::register)?;
+    submodule(m, "stereo", stereo::register)?;
     submodule(m, "sfm", sfm::register)?;
     submodule(m, "optimize", optimize::register)?;
     submodule(m, "signal", signal::register)?;

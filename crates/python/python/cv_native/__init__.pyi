@@ -9,6 +9,7 @@ from . import runtime as runtime
 from . import sfm as sfm
 from . import signal as signal
 from . import slam as slam
+from . import stereo as stereo
 from . import video as video
 
 __all__ = [
@@ -24,6 +25,7 @@ __all__ = [
     "sfm",
     "signal",
     "slam",
+    "stereo",
     "video",
 ]
 

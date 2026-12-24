@@ -9,6 +9,7 @@ pub mod block_matching;
 pub mod depth;
 pub mod rectification;
 pub mod sgm;
+mod speckles;
 
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -17,6 +18,7 @@ pub use block_matching::*;
 pub use depth::*;
 pub use rectification::*;
 pub use sgm::*;
+pub use speckles::filter_speckles;
 
 #[cfg(feature = "gpu")]
 pub use gpu::*;

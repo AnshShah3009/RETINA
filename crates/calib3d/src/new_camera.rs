@@ -66,7 +66,7 @@ pub fn get_optimal_new_camera_matrix<L: LensModel>(
         }
     }
 
-    let (inner, outer) = undistorted_border(intrinsics, lens, image_size)?;
+    let (inner, outer) = undistorted_border(intrinsics, lens, image_size, &Matrix3::identity())?;
     let last = [f64::from(new_size.0) - 1.0, f64::from(new_size.1) - 1.0];
     // Focal lengths and principal point.
     let (f, c) = if center_principal_point {
@@ -105,31 +105,7 @@ pub fn get_optimal_new_camera_matrix<L: LensModel>(
         ));
     }
 
-    let mut from = [0.0; 2];
-    let mut size = [0.0; 2];
-    for i in 0..2 {
-        let (low, high) = (inner.min[i] * f[i] + c[i], inner.max[i] * f[i] + c[i]);
-        let pixels = last[i] + 1.0;
-        // Room for the round trip through the matrix, for edges that lie on a
-        // pixel centre.
-        let slack = [1.0, pixels, c[i].abs(), low.abs(), high.abs()]
-            .into_iter()
-            .fold(0.0, f64::max)
-            * 64.0
-            * f64::EPSILON;
-        from[i] = (low - slack).ceil().max(0.0);
-        size[i] = (high + slack).floor().min(pixels - 1.0) + 1.0 - from[i];
-    }
-    let valid = if size[0] > 0.0 && size[1] > 0.0 {
-        Rect::new(
-            from[0] as f32,
-            from[1] as f32,
-            size[0] as f32,
-            size[1] as f32,
-        )
-    } else {
-        Rect::default()
-    };
+    let valid = valid_part(&inner, f, c, new_size);
     Ok((camera, valid))
 }
 
@@ -212,13 +188,8 @@ pub fn fisheye_new_camera_matrix(
             .zip([[half_w, 0.0], [w, half_h], [half_w, h], [0.0, half_h]])
     {
         let p = ideal(intrinsics, lens, pixel)?;
-        let r = rectification * nalgebra::Vector3::new(p.x, p.y, 1.0);
-        if !(r.z > 0.0) {
-            return Err(Error::AlgorithmError(
-                "the rectified camera does not see the whole image".into(),
-            ));
-        }
-        *side = [r.x / r.z, r.y / r.z * aspect];
+        let [x, y] = turned(rectification, p)?;
+        *side = [x, y * aspect];
     }
     let bounds = Bounds::around(&sides);
     let mean = [0, 1].map(|i| sides.iter().map(|p| p[i]).sum::<f64>() / 4.0);
@@ -252,7 +223,7 @@ pub fn fisheye_new_camera_matrix(
     ))
 }
 
-fn require_camera(k: &CameraIntrinsics) -> Result<()> {
+pub(crate) fn require_camera(k: &CameraIntrinsics) -> Result<()> {
     let finite = [k.fx, k.fy, k.cx, k.cy].iter().all(|v| v.is_finite());
     if !finite || k.fx.abs() <= 1e-12 || k.fy.abs() <= 1e-12 {
         return Err(Error::InvalidInput(
@@ -263,7 +234,11 @@ fn require_camera(k: &CameraIntrinsics) -> Result<()> {
 }
 
 /// The normalised, undistorted coordinates of a pixel.
-fn ideal<L: LensModel>(k: &CameraIntrinsics, lens: &L, pixel: [f64; 2]) -> Result<Point2<f64>> {
+pub(crate) fn ideal<L: LensModel>(
+    k: &CameraIntrinsics,
+    lens: &L,
+    pixel: [f64; 2],
+) -> Result<Point2<f64>> {
     lens.undistort((pixel[0] - k.cx) / k.fx, (pixel[1] - k.cy) / k.fy)
         .map(|(x, y)| Point2::new(x, y))
         .ok_or_else(|| {
@@ -274,9 +249,52 @@ fn ideal<L: LensModel>(k: &CameraIntrinsics, lens: &L, pixel: [f64; 2]) -> Resul
         })
 }
 
-struct Bounds {
-    min: [f64; 2],
-    max: [f64; 2],
+/// The pixels of an image of `size` that a camera with these focal lengths and
+/// this principal point fills with what lies within `inner`.
+pub(crate) fn valid_part(inner: &Bounds, f: [f64; 2], c: [f64; 2], size: (u32, u32)) -> Rect {
+    let pixels = [f64::from(size.0), f64::from(size.1)];
+    let mut from = [0.0; 2];
+    let mut size = [0.0; 2];
+    for i in 0..2 {
+        let (low, high) = (inner.min[i] * f[i] + c[i], inner.max[i] * f[i] + c[i]);
+        let pixels = pixels[i];
+        // Room for the round trip through the matrix, for edges that lie on a
+        // pixel centre.
+        let slack = [1.0, pixels, c[i].abs(), low.abs(), high.abs()]
+            .into_iter()
+            .fold(0.0, f64::max)
+            * 64.0
+            * f64::EPSILON;
+        from[i] = (low - slack).ceil().max(0.0);
+        size[i] = (high + slack).floor().min(pixels - 1.0) + 1.0 - from[i];
+    }
+    if size[0] > 0.0 && size[1] > 0.0 {
+        Rect::new(
+            from[0] as f32,
+            from[1] as f32,
+            size[0] as f32,
+            size[1] as f32,
+        )
+    } else {
+        Rect::default()
+    }
+}
+
+/// Where a point is for a camera turned by `rotation`.
+pub(crate) fn turned(rotation: &Matrix3<f64>, p: Point2<f64>) -> Result<[f64; 2]> {
+    let r = rotation * nalgebra::Vector3::new(p.x, p.y, 1.0);
+    if !(r.z > 0.0) {
+        return Err(Error::AlgorithmError(
+            "the rectified camera does not see the whole image".into(),
+        ));
+    }
+    Ok([r.x / r.z, r.y / r.z])
+}
+
+/// A rectangle in normalised coordinates.
+pub(crate) struct Bounds {
+    pub min: [f64; 2],
+    pub max: [f64; 2],
 }
 
 impl Bounds {
@@ -296,11 +314,13 @@ impl Bounds {
 }
 
 /// The rectangles inside and around the undistorted image border, in
-/// normalised coordinates. The border is sampled at nine points a side.
-fn undistorted_border<L: LensModel>(
+/// normalised coordinates of a camera turned by `rotation`. The border is
+/// sampled at nine points a side.
+pub(crate) fn undistorted_border<L: LensModel>(
     k: &CameraIntrinsics,
     lens: &L,
     size: (u32, u32),
+    rotation: &Matrix3<f64>,
 ) -> Result<(Bounds, Bounds)> {
     const N: usize = 9;
     let last = [f64::from(size.0) - 1.0, f64::from(size.1) - 1.0];
@@ -316,8 +336,7 @@ fn undistorted_border<L: LensModel>(
                 continue;
             }
             let pixel = [0, 1].map(|i| grid[i] as f64 * (last[i] / (N - 1) as f64));
-            let p = ideal(k, lens, pixel)?;
-            let p = [p.x, p.y];
+            let p = turned(rotation, ideal(k, lens, pixel)?)?;
             for i in 0..2 {
                 if grid[i] == 0 {
                     inner.min[i] = inner.min[i].max(p[i]);

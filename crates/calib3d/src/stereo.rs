@@ -1,9 +1,12 @@
 use crate::calibration::*;
+use crate::calibration_solver::{self, Eye, Fixed, Pair, Views};
 use crate::essential_fundamental::*;
+use crate::new_camera::{fisheye_new_camera_matrix, ideal, require_camera, turned};
+use crate::new_camera::{undistorted_border, valid_part};
 use crate::pattern::find_chessboard_corners;
-use cv_core::{CameraIntrinsics, Pose};
+use cv_core::{CameraIntrinsics, Distortion, Error, FisheyeDistortion, LensModel, Pose, Rect};
 use image::GrayImage;
-use nalgebra::{Matrix3, Matrix3x4, Matrix4, Point2, Point3, Vector3};
+use nalgebra::{Matrix3, Matrix3x4, Matrix4, Point2, Point3, UnitQuaternion, Vector3};
 use std::path::Path;
 
 use crate::Result;
@@ -18,12 +21,15 @@ pub struct StereoRectifyMatrices {
 }
 
 #[derive(Debug, Clone)]
-pub struct StereoCalibrationResult {
-    pub left: CameraCalibrationResult,
-    pub right: CameraCalibrationResult,
+pub struct StereoCalibrationResult<L = Distortion> {
+    pub left: CameraCalibrationResult<L>,
+    pub right: CameraCalibrationResult<L>,
+    /// From the left camera's frame to the right one's.
     pub relative_extrinsics: Pose,
     pub essential_matrix: Matrix3<f64>,
     pub fundamental_matrix: Matrix3<f64>,
+    /// Over the points of both cameras, in pixels.
+    pub rms_reprojection_error: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +54,8 @@ pub fn stereo_calibrate_planar(
     )
 }
 
+/// Calibrates both cameras, first each on its own, then everything together
+/// with the one pose between them.
 pub fn stereo_calibrate_planar_with_options(
     object_points: &[Vec<Point3<f64>>],
     left_image_points: &[Vec<Point2<f64>>],
@@ -81,52 +89,182 @@ pub fn stereo_calibrate_planar_with_options(
         options,
     )?;
 
-    let n = left.extrinsics.len().min(right.extrinsics.len());
-    if n == 0 {
-        return Err(cv_core::Error::AlgorithmError(
-            "stereo_calibrate_planar: no usable extrinsics".to_string(),
+    let fixed = fixed_parameters(&options);
+    calibrate_pair(
+        object_points,
+        [left_image_points, right_image_points],
+        [left, right],
+        [&fixed, &fixed],
+    )
+}
+
+/// The pose between two calibrated cameras that saw the same planar boards at
+/// the same time, `cv2.stereoCalibrate`.
+///
+/// `left` and `right` are the cameras and their lenses; the image sizes may
+/// differ. One view is enough, more make the result better. With
+/// `refine_cameras` their parameters move too, from the given ones, to fit all
+/// points of both cameras best. A lens coefficient that is zero stays zero.
+/// That takes at least three views.
+///
+/// # Errors
+/// Different numbers of views or points, a view with fewer than four points,
+/// points that are not finite or have `z != 0`, or cameras that cannot be
+/// placed.
+pub fn stereo_calibrate_lens<L: LensModel>(
+    object_points: &[Vec<Point3<f64>>],
+    left_image_points: &[Vec<Point2<f64>>],
+    right_image_points: &[Vec<Point2<f64>>],
+    left: (&CameraIntrinsics, &L),
+    right: (&CameraIntrinsics, &L),
+    refine_cameras: bool,
+) -> Result<StereoCalibrationResult<L>> {
+    let views = object_points.len();
+    let least = if refine_cameras { 3 } else { 1 };
+    if views < least || left_image_points.len() != views || right_image_points.len() != views {
+        return Err(Error::InvalidInput(format!(
+            "stereo_calibrate_lens needs the same views, at least {least}, from both cameras; \
+             got {views}, {} and {}",
+            left_image_points.len(),
+            right_image_points.len()
+        )));
+    }
+    for (view, object) in object_points.iter().enumerate() {
+        let images = [&left_image_points[view], &right_image_points[view]];
+        let same = images.iter().all(|image| image.len() == object.len());
+        let finite = object
+            .iter()
+            .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.abs() <= 1e-9)
+            && (images.iter().copied().flatten()).all(|p| p.x.is_finite() && p.y.is_finite());
+        if object.len() < 4 || !same || !finite {
+            return Err(Error::InvalidInput(format!(
+                "stereo_calibrate_lens: view {view} needs at least four finite points with \
+                 z = 0, each seen by both cameras"
+            )));
+        }
+    }
+
+    let sides = [(left, left_image_points), (right, right_image_points)];
+    let mut cameras = Vec::with_capacity(2);
+    for ((intrinsics, lens), image_points) in sides {
+        let extrinsics = board_poses(object_points, image_points, intrinsics, lens)?;
+        cameras.push(CameraCalibrationResult {
+            intrinsics: *intrinsics,
+            extrinsics,
+            distortion: *lens,
+            rms_reprojection_error: 0.0,
+        });
+    }
+    let fixed = [left.1, right.1].map(|lens| {
+        let mut fixed = Fixed {
+            focal: !refine_cameras,
+            center: !refine_cameras,
+            ..Fixed::default()
+        };
+        for (fixed, c) in fixed.lens.iter_mut().zip(lens.coefficients().as_ref()) {
+            *fixed = !refine_cameras || *c == 0.0;
+        }
+        fixed
+    });
+    let (Some(right), Some(left)) = (cameras.pop(), cameras.pop()) else {
+        unreachable!("two cameras went in");
+    };
+    calibrate_pair(
+        object_points,
+        [left_image_points, right_image_points],
+        [left, right],
+        [&fixed[0], &fixed[1]],
+    )
+}
+
+/// Fits the pose between two cameras, the boards and what is free of the
+/// cameras to all points at once, starting from two separate calibrations.
+fn calibrate_pair<L: LensModel>(
+    object: &[Vec<Point3<f64>>],
+    images: [&[Vec<Point2<f64>>]; 2],
+    [left, right]: [CameraCalibrationResult<L>; 2],
+    fixed: [&Fixed; 2],
+) -> Result<StereoCalibrationResult<L>> {
+    // Every view has an opinion on the pose between the cameras. The median
+    // ignores a board whose own pose came out wrong.
+    let each: Vec<Pose> = left
+        .extrinsics
+        .iter()
+        .zip(&right.extrinsics)
+        .map(|(left, right)| right.compose(&left.inverse()))
+        .collect();
+    let reference = each
+        .first()
+        .ok_or_else(|| Error::InvalidInput("stereo calibration without views".into()))?
+        .rotation;
+    let median = |value: &dyn Fn(&Pose) -> f64| {
+        let mut values: Vec<f64> = each.iter().map(value).collect();
+        values.sort_by(f64::total_cmp);
+        0.5 * (values[(values.len() - 1) / 2] + values[values.len() / 2])
+    };
+    let turn = |pose: &Pose| (pose.rotation * reference.inverse()).scaled_axis();
+    let turn = Vector3::from_fn(|i, _| median(&|pose| turn(pose)[i]));
+    let right_from_left = Pose::from_quat_translation(
+        UnitQuaternion::from_scaled_axis(turn) * reference,
+        Vector3::from_fn(|i, _| median(&|pose| pose.translation[i])),
+    );
+
+    let start = Pair {
+        left: Eye {
+            intrinsics: left.intrinsics,
+            lens: left.distortion,
+        },
+        right: Eye {
+            intrinsics: right.intrinsics,
+            lens: right.distortion,
+        },
+        right_from_left,
+        poses: left.extrinsics,
+    };
+    let seen = images.map(|image| Views { object, image });
+    let pair = calibration_solver::minimize_pair(start, seen, fixed, MAX_ITERATIONS);
+
+    let extrinsics = [
+        pair.poses.clone(),
+        (pair.poses.iter())
+            .map(|pose| pair.right_from_left.compose(pose))
+            .collect(),
+    ];
+    let mut cameras = Vec::with_capacity(2);
+    for ((eye, extrinsics), image) in [pair.left, pair.right]
+        .into_iter()
+        .zip(extrinsics)
+        .zip(images)
+    {
+        let rms = compute_rms_reprojection(&eye.intrinsics, &extrinsics, &eye.lens, object, image)?;
+        cameras.push(CameraCalibrationResult {
+            intrinsics: eye.intrinsics,
+            extrinsics,
+            distortion: eye.lens,
+            rms_reprojection_error: rms,
+        });
+    }
+    let (Some(right), Some(left)) = (cameras.pop(), cameras.pop()) else {
+        unreachable!("two cameras went in");
+    };
+    // Both cameras have the same number of points.
+    let rms = (left.rms_reprojection_error).hypot(right.rms_reprojection_error)
+        * std::f64::consts::FRAC_1_SQRT_2;
+    if !rms.is_finite() {
+        return Err(Error::AlgorithmError(
+            "stereo calibration found no pose between the cameras".into(),
         ));
     }
-
-    let mut t_sum = Vector3::zeros();
-    let mut r_sum = Matrix3::<f64>::zeros();
-    for i in 0..n {
-        let r_l = left.extrinsics[i].rotation;
-        let t_l = left.extrinsics[i].translation;
-        let r_r = right.extrinsics[i].rotation;
-        let t_r = right.extrinsics[i].translation;
-
-        // Convert quaternion rotation to matrix for accumulation
-        let r_rel = (r_r * r_l.inverse()).to_rotation_matrix().into_inner();
-        let t_rel = t_r - r_rel * t_l;
-        r_sum += r_rel;
-        t_sum += t_rel;
-    }
-    t_sum /= n as f64;
-
-    let svd = r_sum.svd(true, true);
-    let u = svd.u.ok_or_else(|| {
-        cv_core::Error::AlgorithmError("SVD U missing in stereo_calibrate_planar".to_string())
-    })?;
-    let vt = svd.v_t.ok_or_else(|| {
-        cv_core::Error::AlgorithmError("SVD V^T missing in stereo_calibrate_planar".to_string())
-    })?;
-    let mut r = u * vt;
-    if r.determinant() < 0.0 {
-        r = -r;
-    }
-
-    let relative_extrinsics = Pose::new(r, t_sum);
-    let essential_matrix = essential_from_extrinsics(&relative_extrinsics);
+    let essential_matrix = essential_from_extrinsics(&pair.right_from_left);
     let fundamental_matrix =
         fundamental_from_essential(&essential_matrix, &left.intrinsics, &right.intrinsics);
-
     Ok(StereoCalibrationResult {
         left,
         right,
-        relative_extrinsics,
+        relative_extrinsics: pair.right_from_left,
         essential_matrix,
         fundamental_matrix,
+        rms_reprojection_error: rms,
     })
 }
 
@@ -334,40 +472,7 @@ pub fn stereo_rectify_matrices(
         ));
     }
 
-    // Bouguet's method as OpenCV's `cvStereoRectify` implements it: split the
-    // relative rotation in half between the cameras, then apply one common
-    // rotation that turns the baseline onto the coordinate axis it is already
-    // closest to (x for side-by-side rigs, y for vertical ones), *keeping its
-    // sign*. The previous construction always turned the baseline onto +x, so
-    // a right camera mounted to the left came out rotated 180 deg
-    // (R1 = diag(-1, -1, 1)) and a vertical rig 90 deg, where OpenCV leaves
-    // both unrotated and moves the sign into P2.
-    //
-    // The axis-angle goes through a quaternion: `Rotation3::scaled_axis()` is
-    // NaN for a matrix whose trace rounds above 3, which `R * R^T` of two
-    // parallel cameras often does.
-    let half = nalgebra::UnitQuaternion::from_rotation_matrix(
-        &nalgebra::Rotation3::from_matrix_unchecked(m),
-    )
-    .scaled_axis()
-        * -0.5;
-    let r_r = nalgebra::Rotation3::from_scaled_axis(half).into_inner();
-    let t = r_r * t_rel;
-    let idx = if t.x.abs() > t.y.abs() { 0 } else { 1 };
-    let c = t[idx];
-    let mut uu = Vector3::<f64>::zeros();
-    uu[idx] = if c > 0.0 { 1.0 } else { -1.0 };
-    let ww = t.cross(&uu);
-    let nw = ww.norm();
-    let w_r = if nw > 0.0 {
-        let angle = (c.abs() / t.norm()).clamp(-1.0, 1.0).acos();
-        nalgebra::Rotation3::from_scaled_axis(ww * (angle / nw)).into_inner()
-    } else {
-        Matrix3::identity()
-    };
-    let r1 = w_r * r_r.transpose();
-    let r2 = w_r * r_r;
-    let t_new = r2 * t_rel;
+    let (r1, r2, t_new, idx) = level(&m, &t_rel);
 
     // One focal length for both axes and both cameras, as `cvStereoRectify`
     // does: the smaller of the two cameras' focal lengths on the axis *across*
@@ -414,7 +519,298 @@ pub fn stereo_rectify_matrices(
     Ok(StereoRectifyMatrices { r1, r2, p1, p2, q })
 }
 
-/// Fisheye stereo rectification.
+/// The rotations of the left and the right camera, the position of the left
+/// camera for the turned right one, and the axis it lies on.
+type Leveled = (Matrix3<f64>, Matrix3<f64>, Vector3<f64>, usize);
+
+/// The rotations that make both cameras look the same way, across the line
+/// between them. `x_right = m x_left + t_rel`.
+fn level(m: &Matrix3<f64>, t_rel: &Vector3<f64>) -> Leveled {
+    // Bouguet's method as OpenCV's `cvStereoRectify` implements it: split the
+    // relative rotation in half between the cameras, then apply one common
+    // rotation that turns the baseline onto the coordinate axis it is already
+    // closest to (x for side-by-side rigs, y for vertical ones), *keeping its
+    // sign*. The previous construction always turned the baseline onto +x, so
+    // a right camera mounted to the left came out rotated 180 deg
+    // (R1 = diag(-1, -1, 1)) and a vertical rig 90 deg, where OpenCV leaves
+    // both unrotated and moves the sign into P2.
+    //
+    // The axis-angle goes through a quaternion: `Rotation3::scaled_axis()` is
+    // NaN for a matrix whose trace rounds above 3, which `R * R^T` of two
+    // parallel cameras often does.
+    let half = nalgebra::UnitQuaternion::from_rotation_matrix(
+        &nalgebra::Rotation3::from_matrix_unchecked(*m),
+    )
+    .scaled_axis()
+        * -0.5;
+    let r_r = nalgebra::Rotation3::from_scaled_axis(half).into_inner();
+    let t = r_r * t_rel;
+    let idx = if t.x.abs() > t.y.abs() { 0 } else { 1 };
+    let c = t[idx];
+    let mut uu = Vector3::<f64>::zeros();
+    uu[idx] = if c > 0.0 { 1.0 } else { -1.0 };
+    let ww = t.cross(&uu);
+    let nw = ww.norm();
+    let w_r = if nw > 0.0 {
+        let angle = (c.abs() / t.norm()).clamp(-1.0, 1.0).acos();
+        nalgebra::Rotation3::from_scaled_axis(ww * (angle / nw)).into_inner()
+    } else {
+        Matrix3::identity()
+    };
+    let r1 = w_r * r_r.transpose();
+    let r2 = w_r * r_r;
+    let t_new = r2 * t_rel;
+    (r1, r2, t_new, idx)
+}
+
+/// How to rectify a stereo pair.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StereoRectifyOptions {
+    /// 0 shows only valid pixels, 1 every pixel of both images; `None` keeps
+    /// the scale of the cameras, enlarged as far as `new_size` is larger.
+    pub alpha: Option<f64>,
+    /// Size of the rectified images, by default that of the left camera.
+    pub new_size: Option<(u32, u32)>,
+    /// Gives both cameras the same principal point, so a point far away has a
+    /// disparity of zero. Otherwise each image is centred on its own, which
+    /// shows more of a scene that is close.
+    pub zero_disparity: bool,
+}
+
+impl Default for StereoRectifyOptions {
+    fn default() -> Self {
+        Self {
+            alpha: Some(0.0),
+            new_size: None,
+            zero_disparity: true,
+        }
+    }
+}
+
+/// Matrices of a rectified pair, and the rectangles of the left and right
+/// image that hold only valid pixels.
+#[derive(Debug, Clone)]
+pub struct StereoRectification {
+    pub matrices: StereoRectifyMatrices,
+    pub valid: [Rect; 2],
+}
+
+/// Rectifies a pair of cameras with lenses, `cv2.stereoRectify`: afterwards a
+/// point lies on the same row of both images, or on the same column if one
+/// camera is above the other.
+///
+/// The cameras must carry their image sizes, and `right_from_left` is the pose
+/// that [`stereo_calibrate_lens`] finds. Build the images with
+/// [`init_undistort_rectify_map`](crate::init_undistort_rectify_map).
+///
+/// # Errors
+/// Cameras that are not finite or stand at the same place, empty images, an
+/// `alpha` outside 0 to 1, a lens without an inverse on the border of its
+/// image, or cameras that have to turn so far that nothing is left to show.
+/// For fisheye lenses see [`stereo_rectify_fisheye`].
+pub fn stereo_rectify<L: LensModel>(
+    left: (&CameraIntrinsics, &L),
+    right: (&CameraIntrinsics, &L),
+    right_from_left: &Pose,
+    options: &StereoRectifyOptions,
+) -> Result<StereoRectification> {
+    let (r1, r2, t, axis) = level_cameras([left.0, right.0], right_from_left)?;
+    let new_size = options.new_size.unwrap_or((left.0.width, left.0.height));
+    if new_size.0 < 2 || new_size.1 < 2 {
+        return Err(Error::InvalidInput(
+            "the new images must be at least 2x2".into(),
+        ));
+    }
+    if options.alpha.is_some_and(|a| !(0.0..=1.0).contains(&a)) {
+        return Err(Error::InvalidInput("alpha must be between 0 and 1".into()));
+    }
+    let views = [(left, &r1), (right, &r2)];
+
+    // The scale of the cameras: the focal length across the baseline.
+    let larger = |new: u32, old: u32| f64::from(new) / f64::from(old);
+    let mut f = f64::INFINITY;
+    let mut corners = [[[0.0; 2]; 4]; 2];
+    for (((k, lens), rotation), corners) in views.iter().zip(&mut corners) {
+        let own = if axis == 0 { k.fy } else { k.fx };
+        f = f.min(own.abs() * larger(new_size.0, k.width).min(larger(new_size.1, k.height)));
+        let last = [f64::from(k.width) - 1.0, f64::from(k.height) - 1.0];
+        for (i, corner) in corners.iter_mut().enumerate() {
+            let pixel = [(i % 2) as f64 * last[0], (i / 2) as f64 * last[1]];
+            *corner = turned(rotation, ideal(k, *lens, pixel)?)?;
+        }
+    }
+    // Centre what each camera sees.
+    let last = [f64::from(new_size.0) - 1.0, f64::from(new_size.1) - 1.0];
+    let mut centers = corners.map(|corners| {
+        [0, 1].map(|i| 0.5 * last[i] - f * corners.iter().map(|p| p[i]).sum::<f64>() / 4.0)
+    });
+    share_center(&mut centers, axis, options.zero_disparity);
+
+    let mut inner = Vec::with_capacity(2);
+    let (mut fill, mut show_all) = (0.0f64, f64::INFINITY);
+    for (((k, lens), rotation), c) in views.iter().zip(&centers) {
+        let (inside, outside) = undistorted_border(k, *lens, (k.width, k.height), rotation)?;
+        for i in 0..2 {
+            // Distances from the principal point to both sides of the image.
+            let sides = [c[i], last[i] - c[i]];
+            let reach = |b: &crate::new_camera::Bounds| [-b.min[i], b.max[i]];
+            for ((side, near), far) in sides.into_iter().zip(reach(&inside)).zip(reach(&outside)) {
+                fill = fill.max(positive_ratio(side, near)?);
+                show_all = show_all.min(positive_ratio(side, far)?);
+            }
+        }
+        inner.push(inside);
+    }
+    if let Some(alpha) = options.alpha {
+        f = fill * (1.0 - alpha) + show_all * alpha;
+    }
+    let valid = [0, 1].map(|i| valid_part(&inner[i], [f, f], centers[i], new_size));
+    Ok(StereoRectification {
+        matrices: assemble(r1, r2, t[axis], axis, f, centers),
+        valid,
+    })
+}
+
+/// [`stereo_rectify`] for fisheye lenses, `cv2.fisheye.stereoRectify`.
+///
+/// The scale comes from the middle of each side of the images, so the corners
+/// may lie outside what a flat image can show. `balance` goes from 0, only
+/// valid pixels, to 1, all of them, and `fov_scale` widens the field of view.
+/// The rectangles in the result are empty when a corner of the image has no
+/// place in a flat image.
+///
+/// # Errors
+/// As [`stereo_rectify`], and a side of an image that the turned camera sees at
+/// 90 degrees or more from its axis.
+pub fn stereo_rectify_fisheye(
+    left: (&CameraIntrinsics, &FisheyeDistortion),
+    right: (&CameraIntrinsics, &FisheyeDistortion),
+    right_from_left: &Pose,
+    balance: f64,
+    new_size: Option<(u32, u32)>,
+    zero_disparity: bool,
+    fov_scale: f64,
+) -> Result<StereoRectification> {
+    let (r1, r2, t, axis) = level_cameras([left.0, right.0], right_from_left)?;
+    let new_size = new_size.unwrap_or((left.0.width, left.0.height));
+    let views = [(left, &r1), (right, &r2)];
+    let mut f = f64::INFINITY;
+    let mut centers = [[0.0; 2]; 2];
+    for (((k, lens), rotation), center) in views.iter().zip(&mut centers) {
+        let new = fisheye_new_camera_matrix(
+            k,
+            lens,
+            (k.width, k.height),
+            rotation,
+            balance,
+            Some(new_size),
+            fov_scale,
+        )?;
+        f = f.min(if axis == 0 { new.fy } else { new.fx });
+        *center = [new.cx, new.cy];
+    }
+    share_center(&mut centers, axis, zero_disparity);
+    let valid = [0, 1].map(|i| {
+        let ((k, lens), rotation) = views[i];
+        undistorted_border(k, lens, (k.width, k.height), rotation)
+            .map(|(inner, _)| valid_part(&inner, [f, f], centers[i], new_size))
+            .unwrap_or_default()
+    });
+    Ok(StereoRectification {
+        matrices: assemble(r1, r2, t[axis], axis, f, centers),
+        valid,
+    })
+}
+
+/// [`level`] for cameras that have been checked.
+fn level_cameras(cameras: [&CameraIntrinsics; 2], right_from_left: &Pose) -> Result<Leveled> {
+    for k in cameras {
+        require_camera(k)?;
+        if k.width < 2 || k.height < 2 {
+            return Err(Error::InvalidInput(
+                "stereo rectification needs cameras with an image size".into(),
+            ));
+        }
+    }
+    let (m, t) = (
+        right_from_left.rotation_matrix(),
+        right_from_left.translation,
+    );
+    if !m.iter().chain(t.iter()).all(|v| v.is_finite()) || t.norm() <= 1e-12 {
+        return Err(Error::InvalidInput(
+            "stereo rectification needs two cameras at different, finite places".into(),
+        ));
+    }
+    Ok(level(&m, &t))
+}
+
+/// Rows must agree between the images, and columns too if asked for.
+fn share_center(centers: &mut [[f64; 2]; 2], axis: usize, both: bool) {
+    for i in 0..2 {
+        if both || i != axis {
+            let mean = 0.5 * (centers[0][i] + centers[1][i]);
+            (centers[0][i], centers[1][i]) = (mean, mean);
+        }
+    }
+}
+
+fn positive_ratio(a: f64, b: f64) -> Result<f64> {
+    if a > 0.0 && b > 0.0 {
+        Ok(a / b)
+    } else {
+        Err(Error::AlgorithmError(
+            "the cameras turn too far for a rectified image that both fill".into(),
+        ))
+    }
+}
+
+/// `t` is the distance between the cameras along `axis`, with its sign.
+fn assemble(
+    r1: Matrix3<f64>,
+    r2: Matrix3<f64>,
+    t: f64,
+    axis: usize,
+    f: f64,
+    [c1, c2]: [[f64; 2]; 2],
+) -> StereoRectifyMatrices {
+    let projection = |c: [f64; 2]| {
+        Matrix3x4::new(
+            f, 0.0, c[0], 0.0, //
+            0.0, f, c[1], 0.0, //
+            0.0, 0.0, 1.0, 0.0,
+        )
+    };
+    let mut p2 = projection(c2);
+    p2[(axis, 3)] = t * f;
+    let q = Matrix4::new(
+        1.0,
+        0.0,
+        0.0,
+        -c1[0], //
+        0.0,
+        1.0,
+        0.0,
+        -c1[1], //
+        0.0,
+        0.0,
+        0.0,
+        f, //
+        0.0,
+        0.0,
+        -1.0 / t,
+        (c1[axis] - c2[axis]) / t,
+    );
+    StereoRectifyMatrices {
+        r1,
+        r2,
+        p1: projection(c1),
+        p2,
+        q,
+    }
+}
+
+/// Fisheye stereo rectification that ignores the lenses; prefer
+/// [`stereo_rectify_fisheye`], which fits the view to them.
 ///
 /// Computes rectification matrices for a stereo pair using fisheye camera models.
 /// Uses the same Bouguet-style rotation splitting as `stereo_rectify_matrices` but
