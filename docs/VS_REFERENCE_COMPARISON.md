@@ -196,6 +196,13 @@ area-by-area, not a verdict on either project.
 
 ## 11. Loop-closure integration
 
+> **Out of date since December 2026:** the loop code of `cv-sfm` is now in
+> `crates/sfm/src/mapper/loops.rs`. It merges landmarks across a loop, builds 2D-3D
+> correspondences for the views on both sides, and corrects drift with a similarity pose
+> graph. `cv_slam::loop_closure` closes loops during tracking. Both programs have still not
+> been run on the same data; for COLMAP on the same images see
+> [localization.md](localization.md#mapping-results).
+
 | Capability | Verdict | Workspace pointer | visloc-rs pointer | Notes |
 |---|---|---|---|---|
 | Loop detection (retrieval → candidate pairs) | PRESENT and comparable | WS: `crates/sfm/src/mapper.rs:153` `SequentialWithRetrieval`, `:207` `loop_closure: bool`, `:210` `loop_closure_min_gap: 10` (default `:337`) | REF: `pipelines/slam/src/loop_closure.rs`, `pipelines/slam/src/vo_loop_closure.rs:1944` lines, `pipelines/slam/src/hierarchical_loop_closure.rs`, `pipelines/slam/src/dpvo_loop_closure.rs` | |

@@ -229,6 +229,17 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- `cv-slam` with one camera keeps its scale in fast turns: @MONO@.
+- `cv-slam` no longer follows a few matches that agree by accident when the camera turns
+  fast: @RGBD@.
+- `cv-slam` finds more true loops and refuses doubtful ones, corrects maps whose scale has
+  shrunk to a few percent, and joins two parts of a map where tracking tore.
+- `cv-sfm`: loops and matches between existing landmarks correct the map, landmarks of
+  only two views no longer bend it, and a wrong map is not kept because it has all views.
+- `cv-calib3d`: `solve_pnp_ransac` returns the least-squares pose of its inliers, and
+  `estimate_two_view_geometry` finds the right motion more often over short baselines and
+  in forward motion (90 % of the directions within 3.4 instead of 9.2 degrees over short
+  baselines).
 - `cv_core::Pose::new` always makes a proper rotation. From a rounded matrix it kept a
   quaternion that was not of unit length, and a pose converted back and forth, as in
   bundle adjustment, grew or shrank a little more each time.
