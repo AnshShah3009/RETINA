@@ -12,6 +12,11 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Added
 
+- **Breaking** for code that builds a `cv_sfm::mapper::Mapping` itself: its new field
+  `others` holds the maps of views that could not be joined to the main one. They used to
+  be dropped.
+- `cv_sfm::mapper` joins maps that share a view at a fast turn but hardly a landmark in it,
+  by a vote of all their landmarks on the scale.
 - `cv_imgproc::hough::hough_circles_with_params` with all parameters of
   `cv2.HoughCircles(HOUGH_GRADIENT)`, and `cv_native.imgproc.hough_circles`.
 - `cv_slam::tracking::Tracker::depth_refinement` says what the dense refinement of
