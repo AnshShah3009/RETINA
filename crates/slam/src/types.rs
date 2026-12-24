@@ -4,10 +4,11 @@ use cv_core::{
     LensModel, TypedPose,
 };
 use nalgebra::Point3;
+use rayon::prelude::*;
 use std::sync::{Arc, RwLock};
 
 /// A 3D point in the world map.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MapPoint {
     /// Current index of this point in [`WorldMap::points`].
     ///
@@ -64,24 +65,32 @@ pub struct FeatureDepth {
 }
 
 /// A keyframe in the SLAM system.
-#[derive(Debug)]
+///
+/// What its image showed never changes, so copies of a keyframe share it.
+#[derive(Debug, Clone)]
 pub struct KeyFrame {
     pub id: u64,
     /// The part of the map it belongs to, see [`WorldMap`].
     pub part: usize,
     pub pose: TypedPose,
-    pub keypoints: KeyPoints,
-    pub descriptors: Descriptors,
+    pub keypoints: Arc<KeyPoints>,
+    pub descriptors: Arc<Descriptors>,
     /// Index into [`WorldMap::points`] of the map point at each keypoint, if
     /// any. Rewritten when culling compacts the map.
     pub map_points: Vec<Option<u64>>,
     /// Depth measured at each keypoint, if any. Empty without a depth image or
     /// a second camera.
-    pub depths: Vec<Option<FeatureDepth>>,
+    pub depths: Arc<Vec<Option<FeatureDepth>>>,
 }
 
 impl KeyFrame {
-    pub fn new(id: u64, pose: TypedPose, keypoints: KeyPoints, descriptors: Descriptors) -> Self {
+    pub fn new(
+        id: u64,
+        pose: TypedPose,
+        keypoints: impl Into<Arc<KeyPoints>>,
+        descriptors: impl Into<Arc<Descriptors>>,
+    ) -> Self {
+        let (keypoints, descriptors) = (keypoints.into(), descriptors.into());
         let num_kps = keypoints.len();
         Self {
             id,
@@ -90,7 +99,7 @@ impl KeyFrame {
             keypoints,
             descriptors,
             map_points: vec![None; num_kps],
-            depths: Vec::new(),
+            depths: Arc::default(),
         }
     }
 }
@@ -125,6 +134,26 @@ pub struct WorldMap {
 impl WorldMap {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A map of its own with the same content. The images' features are shared.
+    pub(crate) fn copy(&self) -> Self {
+        fn copies<T: Clone + Send + Sync>(all: &[Arc<RwLock<T>>]) -> Vec<Arc<RwLock<T>>> {
+            all.par_iter()
+                .with_min_len(256)
+                .map(|x| {
+                    let x = x.read().unwrap_or_else(|e| e.into_inner());
+                    Arc::new(RwLock::new(x.clone()))
+                })
+                .collect()
+        }
+        Self {
+            points: copies(&self.points),
+            keyframes: copies(&self.keyframes),
+            descriptor_cache: None,
+            descriptor_cache_len: 0,
+            next_point_id: self.next_point_id,
+        }
     }
 
     /// How many map points have been created, including ones culling has since

@@ -150,6 +150,16 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Changed
 
+- `cv-slam` closes loops in the background, and no frame waits for it any more. The map is
+  corrected a fixed number of frames after a loop was found, so results stay
+  reproducible. Call the new `Slam::finish` (`cv_native.slam.Slam.finish`) after the
+  last frame, or set `Slam::loops_in_background` to `false` for the old behaviour. See
+  [docs/performance.md](docs/performance.md#slam-on-tum-rgb-d).
+- `cv-slam` is faster: 14 instead of 21 ms per frame of TUM fr1/room with depth, and 25
+  instead of 29 ms without, in spite of the searches that keep the scale.
+- `cv-calib3d`: `solve_pnp_ransac` tries its samples on several threads, with the same
+  result.
+- **Breaking:** the `keypoints`, `descriptors` and `depths` of `cv_slam::KeyFrame` are in an `Arc`.
 - `cv-sfm` maps all 120 views of the TUM fr1 benchmark instead of 99, with errors of 1.0,
   2.0 and 5.7 cm instead of 2.3, 9.6 and 10.9 cm. It matches verified pairs again along
   their epipolar lines (`MapperConfig::guided_matching`), registers the best supported
@@ -267,11 +277,11 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
-- `cv-slam` with one camera keeps its scale in fast turns: 10.5 instead of 54 cm
-  mean error on TUM fr1/room. A frame takes about 1.6 times as long there.
+- `cv-slam` with one camera keeps its scale in fast turns: 10.6 instead of 54 cm
+  mean error on TUM fr1/room.
 - `cv-slam` no longer follows a few matches that agree by accident when the camera turns
   fast: 1.7 instead of 2.1 cm mean error on TUM fr1/desk and 5.1 instead of 6.2 cm on
-  fr1/room, at about 1.6 times the time per frame.
+  fr1/room.
 - `cv-slam` finds more true loops and refuses doubtful ones, corrects maps whose scale has
   shrunk to a few percent, and joins two parts of a map where tracking tore.
 - `cv-sfm`: loops and matches between existing landmarks correct the map, landmarks of

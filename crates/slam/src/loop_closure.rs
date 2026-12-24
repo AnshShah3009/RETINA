@@ -33,7 +33,8 @@
 //! Strasdat, Montiel and Davison, "Scale Drift-Aware Large Scale Monocular
 //! SLAM" (2010).
 //!
-//! [`crate::Slam`] closes loops by itself:
+//! [`crate::Slam`] closes loops by itself, in the background unless
+//! [`crate::Slam::loops_in_background`] is off:
 //!
 //! ```
 //! use cv_core::CameraIntrinsics;
@@ -49,15 +50,21 @@
 //!     let (world_to_camera, _points) = slam.process_image_with_depth(image, depth)?;
 //!     println!("{:?}", world_to_camera.inverse().translation);
 //! }
+//! slam.finish();
 //! for loop_ in &slam.loop_closer.as_ref().unwrap().closures {
 //!     println!("keyframe {} came back to {}", loop_.keyframe, loop_.matched);
 //! }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod background;
+mod correction;
+
 use crate::local_map::{self, keyframe_world_to_camera};
 use crate::tracking::Tracker;
 use crate::types::{KeyFrame, WorldMap};
+use background::Job;
+use correction::{Before, Closed, Correction};
 use cv_calib3d::solve_pnp_ransac;
 use cv_core::{CameraIntrinsics, Pose, hamming_distance};
 use cv_features::retrieval::{BowDatabase, BowVector, Vocabulary};
@@ -68,9 +75,9 @@ use nalgebra::{
     Matrix2, Matrix2x3, Matrix2x6, Matrix6, Point2, Point3, SMatrix, Similarity3, Translation3,
     Vector2, Vector3,
 };
-use std::cell::OnceCell;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 /// Map points two keyframes must share to be neighbours: enough to have been
 /// tracked from one to the other.
@@ -146,7 +153,7 @@ pub struct LoopClosure {
     pub matched: u64,
     /// Map points that agree with the pose of `keyframe` seen from `matched`.
     pub inliers: usize,
-    /// How far the newest keyframe moved: old world coordinates to new ones.
+    /// How far the newest keyframe of the map moved: old world coordinates to new ones.
     /// Its scale differs from one only in a monocular map.
     pub correction: Similarity3<f64>,
     /// Points of the newer part of the map that were merged into the older.
@@ -161,14 +168,19 @@ impl LoopClosure {
     /// Where a world to camera pose near the newest keyframe has gone. Older
     /// poses moved less: follow the keyframe next to them instead.
     pub fn correct(&self, pose: &Pose) -> Pose {
-        from_node(&(self.correction * to_node(pose)))
+        moved(pose, &self.correction)
     }
+}
+
+/// A world to camera pose after `motion` of the world around it.
+pub(crate) fn moved(pose: &Pose, motion: &Similarity3<f64>) -> Pose {
+    from_node(&(motion * to_node(pose)))
 }
 
 /// Finds and closes loops in the map a [`Tracker`] builds. See the
 /// [module documentation](self).
 ///
-/// [`crate::Slam`] runs one after every frame. With a tracker of your own, call
+/// [`crate::Slam`] has one and runs it in the background. With a tracker of your own, call
 /// [`LoopCloser::process_keyframe`] after each tracked frame, and set
 /// [`Tracker::track_local_map`]: without it the tracker matches the old part of
 /// the map wherever it happens to project, which hides a small drift and leaves
@@ -186,6 +198,14 @@ pub struct LoopCloser {
     pub refine_iterations: usize,
     /// The loops closed so far.
     pub closures: Vec<LoopClosure>,
+    /// `None` while `job` has it.
+    search: Option<Search>,
+    job: Option<Job>,
+    workers: Option<Arc<rayon::ThreadPool>>,
+}
+
+/// What is known about the places of a map.
+struct Search {
     links: Vec<Link>,
     /// Given by the caller, or trained on the keyframes themselves.
     index: Option<Index>,
@@ -194,6 +214,15 @@ pub struct LoopCloser {
     /// map from another.
     seen: usize,
     first: Weak<RwLock<KeyFrame>>,
+}
+
+/// The public settings of a [`LoopCloser`], and the camera.
+#[derive(Clone, Copy)]
+struct Settings {
+    k: CameraIntrinsics,
+    min_inliers: usize,
+    max_candidates: usize,
+    refine_iterations: usize,
 }
 
 struct Index {
@@ -250,6 +279,13 @@ struct Located {
     points: Vec<usize>,
 }
 
+/// A loop that has not been closed yet.
+struct Found {
+    covisible: Covisibility,
+    monocular: bool,
+    place: Verified,
+}
+
 /// A verified candidate.
 struct Verified {
     matched: usize,
@@ -281,27 +317,44 @@ impl LoopCloser {
     /// A loop closer that trains its vocabulary on the keyframes of the map,
     /// again each time their number has doubled.
     pub fn new() -> Self {
-        Self {
-            min_inliers: 40,
-            max_candidates: 3,
-            refine_iterations: 25,
-            closures: Vec::new(),
-            links: Vec::new(),
-            index: None,
-            own_vocabulary: true,
-            seen: 0,
-            first: Weak::new(),
-        }
+        Self::with_search(Search::new(None))
     }
 
     /// With a vocabulary trained beforehand, which costs nothing at run time
     /// and gives the same words in every run.
     pub fn with_vocabulary(vocabulary: Vocabulary) -> Self {
+        Self::with_search(Search::new(Some(vocabulary)))
+    }
+
+    fn with_search(search: Search) -> Self {
         Self {
-            index: Some(Index::new(vocabulary, 0)),
-            own_vocabulary: false,
-            ..Self::new()
+            min_inliers: 40,
+            max_candidates: 3,
+            refine_iterations: 25,
+            closures: Vec::new(),
+            search: Some(search),
+            job: None,
+            workers: None,
         }
+    }
+
+    fn settings(&self, k: CameraIntrinsics) -> Settings {
+        Settings {
+            k,
+            min_inliers: self.min_inliers,
+            max_candidates: self.max_candidates,
+            refine_iterations: self.refine_iterations,
+        }
+    }
+
+    /// The search, unless a job has it, made ready for `map`.
+    fn search_in(&mut self, map: &WorldMap) -> Option<&mut Search> {
+        let search = self.search.as_mut()?;
+        if !search.knows(map) {
+            search.forget(map);
+            self.closures.clear();
+        }
+        Some(search)
     }
 
     /// Look for a loop at the newest keyframe, and close it.
@@ -314,96 +367,135 @@ impl LoopCloser {
         tracker: &mut Tracker,
         map: &mut WorldMap,
     ) -> Option<LoopClosure> {
+        // Only [`crate::Slam`] leaves work in the background.
+        let waited_for = self.wait(tracker, map);
+        let settings = self.settings(tracker.intrinsics);
         let n = map.keyframes.len();
-        let first = map.keyframes.first()?;
-        if n < self.seen || self.first.as_ptr() != std::sync::Arc::as_ptr(first) {
-            // Another map, or this one was cleared.
-            self.first = std::sync::Arc::downgrade(first);
-            let vocabulary = self.index.take().map(|i| i.database.vocabulary().clone());
-            self.index = vocabulary
-                .filter(|_| !self.own_vocabulary)
-                .map(|v| Index::new(v, 0));
-            self.closures.clear();
-            self.links.clear();
-            self.seen = 0;
+        let search = self.search_in(map).filter(|_| n > 0)?;
+        if n == search.seen {
+            return waited_for;
         }
-        if n == self.seen {
-            return None;
+        search.seen = n;
+        let correction = search
+            .find(&settings, map, n - 1)
+            .and_then(|found| search.close(&settings, &mut map.copy(), &found, true));
+        match correction {
+            Some(correction) => self.apply(correction, tracker, map),
+            None => waited_for,
         }
-        self.seen = n;
-        self.update_index(map);
-        if n < MIN_KEYFRAMES {
-            return None;
-        }
+    }
+
+    /// Take a correction over into the map, which may have grown since.
+    fn apply(
+        &mut self,
+        correction: Correction,
+        tracker: &mut Tracker,
+        map: &mut WorldMap,
+    ) -> Option<LoopClosure> {
         let k = tracker.intrinsics;
-        let query = n - 1;
+        let (motion, closure) = correction.apply(&k, map);
+        tracker.apply_correction(&motion, map);
+        self.closures.extend(closure.clone());
+        closure
+    }
+}
+
+impl Search {
+    fn new(vocabulary: Option<Vocabulary>) -> Self {
+        Self {
+            links: Vec::new(),
+            own_vocabulary: vocabulary.is_none(),
+            index: vocabulary.map(|v| Index::new(v, 0)),
+            seen: 0,
+            first: Weak::new(),
+        }
+    }
+
+    /// Whether `map` is the one searched so far. It is not if it was replaced or cleared.
+    fn knows(&self, map: &WorldMap) -> bool {
+        map.keyframes.len() >= self.seen
+            && match map.keyframes.first() {
+                Some(first) => self.first.as_ptr() == Arc::as_ptr(first),
+                None => self.seen == 0,
+            }
+    }
+
+    /// Start anew with `map`.
+    fn forget(&mut self, map: &WorldMap) {
+        let vocabulary = self.index.take().map(|i| i.database.vocabulary().clone());
+        *self = Self::new(vocabulary.filter(|_| !self.own_vocabulary));
+        if let Some(first) = map.keyframes.first() {
+            self.first = Arc::downgrade(first);
+        }
+    }
+
+    /// Look for a place that keyframe `query` shares with an earlier time.
+    fn find(&mut self, settings: &Settings, map: &WorldMap, query: usize) -> Option<Found> {
+        self.update_index(map);
+        if query + 1 < MIN_KEYFRAMES {
+            return None;
+        }
         let covisible = Covisibility::new(map);
         let monocular = !map.points.iter().any(|p| read(p).depth_m.is_some());
         let demands = Demands {
-            min_inliers: self.min_inliers,
+            min_inliers: settings.min_inliers,
             monocular,
             at_a_gap: false,
         };
         let at_a_gap = Demands {
-            min_inliers: self.min_inliers.div_ceil(2),
+            min_inliers: settings.min_inliers.div_ceil(2),
             at_a_gap: true,
             ..demands
         };
-        let verify = |c, demands| verify(&k, map, &covisible, query, c, demands);
-        let found = before_the_gap(map, query)
-            .into_iter()
-            .find_map(|c| verify(c, at_a_gap))
+        let verify = |c, demands| verify(&settings.k, map, &covisible, query, c, demands);
+        // The first of them that is right, whichever is done first.
+        let place = before_the_gap(map, query)
+            .into_par_iter()
+            .find_map_first(|c| verify(c, at_a_gap))
             .or_else(|| {
-                self.candidates(map, &covisible, query)
-                    .into_iter()
-                    .find_map(|c| verify(c, demands))
+                self.candidates(map, &covisible, query, settings.max_candidates)
+                    .into_par_iter()
+                    .find_map_first(|c| verify(c, demands))
             })?;
-        let closure = self.close(&k, map, &covisible, &found, monocular)?;
-        tracker.apply_correction(&closure, map);
-        self.closures.push(closure.clone());
-        Some(closure)
+        Some(Found {
+            covisible,
+            monocular,
+            place,
+        })
     }
 
-    /// Correct the map by a verified loop.
+    /// Correct `map` by a loop found in it, and adjust all of it if `refine` and it has
+    /// no depth. What changed is returned, for the map that this one is a copy of.
     fn close(
         &mut self,
-        k: &CameraIntrinsics,
+        settings: &Settings,
         map: &mut WorldMap,
-        covisible: &Covisibility,
-        found: &Verified,
-        monocular: bool,
-    ) -> Option<LoopClosure> {
-        let query = found.query;
-        let before = to_node(&world_to_camera(map, query));
-        let joined = map.part_of(query) != map.part_of(found.matched);
-        let closing = closing_edge(k, map, &found.found);
-        let correction = if joined {
-            join_parts(map, found)
+        found: &Found,
+        refine: bool,
+    ) -> Option<Correction> {
+        let k = &settings.k;
+        let place = &found.place;
+        let query = place.query;
+        let before = Before::new(map);
+        let joined = map.part_of(query) != map.part_of(place.matched);
+        let closing = closing_edge(k, map, &place.found);
+        let mut motions = if joined {
+            join_parts(map, place)
         } else {
-            correct_map(k, map, &self.links, &closing, query, monocular)?
+            correct_map(k, map, &self.links, &closing, query, found.monocular)?
         };
         self.links.push(Link {
             from: closing.from,
             to: closing.to,
             information: closing.information,
         });
-        let merged_points = merge_sides(k, map, covisible, found);
-
-        let correction = if monocular && refine_map(k, map, query, self.refine_iterations) {
-            let refined = to_node(&world_to_camera(map, query)).isometry;
-            Similarity3::from_isometry(refined, correction.scaling()) * before.inverse()
-        } else {
-            correction
-        };
-
-        Some(LoopClosure {
-            keyframe: query as u64,
-            matched: found.matched as u64,
-            inliers: found.found.pairs.len(),
-            correction,
-            merged_points,
-            joined,
-        })
+        let around = found.covisible.points_around(map, place.matched);
+        let links = merge_sides(k, map, &found.covisible, place);
+        if refine && found.monocular && refine_map(k, map, query, settings.refine_iterations) {
+            before.refined(map, &mut motions);
+        }
+        let closed = Closed::new(&before, links, around, place, joined);
+        Some(Correction::new(before, map, motions, Some(closed)))
     }
 
     fn update_index(&mut self, map: &WorldMap) {
@@ -449,7 +541,13 @@ impl LoopCloser {
 
     /// Keyframes that look like `query` and are not connected to it, best
     /// first, no two of them neighbours.
-    fn candidates(&self, map: &WorldMap, covisible: &Covisibility, query: usize) -> Vec<usize> {
+    fn candidates(
+        &self,
+        map: &WorldMap,
+        covisible: &Covisibility,
+        query: usize,
+        max: usize,
+    ) -> Vec<usize> {
         let Some(index) = &self.index else {
             return Vec::new();
         };
@@ -469,7 +567,7 @@ impl LoopCloser {
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut chosen: Vec<usize> = Vec::new();
         for (i, _) in scored {
-            if chosen.len() == self.max_candidates {
+            if chosen.len() == max {
                 break;
             }
             if chosen
@@ -549,13 +647,13 @@ fn from_node(node: &Similarity3<f64>) -> Pose {
 /// Counted for one keyframe at a time: most of the time there is no loop, and
 /// the few keyframes around the newest one are enough to see that.
 struct Covisibility {
-    rows: Vec<OnceCell<BTreeMap<usize, usize>>>,
+    rows: Vec<OnceLock<BTreeMap<usize, usize>>>,
 }
 
 impl Covisibility {
     fn new(map: &WorldMap) -> Self {
         Self {
-            rows: vec![OnceCell::new(); map.keyframes.len()],
+            rows: vec![OnceLock::new(); map.keyframes.len()],
         }
     }
 
@@ -633,8 +731,10 @@ fn verify(
     candidate: usize,
     demands: Demands,
 ) -> Option<Verified> {
-    let there = locate(k, map, covisible, query, candidate, demands);
-    let back = locate(k, map, covisible, candidate, query, demands);
+    let (there, back) = rayon::join(
+        || locate(k, map, covisible, query, candidate, demands),
+        || locate(k, map, covisible, candidate, query, demands),
+    );
     let mut demands = demands;
     if !demands.at_a_gap {
         if let (Some(there), Some(back)) = (&there, &back) {
@@ -952,8 +1052,8 @@ fn closing_edge(k: &CameraIntrinsics, map: &WorldMap, found: &Located) -> Edge {
 }
 
 /// Move the later of two parts of the map to where `found` says it is, and make
-/// them one. Returns the motion of the newest keyframe.
-fn join_parts(map: &WorldMap, found: &Verified) -> Similarity3<f64> {
+/// them one. Returns the motion of each keyframe.
+fn join_parts(map: &WorldMap, found: &Verified) -> Vec<Similarity3<f64>> {
     let onto = found.onto_old(map);
     let (here, there) = (map.part_of(found.query), map.part_of(found.matched));
     let (stays, moves, motion) = if there < here {
@@ -961,12 +1061,12 @@ fn join_parts(map: &WorldMap, found: &Verified) -> Similarity3<f64> {
     } else {
         (here, there, onto.inverse())
     };
-    move_part(map, moves, stays, &motion);
-    if stays == here {
-        Similarity3::identity()
-    } else {
-        motion
+    let mut motions = vec![Similarity3::identity(); map.keyframes.len()];
+    for i in map.keyframes_of(moves) {
+        motions[i] = motion;
     }
+    move_part(map, moves, stays, &motion);
+    motions
 }
 
 /// Move everything in one part of the map, and make it belong to another.
@@ -997,7 +1097,7 @@ fn held(map: &WorldMap, query: usize) -> Vec<bool> {
 }
 
 /// Spread the disagreement over the keyframes, and move every point with the
-/// keyframe that created it. Returns the motion of the newest keyframe.
+/// keyframe that created it. Returns the motion of each keyframe.
 ///
 /// An edge is as stiff in each direction as the points behind it make it. The
 /// overlap at a loop is often a strip at the border of the image, which fixes
@@ -1009,7 +1109,7 @@ fn correct_map(
     closing: &Edge,
     query: usize,
     monocular: bool,
-) -> Option<Similarity3<f64>> {
+) -> Option<Vec<Similarity3<f64>>> {
     let nodes: Vec<Similarity3<f64>> = (0..map.keyframes.len())
         .map(|i| to_node(&world_to_camera(map, i)))
         .collect();
@@ -1114,20 +1214,23 @@ fn correct_map(
             p.world_pos = (m * p.world_pos.cast::<f64>()).cast();
         }
     }
-    Some(moves[query])
+    Some(moves)
 }
 
-/// Link the corners that both sides of the loop observe, and return how many
-/// points that merged.
+/// A keyframe, and the `(map point, feature)` pairs that were linked in it.
+type Links<P> = Vec<(usize, Vec<(P, usize)>)>;
+
+/// Link the corners that both sides of the loop observe. Returns what was linked, with
+/// the numbers the points had before.
 fn merge_sides(
     k: &CameraIntrinsics,
     map: &mut WorldMap,
     covisible: &Covisibility,
     verified: &Verified,
-) -> usize {
-    let before = map.points.len();
+) -> Links<usize> {
     let found = &verified.found;
     link(map, found.keyframe, &found.pairs);
+    let mut links = vec![(found.keyframe, found.pairs.clone())];
     // The keyframes next to the two see the same place, and more of it. Each has to
     // agree on a pose with the points of the other side, like the first one.
     let sides = [
@@ -1148,12 +1251,13 @@ fn merge_sides(
             let (_, pairs) = find_near(k, map, &read(&map.keyframes[i]), &alive, &pose);
             if pairs.len() >= MIN_MATCHES {
                 link(map, i, &pairs);
+                links.push((i, pairs));
             }
         }
     }
     // Zero: only the points that have been merged into another.
     local_map::cull_under_observed(map, 0);
-    before - map.points.len()
+    links
 }
 
 /// Make features of a keyframe observations of map points: `(map point, feature)`. A

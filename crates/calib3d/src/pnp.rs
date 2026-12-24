@@ -399,6 +399,22 @@ pub fn solve_pnp_ransac(
     )
 }
 
+/// Samples that are tried at the same time.
+const RANSAC_ROUND: usize = 128;
+
+/// A pose from one sample, and the points that agree with it.
+struct Hypothesis {
+    pose: Pose,
+    count: usize,
+    mean_err: f64,
+}
+
+impl Hypothesis {
+    fn beats(&self, other: &Self) -> bool {
+        self.count > other.count || (self.count == other.count && self.mean_err < other.mean_err)
+    }
+}
+
 /// [`solve_pnp_ransac`] for any [`LensModel`], a fisheye lens included.
 ///
 /// Errors are measured in the distorted image, in pixels. OpenCV's
@@ -440,66 +456,77 @@ pub fn solve_pnp_ransac_lens<L: LensModel>(
     let n = object_points.len();
     let sample_k = 3usize;
     let iters = max_iters.max(64);
-    let mut best_pose = None;
-    let mut best_inliers = vec![false; n];
-    let mut best_count = 0usize;
-    let mut best_error = f64::INFINITY;
-
     let model = cv_core::PinholeModel::new(*intrinsics, *distortion);
-    let mut inliers = vec![false; n];
-    for i in 0..iters {
+    let error_px = |pose: &Pose, j: usize| {
+        reprojection_error_px_dist(
+            pose,
+            intrinsics,
+            distortion,
+            &object_points[j],
+            &image_points[j],
+        )
+    };
+    // The best pose of a sample, if it is not worse than one with `known` inliers.
+    let score = |i: usize, known: usize| -> Option<Hypothesis> {
         let idx = sample_unique_indices(n, sample_k, i as u64 + 11);
-        let sample_obj: [nalgebra::Vector3<f64>; 3] = [
-            object_points[idx[0]].coords,
-            object_points[idx[1]].coords,
-            object_points[idx[2]].coords,
-        ];
-        let sample_img: [[f64; 2]; 3] = [
-            [image_points[idx[0]].x, image_points[idx[0]].y],
-            [image_points[idx[1]].x, image_points[idx[1]].y],
-            [image_points[idx[2]].x, image_points[idx[2]].y],
-        ];
-
-        let poses = match PnpSolver::estimate_p3p(&sample_obj, &sample_img, &model) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
+        let sample_obj = [0, 1, 2].map(|s| object_points[idx[s]].coords);
+        let sample_img = [0, 1, 2].map(|s| [image_points[idx[s]].x, image_points[idx[s]].y]);
+        let poses = PnpSolver::estimate_p3p(&sample_obj, &sample_img, &model).ok()?;
+        let mut best: Option<Hypothesis> = None;
         for pose in poses {
-            inliers.fill(false);
+            let least = best.as_ref().map_or(known, |b| b.count.max(known));
             let mut count = 0usize;
             let mut sum_err = 0.0f64;
             for j in 0..n {
                 // Too few points left to reach the best count: this pose can
                 // neither beat nor tie it.
-                if count + (n - j) < best_count {
+                if count + (n - j) < least {
                     break;
                 }
-                let err = reprojection_error_px_dist(
-                    &pose,
-                    intrinsics,
-                    distortion,
-                    &object_points[j],
-                    &image_points[j],
-                );
+                let err = error_px(&pose, j);
                 if err.is_finite() && err <= reprojection_threshold_px {
-                    inliers[j] = true;
                     count += 1;
                     sum_err += err;
                 }
             }
-            if count == 0 || count < best_count {
+            if count == 0 || count < least {
                 continue;
             }
-            let mean_err = sum_err / count as f64;
-            if count > best_count || (count == best_count && mean_err < best_error) {
-                best_pose = Some(pose);
-                std::mem::swap(&mut best_inliers, &mut inliers);
-                best_count = count;
-                best_error = mean_err;
+            let found = Hypothesis {
+                pose,
+                count,
+                mean_err: sum_err / count as f64,
+            };
+            if best.as_ref().is_none_or(|b| found.beats(b)) {
+                best = Some(found);
+            }
+        }
+        best
+    };
+    // Of two that are equally good the earlier one wins, so the outcome does not depend
+    // on the number of threads. What one round finds saves the next one work.
+    let mut best: Option<Hypothesis> = None;
+    for first in (0..iters).step_by(RANSAC_ROUND) {
+        let known = best.as_ref().map_or(0, |b| b.count);
+        let round: Vec<Option<Hypothesis>> = (first..iters.min(first + RANSAC_ROUND))
+            .into_par_iter()
+            .with_min_len(8)
+            .map(|i| score(i, known))
+            .collect();
+        for found in round.into_iter().flatten() {
+            if best.as_ref().is_none_or(|b| found.beats(b)) {
+                best = Some(found);
             }
         }
     }
+    let best_pose = best.map(|b| b.pose);
+    let best_inliers: Vec<bool> = match &best_pose {
+        Some(pose) => (0..n)
+            .map(|j| error_px(pose, j))
+            .map(|e| e.is_finite() && e <= reprojection_threshold_px)
+            .collect(),
+        None => Vec::new(),
+    };
 
     let best_pose = best_pose.ok_or_else(|| {
         cv_core::Error::AlgorithmError("RANSAC failed to estimate PnP pose".to_string())

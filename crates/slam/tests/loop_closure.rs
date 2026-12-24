@@ -113,6 +113,11 @@ struct Run {
 impl Run {
     fn new(seq: &Sequence, with_depth: bool, close_loops: bool) -> Self {
         let mut slam = Slam::new(tracker().group, intrinsics());
+        slam.loops_in_background = false;
+        Self::with(slam, seq, with_depth, close_loops)
+    }
+
+    fn with(mut slam: Slam, seq: &Sequence, with_depth: bool, close_loops: bool) -> Self {
         if !close_loops {
             // What `Slam` did before it had a loop closer.
             slam.loop_closer = None;
@@ -146,6 +151,7 @@ impl Run {
             let closed = run.closures().len();
             run.closed_at.resize(closed, i);
         }
+        run.slam.finish();
         assert_consistent(&run.slam.map);
         run
     }
@@ -191,25 +197,30 @@ fn room() -> Vec<Aabb> {
     ])
 }
 
+const LAP: usize = 90;
+
 /// An RGB-D camera walks round the room looking outwards. Its depth is wrong
 /// by up to 15% from one side of the image to the other, as after a poor
 /// calibration, and that is what makes it drift.
-#[test]
-fn a_loop_in_a_room_takes_out_the_drift_of_an_rgbd_camera() {
-    const LAP: usize = 90;
+fn walk_round_the_room(frames: usize) -> Sequence {
     let radius = 1.5;
     let on_circle = |i: usize| {
         let a = TAU * i as f64 / LAP as f64;
         let c = Vector3::new(radius * a.sin(), 0.05 * (3.0 * a).sin(), radius * a.cos());
         camera_pose(c, a, 0.0)
     };
-    let mut seq = sequence(&room(), on_circle, LAP + 10);
+    let mut seq = sequence(&room(), on_circle, frames);
     for (_, depth) in &mut seq.frames {
         for (i, z) in depth.iter_mut().enumerate() {
             *z *= 1.0 + 0.3 * ((i % W) as f32 / W as f32 - 0.5);
         }
     }
+    seq
+}
 
+#[test]
+fn a_loop_in_a_room_takes_out_the_drift_of_an_rgbd_camera() {
+    let seq = walk_round_the_room(LAP + 10);
     let open = Run::new(&seq, true, false);
     let closed = Run::new(&seq, true, true);
     assert!(closed.poses.iter().all(Option::is_some), "lost");
@@ -261,6 +272,74 @@ fn a_loop_in_a_room_takes_out_the_drift_of_an_rgbd_camera() {
         (corrected - after).abs() < 0.2 * after,
         "{corrected} m, keyframes {after} m"
     );
+}
+
+/// The camera goes on while the loop is being closed, and what it adds to the map
+/// follows the correction.
+#[test]
+fn a_loop_closed_in_the_background_corrects_what_came_after_it() {
+    let seq = walk_round_the_room(LAP + 25);
+    let run = |in_background: bool| {
+        let mut slam = Slam::new(tracker().group, intrinsics());
+        slam.loops_in_background = in_background;
+        Run::with(slam, &seq, true, true)
+    };
+    let (at_once, later) = (run(false), run(true));
+    assert!(later.poses.iter().all(Option::is_some), "lost");
+    let found = &later.closures()[0];
+    let closed_at = later.closed_at[0];
+    assert!(closed_at > at_once.closed_at[0] && closed_at < LAP + 20);
+    assert!(found.merged_points > 50, "{found:?}");
+    let grown = later.keyframe_of.iter().filter(|&&i| i > closed_at - 5);
+    assert!(grown.count() > 0, "no keyframe while the loop was closed");
+
+    // Up to where the loop was found, the two maps should be equally good, and so should
+    // the keyframes that were added in the meantime.
+    let off = |run: &Run| run.keyframe_error(&seq, Alignment::None);
+    let (soon, late) = (off(&at_once), off(&later));
+    assert!(late < 1.15 * soon, "{late} m, at once {soon} m");
+
+    // From then on the poses are about as good as if there had been no delay.
+    let error = |run: &Run, i: usize| {
+        let p = run.poses[i].expect("tracked").translation;
+        (p - seq.truth[i].translation).norm()
+    };
+    let (soon, late) = (error(&at_once, closed_at), error(&later, closed_at));
+    let waiting = error(&later, closed_at - 1);
+    println!("frame {closed_at}: {late} m, at once {soon} m, one frame before {waiting} m");
+    assert!(late < 1.3 * soon && late < 0.8 * waiting);
+
+    // How long the work took makes no difference.
+    let again = run(true);
+    assert_eq!(again.closed_at, later.closed_at);
+    assert_eq!(
+        keyframe_poses(&again.slam.map).len(),
+        later.keyframe_of.len()
+    );
+    for (a, b) in again.poses.iter().zip(&later.poses) {
+        assert_eq!(a.map(|p| p.matrix()), b.map(|p| p.matrix()));
+    }
+}
+
+/// A map that was replaced while a loop was being closed in the old one.
+#[test]
+fn a_correction_of_a_map_that_is_gone_is_dropped() {
+    let seq = walk_round_the_room(LAP + 2);
+    let mut slam = Slam::new(tracker().group, intrinsics());
+    for (image, depth) in &seq.frames {
+        slam.process_image_with_depth(image, depth)
+            .expect("tracked");
+    }
+    // The keyframe that came back has been handed over by now, but not the outcome.
+    assert!(slam.loop_closer.as_ref().unwrap().closures.is_empty());
+    slam.map = WorldMap::default();
+    for (image, depth) in &seq.frames[..12] {
+        slam.process_image_with_depth(image, depth)
+            .expect("tracked");
+    }
+    slam.finish();
+    assert!(slam.loop_closer.as_ref().unwrap().closures.is_empty());
+    assert_consistent(&slam.map);
 }
 
 /// A frame without a pose has its place in the trajectory all the same, and a
@@ -377,6 +456,34 @@ fn a_second_map_is_joined_to_the_first(with_depth: bool, align: Alignment, toler
 #[test]
 fn a_map_made_after_a_loss_is_joined_to_the_first_one() {
     a_second_map_is_joined_to_the_first(true, Alignment::None, 0.05);
+}
+
+/// The same with both maps being joined while the camera goes on in one of them.
+#[test]
+fn two_maps_are_joined_in_the_background() {
+    let (seq, _) = interrupted_walk();
+    for (with_depth, align, tolerance) in [
+        (true, Alignment::None, 0.05),
+        (false, Alignment::Sim3, 0.15),
+    ] {
+        let slam = Slam::new(tracker().group, intrinsics());
+        assert!(slam.loops_in_background, "not the default");
+        let run = Run::with(slam, &seq, with_depth, true);
+        assert!(run.closures().iter().any(|c| c.joined), "not joined");
+        let (last, truth): (Vec<Pose>, Vec<Pose>) = run
+            .slam
+            .trajectory()
+            .iter()
+            .zip(&seq.truth)
+            .filter_map(|(p, truth)| {
+                let p = p.as_ref()?;
+                assert_eq!(p.part, 0);
+                Some((p.world_to_camera.inverse(), *truth))
+            })
+            .unzip();
+        let off = error(&last, &truth, align);
+        assert!(off < tolerance, "{off} m, with depth: {with_depth}");
+    }
 }
 
 /// Here the second map also has a unit of its own. 0.078 m when this was written:
@@ -517,7 +624,8 @@ fn ring(scale_step: f64, with_depth: bool, second_look: impl Fn(usize) -> usize)
 fn change_looks(map: &WorldMap, known: impl Fn(usize, usize, &[u8]) -> bool) {
     let mut random = Random(3);
     for (i, kf) in map.keyframes[..=18].iter().enumerate() {
-        let features = &mut kf.write().unwrap().descriptors.descriptors;
+        let mut kf = kf.write().unwrap();
+        let features = &mut std::sync::Arc::make_mut(&mut kf.descriptors).descriptors;
         for (f, d) in features.iter_mut().enumerate() {
             if !known(i, f, &d.data) {
                 d.data = random.descriptor();
