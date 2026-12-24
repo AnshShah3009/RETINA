@@ -519,14 +519,15 @@ pub fn solve_pnp_ransac_lens<L: LensModel>(
     // Refine on the inliers whenever the refinement is over-determined
     // (>= 4 points). It used to require 6, so a 4- or 5-inlier result was
     // returned as the raw minimal-sample P3P pose. The refined pose is kept
-    // only if it fits the inliers no worse.
-    let mean_inlier_error = |pose: &Pose| {
+    // only if it fits the inliers no worse, by the squared error that the
+    // refinement lowers. The mean error prefers the P3P pose when there are few
+    // inliers, because that pose fits its own three points exactly.
+    let squared_error = |pose: &Pose| {
         inlier_obj
             .iter()
             .zip(&inlier_img)
-            .map(|(o, i)| reprojection_error_px_dist(pose, intrinsics, distortion, o, i))
+            .map(|(o, i)| reprojection_error_px_dist(pose, intrinsics, distortion, o, i).powi(2))
             .sum::<f64>()
-            / inlier_obj.len().max(1) as f64
     };
     let refined_pose = if inlier_obj.len() >= 4 {
         match solve_pnp_refine_lens(
@@ -537,7 +538,7 @@ pub fn solve_pnp_ransac_lens<L: LensModel>(
             distortion,
             20,
         ) {
-            Ok(p) if mean_inlier_error(&p) <= mean_inlier_error(&best_pose) => p,
+            Ok(p) if squared_error(&p) <= squared_error(&best_pose) => p,
             _ => best_pose,
         }
     } else {

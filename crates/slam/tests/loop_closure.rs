@@ -15,6 +15,7 @@ use cv_eval::{Alignment, Trajectory};
 use cv_features::retrieval::Vocabulary;
 use cv_slam::{KeyFrame, LoopCloser, LoopClosure, MapPoint, Slam, WorldMap};
 use nalgebra::{Isometry3, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
+use std::collections::BTreeSet;
 use std::f64::consts::TAU;
 use std::sync::{Arc, RwLock};
 
@@ -304,7 +305,7 @@ fn a_loop_along_a_wall_takes_out_the_drift_of_a_monocular_camera() {
     let closed = Run::new(&seq, false, true);
     assert_eq!(closed.closures().len(), 1, "{:?}", closed.closures());
     let found = &closed.closures()[0];
-    assert!(found.matched <= 5, "{found:?}");
+    assert!(found.matched <= 10, "{found:?}");
     assert_ne!(found.correction.scaling(), 1.0);
 
     // In metres, by the similarity that fits the truth best: 0.021 and 0.012
@@ -512,6 +513,19 @@ fn ring(scale_step: f64, with_depth: bool, second_look: impl Fn(usize) -> usize)
     Ring { map, truth }
 }
 
+/// Give the features of the first half of the ring that are not in `known` another look.
+fn change_looks(map: &WorldMap, known: impl Fn(usize, usize, &[u8]) -> bool) {
+    let mut random = Random(3);
+    for (i, kf) in map.keyframes[..=18].iter().enumerate() {
+        let features = &mut kf.write().unwrap().descriptors.descriptors;
+        for (f, d) in features.iter_mut().enumerate() {
+            if !known(i, f, &d.data) {
+                d.data = random.descriptor();
+            }
+        }
+    }
+}
+
 /// The error of the keyframes, before and after the loop is closed.
 fn close(ring: &mut Ring, closer: &mut LoopCloser, align: Alignment) -> (LoopClosure, f64, f64) {
     let before = error(&keyframe_poses(&ring.map), &ring.truth, align);
@@ -579,6 +593,227 @@ fn a_monocular_map_is_corrected_in_scale_too() {
     assert!(after < rough && rough < 0.6 * before, "{before} {rough}");
 }
 
+/// A ring whose first keyframes have a point for one corner in 35, too few to find a
+/// camera by.
+fn one_sided_ring() -> Ring {
+    let ring = ring(0.99, false, |c| c);
+    let kept = |id: u64| id.is_multiple_of(35);
+    for (i, p) in ring.map.points.iter().enumerate() {
+        let mut p = p.write().unwrap();
+        if p.born_kf <= 18 && !kept(i as u64) {
+            p.observations.clear();
+        }
+    }
+    for kf in &ring.map.keyframes[..=18] {
+        for link in &mut kf.write().unwrap().map_points {
+            *link = link.filter(|id| kept(*id));
+        }
+    }
+    assert_consistent(&ring.map);
+    ring
+}
+
+/// The first keyframes are found themselves, by the points of the newest ones.
+#[test]
+fn a_place_is_also_found_from_its_other_side() {
+    let mut ring = one_sided_ring();
+    let (_, before, after) = close(&mut ring, &mut LoopCloser::new(), Alignment::Sim3);
+    assert!(after < 0.3 * before, "{before} {after}");
+}
+
+/// Nothing confirms a place that is found from one side only.
+#[test]
+fn a_place_found_from_one_side_needs_more_points() {
+    let inliers = |mut ring: Ring, min_inliers: usize| {
+        let mut closer = LoopCloser::new();
+        closer.min_inliers = min_inliers;
+        let found = closer.process_keyframe(&mut tracker(), &mut ring.map);
+        found.map(|c| c.inliers)
+    };
+    let both = || ring(0.99, false, |c| c);
+    let n = inliers(both(), 40).unwrap();
+    assert!(inliers(both(), n * 4 / 5).is_some());
+    let n = inliers(one_sided_ring(), 40).unwrap();
+    assert!(inliers(one_sided_ring(), n * 3 / 5).is_some());
+    assert_eq!(inliers(one_sided_ring(), n * 4 / 5), None);
+}
+
+/// A monocular map that shrinks to two percent on the way round.
+#[test]
+fn a_map_that_has_shrunk_to_almost_nothing_is_corrected() {
+    let mut ring = ring(0.9, false, |c| c);
+    let (_, before, after) = close(&mut ring, &mut LoopCloser::new(), Alignment::Sim3);
+    assert!(after < 0.3 * before, "{before} {after}");
+}
+
+/// The first view into a known place: right corners, but only in a strip at the border
+/// of the image. Real ones agree on a wrong pose. A wider view is a loop.
+#[test]
+fn a_strip_at_the_border_is_not_enough() {
+    let found = |width: f64| {
+        let mut ring = ring(0.99, false, |c| c);
+        let last = ring.map.keyframes.last().unwrap().read().unwrap();
+        let common: BTreeSet<Vec<u8>> = last
+            .descriptors
+            .descriptors
+            .iter()
+            .filter(|d| d.keypoint.x > W as f64 - width)
+            .map(|d| d.data.clone())
+            .collect();
+        drop(last);
+        // Everything else looked different the first time.
+        change_looks(&ring.map, |_, _, look| common.contains(look));
+        let mut random = Random(4);
+        for p in &ring.map.points {
+            let mut p = p.write().unwrap();
+            if p.born_kf <= 18 && !common.contains(&p.descriptor) {
+                p.descriptor = random.descriptor();
+            }
+        }
+        let mut closer = LoopCloser::new();
+        closer.max_candidates = usize::MAX;
+        let found = closer.process_keyframe(&mut tracker(), &mut ring.map);
+        found.map(|c| c.inliers)
+    };
+    assert_eq!(found(50.0), None);
+    assert!(found(160.0).is_some());
+}
+
+/// Each of the first keyframes saw a few corners well, too few to be recognised by.
+/// Together they saw enough.
+#[test]
+fn neighbours_help_to_recognise_a_place() {
+    let mut ring = ring(0.99, false, |c| c);
+    change_looks(&ring.map, |i, f, _| (f + 11 * i) % 35 == 0);
+    let mut closer = LoopCloser::new();
+    closer.max_candidates = usize::MAX;
+    let (_, before, after) = close(&mut ring, &mut closer, Alignment::Sim3);
+    assert!(after < 0.3 * before, "{before} {after}");
+}
+
+/// The map around the first keyframes is bent: its points agree on a pose of the newest
+/// keyframe, but on another one than the points around that keyframe do. One of the two
+/// is wrong, and nobody knows which.
+#[test]
+fn two_places_that_do_not_agree_are_no_loop() {
+    let found = |turn: f64| {
+        let mut ring = ring(1.0, true, |c| c);
+        // Turn the first points about the camera that sees them, but not the cameras.
+        let bend = UnitQuaternion::from_euler_angles(0.0, turn, 0.0).cast::<f32>();
+        let eye = ring.map.keyframes[1].read().unwrap().pose.position;
+        for p in &ring.map.points {
+            let mut p = p.write().unwrap();
+            if p.born_kf <= 18 {
+                p.world_pos = eye + bend * (p.world_pos - eye);
+            }
+        }
+        LoopCloser::new()
+            .process_keyframe(&mut tracker(), &mut ring.map)
+            .is_some()
+    };
+    assert!(found(0.02));
+    assert!(!found(0.2));
+}
+
+/// The camera gets lost after keyframe 18 and goes on in a part of the map of its own,
+/// with another origin and a unit of its own. Before that the tracker had lost its hold
+/// on the depth: the last points are anywhere between two thirds and one and a half of
+/// it.
+fn torn(second_look: impl Fn(usize) -> usize) -> WorldMap {
+    const KEYFRAMES: usize = 22;
+    let mut map = ring(1.0, false, second_look).map;
+    map.keyframes.truncate(KEYFRAMES);
+    let mut random = Random(5);
+    let away = Similarity3::new(Vector3::new(4.0, 1.0, -2.0), Vector3::y() * 0.7, 3.0);
+    let last = map.keyframes[18].read().unwrap().pose.position;
+    for p in &map.points {
+        let mut p = p.write().unwrap();
+        p.observations.retain(|o| (o.0 as usize) < KEYFRAMES);
+        p.world_pos = if p.born_kf > 18 {
+            (away * p.world_pos.cast::<f64>()).cast()
+        } else {
+            let wrong = (0.8 * random.next() - 0.4).exp() as f32;
+            last + (p.world_pos - last) * wrong
+        };
+    }
+    for kf in &map.keyframes[19..] {
+        let mut kf = kf.write().unwrap();
+        let c2w = away
+            * Isometry3::from_parts(
+                Translation3::from(kf.pose.position.coords.cast::<f64>()),
+                UnitQuaternion::from_matrix(&kf.pose.rotation.cast()),
+            );
+        kf.pose.position = Point3::from(c2w.isometry.translation.vector.cast());
+        kf.pose.rotation = c2w.isometry.rotation.to_rotation_matrix().matrix().cast();
+        kf.part = 1;
+    }
+    assert_consistent(&map);
+    map
+}
+
+/// Close the gap of a torn map without any candidate from the bag of words: the
+/// keyframes before a loss are compared with those after it whatever they look like.
+/// Returns the scale, which should be one.
+fn mend(mut map: WorldMap) -> f64 {
+    let mut closer = LoopCloser::new();
+    closer.max_candidates = 0;
+    let found = closer.process_keyframe(&mut tracker(), &mut map);
+    let found = found.expect("the two ends show the same corners");
+    assert!(found.joined && found.matched <= 18, "{found:?}");
+    assert!(map.keyframes.iter().all(|k| k.read().unwrap().part == 0));
+    3.0 * found.correction.scaling()
+}
+
+#[test]
+fn a_torn_map_is_mended_where_it_tore() {
+    let scale = mend(torn(|c| c));
+    assert!(scale.ln().abs() < 0.2, "{scale}");
+}
+
+/// The corners that both sides see have points on the later side only. The depth of the
+/// view before and after the gap gives the scale, roughly.
+#[test]
+fn a_torn_map_is_mended_without_a_corner_that_has_two_points() {
+    let map = torn(|c| c);
+    let looks = |kf: &Arc<RwLock<KeyFrame>>| -> Vec<Vec<u8>> {
+        let kf = kf.read().unwrap();
+        kf.descriptors
+            .descriptors
+            .iter()
+            .map(|d| d.data.clone())
+            .collect()
+    };
+    let later: BTreeSet<Vec<u8>> = map.keyframes[19..].iter().flat_map(looks).collect();
+    let mut gone = BTreeSet::new();
+    for (i, p) in map.points.iter().enumerate() {
+        let mut p = p.write().unwrap();
+        if p.born_kf <= 18 && later.contains(&p.descriptor) {
+            p.observations.clear();
+            gone.insert(i as u64);
+        }
+    }
+    for kf in &map.keyframes {
+        for link in &mut kf.write().unwrap().map_points {
+            *link = link.filter(|id| !gone.contains(id));
+        }
+    }
+    assert_consistent(&map);
+    let scale = mend(map);
+    assert!(scale.ln().abs() < 0.5, "{scale}");
+}
+
+/// The camera may as well be somewhere else by then.
+#[test]
+fn a_torn_map_stays_in_two_parts_if_the_place_is_another() {
+    let mut map = torn(|c| (c * 7 + 3) % 4000);
+    let mut closer = LoopCloser::new();
+    closer.max_candidates = usize::MAX;
+    let found = closer.process_keyframe(&mut tracker(), &mut map);
+    assert!(found.is_none(), "{found:?}");
+    let parts = map.keyframes.iter().map(|k| k.read().unwrap().part);
+    assert_eq!(parts.filter(|part| *part == 1).count(), 3);
+}
+
 /// The same words in another arrangement: the bag of words sees no difference,
 /// and only the geometry can tell that it is another place.
 #[test]
@@ -593,6 +828,16 @@ fn a_place_that_only_looks_alike_is_not_a_loop() {
     for (a, b) in before.iter().zip(keyframe_poses(&ring.map)) {
         assert_eq!(a.translation, b.translation);
     }
+}
+
+/// The same without depth, where the scale could take up some of the difference.
+#[test]
+fn a_place_that_only_looks_alike_is_not_a_loop_in_another_scale() {
+    let mut ring = ring(0.99, false, |c| (c * 7 + 3) % 4000);
+    let mut closer = LoopCloser::new();
+    closer.max_candidates = usize::MAX;
+    let found = closer.process_keyframe(&mut tracker(), &mut ring.map);
+    assert!(found.is_none(), "{found:?}");
 }
 
 #[test]

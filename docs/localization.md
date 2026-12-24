@@ -173,18 +173,34 @@ mean square distance of the camera centres after a similarity alignment. The rot
 error is that of the orientations after the best common rotation. December 2026,
 Ryzen AI 9 HX 370, 4 threads for each of five runs at a time.
 
-| sequence, 40 views | registered before | centre | rotation | registered now | centre | rotation | time now |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| fr1/xyz | 40 | 2.3 cm | 1.0° | **40** | **1.0 cm** | 0.7° | 26 s |
-| fr1/desk | 34 | 9.6 cm | 9.9° | **40** | **2.1 cm** | 1.2° | 25 s |
-| fr1/room | 25 | 10.9 cm | 4.9° | **40** | **7.8 cm** | 2.0° | 19 s |
+Three states are compared: before the lens was corrected, the state of 23 December 2026,
+and now. The last column is COLMAP (pycolmap 4.2.1, SIFT, incremental mapper) on the same
+images, run by us. COLMAP's defaults break fr1/room into two maps; these are its results
+when 15 inliers instead of 30 are enough to register a view.
 
-The same settings at other spacings:
+| views | first | 23 December | now | COLMAP |
+| --- | ---: | ---: | ---: | ---: |
+| fr1/xyz, 40, every 8th image | 40, 2.3 cm | 40, 1.0 cm | 40, 1.0 cm, 0.6° | 40, 1.0 cm |
+| fr1/desk, 40, every 8th | 34, 9.6 cm | 40, 2.1 cm | 40, 2.0 cm, 1.4° | 40, 2.0 cm |
+| fr1/desk, 60, every 6th | | 60, 1.6 cm | 60, 1.7 cm, 1.2° | 60, 1.8 cm |
+| fr1/desk, 40, every 10th | | 35, 1.8 cm | **40**, 1.9 cm, 1.2° | 40, 1.9 cm |
+| fr1/room, 40, every 8th | 25, 10.9 cm | 40, 7.8 cm | 40, **5.7 cm**, 1.9° | 40, 3.4 cm |
+| fr1/room, 60, every 6th | | 60, 16.1 cm | 60, **11.9 cm**, 6.2° | 60, 3.3 cm |
+| fr1/room, 40, every 10th | | 23, 7.7 cm | **31**, 10.8 cm, 2.3° | 23, 5.1 cm |
 
-| | fr1/xyz | fr1/desk | fr1/room |
-| --- | ---: | ---: | ---: |
-| 60 views, every sixth image | 60, 1.1 cm | 60, 1.6 cm | 60, 16.1 cm |
-| 40 views, every tenth image | 40, 1.1 cm | 35, 1.8 cm | 23, 7.7 cm |
+These settings were in view while the mapper was changed. The following were not:
+
+| views | 23 December | now |
+| --- | ---: | ---: |
+| fr1/desk, 55, every 7th | 55, 2.0 cm | 55, 2.0 cm |
+| fr1/desk, 35, every 11th | 34, 5.6 cm | 35, 2.6 cm |
+| fr1/room, 55, every 7th | 55, 24.4 cm | 55, 8.4 cm |
+| fr1/room, 35, every 11th | 21, 6.0 cm | 21, 5.0 cm |
+| fr3/long_office_household, 50, every 15th | 50, 0.9 cm | 50, 1.0 cm |
+
+A map of 40 views takes 24 to 90 s, and one of 60 views of fr1/room 157 s, two to seven
+times as long as before: more seeds are tried, and every view is placed a second time.
+`MapperConfig::seed_hypotheses` limits that.
 
 What brought this about:
 
@@ -206,13 +222,25 @@ What brought this about:
   used to be triangulated anew from two views after each registration, which threw the
   adjustment away.
 - **Seeds by parallax.** The ranking preferred neighbours, whose baseline is the shortest.
+- **Landmarks of two views hardly count.** Two rays nearly always meet somewhere, so wrong
+  matches fit. COLMAP leaves such tracks out as well.
+- **Loops merge landmarks.** A match between two landmarks used to be dropped. If a loop
+  contradicts the map, at least two views and a neighbour have to find the same drift; a
+  similarity pose graph then spreads it, and the map is put back if it loses observations.
+- **A pose is judged by the matches too**, not by its landmarks alone: how many landmarks
+  agree with it, times the share of the matches with other views that do. Below 4 the view
+  is left out. Above 40 PnP is believed. In between, a pose from the verified pairs
+  competes with it.
+- **A map is judged as well.** If it misses a view, or contradicts more than a tenth of the
+  matches, the next seed is tried, and maps are joined where a shared view gives the scale.
 
-**What is still weak.** Where a fast turn leaves few matches between two views, the scale
-can jump: with a local window of 12 cameras instead of 6, fr1/desk ends at 10.5 cm because
-of one such place. The first seconds of fr1/room hardly move at all, and one camera
-cannot measure depth there. A loop is only closed if the map agrees with it already, so
-drift is not corrected by it. The ETH3D numbers in [performance.md](performance.md) are
-older than these changes and have not been measured again.
+**What is still weak.** fr1/room is two to four times less accurate than with COLMAP. Its
+views 50 to 58 at every sixth image are each turned by a few degrees too much, all in the
+same direction. A map can still end or bend at a fast turn: with every tenth image nine
+views of fr1/room are missing, and COLMAP needs four maps there. Matches across the desk
+of fr1/room are right, but the relative pose of a single such pair is off by up to 145
+degrees, in COLMAP too. The ETH3D numbers in [performance.md](performance.md) are older
+than these changes and have not been measured again.
 
 ## What is proven, and what is not
 Proven by the test suite, on a deterministic synthetic scene:

@@ -633,7 +633,16 @@ impl Sampler {
     }
 }
 
-/// RANSAC over 5-point samples, with a refinement of every new best model.
+/// Unrefined models of [`ransac_motion`] that are refined at the end.
+const FINALISTS: usize = 10;
+
+/// RANSAC over 5-point samples, with a refinement of every new best model and,
+/// at the end, of the best unrefined ones.
+///
+/// A sample without outliers comes early, but five noisy points fix a short or
+/// forward motion badly, and the refinement of one such model often ends at a
+/// local minimum. The refined model is then ahead of every unrefined one, better
+/// starts among them included, so those have to be tried as well.
 fn ransac_motion(pairs: &[Pair], threshold: f64, config: &TwoViewConfig) -> Option<Motion> {
     let n = pairs.len();
     if n < 5 {
@@ -642,6 +651,18 @@ fn ransac_motion(pairs: &[Pair], threshold: f64, config: &TwoViewConfig) -> Opti
     let mut sampler = Sampler(config.seed ^ 0x9e37_79b9_7f4a_7c15);
     let mut best: Option<Motion> = None;
     let mut best_cost = f64::INFINITY;
+    // Ascending by cost.
+    let mut finalists: Vec<(f64, Matrix3<f64>)> = Vec::with_capacity(FINALISTS + 1);
+    let mut try_model = |e: &Matrix3<f64>| {
+        let refined = motion_from_essential(e)?.refine(pairs, threshold);
+        let cost = epipolar_cost(&refined.essential(), pairs, threshold, best_cost);
+        if cost < best_cost {
+            best_cost = cost;
+            best = Some(refined);
+            return Some(refined);
+        }
+        None
+    };
     let mut needed = config.essential_iterations as f64;
     let mut iteration = 0usize;
     while (iteration as f64) < needed.min(config.essential_iterations as f64) {
@@ -654,24 +675,31 @@ fn ransac_motion(pairs: &[Pair], threshold: f64, config: &TwoViewConfig) -> Opti
         };
         let mut improved = None;
         for e in candidates {
-            let cost = epipolar_cost(&e, pairs, threshold, best_cost);
-            if cost < best_cost {
-                best_cost = cost;
-                improved = Some(e);
+            let limit = match finalists.get(FINALISTS - 1) {
+                Some((worst, _)) => *worst,
+                None => f64::INFINITY,
+            };
+            let cost = epipolar_cost(&e, pairs, threshold, limit);
+            if cost < limit {
+                let at = finalists.partition_point(|(c, _)| *c <= cost);
+                finalists.insert(at, (cost, e));
+                finalists.truncate(FINALISTS);
+                if at == 0 {
+                    improved = Some(e);
+                }
             }
         }
-        let Some(motion) = improved.and_then(|e| motion_from_essential(&e)) else {
+        let Some(refined) = improved.and_then(|e| try_model(&e)) else {
             continue;
         };
-        let refined = motion.refine(pairs, threshold);
-        let e = refined.essential();
-        best_cost = best_cost.min(epipolar_cost(&e, pairs, threshold, f64::INFINITY));
-        best = Some(refined);
-        let inliers = epipolar_inliers(&e, pairs, threshold)
+        let inliers = epipolar_inliers(&refined.essential(), pairs, threshold)
             .iter()
             .filter(|&&m| m)
             .count();
         needed = samples_needed(inliers, n, 5, config.confidence);
+    }
+    for (_, e) in &finalists {
+        try_model(e);
     }
     best
 }
@@ -869,6 +897,55 @@ mod tests {
         let mut all: [usize; 5] = a.draw(5);
         all.sort_unstable();
         assert_eq!(all, [0, 1, 2, 3, 4]);
+    }
+
+    /// Pairs from a short sideways and from a forward motion, 0.5 px of noise at
+    /// a focal length of 517, a fifth of them wrong. The search must not end at a
+    /// worse minimum than the one next to the true motion. If only every new best
+    /// model is refined, it does in 5 and in 7 of the 20 cases.
+    #[test]
+    fn a_weakly_determined_motion_is_not_left_at_a_local_minimum() {
+        let threshold = (1.5f64 / 517.0).powi(2);
+        for t in [[0.08, 0.01, -0.02], [0.02, 0.03, -0.3]] {
+            let t = Vector3::from(t);
+            let mut worse = 0;
+            for seed in 0..20 {
+                let mut random = Sampler(seed);
+                let mut uniform = || random.draw::<1>(1 << 20)[0] as f64 / (1 << 20) as f64;
+                let r = Rotation3::new(Vector3::new(0.05, -0.04, 0.06)).into_inner();
+                let pairs: Vec<Pair> = (0..200)
+                    .map(|i| {
+                        let ray = Vector3::new(1.1 * uniform() - 0.55, 0.8 * uniform() - 0.4, 1.0);
+                        let there = r * ray * (2.0 + 6.0 * uniform()) + t;
+                        // The sum of twelve uniforms is close to a normal value.
+                        let mut noisy = |x: f64| {
+                            let normal = (0..12).map(|_| uniform()).sum::<f64>() - 6.0;
+                            x + 0.5 / 517.0 * normal
+                        };
+                        let a = Vector2::new(noisy(ray.x), noisy(ray.y));
+                        let b = Vector2::new(noisy(there.x / there.z), noisy(there.y / there.z));
+                        if i % 5 == 0 {
+                            (
+                                a,
+                                Vector2::new(1.1 * uniform() - 0.55, 0.8 * uniform() - 0.4),
+                            )
+                        } else {
+                            (a, b)
+                        }
+                    })
+                    .collect();
+                let cost =
+                    |m: &Motion| epipolar_cost(&m.essential(), &pairs, threshold, f64::INFINITY);
+                let truth = Motion {
+                    r,
+                    t: t.normalize(),
+                };
+                let near_truth = truth.refine(&pairs, threshold);
+                let found = ransac_motion(&pairs, threshold, &TwoViewConfig::default()).unwrap();
+                worse += usize::from(cost(&found) > cost(&near_truth) + 0.5 * threshold);
+            }
+            assert!(worse <= 2, "{t:?}: {worse} of 20");
+        }
     }
 
     /// `refine` ends where the cost has no slope, for close points and noise

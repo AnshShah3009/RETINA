@@ -12,7 +12,7 @@
 //! * RGB-D: the first frame bootstraps the map from depth, the rest track by
 //!   PnP. Metric scale, so poses are compared directly.
 //! * Monocular: the first frame is held as an initialisation reference, the
-//!   second initialises from the essential matrix, the rest track by PnP.
+//!   second initialises from two-view geometry, the rest track by PnP.
 //!   Scale is arbitrary, so translations are compared after fixing the scale
 //!   on the initialisation baseline.
 //!

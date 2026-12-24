@@ -105,37 +105,48 @@ cargo run --release -p cv-slam --example tum_slam -- <sequence folder> [--mono] 
 ATE is the root mean square error of the camera centre after a rigid alignment (a
 similarity without depth), over the trajectory corrected at the end
 (`Slam::trajectory`). RANSAC and the keyframe choice make a run sensitive to where it
-starts, so each fr1 sequence was run from frames 0, 10, 20 and 30. The figure is the
-mean, with the range behind it. "Before" is the state of 22 December 2026, from
-frame 0. The last column is what the ORB-SLAM2 paper reports (arXiv:1610.06475),
-not a measurement of ours.
+starts, so fr1/desk and fr1/room were run from eight frames: 0, 10, 20 and 30, and 3,
+13, 23 and 33, which were not looked at while the tracker was tuned. fr1/xyz was run
+from the first four. The figure is the mean, with the range behind it. "22 December" is
+one run from frame 0, before the work on whole sequences began, and "23 December" is the
+state before the work on scale and outliers, from the same start frames. The last column
+is what the ORB-SLAM2 paper reports (arXiv:1610.06475), not a measurement of ours.
 
-| RGB-D | frames tracked before | ATE before | frames tracked | ATE | ORB-SLAM2 |
+| RGB-D | 22 December | 23 December | now | frames tracked | ORB-SLAM2 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| fr1/xyz | not noted | 2.7 cm | all | 1.04 cm (1.02 to 1.05) | not in the table |
-| fr1/desk | 426 of 573 | 4.2 cm | all | 1.89 cm (1.82 to 1.95) | 1.6 cm |
-| fr1/room | 554 of 1352 | 9.9 cm | all | 4.8 cm (3.6 to 6.3) | 4.7 cm |
-| fr3/long_office_household | not measured | not measured | all 2488 | 1.1 cm (one run) | 1.0 cm |
+| fr1/xyz | 2.7 cm | 1.04 cm | 1.04 cm (1.02 to 1.05) | all | not in the table |
+| fr1/desk | 4.2 cm, 426 of 573 frames | 2.1 cm (1.8 to 3.3) | 1.7 cm (1.6 to 1.9) | all | 1.6 cm |
+| fr1/room | 9.9 cm, 554 of 1352 frames | 6.2 cm (3.6 to 9.4) | 5.1 cm (3.7 to 6.1) | all | 4.7 cm |
+| fr3/long_office_household | not measured | 1.1 cm (one run) | 1.1 cm (one run) | all 2488 | 1.0 cm |
 
-| images only | frames tracked before | ATE before | frames tracked | ATE |
+| images only | 22 December | 23 December | now | frames tracked |
 | --- | ---: | ---: | ---: | ---: |
-| fr1/xyz | 790 of 798 | 1.3 cm | 99 % | 1.0 cm |
-| fr1/desk | 42 of 613 | - | 99 to 100 % | 2.8 cm (1.7 to 4.0) |
-| fr1/room | 340 of 1362 | - | 98 % | 49 cm (19 to 64) |
-| fr3/long_office_household | not measured | not measured | 2564 of 2585 | 2.3 cm (one run) |
+| fr1/xyz | 1.3 cm | 1.0 cm | 1.0 cm | 99 % |
+| fr1/desk | lost after 42 of 613 frames | 3.1 cm (1.7 to 5.0) | 3.0 cm (1.8 to 4.2) | 99 to 100 % |
+| fr1/room | lost after 340 of 1362 frames | 54 cm (19 to 85) | 10.5 cm (8.4 to 12.8) | 99 to 100 % |
+| fr3/long_office_household, from frame 0 | not measured | 2.3 cm | 2.5 cm | 2565 of 2585 |
+| fr3/long_office_household, from frame 13 | not measured | 49 cm | 3.1 cm | 99 % |
 
-With depth, all are close to ORB-SLAM2. The lens of the first series is corrected on
-the features (`Tracker::lens`). Undistorting the images first (`--undistort-images`)
-is neither better nor worse for certain: fr1/desk 1.8 cm on average over twelve
-starts instead of 2.4 (median 1.75 instead of 1.95), fr1/room 6.7 cm over four
-instead of 4.8. Two of the twelve starts on fr1/desk end at 3.3 and 5.7 cm for
-reasons not yet found. Without depth, fr1/room is followed to the end, but the scale drifts in its fast
-turns by more than the loops can take out again.
+With depth, all are close to ORB-SLAM2. The gain on fr1/room is in the bad starts: from
+frames 0 to 30 the mean went from 4.8 to 5.3 cm, from frames 3 to 33 it went from 7.6 to
+5.0 cm. Without depth, fr1/desk is no better than before on average, and the starts at
+frames 23 and 33 are worse (4.2 and 4.1 cm instead of 2.9 and 1.8). The lens of the first
+series is corrected on the features (`Tracker::lens`).
 
-With 12 threads a frame of fr1/room takes 12 ms (median), 20 ms on average with the
-keyframes, and 208 ms at worst, when a loop is closed. The images are 30 ms apart.
-Without depth, closing a loop adjusts the whole map and holds one frame up for as
-long as 3 s in the same sequence.
+This costs time. Side by side on the same machine, on battery and in its quiet power
+profile, 12 threads, fr1/room from frame 0:
+
+| ms per frame | mean | median | 95 % | longest |
+| --- | ---: | ---: | ---: | ---: |
+| RGB-D, 23 December | 28 | 21 | 80 | 216 |
+| RGB-D, now | 40 | 25 | 119 | 323 |
+| images only, 23 December | 37 | 21 | 89 | 1130 |
+| images only, now | 59 | 34 | 145 | 1098 |
+
+The images are 30 ms apart, so in this profile neither keeps up with the camera on
+average. On mains power the RGB-D tracker of 23 December took 20 ms on average and 12 ms
+in the median; the present one has not been timed there on the whole sequence. The
+longest frame without depth is the adjustment of the whole map after a loop.
 
 ### When the camera is covered
 
@@ -147,9 +158,9 @@ where they meet (`Tracker::restart_after`). The error is that of the largest par
 
 | `--cut 200`, RGB-D | frames tracked | parts left | largest part | ATE there |
 | --- | ---: | ---: | ---: | ---: |
-| fr1/desk | 394 of 400 | 1 | all | 1.8 cm |
-| fr1/room | 912 of 952 | 4 | 390 | 2.3 cm |
-| fr3/long_office_household | 1628 of 1688 | 6 | 678 | 0.9 cm |
+| fr1/desk | 396 of 400 | 1 | all | 1.7 cm |
+| fr1/room | 912 of 952 | 4 | 390 | 2.1 cm |
+| fr3/long_office_household | 1638 of 1688 | 5 | 678 | 1.0 cm |
 
 What brought this about, in the order of what it was worth:
 
@@ -162,9 +173,19 @@ What brought this about, in the order of what it was worth:
 - **Reprojection errors counted in units of the pyramid level** they were seen on.
 - **Rotations that stay rotations** (`Pose::new`, see the bug log): in long
   sequences single keyframes flew off by metres.
-- **More partners to triangulate with** for a monocular camera: eight earlier
-  keyframes instead of three, and a keyframe whenever 40 % of the points are gone,
-  even without parallax. On fr1/desk the mean error fell from 15 to 3 cm.
+- **More partners to triangulate with** for a monocular camera: the last 20 keyframes
+  instead of three, and a keyframe whenever 40 % of the points are gone, even without
+  parallax. All keyframes that agree on a point observe it from the start.
+- **Points that wait for parallax.** A new point needs a parallax of two standard
+  deviations at its own depth and of six at the usual depth of the scene. Near the
+  limit, noise decides which points pass, and those are too close; every fast turn
+  shrank the map a little in this way.
+- **Features without a map point** still hold the direction of the camera in a turn, by
+  the epipolar lines from earlier keyframes, and **map points count as far as their
+  position is known**.
+- **No pose from accidental matches.** Tracking takes a coarse pose at once only if 40 %
+  of its matches agree with it. Otherwise it searches again, and another pose has to see
+  1.2 times as many map points to replace the one nearer to the prediction.
 - **Speed**: ORB on one thread went from 27 to 10 ms per frame (vector instructions
   for FAST, the pyramid and the descriptor, all bit-identical to before). The longest
   frame went from 950 to 208 ms, since the loop search assigns each keyframe to its
@@ -173,8 +194,11 @@ What brought this about, in the order of what it was worth:
 
 Tried and dropped because they did not help on these sequences: fusing and culling
 RGB-D points, limiting matches to neighbouring pyramid levels, refreshing the
-descriptor of a point, a window of 20 keyframes, and a bundle adjustment of the whole
-map after an RGB-D loop (5.6 instead of 5.0 cm on fr1/room).
+descriptor of a point, a window of 20 keyframes with depth, and a bundle adjustment of
+the whole map after an RGB-D loop (5.6 instead of 5.0 cm on fr1/room). For maps without
+depth: points only from three views or more, a prior on the motion, 2000 features, a
+window of 40 keyframes, and weighting the adjustment of the whole map by the noise of
+each feature (17.1 and 18.9 instead of 11.5 and 12.6 cm on fr1/room).
 
 ## What is still serial
 
