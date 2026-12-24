@@ -1532,6 +1532,13 @@ it, and most were checked against OpenCV 4.13, Open3D 0.20 or SciPy 1.17.
 | `solve_pnp_ransac` compared mean errors and threw its own least-squares pose away: P3P fits its three points exactly. 57 of 100 times with 14 points, 84 of 100 with 8 | comparison with SciPy | compared by the squared error, which the refinement lowers |
 | `estimate_two_view_geometry` refined only models that were the best so far, and stopped at a worse minimum in 40 % of forward motions | comparison with COLMAP | the ten best models are refined |
 
+### Found by calibrating from Python
+
+| Defect | Found by | Fix |
+| --- | ---: | --- |
+| `find_chessboard_corners` took the convex hull of everything that looked like an inner corner for the outline of the board, and one homography for its shape. One such thing elsewhere in the image, or a lens, and there was no board | OpenCV's sample photos `left01.jpg` to `left14.jpg`: 0 of 13 found. The tests drew a board on an empty background | the grid grows from corner to corner along edges that are dark on one side and bright on the other: 13 of 13, with OpenCV's corners after refinement |
+| `Ransac`, `LMedS`, `Prosac` and `estimate_usac` drew other samples in every call, so the same data gave another essential matrix each time | review for the binding | a fixed seed, as in OpenCV |
+
 ## A crash after the last line of a program
 
 Now and then a program that used an NVIDIA GPU dies with a segmentation fault

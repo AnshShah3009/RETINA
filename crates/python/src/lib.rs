@@ -4,6 +4,7 @@
 //! the steps for adding a binding.
 #![forbid(unsafe_code)]
 
+mod calib;
 mod dnn;
 pub mod errors;
 mod features;
@@ -34,6 +35,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     submodule(m, "imgproc", imgproc::register)?;
     submodule(m, "features", features::register)?;
     submodule(m, "geometry", geometry::register)?;
+    submodule(m, "calib", calib::register)?;
     submodule(m, "slam", slam::register)?;
     submodule(m, "sfm", sfm::register)?;
     submodule(m, "optimize", optimize::register)?;

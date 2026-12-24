@@ -2,8 +2,13 @@
 //!
 //! Provides a generic RANSAC implementation that can be used for any model estimation task.
 
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use std::marker::PhantomData;
+
+/// Start of the random samples: the same data gives the same result, as in OpenCV.
+const SEED: u64 = 0;
 
 /// Configuration for robust estimation
 #[derive(Debug, Clone)]
@@ -81,7 +86,7 @@ impl<D, M: RobustModel<D>> Ransac<D, M> {
         // Adaptive iteration bound (Fischler & Bolles 1981)
         let mut adaptive_k = self.config.max_iterations as f64;
 
-        let mut rng = rand::rng();
+        let mut rng = StdRng::seed_from_u64(SEED);
         let mut indices: Vec<usize> = (0..n).collect();
 
         for iteration in 0..self.config.max_iterations {
@@ -223,7 +228,7 @@ impl<D, M: RobustModel<D>> LMedS<D, M> {
         let mut best_model = None;
         let mut best_median_error = f64::INFINITY;
 
-        let mut rng = rand::rng();
+        let mut rng = StdRng::seed_from_u64(SEED);
         let mut indices: Vec<usize> = (0..n).collect();
 
         for _ in 0..self.config.max_iterations {
@@ -338,7 +343,7 @@ impl<D, M: RobustModel<D>> Prosac<D, M> {
         let mut best_num_inliers = 0;
         let mut best_residual = f64::INFINITY;
 
-        let mut rng = rand::rng();
+        let mut rng = StdRng::seed_from_u64(SEED);
 
         // PROSAC parameters
         let t_max = self.config.max_iterations;
@@ -525,6 +530,27 @@ mod tests {
         }
 
         points
+    }
+
+    #[test]
+    fn the_same_data_gives_the_same_result() {
+        // Few iterations on noisy points, so that another sample gives another line.
+        let points = create_line_points(1.0, -1.0, 0.0, 60, 40, 0.3);
+        let config = RobustConfig {
+            threshold: 0.2,
+            max_iterations: 8,
+            confidence: 0.999,
+        };
+        let line = |fit: RobustResult<LineModel>| fit.model.map(|m| [m.a, m.b, m.c]);
+        for _ in 0..5 {
+            let c = || config.clone();
+            let ransac = || line(Ransac::new(c()).run(&LineEstimator, &points));
+            assert_eq!(ransac(), ransac(), "RANSAC");
+            let lmeds = || line(LMedS::new(c()).run(&LineEstimator, &points));
+            assert_eq!(lmeds(), lmeds(), "LMedS");
+            let prosac = || line(Prosac::new(c()).run(&LineEstimator, &points));
+            assert_eq!(prosac(), prosac(), "PROSAC");
+        }
     }
 
     mod ransac_tests {

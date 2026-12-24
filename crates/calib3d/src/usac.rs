@@ -5,7 +5,8 @@
 //! - **MAGSAC**: Margin-adaptive σ-consensus scoring instead of hard threshold
 
 use nalgebra::Point2;
-use rand::{Rng, RngExt};
+use rand::rngs::StdRng;
+use rand::{Rng, RngExt, SeedableRng};
 use std::collections::HashSet;
 
 /// Sampling method for RANSAC
@@ -137,7 +138,8 @@ where
         return None;
     }
 
-    let mut rng = rand::rng();
+    // The same points give the same result.
+    let mut rng = StdRng::seed_from_u64(0);
     let mut best_model: Option<M> = None;
     let mut best_inliers = 0;
     let mut best_score = f64::MAX;
@@ -595,6 +597,21 @@ mod tests {
         assert_eq!(res.score, min);
         // And the cheapest model is the true line y = x.
         assert!((res.model.0 - 1.0).abs() < 1e-9 && res.model.1.abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_same_points_give_the_same_result() {
+        let pts: Vec<Point2<f64>> = (0..60)
+            .map(|i| Point2::new(i as f64, 2.0 * i as f64 + (i * 37 % 23) as f64 * 0.05))
+            .collect();
+        let params = UsacParams {
+            max_iterations: 5,
+            ..UsacParams::default()
+        };
+        let fit = || estimate_usac(&pts, &params, &line_model, &line_score, 2).map(|r| r.model);
+        for _ in 0..5 {
+            assert_eq!(fit(), fit());
+        }
     }
 
     #[test]

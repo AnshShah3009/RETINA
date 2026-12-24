@@ -24,9 +24,9 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use cv_core::tensor::{CpuTensor, TensorShape};
-use cv_core::{ExtendedDistortion, FisheyeDistortion};
+use cv_core::{ExtendedDistortion, FisheyeDistortion, Pose};
 use image::{GrayImage, RgbImage};
-use nalgebra::{Matrix4, Point, Point3, SMatrix, Vector3};
+use nalgebra::{Matrix4, Point, Point3, RealField, SMatrix, Vector3};
 use numpy::ndarray::{Array1, Array2, ArrayD, IxDyn};
 use numpy::{
     Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayDyn,
@@ -256,6 +256,28 @@ pub fn points2(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<[f64; 2]>> {
     Ok(input.data.as_chunks::<2>().0.to_vec())
 }
 
+/// An `(N, D)` array of finite points, float32 or float64, computed with as `f64`.
+pub fn points_f64<const D: usize>(
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Vec<Point<f64, D>>> {
+    let shape = format!("(N, {D})");
+    let data: Vec<f64> = if has_dtype::<f32>(obj) {
+        let input = read::<f32>(name, obj, &shape)?;
+        input.data.into_iter().map(f64::from).collect()
+    } else {
+        read::<f64>(name, obj, &shape)?.data
+    };
+    let points: Vec<Point<f64, D>> = data
+        .as_chunks::<D>()
+        .0
+        .iter()
+        .map(|&p| Point::from(p))
+        .collect();
+    finite(name, &points)?;
+    Ok(points)
+}
+
 /// Check that a per-item array has one row per item.
 pub fn same_length(name: &str, got: usize, expected: usize) -> PyResult<()> {
     if got == expected {
@@ -286,6 +308,19 @@ pub fn matrix<const R: usize, const C: usize>(
     Ok(SMatrix::from_row_slice(&input.data))
 }
 
+/// A `(4, 4)` float64 rigid transform.
+pub fn pose(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Pose> {
+    let m = matrix::<4, 4>(name, obj)?;
+    if m.row(3) != nalgebra::RowVector4::new(0.0, 0.0, 0.0, 1.0) {
+        return Err(value_error(name, "expected [0, 0, 0, 1] as the last row"));
+    }
+    Pose::try_new(
+        m.fixed_view::<3, 3>(0, 0).into(),
+        m.fixed_view::<3, 1>(0, 3).into(),
+    )
+    .map_err(|e| value_error(name, e))
+}
+
 /// The `[fx, fy, cx, cy]` of a `(3, 3)` float64 pinhole camera matrix.
 pub fn pinhole(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<[f64; 4]> {
     let k = matrix::<3, 3>(name, obj)?;
@@ -301,25 +336,31 @@ pub fn pinhole(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<[f64; 4]> {
 
 /// The lens with these coefficients of OpenCV.
 pub fn lens(name: &str, coefficients: &Bound<'_, PyAny>, fisheye: bool) -> PyResult<cv_slam::Lens> {
-    let c = read::<f64>(name, coefficients, "(N,)")?.data;
-    if !fisheye {
-        let lens = ExtendedDistortion::from_slice(&c);
-        return Ok(lens.map_err(|e| value_error(name, e.to_string()))?.into());
+    if fisheye {
+        return Ok(fisheye_lens(name, coefficients)?.into());
     }
+    let c = read::<f64>(name, coefficients, "(N,)")?.data;
+    let lens = ExtendedDistortion::from_slice(&c);
+    Ok(lens.map_err(|e| value_error(name, e.to_string()))?.into())
+}
+
+/// The lens with these four coefficients of OpenCV's `fisheye` model.
+pub fn fisheye_lens(name: &str, coefficients: &Bound<'_, PyAny>) -> PyResult<FisheyeDistortion> {
+    let c = read::<f64>(name, coefficients, "(N,)")?.data;
     match c[..] {
         [k1, k2, k3, k4] if c.iter().all(|v| v.is_finite()) => {
-            Ok(FisheyeDistortion::new(k1, k2, k3, k4).into())
+            Ok(FisheyeDistortion::new(k1, k2, k3, k4))
         }
         _ => Err(value_error(
             name,
-            "a fisheye lens has 4 finite coefficients".to_string(),
+            "a fisheye lens has 4 finite coefficients",
         )),
     }
 }
 
 /// Refuse points with a NaN or infinite coordinate, where the Rust function
 /// cannot give them a meaning.
-pub fn finite<const D: usize>(name: &str, points: &[Point<f32, D>]) -> PyResult<()> {
+pub fn finite<T: RealField, const D: usize>(name: &str, points: &[Point<T, D>]) -> PyResult<()> {
     match points.iter().position(|p| !p.iter().all(|v| v.is_finite())) {
         Some(i) => Err(value_error(
             name,
