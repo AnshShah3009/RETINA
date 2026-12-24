@@ -173,34 +173,42 @@ mean square distance of the camera centres after a similarity alignment. The rot
 error is that of the orientations after the best common rotation. December 2026,
 Ryzen AI 9 HX 370, 4 threads for each of five runs at a time.
 
-Three states are compared: before the lens was corrected, the state of 23 December 2026,
-and now. The last column is COLMAP (pycolmap 4.2.1, SIFT, incremental mapper) on the same
-images, run by us. COLMAP's defaults break fr1/room into two maps; these are its results
-when 15 inliers instead of 30 are enough to register a view.
+Two kinds of features are compared: the 2000 ORB features of the mapper's defaults, and
+SIFT with square-root descriptors and `MapperConfig::for_sift`, which the example uses
+unless `--detector orb` is given. The last column is COLMAP (pycolmap 4.2.1, SIFT,
+incremental mapper) on the same images, run by us. COLMAP's defaults break fr1/room into
+two maps; these are its results when 15 inliers instead of 30 are enough to register a view.
 
-| views | first | 23 December | now | COLMAP |
-| --- | ---: | ---: | ---: | ---: |
-| fr1/xyz, 40, every 8th image | 40, 2.3 cm | 40, 1.0 cm | 40, 1.0 cm, 0.6° | 40, 1.0 cm |
-| fr1/desk, 40, every 8th | 34, 9.6 cm | 40, 2.1 cm | 40, 2.0 cm, 1.4° | 40, 2.0 cm |
-| fr1/desk, 60, every 6th | | 60, 1.6 cm | 60, 1.7 cm, 1.2° | 60, 1.8 cm |
-| fr1/desk, 40, every 10th | | 35, 1.8 cm | **40**, 1.9 cm, 1.2° | 40, 1.9 cm |
-| fr1/room, 40, every 8th | 25, 10.9 cm | 40, 7.8 cm | 40, **5.7 cm**, 1.9° | 40, 3.4 cm |
-| fr1/room, 60, every 6th | | 60, 16.1 cm | 60, **11.9 cm**, 6.2° | 60, 3.3 cm |
-| fr1/room, 40, every 10th | | 23, 7.7 cm | **31**, 10.8 cm, 2.3° | 23, 5.1 cm |
+| views | ORB | SIFT | COLMAP |
+| --- | ---: | ---: | ---: |
+| fr1/xyz, 40, every 8th image | 40, 1.0 cm | 40, 1.0 cm, 0.7° | 40, 1.0 cm |
+| fr1/desk, 40, every 8th | 40, 2.0 cm | 40, 2.0 cm, 1.3° | 40, 2.0 cm |
+| fr1/desk, 60, every 6th | 60, 1.7 cm | 60, 1.8 cm, 1.3° | 60, 1.8 cm |
+| fr1/desk, 40, every 10th | 40, 1.9 cm | 40, 2.0 cm, 1.5° | 40, 1.9 cm |
+| fr1/room, 40, every 8th | 40, 5.7 cm | 39, 4.4 cm, 1.6° | 40, **3.4 cm** |
+| fr1/room, 60, every 6th | 60, 10.7 cm | 60, **3.1 cm**, 1.7° | 60, 3.3 cm |
+| fr1/room, 40, every 10th | 31, 10.8 cm | **28, 3.4 cm**, 2.1° | 23, 5.1 cm |
 
-These settings were in view while the mapper was changed. The following were not:
+COLMAP was not run on the following:
 
-| views | 23 December | now |
+| views | ORB | SIFT |
 | --- | ---: | ---: |
-| fr1/desk, 55, every 7th | 55, 2.0 cm | 55, 2.0 cm |
-| fr1/desk, 35, every 11th | 34, 5.6 cm | 35, 2.6 cm |
-| fr1/room, 55, every 7th | 55, 24.4 cm | 55, 8.4 cm |
-| fr1/room, 35, every 11th | 21, 6.0 cm | 21, 5.0 cm |
-| fr3/long_office_household, 50, every 15th | 50, 0.9 cm | 50, 1.0 cm |
+| fr1/desk, 35, every 11th | 35, 2.7 cm | 35, 1.9 cm |
+| fr1/room, 55, every 7th | 55, 8.4 cm | 55, 6.9 cm |
+| fr1/room, 35, every 11th | 21, 5.0 cm | 21, 4.6 cm |
+| fr3/long_office_household, 50, every 15th | 50, 1.0 cm | 50, 0.9 cm |
 
-A map of 40 views takes 24 to 90 s, and one of 60 views of fr1/room 157 s, two to seven
-times as long as before: more seeds are tried, and every view is placed a second time.
-`MapperConfig::seed_hypotheses` limits that.
+The ORB results on fr1/room at every 6th, 8th and 10th image and on fr1/desk at every 11th
+are of the present mapper, the other ORB results of the one before it. A map takes 12 to
+63 s with SIFT and 6 or 8 threads for each of three or four runs at a time, on battery.
+COLMAP needs 5 to 25 s with 6 threads.
+
+**Why SIFT.** The error on fr1/room comes from drift, and what takes it out are a few pairs
+of views that see the desk from opposite sides, 2 m apart and turned by up to 149 degrees.
+Without these pairs COLMAP ends at 5.5 cm instead of 3.4 (40 views) and at 5.8 instead of
+3.3 (60 views). In such a pair ORB finds one to three right matches among some fifteen,
+RootSIFT eight to fifteen among some 25. Better positions of the ORB features would not help:
+neither weights by pyramid level nor sub-pixel corners changed the error by more than 2 mm.
 
 What brought this about:
 
@@ -231,16 +239,21 @@ What brought this about:
   agree with it, times the share of the matches with other views that do. Below 4 the view
   is left out. Above 40 PnP is believed. In between, a pose from the verified pairs
   competes with it.
-- **A map is judged as well.** If it misses a view, or contradicts more than a tenth of the
-  matches, the next seed is tried, and maps are joined where a shared view gives the scale.
+- **A map is judged as well.** If it misses a view, or contradicts more than 15 % of the
+  matches, the next seed is tried. Right maps of eight views and more agree with 87 to 94 %, wrong
+  ones with less than 80 %.
+- **Maps are joined** where a shared view gives the scale, or where the matches of at least
+  two pairs of views between them agree on how they lie to each other. That is how 28 views
+  of fr1/room at every tenth image come into one map.
+- **A view that no verified pair links to the map** needs 30 landmarks. One that was placed by
+  15 had bent that map by 74 cm.
 
-**What is still weak.** fr1/room is two to four times less accurate than with COLMAP. Its
-views 50 to 58 at every sixth image are each turned by a few degrees too much, all in the
-same direction. A map can still end or bend at a fast turn: with every tenth image nine
-views of fr1/room are missing, and COLMAP needs four maps there. Matches across the desk
-of fr1/room are right, but the relative pose of a single such pair is off by up to 145
-degrees, in COLMAP too. The ETH3D numbers in [performance.md](performance.md) are older
-than these changes and have not been measured again.
+**What is still weak.** Three views of fr1/room at fast turns are 7 to 13 cm off, with COLMAP
+as well. A map can still end at such a turn: with every tenth image twelve views of fr1/room
+are missing, and COLMAP needs four maps there. With 40 views, one is missing, or not, depending
+on the seed. With ORB, fr1/room stays two to three times less accurate than with COLMAP.
+The ETH3D numbers in [performance.md](performance.md) are older
+than these changes, were made with ORB, and have not been measured again.
 
 ## What is proven, and what is not
 Proven by the test suite, on a deterministic synthetic scene:

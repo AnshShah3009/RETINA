@@ -472,6 +472,8 @@ fn orb_detect_and_compute<'py>(
 ///     sigma: blur of the first scale in pixels.
 ///     n_octaves: number of image sizes to search, each half of the one before.
 ///     upsample: also search the image at twice its size, for the finest detail.
+///     root: return RootSIFT descriptors, which tell right from wrong matches better. Both
+///         images of a pair need the same setting. OpenCV has only the plain ones.
 ///
 /// Returns:
 ///     (keypoints, descriptors): KeyPoints and (N, 128) uint8 to match with the "l2" norm.
@@ -487,7 +489,7 @@ fn orb_detect_and_compute<'py>(
 #[pyfunction]
 #[pyo3(signature = (
     image, n_features=0, n_layers=3, contrast_threshold=0.04, edge_threshold=10.0, sigma=1.6,
-    n_octaves=4, upsample=true
+    n_octaves=4, upsample=true, root=false
 ))]
 // One argument per argument of the Python function.
 #[expect(clippy::too_many_arguments)]
@@ -501,6 +503,7 @@ fn sift_detect_and_compute<'py>(
     sigma: f32,
     n_octaves: usize,
     upsample: bool,
+    root: bool,
 ) -> PyResult<Features<'py>> {
     let sift = cv_features::Sift {
         n_octaves: require(
@@ -522,7 +525,11 @@ fn sift_detect_and_compute<'py>(
         n_features,
     };
     detect_and_compute(py, "sift_detect_and_compute", image, 128, |image| {
-        let (mut keypoints, descriptors) = sift.detect_and_compute(&compute_device()?, image)?;
+        let (mut keypoints, mut descriptors) =
+            sift.detect_and_compute(&compute_device()?, image)?;
+        if root {
+            cv_features::sift::to_root_sift(&mut descriptors);
+        }
         // cv-features reports the sigma of the scale; `KeyPoint.size` is a diameter.
         for k in &mut keypoints.keypoints {
             k.size *= 2.0;

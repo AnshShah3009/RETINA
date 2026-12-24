@@ -147,6 +147,46 @@ impl Matcher {
         self.brute_force_match(query, train)
     }
 
+    /// The `k` closest training descriptors of each query descriptor, closest first.
+    /// Equal distances are ordered by ascending train index.
+    ///
+    /// Neither the ratio test nor the cross-check is applied.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use cv_core::{Descriptor, Descriptors, KeyPoint};
+    /// use cv_features::matcher::{MatchType, Matcher};
+    ///
+    /// let set = |values: &[u8]| Descriptors {
+    ///     descriptors: values
+    ///         .iter()
+    ///         .map(|&v| Descriptor::new(vec![v; 128], KeyPoint::new(0.0, 0.0)))
+    ///         .collect(),
+    /// };
+    /// let nearest = Matcher::new(MatchType::BruteForceL2).knn_match(&set(&[10]), &set(&[40, 11, 13]), 2);
+    /// assert_eq!([nearest[0][0].train_idx, nearest[0][1].train_idx], [1, 2]);
+    /// ```
+    pub fn knn_match(
+        &self,
+        query: &Descriptors,
+        train: &Descriptors,
+        k: usize,
+    ) -> Vec<Vec<FeatureMatch>> {
+        match PackedDistance::new(&self.match_type, query, train) {
+            Some(PackedDistance::Hamming(p)) => {
+                nearest_neighbours(query.len(), train.len(), k, |q, t| p.distance(q, t))
+            }
+            Some(PackedDistance::L2(p)) => {
+                nearest_neighbours(query.len(), train.len(), k, |q, t| p.distance(q, t))
+            }
+            None => nearest_neighbours(query.len(), train.len(), k, |q, t| {
+                self.match_type
+                    .distance(&query.descriptors[q], &train.descriptors[t])
+            }),
+        }
+    }
+
     fn brute_force_match(&self, query: &Descriptors, train: &Descriptors) -> Matches {
         // Distances are evaluated on descriptors packed into flat buffers when
         // every descriptor has the same length (see `PackedDistance`), which
@@ -434,33 +474,34 @@ const KNN_INSERTION_MAX_K: usize = 16;
 /// K-nearest-neighbour matching: return the `k` closest training descriptors for each query.
 ///
 /// Neighbours are ordered by Hamming distance, equal distances by ascending
-/// train index.
+/// train index. See [`Matcher::knn_match`] for other distances.
 pub fn knn_match(query: &Descriptors, train: &Descriptors, k: usize) -> Vec<Vec<FeatureMatch>> {
-    let packed = match PackedDistance::new(&MatchType::BruteForceHamming, query, train) {
-        Some(PackedDistance::Hamming(p)) => Some(p),
-        _ => None,
-    };
+    Matcher::new(MatchType::BruteForceHamming).knn_match(query, train, k)
+}
 
+/// The `k` closest of `n_train` descriptors for each of `n_query`.
+fn nearest_neighbours<D>(
+    n_query: usize,
+    n_train: usize,
+    k: usize,
+    distance: D,
+) -> Vec<Vec<FeatureMatch>>
+where
+    D: Fn(usize, usize) -> f32 + Sync,
+{
     // Queries are independent; the indexed parallel collect keeps query order.
-    (0..query.len())
+    (0..n_query)
         .into_par_iter()
         .map(|query_idx| {
-            let distance = |train_idx: usize| match &packed {
-                Some(p) => p.distance_u32(query_idx, train_idx),
-                None => {
-                    query.descriptors[query_idx].hamming_distance(&train.descriptors[train_idx])
-                }
-            };
-
             // The first `k` by (distance, train index): the same neighbours in
             // the same order a stable sort on distance alone gives.
-            let distances: Vec<(u32, usize)> = if k <= KNN_INSERTION_MAX_K {
+            let distances: Vec<(f32, usize)> = if k <= KNN_INSERTION_MAX_K {
                 // Small k: keep a sorted list of the best `k` seen so far.
                 // Train indices arrive ascending, so a candidate tying the
                 // current k-th distance sorts after it and is not taken.
-                let mut best: Vec<(u32, usize)> = Vec::with_capacity(k + 1);
-                for train_idx in 0..train.len() {
-                    let d = distance(train_idx);
+                let mut best: Vec<(f32, usize)> = Vec::with_capacity(k + 1);
+                for train_idx in 0..n_train {
+                    let d = distance(query_idx, train_idx);
                     if best.len() == k && best.last().is_none_or(|&(worst, _)| d >= worst) {
                         continue;
                     }
@@ -471,20 +512,22 @@ pub fn knn_match(query: &Descriptors, train: &Descriptors, k: usize) -> Vec<Vec<
                 best
             } else {
                 // Large k: partial selection instead of sorting the whole set.
-                let mut all: Vec<(u32, usize)> =
-                    (0..train.len()).map(|t| (distance(t), t)).collect();
+                let order =
+                    |a: &(f32, usize), b: &(f32, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+                let mut all: Vec<(f32, usize)> =
+                    (0..n_train).map(|t| (distance(query_idx, t), t)).collect();
                 if k < all.len() {
-                    all.select_nth_unstable(k - 1);
+                    all.select_nth_unstable_by(k - 1, order);
                     all.truncate(k);
                 }
-                all.sort_unstable();
+                all.sort_unstable_by(order);
                 all
             };
 
             distances
                 .into_iter()
                 .map(|(distance, train_idx)| {
-                    FeatureMatch::new(query_idx as i32, train_idx as i32, distance as f32)
+                    FeatureMatch::new(query_idx as i32, train_idx as i32, distance)
                 })
                 .collect()
         })

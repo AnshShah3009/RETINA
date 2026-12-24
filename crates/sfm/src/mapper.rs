@@ -70,7 +70,8 @@
 //! 9. **Several seeds.** A map that registers all views and explains the matches between
 //!    them is final. Otherwise further ones are grown, first from seeds outside of all
 //!    that are there. The one that explains most of the images is kept, and extended by
-//!    the others where a view that both have shows how they lie to each other.
+//!    the others where a view that both have, or the matches between their views, show
+//!    how they lie to each other.
 //!
 //! 10. **Output.** [`Reconstruction`] holds the cameras in ascending view order,
 //!    the 3D points in creation order and each point's surviving observations.
@@ -126,13 +127,18 @@ use cv_optimize::bundle_adjustment::{BundleOptions, BundleProblem};
 use cv_optimize::robust_kernel::RobustKernel;
 
 mod loops;
+mod map_matching;
 mod partners;
 mod parts;
 mod placement;
 mod revision;
 #[cfg(test)]
 mod test_scene;
-use loops::{LoopPairs, close_loops, fuse_observation, merge_observation_into_track, track_owners};
+use loops::{
+    LoopPairs, close_loops, crossing, fuse_observation, merge_observation_into_track, track_owners,
+    verify_crossing,
+};
+use map_matching::MapMatcher;
 use partners::{
     agreeing, confidence, explained, limits, other_motions, partners_of, place_by_pairs,
 };
@@ -251,8 +257,8 @@ impl PairSelection {
 
 /// Every knob of [`map_views`].
 ///
-/// The defaults are the ones used for the reported TUM RGB-D numbers; see the
-/// crate's `tum_sfm` example.
+/// The defaults suit ORB and other binary features. [`MapperConfig::for_sift`] suits SIFT,
+/// which gives the more accurate maps. See the crate's `tum_sfm` example.
 #[derive(Debug, Clone)]
 pub struct MapperConfig {
     /// Lowe ratio-test threshold for descriptor matching.
@@ -387,6 +393,23 @@ pub struct MapperConfig {
     /// Give observations that are far off less influence on an adjustment (Huber's
     /// kernel). `false` is plain least squares.
     pub ba_robust_kernel: bool,
+}
+
+impl MapperConfig {
+    /// Settings for SIFT features, best with square-root descriptors
+    /// ([`cv_features::sift::to_root_sift`]).
+    ///
+    /// These tell right from wrong matches better than binary descriptors do. A few of
+    /// them are enough to link two views that see a place from opposite sides, and such
+    /// links are what keeps a long map from drifting.
+    pub fn for_sift() -> Self {
+        Self {
+            ratio: 0.8,
+            min_pair_matches: 15,
+            min_pair_inliers: 15,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for MapperConfig {
@@ -730,14 +753,26 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
     let mut parts = parts.into_iter();
     let best = parts.next().map(|mut best| {
         let mut others: Vec<Hypothesis> = parts.filter(|part| part.settled).collect();
+        let known = verified.iter().map(|pair| (pair.a, pair.b)).collect();
         // Whatever is joined can bring the next one into reach.
         let mut at = 0;
         while let Some(other) = others.get(at) {
             let mut joined = best.clone();
+            verify_crossing(
+                &best.est,
+                &other.est,
+                &known,
+                &mut loop_pairs,
+                views,
+                intrinsics,
+                config,
+            );
+            let crossing = crossing(&best.est, &other.est, &loop_pairs);
             let new = join(
                 &mut joined.est,
                 &other.est,
                 &verified,
+                &crossing,
                 views,
                 intrinsics,
                 config,
@@ -803,7 +838,7 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
     // ---- 6. Report remaining failures ----
     let mut final_corr = track_correspondences(&est);
     if config.map_matching && est.poses.len() < n {
-        match_map(&est, views, &mut final_corr, config);
+        MapMatcher::new(views).match_map(&est, views, &mut final_corr, config);
     }
     for view in 0..n {
         if outcomes[view].is_none() {
@@ -893,7 +928,7 @@ impl Hypothesis {
 
 /// Share of the matches between its views that has to agree with a map to rely on it: to
 /// try no other seed if it has all views, or to join it to a better one.
-const SETTLED: f64 = 0.9;
+const SETTLED: f64 = 0.85;
 
 /// The best seed that lies outside of all `parts`. If there is none, the best one left,
 /// as long as no more than [`MapperConfig::seed_candidates`] were tried.
@@ -968,6 +1003,7 @@ fn run_incremental(
     // it is the best one left, the map around it has usually grown. The loop ends when
     // no view can be placed.
     let mut since_ba = 0usize;
+    let mut map_matcher = MapMatcher::new(views);
     loop {
         let mut corr = track_correspondences(&est);
         let mut waiting: Vec<usize> = (0..n).filter(|&v| est.cam_of_view[v].is_none()).collect();
@@ -1015,7 +1051,7 @@ fn run_incremental(
         // descriptors link to the map: only as far as is needed for a solid one.
         let (first, rest) = waiting.split_at(waiting.len().min(VIEWS_PER_PASS));
         if !try_views(first, &corr) && !try_views(rest, &corr) && config.map_matching {
-            let matched = match_map(&est, views, &mut corr, config);
+            let matched = map_matcher.match_map(&est, views, &mut corr, config);
             try_views(&matched, &corr);
         }
         let Some((v, placement)) = best else {
@@ -1168,81 +1204,6 @@ fn track_correspondences(est: &Est) -> Vec<Vec<(usize, usize)>> {
         }
     }
     corr
-}
-
-/// Match the descriptors of the views with too few entries in `corr` against the whole
-/// map, and add what is found. Returns these views.
-///
-/// Tracks reach no further than the pairs that happened to be verified. On ETH3D
-/// courtyard, views past the pair window had no correspondence at all while the map
-/// held thousands of points.
-fn match_map(
-    est: &Est,
-    views: &[View],
-    corr: &mut [Vec<(usize, usize)>],
-    config: &MapperConfig,
-) -> Vec<usize> {
-    let mut matched = Vec::new();
-    // Descriptors of every landmark, kept parallel to `points`, so a match index
-    // maps straight back to a landmark.
-    // Build the map's descriptor table by walking the tracks once. EVERY
-    // registered observation of a landmark is included, not just the first:
-    // a landmark's appearance drifts with viewpoint, so matching a distant view
-    // against one view's descriptor produces mostly wrong correspondences
-    // (measured: 59-101 correspondences, 0-1 inliers). Duplicates are harmless
-    // because a match is deduplicated by landmark.
-    // ONE descriptor per landmark, not one per observation. A landmark observed
-    // in k registered views contributed k copies, and the Lowe ratio test then
-    // judged every candidate against those near-identical copies: a landmark
-    // that happened to be seen in five views crowded out matches for every other
-    // landmark. Measured on ETH3D courtyard, a 7,000-descriptor table built this
-    // way yields 37 matches for query view 7, while a 7,000-descriptor table of
-    // distinct landmarks yields 485-712.
-    let mut map_descs = Descriptors::with_capacity(est.points.len());
-    let mut map_point: Vec<usize> = Vec::with_capacity(est.points.len());
-    for (point, &track) in est.point_tracks.iter().enumerate() {
-        // Prefer an observation from the view most recently added, but any one
-        // will do; take the first registered observation deterministically.
-        for &(view, kp) in &est.track_obs[track] {
-            if est.cam_of_view[view].is_some()
-                && let Some(d) = views[view].descriptors.descriptors.get(kp)
-            {
-                map_descs.push(d.clone());
-                map_point.push(point);
-                break;
-            }
-        }
-    }
-    if map_descs.len() < 8 {
-        return matched;
-    }
-
-    let matcher =
-        Matcher::new(DescriptorKind::of(&map_descs).match_type()).with_ratio_test(config.map_ratio);
-    for (view, entry) in corr.iter_mut().enumerate() {
-        if est.cam_of_view[view].is_some() {
-            continue;
-        }
-        if entry.len() >= config.min_pnp_correspondences {
-            continue;
-        }
-        matched.push(view);
-        let matches = matcher.match_descriptors(&views[view].descriptors, &map_descs);
-        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for m in &matches.matches {
-            let (Ok(q), Ok(t)) = (usize::try_from(m.query_idx), usize::try_from(m.train_idx))
-            else {
-                continue;
-            };
-            let Some(&point) = map_point.get(t) else {
-                continue;
-            };
-            if seen.insert(point) {
-                entry.push((point, q));
-            }
-        }
-    }
-    matched
 }
 
 // ---------------------------------------------------------------------------
@@ -2062,7 +2023,17 @@ fn place_view(
         (Err(_), Some(b)) => b,
         (by_landmarks, _) => by_landmarks?,
     };
-    if placement.confidence < MIN_CONFIDENCE {
+    // One that only turned between the images is no partner, but links the view to the map.
+    let registered = |v: usize| est.cam_of_view[v].is_some();
+    let linked = verified
+        .iter()
+        .any(|p| (p.a == view && registered(p.b)) || (p.b == view && registered(p.a)));
+    let needed = if linked {
+        MIN_CONFIDENCE
+    } else {
+        MIN_UNLINKED_CONFIDENCE
+    };
+    if placement.confidence < needed {
         return Err((RegistrationFailure::TooFewInliers, placement.inliers));
     }
     Ok(placement)
@@ -2151,6 +2122,11 @@ const SOLID_CONFIDENCE: f64 = 40.0;
 
 /// Confidence that a pose needs. Below it, more poses are wrong than right.
 const MIN_CONFIDENCE: f64 = 4.0;
+
+/// Confidence that a pose needs if the view has no verified pair with a registered view:
+/// what 30 landmarks give. Fewer can agree on a pose that is quite wrong, and all that is
+/// registered next to such a view is wrong too.
+const MIN_UNLINKED_CONFIDENCE: f64 = 18.0;
 
 /// Search radii of [`guided_registration`] in pixels: around where a first pose
 /// projects a landmark, and once that pose has been improved.

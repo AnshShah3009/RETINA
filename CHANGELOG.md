@@ -78,6 +78,11 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - `cv-features`: `DescriptorKind` picks Hamming or L2 matching from the descriptor;
   `Vocabulary` clusters SIFT with k-means; `Sift::upsample` and `Sift::n_features`.
 - `cv-sfm` and `cv-localization` work with SIFT; `View::from_descriptors`.
+- `cv-features`: `sift::to_root_sift` turns SIFT descriptors into RootSIFT, in Python
+  `sift_detect_and_compute(..., root=True)`; `Matcher::knn_match` for any descriptor.
+- `cv-sfm`: `MapperConfig::for_sift`. With RootSIFT, maps of TUM fr1/room are 3.1 to 4.4 cm off
+  instead of 5.7 to 10.8, about as good as COLMAP's. See
+  [docs/localization.md](docs/localization.md#mapping-results).
 - `cv-localization`: several retrieved views are solved together, and landmarks are
   matched again near their projection (`pooled_views`, `rematch_radius`).
 - `cv-slam`: `Slam` closes loops: it recognises a place by its bag of words, checks
@@ -170,8 +175,9 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   quarter and more than half of the frames, and with a smaller error. It uses 1000
   evenly spread keypoints, weights reprojection errors by pyramid level and depth by its
   noise. See [docs/performance.md](docs/performance.md#slam-on-tum-rgb-d).
-- `cv-sfm` corrects its map from loops, joins maps grown from different seeds and matches
-  existing landmarks again. This takes up to seven times as long. In `MapperConfig`,
+- `cv-sfm` corrects its map from loops, joins maps grown from different seeds, also by the
+  matches between them, and matches existing landmarks again. This can take longer than
+  before. The example `tum_sfm` uses SIFT unless `--detector orb` is given. In `MapperConfig`,
   `seed_hypotheses` is now the number of maps that may be grown, `seed_candidates` the
   number of seeds tried for them, and `min_pair_inliers` applies after guided matching.
 - `cv-slam`: `LoopCloser::refine_iterations` is 25 by default instead of 40, and local

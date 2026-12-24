@@ -374,6 +374,24 @@ mod tests {
     }
 
     #[test]
+    fn a_view_without_a_pair_needs_more_landmarks() {
+        let scene = Scene::new(4);
+        let est = scene.map(&[0, 1, 2]);
+        let place = |n: usize, verified: &[VerifiedPair]| {
+            // Only `n` of the landmarks are where a search would find them.
+            let mut est = est.clone();
+            for point in &mut est.points[n..] {
+                point.coords += Vector3::new(9.0, 9.0, 0.0);
+            }
+            let entries: Vec<(usize, usize)> = (0..n).map(|i| (i, i)).collect();
+            place(&scene, &est, &entries, verified)
+        };
+        assert!(place(20, &[]).is_err());
+        assert!(place(20, &[scene.pair(2, 3)]).is_ok());
+        assert!(place(60, &[]).is_ok());
+    }
+
+    #[test]
     fn a_wrong_pair_places_no_view() {
         let scene = Scene::new(4);
         let est = scene.map(&[0, 1, 2]);

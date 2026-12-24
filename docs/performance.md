@@ -235,7 +235,7 @@ The mapper reads COLMAP text models, so it runs on ETH3D without a conversion
 step. Courtyard, 6208x4134 DSLR, 12 consecutive views from one camera:
 
 ```bash
-cargo run --release -p cv-sfm --example tum_sfm -- \
+cargo run --release -p cv-sfm --example tum_sfm -- --detector orb \
     --dir datasets/courtyard --frames 12 --stride 1 --window 3 --features 8000
 ```
 
@@ -360,7 +360,7 @@ answer. `--contiguous` keeps the longest run of views whose camera centres are
 within `--contiguous-radius` metres:
 
 ```bash
-cargo run --release -p cv-sfm --example tum_sfm -- \
+cargo run --release -p cv-sfm --example tum_sfm -- --detector orb \
     --dir datasets/courtyard --stride 1 --contiguous --contiguous-radius 2.0 \
     --window 3 --features 8000 --f-threshold 8.0
 ```
@@ -921,7 +921,7 @@ rotation error are after the usual SE(3)/Sim(3) alignment.
 
 Reproduce with:
 
-    ./target/release/examples/tum_sfm --dir <dataset> [options]
+    ./target/release/examples/tum_sfm --detector orb --dir <dataset> [options]
 
 Reading the table:
 

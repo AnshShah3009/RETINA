@@ -1,10 +1,16 @@
-//! Joining two maps of parts of the scene that share a view.
+//! Joining two maps of parts of the scene.
 //!
 //! Growing stops where the next view sees too few landmarks. A map that was started on
 //! the other side of such a place often reaches the same view from there. Its pose in
 //! both maps gives everything between them but the scale, and the landmarks that it sees
 //! in both give that.
+//!
+//! Maps without a common view can still show the same place, from quite another side or
+//! at another time. A single pair of such views has too few matches to go by. Those of
+//! all pairs together tell how the maps lie to each other, as each match is a landmark in
+//! both of them.
 
+use super::loops::ADJUSTMENT_ITERATIONS;
 use super::partners::MIN_MARGIN;
 use super::placement::agreement;
 use super::*;
@@ -203,12 +209,146 @@ fn placed_in(
     best.map(|(_, similarity)| similarity)
 }
 
+/// Matches that have to agree on how two maps lie to each other, and the pairs of views
+/// that have to contribute at least [`MIN_EACH`] of them.
+const MIN_COMMON: usize = 15;
+const MIN_PAIRS: usize = 2;
+const MIN_EACH: usize = 4;
+
+/// Share of the matches between two maps that has to agree. Less than [`CONSISTENT`], as
+/// these pairs passed no other test than the epipolar one.
+const MIN_COMMON_SHARE: f64 = 0.4;
+
+/// Reprojection error of a landmark of one map in a view of the other, as a multiple of
+/// what it may have within a map: both have drifted by themselves.
+const COMMON_GATE: f64 = 3.0;
+
+const COMMON_SAMPLES: u64 = 4000;
+
+/// `(view, keypoint)`.
+type Node = (usize, usize);
+
+/// A match between two maps: the landmark and the feature in each.
+#[derive(Clone, Copy)]
+struct Common {
+    pair: usize,
+    here: (usize, Node),
+    there: (usize, Node),
+}
+
+/// Where the map `other` lies in `est` according to the matches of `crossing`, pairs of a
+/// view that only `est` has and one that only `other` has. Also returns the features
+/// that these matches say are the same.
+fn placed_by_matches(
+    est: &Est,
+    other: &Est,
+    crossing: &[&VerifiedPair],
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+    config: &MapperConfig,
+) -> Option<(Similarity, Vec<(Node, Node)>)> {
+    let landmarks = |map: &Est| -> std::collections::HashMap<Node, usize> {
+        let seen = map.point_obs.iter().enumerate();
+        seen.flat_map(|(l, nodes)| nodes.iter().map(move |&node| (node, l)))
+            .collect()
+    };
+    let (ours, theirs) = (landmarks(est), landmarks(other));
+    let mut matches: Vec<Common> = Vec::new();
+    for (pair, p) in crossing.iter().enumerate() {
+        for &(ka, kb) in &p.inliers {
+            let (a, b) = ((p.a, ka), (p.b, kb));
+            let (here, there) = if est.cam_of_view[p.a].is_some() {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            if let (Some(&l), Some(&m)) = (ours.get(&here), theirs.get(&there)) {
+                matches.push(Common {
+                    pair,
+                    here: (l, here),
+                    there: (m, there),
+                });
+            }
+        }
+    }
+    if matches.len() < MIN_COMMON {
+        return None;
+    }
+
+    let limit = COMMON_GATE * config.max_reproj_px;
+    let near = |pose: Pose, point: &Point3<f64>, (view, keypoint): Node| {
+        project_world(&pose, intrinsics, point)
+            .is_some_and(|at| (at - views[view].keypoints[keypoint].pt()).norm() <= limit)
+    };
+    let agrees = |s: &Similarity, m: &Common| {
+        let (Some(here), Some(there)) = (est.pose_of(m.here.1.0), other.pose_of(m.there.1.0))
+        else {
+            return false;
+        };
+        near(here, &s.point(&other.points[m.there.0]), m.here.1)
+            && near(s.camera(&there), &est.points[m.here.0], m.there.1)
+    };
+    let fit = |chosen: &[Common]| -> Option<Similarity> {
+        let from: Vec<_> = chosen.iter().map(|m| other.points[m.there.0]).collect();
+        let to: Vec<_> = chosen.iter().map(|m| est.points[m.here.0]).collect();
+        let found = cv_calib3d::fit_similarity_3d(&from, &to, true).ok()?;
+        let scale = found.scaling();
+        (scale.is_finite() && scale > 0.0).then_some(Similarity {
+            scale,
+            rotation: found.isometry.rotation,
+            translation: found.isometry.translation.vector,
+        })
+    };
+    let agreeing = |s: &Similarity| -> Vec<Common> {
+        matches.iter().copied().filter(|m| agrees(s, m)).collect()
+    };
+    let (_, _, mut similarity) = (0..COMMON_SAMPLES)
+        .into_par_iter()
+        .filter_map(|sample| {
+            // Three different matches, by a step through all of them that has no order.
+            let mut state = sample;
+            let mut next = || {
+                state = state
+                    .wrapping_add(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                matches[((state >> 33) % matches.len() as u64) as usize]
+            };
+            let s = fit(&[next(), next(), next()])?;
+            let count = matches.iter().filter(|m| agrees(&s, m)).count();
+            Some((count, std::cmp::Reverse(sample), s))
+        })
+        .max_by_key(|&(count, sample, _)| (count, sample))?;
+    let mut found = agreeing(&similarity);
+    for _ in 0..3 {
+        let better = fit(&found)?;
+        let now = agreeing(&better);
+        if now.len() < found.len() {
+            break;
+        }
+        (similarity, found) = (better, now);
+    }
+
+    let mut by_pair = vec![0; crossing.len()];
+    for m in &found {
+        by_pair[m.pair] += 1;
+    }
+    let clear = found.len() >= MIN_COMMON
+        && found.len() as f64 >= MIN_COMMON_SHARE * matches.len() as f64
+        && by_pair.iter().filter(|&&n| n >= MIN_EACH).count() >= MIN_PAIRS;
+    let same = found.iter().map(|m| (m.here.1, m.there.1)).collect();
+    clear.then_some((similarity, same))
+}
+
 /// Add the views and landmarks of `other` that `est` lacks. Returns the new views; none
 /// if it is not certain how the maps lie to each other.
+///
+/// `crossing` are further pairs between a view that only `est` has and one that only
+/// `other` has. They count where the maps share no view that tells.
 pub(super) fn join(
     est: &mut Est,
     other: &Est,
     verified: &[VerifiedPair],
+    crossing: &[&VerifiedPair],
     views: &[View],
     intrinsics: &CameraIntrinsics,
     config: &MapperConfig,
@@ -222,7 +362,13 @@ pub(super) fn join(
     if new.is_empty() {
         return new;
     }
-    let Some(similarity) = placed_in(est, other, verified, views, intrinsics, config) else {
+    let (similarity, same) = if let Some(found) =
+        placed_in(est, other, verified, views, intrinsics, config)
+    {
+        (found, Vec::new())
+    } else if let Some(found) = placed_by_matches(est, other, crossing, views, intrinsics, config) {
+        found
+    } else {
         return Vec::new();
     };
     for &view in &new {
@@ -271,12 +417,45 @@ pub(super) fn join(
             est.point_tracks.push(track);
         }
     }
+    if !same.is_empty() {
+        bring_together(est, &same, views, intrinsics, config);
+    }
     for &view in &new {
         extend_tracks_for_view(est, view, verified, views, intrinsics, config);
     }
     triangulate_new_tracks(est, views, intrinsics, config);
     add_sightings(est, views, intrinsics, config);
     new
+}
+
+/// Make one landmark of each of the features that are the `same`, and let the map settle.
+/// Both parts have drifted, so the landmarks are some way apart at first.
+fn bring_together(
+    est: &mut Est,
+    same: &[(Node, Node)],
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+    config: &MapperConfig,
+) {
+    let mut owner = track_owners(est);
+    for &(here, there) in same {
+        fuse_observation(
+            est,
+            &mut owner,
+            here,
+            there,
+            views,
+            intrinsics,
+            f64::INFINITY,
+        );
+    }
+    retire_landmarks(est);
+    let wide = MapperConfig {
+        max_reproj_px: COMMON_GATE * config.max_reproj_px,
+        ba_max_iterations: config.ba_max_iterations.max(ADJUSTMENT_ITERATIONS),
+        ..config.clone()
+    };
+    refine(est, views, intrinsics, &wide);
 }
 
 #[cfg(test)]
@@ -307,6 +486,7 @@ mod tests {
             est,
             other,
             &verified,
+            &[],
             &scene.views,
             &scene.k,
             &MapperConfig::default(),
@@ -357,7 +537,15 @@ mod tests {
         }
         let verified = [scene.pair(2, 3), scene.pair(3, 4)];
         let config = MapperConfig::default();
-        let new = join(&mut est, &other, &verified, &scene.views, &scene.k, &config);
+        let new = join(
+            &mut est,
+            &other,
+            &verified,
+            &[],
+            &scene.views,
+            &scene.k,
+            &config,
+        );
         (new, shared)
     }
 
@@ -376,5 +564,78 @@ mod tests {
         let (mut est, other) = two_maps(&scene);
         let new = join_with(&scene, &mut est, &other, scene.wrong_pair(2, 4));
         assert!(new.is_empty());
+    }
+
+    /// The second map without the view that the first one has too.
+    fn separate_maps(scene: &Scene) -> (Est, Est) {
+        let (est, mut other) = two_maps(scene);
+        let mut without = scene.map(&[4, 5, 6]);
+        without.poses = other.poses.split_off(1);
+        without.points = other.points;
+        (est, without)
+    }
+
+    /// A pair with `right` right matches and `wrong` ones.
+    fn weak_pair(scene: &Scene, a: usize, b: usize, right: usize, wrong: usize) -> VerifiedPair {
+        let mut pair = scene.pair(a, b);
+        let first = 20 * a;
+        pair.inliers = (first..first + right)
+            .map(|i| (i, i))
+            .chain((0..wrong).map(|i| (100 + i, 140 - i)))
+            .collect();
+        pair
+    }
+
+    fn join_by(scene: &Scene, crossing: &[VerifiedPair]) -> (Est, Vec<usize>) {
+        let (mut est, other) = separate_maps(scene);
+        let crossing: Vec<&VerifiedPair> = crossing.iter().collect();
+        let config = MapperConfig::default();
+        let new = join(
+            &mut est,
+            &other,
+            &[],
+            &crossing,
+            &scene.views,
+            &scene.k,
+            &config,
+        );
+        (est, new)
+    }
+
+    #[test]
+    fn weak_pairs_together_join_maps_without_a_common_view() {
+        let scene = Scene::new(7);
+        let pairs = [
+            weak_pair(&scene, 0, 5, 8, 6),
+            weak_pair(&scene, 1, 6, 9, 5),
+            weak_pair(&scene, 2, 4, 7, 6),
+        ];
+        let (est, new) = join_by(&scene, &pairs);
+        assert_eq!(new, [4, 5, 6]);
+        for view in 0..7 {
+            assert!(scene.error(&est, view) < 1e-3, "view {view}");
+        }
+        // What matched is one landmark now.
+        let both =
+            |nodes: &Vec<Node>| nodes.iter().any(|n| n.0 < 4) && nodes.iter().any(|n| n.0 >= 4);
+        assert!(est.point_obs.iter().filter(|nodes| both(nodes)).count() >= 24);
+    }
+
+    #[test]
+    fn one_pair_alone_joins_nothing() {
+        let scene = Scene::new(7);
+        let (_, new) = join_by(&scene, &[weak_pair(&scene, 1, 5, 20, 0)]);
+        assert!(new.is_empty(), "{new:?}");
+    }
+
+    #[test]
+    fn few_right_matches_among_wrong_ones_join_nothing() {
+        let scene = Scene::new(7);
+        let pairs = [
+            weak_pair(&scene, 0, 5, 8, 20),
+            weak_pair(&scene, 1, 6, 8, 20),
+        ];
+        let (_, new) = join_by(&scene, &pairs);
+        assert!(new.is_empty(), "{new:?}");
     }
 }

@@ -994,6 +994,42 @@ fn describe(src: &[f32], w: usize, h: usize, e: &Extremum, angle: f32) -> Vec<u8
         .collect()
 }
 
+/// Turn SIFT descriptors into RootSIFT: the square root of each entry's share of the sum.
+///
+/// The Euclidean distance of such descriptors is the Hellinger distance of the
+/// histograms, in which a few large entries no longer decide everything. They tell right
+/// from wrong matches better, at no cost. See Arandjelović and Zisserman, "Three things
+/// everyone should know to improve object retrieval" (2012).
+///
+/// Both images of a pair need the same treatment, and it must be applied only once.
+/// Descriptors that are not SIFT's 128 bytes stay as they are.
+///
+/// # Example
+///
+/// ```
+/// use cv_core::{Descriptor, Descriptors, KeyPoint};
+/// use cv_features::sift::to_root_sift;
+///
+/// let mut data = vec![0u8; 128];
+/// (data[0], data[1]) = (90, 10);
+/// let mut set = Descriptors { descriptors: vec![Descriptor::new(data, KeyPoint::new(0.0, 0.0))] };
+/// to_root_sift(&mut set);
+/// // 512 * sqrt(0.1); the first one, 512 * sqrt(0.9), does not fit into a byte.
+/// assert_eq!(set.descriptors[0].data[..3], [255, 162, 0]);
+/// ```
+pub fn to_root_sift(descriptors: &mut Descriptors) {
+    descriptors.descriptors.par_iter_mut().for_each(|d| {
+        if d.data.len() != CELLS * CELLS * CELL_BINS {
+            return;
+        }
+        let sum: f32 = d.data.iter().map(|&v| f32::from(v)).sum();
+        for v in &mut d.data {
+            let root = (f32::from(*v) / sum.max(1.0)).sqrt();
+            *v = (512.0 * root).round_ties_even().clamp(0.0, 255.0) as u8;
+        }
+    });
+}
+
 fn convert_to_f32_cpu<S: Storage<u8> + cv_core::StorageFactory<u8> + 'static>(
     ctx: &ComputeDevice,
     input: &Tensor<u8, S>,

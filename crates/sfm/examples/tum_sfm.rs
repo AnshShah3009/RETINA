@@ -53,8 +53,11 @@ REQUIRED:
 OPTIONS:
     --frames <N>          number of views handed to the mapper   [default: 20]
     --stride <S>          index step between consecutive views   [default: 8]
-    --features <K>        ORB features per frame                 [default: 2000]
-    --ratio <R>           Lowe ratio-test threshold              [default: 0.75]
+    --detector <D>        sift or orb                            [default: sift]
+    --features <K>        most features per frame
+                          [default: 8192 for sift, 2000 for orb]
+    --ratio <R>           Lowe ratio-test threshold
+                          [default: 0.8 for sift, 0.75 for orb]
     --window <W>          sequential pair window: view i pairs with
                           i+1..=i+W                             [default: 3]
     --f-threshold <P>     essential RANSAC Sampson threshold, px
@@ -108,7 +111,7 @@ OPTIONS:
     --ba-least-squares    adjust without the robust kernel
     --seed <S>            deterministic seed for the vocabulary  [default: 0]
     --strongest           take the strongest corners instead of spreading the
-                          features over the image
+                          features over the image (orb)
     --ignore-lens         do not correct the features for the lens
     --fx --fy --cx --cy   camera intrinsics overrides
                           [default: those of the TUM series in the name of --dir]
@@ -172,6 +175,7 @@ struct Args {
     /// The lens, if the images show its distortion.
     lens: Option<Distortion>,
     even_spread: bool,
+    sift: bool,
     repeat_check: bool,
     outcomes: bool,
     pairs: bool,
@@ -259,7 +263,7 @@ fn run(args: &mut Args) -> Result<(), String> {
     // view `k`).
     let view_ground_truth: Vec<Pose> = indices.iter().map(|&index| ground_truth[index]).collect();
 
-    // ---- 2. Extract ORB features on the selected frames ----
+    // ---- 2. Extract features on the selected frames ----
     let extract_started = Instant::now();
     let mut views: Vec<View> = Vec::with_capacity(indices.len());
     for &index in &indices {
@@ -307,7 +311,11 @@ fn run(args: &mut Args) -> Result<(), String> {
         ba_final: args.ba_final,
         ba_max_iterations: args.ba_iters,
         ba_robust_kernel: args.ba_robust,
-        ..MapperConfig::default()
+        ..if args.sift {
+            MapperConfig::for_sift()
+        } else {
+            MapperConfig::default()
+        }
     };
 
     let map_started = Instant::now();
@@ -493,8 +501,10 @@ fn print_config(
         sequence_len, selected
     );
     println!(
-        "  features per frame : {} requested; {:.1} mean extracted",
-        args.features, mean_features
+        "  features per frame : {}, {} requested; {:.1} mean extracted",
+        if args.sift { "SIFT" } else { "ORB" },
+        args.features,
+        mean_features
     );
     println!("  ratio              : {:.3}", args.ratio);
     println!("  pair selection     : {pairs}");
@@ -1311,7 +1321,25 @@ fn greedy_chain_order(entries: &[(String, Pose)], max_step: f64, _texture: &[f64
     best
 }
 
-/// Detect ORB features on one frame.
+/// SIFT features of an image, on the CPU.
+fn sift_features(gray: &image::GrayImage, n: usize) -> Result<cv_core::Descriptors, String> {
+    let (w, h) = (gray.width() as usize, gray.height() as usize);
+    let image: cv_core::CpuTensor<u8> =
+        cv_core::CpuTensor::from_vec(gray.as_raw().clone(), cv_core::TensorShape::new(1, h, w))
+            .map_err(|e| e.to_string())?;
+    let cpu = cv_hal::cpu::CpuBackend::new().ok_or("no CPU backend")?;
+    let mut sift = cv_features::Sift::new();
+    sift.n_features = n;
+    // Half of the usual contrast, as COLMAP has it: maps need the faint features too.
+    sift.contrast_threshold = 0.02;
+    let (_, mut descriptors) = sift
+        .detect_and_compute(&cv_hal::compute::ComputeDevice::Cpu(&cpu), &image)
+        .map_err(|e| e.to_string())?;
+    cv_features::sift::to_root_sift(&mut descriptors);
+    Ok(descriptors)
+}
+
+/// Detect and describe the features of one frame.
 fn extract_view(filename: &str, args: &Args) -> Result<View, String> {
     let max_dimension = args.max_dimension;
     let path = args.dir.join(filename);
@@ -1339,7 +1367,11 @@ fn extract_view(filename: &str, args: &Args) -> Result<View, String> {
     if args.even_spread {
         orb = orb.with_even_spread(7);
     }
-    let (_keypoints, mut descriptors) = orb.detect_and_describe(&gray);
+    let mut descriptors = if args.sift {
+        sift_features(&gray, args.features)?
+    } else {
+        orb.detect_and_describe(&gray).1
+    };
     if let Some(lens) = &args.lens {
         cv_calib3d::undistort_features(&mut descriptors, &args.intrinsics, lens)
             .map_err(|e| e.to_string())?;
@@ -1368,8 +1400,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut contiguous_radius = 1.0f64;
     let mut frames = 60usize;
     let mut stride = 5usize;
-    let mut features = 2000usize;
-    let mut ratio = 0.75f32;
+    let mut features: Option<usize> = None;
+    let mut ratio: Option<f32> = None;
     // Swept on TUM fr1_xyz and fr1_desk: a window of 5 is strictly better than
     // 3 on both (fr1_xyz 44/45 -> 45/45, fr1_desk 22.5% -> 62.5%). A 3-view
     // window is too tight for a fast-moving handheld camera, and a pair that
@@ -1397,6 +1429,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut ba_final = true;
     let mut ba_robust = true;
     let mut seed = 0u64;
+    let mut sift = true;
     let (mut fx, mut fy, mut cx, mut cy) = (None, None, None, None);
     let mut use_lens = true;
     let mut even_spread = true;
@@ -1423,8 +1456,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--contiguous-radius" => contiguous_radius = parse(&take(argv, &mut i, flag)?, flag)?,
             "--frames" => frames = parse(&take(argv, &mut i, flag)?, flag)?,
             "--stride" => stride = parse(&take(argv, &mut i, flag)?, flag)?,
-            "--features" => features = parse(&take(argv, &mut i, flag)?, flag)?,
-            "--ratio" => ratio = parse(&take(argv, &mut i, flag)?, flag)?,
+            "--features" => features = Some(parse(&take(argv, &mut i, flag)?, flag)?),
+            "--ratio" => ratio = Some(parse(&take(argv, &mut i, flag)?, flag)?),
             "--window" => window = parse(&take(argv, &mut i, flag)?, flag)?,
             "--f-threshold" => f_ransac_threshold_px = parse(&take(argv, &mut i, flag)?, flag)?,
             "--h-threshold" => h_ransac_threshold_px = parse(&take(argv, &mut i, flag)?, flag)?,
@@ -1461,6 +1494,13 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--seed" => seed = parse(&take(argv, &mut i, flag)?, flag)?,
             "--ignore-lens" => use_lens = false,
             "--strongest" => even_spread = false,
+            "--detector" => {
+                sift = match take(argv, &mut i, flag)?.as_str() {
+                    "sift" => true,
+                    "orb" => false,
+                    other => return Err(format!("unknown detector \"{other}\"")),
+                }
+            }
             "--fx" => fx = Some(parse(&take(argv, &mut i, flag)?, flag)?),
             "--fy" => fy = Some(parse(&take(argv, &mut i, flag)?, flag)?),
             "--cx" => cx = Some(parse(&take(argv, &mut i, flag)?, flag)?),
@@ -1480,6 +1520,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     if stride == 0 {
         return Err("--stride must be at least 1".to_string());
     }
+    let features = features.unwrap_or(if sift { 8192 } else { 2000 });
+    let ratio = ratio.unwrap_or(if sift { 0.8 } else { 0.75 });
     if features == 0 {
         return Err("--features must be at least 1".to_string());
     }
@@ -1573,6 +1615,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         intrinsics: CameraIntrinsics::new(fx, fy, cx, cy, 640, 480),
         lens,
         even_spread,
+        sift,
         repeat_check,
         outcomes,
         pairs,
