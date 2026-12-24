@@ -72,7 +72,7 @@ const DISTANCE_SLACK: f64 = 1.3;
 /// Most distances that are tried along one direction.
 const MAX_DISTANCES: usize = 200;
 
-/// The poses a view can have according to one motion of its pair with a registered view.
+/// The poses a view can have if only its distance from a registered view is missing.
 pub(super) struct Line {
     /// The pose at distance 0.
     start: Pose,
@@ -82,13 +82,20 @@ pub(super) struct Line {
 impl Line {
     /// One for each motion the pair allows.
     pub(super) fn all(partner: &Partner) -> impl Iterator<Item = Self> + '_ {
-        partner.relative.iter().map(|relative| Self {
+        let of = |relative| Self::scaled(&partner.pose, relative);
+        partner.relative.iter().map(of)
+    }
+
+    /// The view that lies at `relative` in the frame of a view at `pose`, if a length in
+    /// that frame may be `distance` times as long in the map of `pose`.
+    pub(super) fn scaled(pose: &Pose, relative: &Pose) -> Self {
+        Self {
             start: Pose::from_quat_translation(
-                relative.rotation * partner.pose.rotation,
-                relative.rotation * partner.pose.translation,
+                relative.rotation * pose.rotation,
+                relative.rotation * pose.translation,
             ),
             direction: relative.translation,
-        })
+        }
     }
 
     pub(super) fn at(&self, distance: f64) -> Pose {

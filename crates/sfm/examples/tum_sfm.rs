@@ -814,6 +814,20 @@ fn print_report(mapping: &Mapping, ground_truth: &[Pose], views: &[View], args: 
         .sqrt()
         .to_degrees();
 
+    for other in &mapping.others {
+        let est: Vec<Pose> = other.cameras.iter().map(|(_, p)| p.inverse()).collect();
+        let gt: Vec<Pose> = other
+            .cameras
+            .iter()
+            .map(|&(v, _)| ground_truth[v])
+            .collect();
+        let ate = Trajectory::from_poses(&est).ate(&Trajectory::from_poses(&gt), Alignment::Sim3);
+        println!();
+        println!("a separate map");
+        println!("  views              : {:?}", other.view_indices());
+        println!("  its centre RMSE    : {:.4} m", ate.rmse);
+    }
+
     println!();
     println!("accuracy vs ground truth (Sim(3)-aligned)");
     println!("  cameras compared   : {}", recon.cameras.len());

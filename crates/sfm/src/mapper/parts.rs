@@ -5,15 +5,19 @@
 //! both maps gives everything between them but the scale, and the landmarks that it sees
 //! in both give that.
 //!
+//! At a fast turn they often see no landmark in common there. Then only the scale is
+//! missing, and all that one map sees of the landmarks of the other votes on it.
+//!
 //! Maps without a common view can still show the same place, from quite another side or
 //! at another time. A single pair of such views has too few matches to go by. Those of
 //! all pairs together tell how the maps lie to each other, as each match is a landmark in
 //! both of them.
 
 use super::loops::ADJUSTMENT_ITERATIONS;
-use super::partners::MIN_MARGIN;
-use super::placement::agreement;
+use super::partners::{MIN_MARGIN, landmarks_on_line};
+use super::placement::{Line, agreement};
 use super::*;
+use nalgebra::{SMatrix, SVector, Vector2};
 
 /// `x -> scale * (rotation * x) + translation`.
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +48,25 @@ impl Similarity {
         let rotation = pose.rotation * self.rotation.inverse();
         let translation = pose.translation * self.scale - rotation * self.translation;
         Pose::from_quat_translation(rotation, translation)
+    }
+
+    /// The other way around: a pose in the map that is mapped to.
+    fn camera_back(&self, pose: &Pose) -> Pose {
+        let rotation = pose.rotation * self.rotation;
+        let translation = (pose.rotation * self.translation + pose.translation) / self.scale;
+        Pose::from_quat_translation(rotation, translation)
+    }
+
+    /// Turned by the first three of `step`, shifted by the next three, and scaled by the
+    /// exponential of the last.
+    fn moved(&self, step: &SVector<f64, 7>) -> Self {
+        let turn = Vector3::new(step[0], step[1], step[2]);
+        let turn = nalgebra::UnitQuaternion::from_scaled_axis(turn);
+        Self {
+            scale: self.scale * step[6].exp(),
+            rotation: turn * self.rotation,
+            translation: self.translation + Vector3::new(step[3], step[4], step[5]),
+        }
     }
 }
 
@@ -140,6 +163,35 @@ fn depth_ratios(
         .collect()
 }
 
+/// The verified pairs of a view that only `est` has and one that only `other` has.
+fn across<'a>(est: &Est, other: &Est, verified: &'a [VerifiedPair]) -> Vec<&'a VerifiedPair> {
+    let only =
+        |a: &Est, b: &Est, v: usize| a.cam_of_view[v].is_some() && b.cam_of_view[v].is_none();
+    verified
+        .iter()
+        .filter(|p| {
+            (only(est, other, p.a) && only(other, est, p.b))
+                || (only(est, other, p.b) && only(other, est, p.a))
+        })
+        .collect()
+}
+
+/// Descriptor distance up to which something that `view` sees is taken for right.
+fn furthest_match(
+    est: &Est,
+    other: &Est,
+    view: usize,
+    verified: &[VerifiedPair],
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+) -> f32 {
+    partners_of(est, view, verified, views, intrinsics)
+        .iter()
+        .chain(&partners_of(other, view, verified, views, intrinsics))
+        .map(|partner| partner.furthest)
+        .fold(0.0, f32::max)
+}
+
 /// Where the map `other` lies in `est`, or `None` if that is not certain.
 ///
 /// The views that both maps have propose it. Their landmarks have to agree on one scale,
@@ -156,25 +208,13 @@ fn placed_in(
     config: &MapperConfig,
 ) -> Option<Similarity> {
     let limits = limits(intrinsics, config);
-    let only =
-        |a: &Est, b: &Est, v: usize| a.cam_of_view[v].is_some() && b.cam_of_view[v].is_none();
-    let across: Vec<&VerifiedPair> = verified
-        .iter()
-        .filter(|p| {
-            (only(est, other, p.a) && only(other, est, p.b))
-                || (only(est, other, p.b) && only(other, est, p.a))
-        })
-        .collect();
+    let across = across(est, other, verified);
     let mut best: Option<(usize, Similarity)> = None;
     for view in 0..views.len() {
         let (Some(here), Some(there)) = (est.pose_of(view), other.pose_of(view)) else {
             continue;
         };
-        let furthest = partners_of(est, view, verified, views, intrinsics)
-            .iter()
-            .chain(&partners_of(other, view, verified, views, intrinsics))
-            .map(|partner| partner.furthest)
-            .fold(0.0, f32::max);
+        let furthest = furthest_match(est, other, view, verified, views, intrinsics);
         let mut ratios = depth_ratios(est, other, view, furthest, views, intrinsics, config);
         let Some((scale, of_one_scale, margin)) = common_scale(&mut ratios) else {
             continue;
@@ -228,6 +268,9 @@ const COMMON_SAMPLES: u64 = 4000;
 /// `(view, keypoint)`.
 type Node = (usize, usize);
 
+/// Where one map lies in the other, and the features of both that are the same.
+type Join = (Similarity, Vec<(Node, Node)>);
+
 /// A match between two maps: the landmark and the feature in each.
 #[derive(Clone, Copy)]
 struct Common {
@@ -246,7 +289,7 @@ fn placed_by_matches(
     views: &[View],
     intrinsics: &CameraIntrinsics,
     config: &MapperConfig,
-) -> Option<(Similarity, Vec<(Node, Node)>)> {
+) -> Option<Join> {
     let landmarks = |map: &Est| -> std::collections::HashMap<Node, usize> {
         let seen = map.point_obs.iter().enumerate();
         seen.flat_map(|(l, nodes)| nodes.iter().map(move |&node| (node, l)))
@@ -339,6 +382,345 @@ fn placed_by_matches(
     clear.then_some((similarity, same))
 }
 
+/// Shared views that are asked for a scale by [`placed_by_votes`]. Maps that share more
+/// have been joined by [`placed_in`], or else do not fit.
+const MAX_SHARED: usize = 2;
+
+/// Scales of one shared view that are looked into.
+const MAX_SCALES: usize = 12;
+
+/// Scales that differ by less than this factor are one and the same answer.
+const SCALE_SLACK: f64 = 1.3;
+
+/// Scales that are looked into differ by at least this factor.
+const SCALE_STEP: f64 = 1.12;
+
+/// How many more sightings have to agree with one way to join the maps than with any other,
+/// and how many times as many. Some agree with nearly any scale. On fr1/room the right ways
+/// led by 16 to 75; of 72 maps that were turned to where nothing fits none led by more
+/// than 9.
+const MIN_LEAD: usize = 14;
+const MIN_LEAD_FACTOR: f64 = 1.5;
+
+/// Radii in pixels within which a landmark is searched for around where it should be,
+/// while it becomes clearer how the maps lie.
+const CROSSING_RADII_PX: [f64; 3] = [12.0, 12.0, 6.0];
+
+/// A landmark of one map that a view which only the other has seems to see.
+#[derive(Clone, Copy)]
+struct Crossing {
+    /// Whether the landmark is one of the map that is to be joined.
+    theirs: bool,
+    landmark: usize,
+    /// The view and its feature.
+    seen: Node,
+}
+
+/// Two maps that may show the same place.
+struct Pairing<'a> {
+    est: &'a Est,
+    other: &'a Est,
+    views: &'a [View],
+    intrinsics: &'a CameraIntrinsics,
+    config: &'a MapperConfig,
+    /// Descriptor distance up to which a match is taken for right.
+    furthest: f32,
+}
+
+impl Pairing<'_> {
+    /// The map with the landmark, and the one with the view that sees it.
+    fn sides(&self, theirs: bool) -> (&Est, &Est) {
+        if theirs {
+            (self.other, self.est)
+        } else {
+            (self.est, self.other)
+        }
+    }
+
+    /// The views that see landmarks of the other map, each with its pose.
+    fn onlookers(&self, theirs: bool) -> Vec<(usize, Pose)> {
+        let (from, to) = self.sides(theirs);
+        let poses = to
+            .views_of_cam
+            .iter()
+            .copied()
+            .zip(to.poses.iter().copied());
+        poses
+            .filter(|&(view, _)| from.cam_of_view[view].is_none())
+            .collect()
+    }
+
+    /// What the views may see of the landmarks of the other map if the `shared` view is
+    /// where both have it, whatever the scale is; and the scale that each asks for.
+    fn at_any_scale(&self, shared: usize) -> Vec<(Crossing, f64)> {
+        let all = vec![true; self.views.len()];
+        let limit = COMMON_GATE * self.config.f_ransac_threshold_px;
+        let mut found = Vec::new();
+        for theirs in [false, true] {
+            let (from, to) = self.sides(theirs);
+            let (Some(here), Some(there)) = (from.pose_of(shared), to.pose_of(shared)) else {
+                continue;
+            };
+            let onlookers = self.onlookers(theirs);
+            found.par_extend(onlookers.par_iter().flat_map_iter(|(view, pose)| {
+                let line = Line::scaled(&here, &pose.compose(&there.inverse()));
+                let seen = landmarks_on_line(
+                    from,
+                    *view,
+                    &line,
+                    &all,
+                    self.furthest,
+                    limit,
+                    self.views,
+                    self.intrinsics,
+                );
+                seen.into_iter().filter_map(move |(landmark, keypoint)| {
+                    let at = self.views[*view].keypoints[keypoint].pt();
+                    let ray = self.intrinsics.unproject(at, 1.0).coords.xy();
+                    let distance = line.distance_to(&(from.points[landmark], ray))?;
+                    let crossing = Crossing {
+                        theirs,
+                        landmark,
+                        seen: (*view, keypoint),
+                    };
+                    Some((crossing, if theirs { 1.0 / distance } else { distance }))
+                })
+            }));
+        }
+        found
+    }
+
+    /// From where a landmark is seen to where it should be, in pixels.
+    fn error(&self, lies: &Similarity, crossing: &Crossing) -> Option<Vector2<f64>> {
+        let (from, to) = self.sides(crossing.theirs);
+        let (view, keypoint) = crossing.seen;
+        let (point, pose) = (from.points[crossing.landmark], to.pose_of(view)?);
+        let at = if crossing.theirs {
+            project_world(&pose, self.intrinsics, &lies.point(&point))?
+        } else {
+            project_world(&lies.camera(&pose), self.intrinsics, &point)?
+        };
+        Some(at - self.views[view].keypoints[keypoint].pt())
+    }
+
+    fn agrees(&self, lies: &Similarity, crossing: &Crossing, limit_px: f64) -> bool {
+        self.error(lies, crossing)
+            .is_some_and(|error| error.norm() <= limit_px)
+    }
+
+    /// What the views see within `radius` pixels of where it should be.
+    fn around(&self, lies: &Similarity, radius: f64) -> Vec<Crossing> {
+        let mut found = Vec::new();
+        for theirs in [false, true] {
+            let est = self.sides(theirs).0;
+            let onlookers = self.onlookers(theirs);
+            found.par_extend(onlookers.par_iter().flat_map_iter(|&(view, pose)| {
+                let search = LandmarkSearch {
+                    est,
+                    views: self.views,
+                    view,
+                    candidates: (0..est.points.len()).collect(),
+                    furthest: self.furthest,
+                };
+                // Seen from the landmarks' map.
+                let pose = if theirs {
+                    lies.camera_back(&pose)
+                } else {
+                    lies.camera(&pose)
+                };
+                let near = search.near(&pose, radius, self.intrinsics);
+                near.into_iter().map(move |(landmark, keypoint)| Crossing {
+                    theirs,
+                    landmark,
+                    seen: (view, keypoint),
+                })
+            }));
+        }
+        found
+    }
+
+    /// Move the second map to where the crossings that agree within `limit_px` fit best.
+    fn settle(&self, start: Similarity, crossings: &[Crossing], limit_px: f64) -> Similarity {
+        let cost = |lies: &Similarity| -> f64 {
+            let limit = limit_px * limit_px;
+            crossings
+                .iter()
+                .map(|c| {
+                    self.error(lies, c)
+                        .map_or(limit, |e| e.norm_squared().min(limit))
+                })
+                .sum()
+        };
+        let mut best = start;
+        let mut lowest = cost(&best);
+        let mut damping = 1e-4;
+        for _ in 0..20 {
+            let mut jtj = SMatrix::<f64, 7, 7>::zeros();
+            let mut jtr = SVector::<f64, 7>::zeros();
+            for crossing in crossings {
+                let Some(error) = self
+                    .error(&best, crossing)
+                    .filter(|error| error.norm() <= limit_px)
+                else {
+                    continue;
+                };
+                let mut j = SMatrix::<f64, 2, 7>::zeros();
+                for i in 0..7 {
+                    let mut step = SVector::<f64, 7>::zeros();
+                    step[i] = 1e-6;
+                    if let Some(moved) = self.error(&best.moved(&step), crossing) {
+                        j.set_column(i, &((moved - error) / 1e-6));
+                    }
+                }
+                jtj += j.tr_mul(&j);
+                jtr += j.tr_mul(&error);
+            }
+            for i in 0..7 {
+                jtj[(i, i)] = jtj[(i, i)] * (1.0 + damping) + 1e-9;
+            }
+            let Some(step) = jtj.cholesky().map(|c| c.solve(&-jtr)) else {
+                break;
+            };
+            let candidate = best.moved(&step);
+            let there = cost(&candidate);
+            if there < lowest {
+                let done = lowest - there < 1e-4 * lowest;
+                (best, lowest) = (candidate, there);
+                damping = (damping * 0.1).max(1e-9);
+                if done {
+                    break;
+                }
+            } else {
+                damping *= 10.0;
+                if damping > 1e6 {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// The ways to join the maps over the `shared` view, with what then agrees: the best
+    /// first, and no two of about the same scale.
+    fn over(&self, shared: usize) -> Vec<(Similarity, Vec<Crossing>)> {
+        let (Some(here), Some(there)) = (self.est.pose_of(shared), self.other.pose_of(shared))
+        else {
+            return Vec::new();
+        };
+        let differ = |a: f64, b: f64, by: f64| (a / b).max(b / a) > by;
+        let votes = self.at_any_scale(shared);
+        let limit = CROSSING_RADII_PX[0];
+        let mut scales: Vec<(usize, f64)> = votes
+            .par_iter()
+            .map(|&(_, scale)| {
+                let lies = Similarity::between(&there, &here, scale);
+                let agree = |(c, _): &&(Crossing, f64)| self.agrees(&lies, c, limit);
+                (votes.iter().filter(agree).count(), scale)
+            })
+            .collect();
+        scales.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.total_cmp(&b.1)));
+        let mut chosen: Vec<f64> = Vec::new();
+        for (_, scale) in scales {
+            if chosen.len() < MAX_SCALES && chosen.iter().all(|&c| differ(c, scale, SCALE_STEP)) {
+                chosen.push(scale);
+            }
+        }
+
+        let crossings: Vec<Crossing> = votes.iter().map(|&(crossing, _)| crossing).collect();
+        let mut found: Vec<(Similarity, Vec<Crossing>)> = chosen
+            .into_iter()
+            .map(|scale| {
+                let start = Similarity::between(&there, &here, scale);
+                let mut lies = self.settle(start, &crossings, limit);
+                for radius in CROSSING_RADII_PX {
+                    lies = self.settle(lies, &self.around(&lies, radius), radius);
+                }
+                let radius = CROSSING_RADII_PX[CROSSING_RADII_PX.len() - 1];
+                (lies, self.around(&lies, radius))
+            })
+            .collect();
+        found.sort_by_key(|(_, agree)| std::cmp::Reverse(agree.len()));
+        let mut different: Vec<(Similarity, Vec<Crossing>)> = Vec::new();
+        for (lies, agree) in found {
+            if different
+                .iter()
+                .all(|(d, _)| differ(d.scale, lies.scale, SCALE_SLACK))
+            {
+                different.push((lies, agree));
+            }
+        }
+        different
+    }
+}
+
+/// Where the map `other` lies in `est`, from a view that both have but in which they see
+/// hardly a landmark in common. Also returns the features that are the same.
+///
+/// The view leaves nothing open but the scale. Every landmark of the one map that a view of
+/// the other seems to see gives one. A single pair of views may have two or three that are
+/// right, which is far too few to verify it, but those of all of them agree.
+///
+/// This is for maps of which nothing else tells. If a verified pair crosses between them, or
+/// they have landmarks in common, and [`placed_in`] was not convinced, they contradict each
+/// other.
+fn placed_by_votes(
+    est: &Est,
+    other: &Est,
+    verified: &[VerifiedPair],
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+    config: &MapperConfig,
+) -> Option<Join> {
+    if !across(est, other, verified).is_empty() {
+        return None;
+    }
+    let sees = |map: &Est, view: usize| {
+        let of_view = |nodes: &&Vec<Node>| nodes.iter().any(|&(v, _)| v == view);
+        map.point_obs.iter().filter(of_view).count()
+    };
+    let mut shared: Vec<(usize, usize)> = (0..views.len())
+        .filter(|&v| est.cam_of_view[v].is_some() && other.cam_of_view[v].is_some())
+        .map(|view| (sees(est, view).min(sees(other, view)), view))
+        .collect();
+    shared.sort_by_key(|&(landmarks, _)| std::cmp::Reverse(landmarks));
+
+    let mut best: Option<(usize, Join)> = None;
+    for &(_, view) in shared.iter().take(MAX_SHARED) {
+        let furthest = furthest_match(est, other, view, verified, views, intrinsics);
+        if depth_ratios(est, other, view, furthest, views, intrinsics, config).len() >= MIN_MARGIN {
+            continue;
+        }
+        let pairing = Pairing {
+            est,
+            other,
+            views,
+            intrinsics,
+            config,
+            furthest,
+        };
+        let ways = pairing.over(view);
+        let count = |way: usize| ways.get(way).map_or(0, |(_, agree)| agree.len());
+        let lead = count(0) - count(1);
+        if lead < MIN_LEAD || (count(0) as f64) < MIN_LEAD_FACTOR * count(1) as f64 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|&(l, _)| lead > l) {
+            let (lies, agree) = &ways[0];
+            let same = agree.iter().map(|crossing| {
+                let of = pairing.sides(crossing.theirs).0;
+                let own = of.point_obs[crossing.landmark][0];
+                if crossing.theirs {
+                    (crossing.seen, own)
+                } else {
+                    (own, crossing.seen)
+                }
+            });
+            best = Some((lead, (*lies, same.collect())));
+        }
+    }
+    best.map(|(_, join)| join)
+}
+
 /// Add the views and landmarks of `other` that `est` lacks. Returns the new views; none
 /// if it is not certain how the maps lie to each other.
 ///
@@ -367,6 +749,8 @@ pub(super) fn join(
     {
         (found, Vec::new())
     } else if let Some(found) = placed_by_matches(est, other, crossing, views, intrinsics, config) {
+        found
+    } else if let Some(found) = placed_by_votes(est, other, verified, views, intrinsics, config) {
         found
     } else {
         return Vec::new();
@@ -478,6 +862,88 @@ mod tests {
             *point = own.point(point);
         }
         (scene.map(&[0, 1, 2, 3]), other)
+    }
+
+    /// These maps, but with no landmark in common: the first has the first `n` points, the
+    /// second as many from number 75 on.
+    fn maps_of_different_points(scene: &Scene, n: usize) -> (Est, Est) {
+        let (mut est, mut other) = two_maps(scene);
+        let keep = |map: &mut Est, some: std::ops::Range<usize>| {
+            map.points = map.points[some.clone()].to_vec();
+            map.point_obs = map.point_obs[some.clone()].to_vec();
+            map.point_tracks = (0..some.len()).collect();
+            map.track_point = (0..some.len()).map(Some).collect();
+            map.track_obs = map.point_obs.clone();
+        };
+        keep(&mut est, 0..n);
+        keep(&mut other, 75..75 + n);
+        (est, other)
+    }
+
+    fn join_over_a_turn(scene: &Scene, est: &mut Est, other: &Est) -> Vec<usize> {
+        let verified = [scene.pair(2, 3), scene.pair(3, 4)];
+        let config = MapperConfig::default();
+        join(est, other, &verified, &[], &scene.views, &scene.k, &config)
+    }
+
+    #[test]
+    fn landmarks_seen_elsewhere_give_the_scale() {
+        let scene = Scene::new(7);
+        let (mut est, other) = maps_of_different_points(&scene, 75);
+        assert_eq!(join_over_a_turn(&scene, &mut est, &other), [4, 5, 6]);
+        for view in 0..7 {
+            assert!(scene.error(&est, view) < 1e-3, "view {view}");
+        }
+        // The first map's landmarks are now seen by the views of the second.
+        let seen = |nodes: &&Vec<Node>| nodes.iter().any(|n| n.0 >= 4 && n.1 < 75);
+        assert!(est.point_obs.iter().filter(seen).count() >= 60);
+    }
+
+    /// At the end of a map a view is often a little off, and it is there that maps meet.
+    #[test]
+    fn the_shared_view_may_be_off() {
+        let scene = Scene::new(7);
+        let (mut est, other) = maps_of_different_points(&scene, 75);
+        let shared = est.cam_of_view[3].unwrap();
+        let turn = nalgebra::UnitQuaternion::from_euler_angles(0.008, -0.01, 0.005);
+        est.poses[shared].rotation = turn * est.poses[shared].rotation;
+        assert_eq!(join_over_a_turn(&scene, &mut est, &other), [4, 5, 6]);
+        for view in 0..7 {
+            assert!(scene.error(&est, view) < 0.01, "view {view}");
+        }
+    }
+
+    #[test]
+    fn few_landmarks_seen_elsewhere_give_no_scale() {
+        let scene = Scene::new(7);
+        let (mut est, other) = maps_of_different_points(&scene, 2);
+        assert!(join_over_a_turn(&scene, &mut est, &other).is_empty());
+    }
+
+    #[test]
+    fn a_similarity_maps_poses_both_ways() {
+        let lies = Similarity {
+            scale: 2.5,
+            rotation: nalgebra::UnitQuaternion::from_euler_angles(0.3, -0.2, 0.5),
+            translation: Vector3::new(1.0, -2.0, 0.5),
+        };
+        let pose = Scene::new(3).poses[2];
+        let back = lies.camera_back(&lies.camera(&pose));
+        assert!((back.matrix() - pose.matrix()).norm() < 1e-12);
+    }
+
+    #[test]
+    fn maps_that_lie_otherwise_get_no_scale() {
+        let scene = Scene::new(7);
+        let (mut est, mut other) = maps_of_different_points(&scene, 75);
+        // The shared view looks elsewhere, so all others do, seen from it.
+        let turn = nalgebra::UnitQuaternion::from_euler_angles(0.3, 0.2, 0.0);
+        let shared = other.cam_of_view[3].unwrap();
+        let pose = other.poses[shared];
+        other.poses[shared] =
+            Pose::from_quat_translation(turn * pose.rotation, turn * pose.translation);
+        assert!(join_over_a_turn(&scene, &mut est, &other).is_empty());
+        assert_eq!(est.poses.len(), 4);
     }
 
     fn join_with(scene: &Scene, est: &mut Est, other: &Est, across: VerifiedPair) -> Vec<usize> {

@@ -71,7 +71,7 @@
 //!    them is final. Otherwise further ones are grown, first from seeds outside of all
 //!    that are there. The one that explains most of the images is kept, and extended by
 //!    the others where a view that both have, or the matches between their views, show
-//!    how they lie to each other.
+//!    how they lie to each other. Those for which nothing does are returned beside it.
 //!
 //! 10. **Output.** [`Reconstruction`] holds the cameras in ascending view order,
 //!    the 3D points in creation order and each point's surviving observations.
@@ -551,7 +551,7 @@ impl Reconstruction {
 pub struct MappingReport {
     /// Views handed to the mapper.
     pub views_supplied: usize,
-    /// Views that ended up registered.
+    /// Views that ended up registered in [`Mapping::reconstruction`].
     pub registered: usize,
     /// `registered / views_supplied` (`0.0` when no view was supplied).
     pub registration_rate: f64,
@@ -607,8 +607,12 @@ pub struct MappingReport {
 /// A reconstruction plus the report describing how it was obtained.
 #[derive(Debug, Clone)]
 pub struct Mapping {
-    /// The reconstructed cameras and points.
+    /// The reconstructed cameras and points: the map that explains most of the images.
     pub reconstruction: Reconstruction,
+    /// Maps of views that it lacks, for which it was not certain how they lie to it. Each
+    /// has a frame and a scale of its own, and at least three views that no map before it
+    /// has. It can share views with them.
+    pub others: Vec<Reconstruction>,
     /// What was registered and why anything failed.
     pub report: MappingReport,
 }
@@ -637,7 +641,8 @@ fn progress(args: std::fmt::Arguments<'_>) {
 /// work repairs it.
 /// The mapper therefore grows a map from up to `seed_hypotheses` seeds, and stops early
 /// as soon as one has every view and explains the matches between them. It keeps the one
-/// that explains most, and joins the others to it where it is certain how they lie.
+/// that explains most, and joins the others to it where it is certain how they lie. Those
+/// where it is not are returned in [`Mapping::others`].
 pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperConfig) -> Mapping {
     let n = views.len();
     progress(format_args!("map_views: {n} views"));
@@ -721,6 +726,7 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
         report.outcomes = outcomes;
         return Mapping {
             reconstruction: Reconstruction::default(),
+            others: Vec::new(),
             report,
         };
     }
@@ -803,9 +809,10 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
                 at = 0;
             }
         }
-        best
+        let separate = separate(&best.est, others);
+        (best, separate)
     });
-    let Some(best) = best else {
+    let Some((best, others)) = best else {
         report.outcomes = (0..n)
             .map(|view| ViewOutcome {
                 view,
@@ -817,12 +824,13 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
             .collect();
         return Mapping {
             reconstruction: Reconstruction::default(),
+            others: Vec::new(),
             report,
         };
     };
 
     let Hypothesis {
-        mut est,
+        est,
         mut outcomes,
         ba_runs,
         local_ba_runs,
@@ -858,22 +866,7 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
     }
 
     // ---- 7. Build the deterministic output ----
-    let mut cameras: Vec<(usize, Pose)> = est
-        .views_of_cam
-        .iter()
-        .enumerate()
-        .map(|(cam, &view)| (view, est.poses[cam]))
-        .collect();
-    cameras.sort_by_key(|&(view, _)| view);
-
-    // Re-point the state at its output vectors so no copy of the point cloud is
-    // made when the reconstruction is assembled.
-    est.points.shrink_to_fit();
-    let reconstruction = Reconstruction {
-        cameras,
-        points: est.points,
-        observations: est.point_obs,
-    };
+    let reconstruction = est.into_reconstruction();
 
     report.registered = reconstruction.cameras.len();
     report.registration_rate = if n == 0 {
@@ -892,6 +885,7 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
 
     Mapping {
         reconstruction,
+        others,
         report,
     }
 }
@@ -927,8 +921,30 @@ impl Hypothesis {
 }
 
 /// Share of the matches between its views that has to agree with a map to rely on it: to
-/// try no other seed if it has all views, or to join it to a better one.
+/// try no other seed if it has all views, to join it to a better one, or to return it
+/// beside that.
 const SETTLED: f64 = 0.85;
+
+/// Views that a map needs which no better one has to be returned beside them. Two views
+/// are no more than a pair.
+const MIN_SEPARATE_VIEWS: usize = 3;
+
+/// Those of `others`, best first, that show what neither `best` nor one before them does.
+fn separate(best: &Est, others: Vec<Hypothesis>) -> Vec<Reconstruction> {
+    let mut covered: Vec<bool> = best.cam_of_view.iter().map(Option::is_some).collect();
+    let mut kept = Vec::new();
+    for other in others {
+        let views = &other.est.views_of_cam;
+        if views.iter().filter(|&&view| !covered[view]).count() < MIN_SEPARATE_VIEWS {
+            continue;
+        }
+        for &view in views {
+            covered[view] = true;
+        }
+        kept.push(other.est.into_reconstruction());
+    }
+    kept
+}
 
 /// The best seed that lies outside of all `parts`. If there is none, the best one left,
 /// as long as no more than [`MapperConfig::seed_candidates`] were tried.
@@ -1184,6 +1200,18 @@ impl Est {
         self.views_of_cam.push(view);
         self.cam_of_view[view] = Some(cam);
         cam
+    }
+
+    /// The cameras in the order of their views, and the landmarks.
+    fn into_reconstruction(self) -> Reconstruction {
+        let mut cameras: Vec<(usize, Pose)> =
+            self.views_of_cam.into_iter().zip(self.poses).collect();
+        cameras.sort_by_key(|&(view, _)| view);
+        Reconstruction {
+            cameras,
+            points: self.points,
+            observations: self.point_obs,
+        }
     }
 
     /// World-to-camera pose of `view`, if it is registered.
@@ -4065,6 +4093,40 @@ mod tests {
         );
         assert_eq!(next_seed(&seeds[..2], &[part], &config), Some(0));
         assert_eq!(next_seed(&[], &[], &config), None);
+    }
+
+    /// Views of two places that have nothing in common, five of each.
+    fn two_places() -> (Vec<View>, CameraIntrinsics) {
+        let here = test_scene::Scene::new(5);
+        let more = here.points.iter().chain(&here.points).copied().collect();
+        let there = test_scene::Scene::of(more, here.poses.clone());
+        let mut views = here.views;
+        views.extend(there.views.into_iter().map(|view| {
+            let descriptors = view.descriptors.descriptors[here.points.len()..].to_vec();
+            View::from_descriptors(Descriptors { descriptors }, 640, 480)
+        }));
+        (views, here.k)
+    }
+
+    #[test]
+    fn what_cannot_be_joined_is_returned_too() {
+        let (views, k) = two_places();
+        let mapping = map_views(&views, &k, &MapperConfig::default());
+        let mut maps = vec![mapping.reconstruction.view_indices()];
+        maps.extend(mapping.others.iter().map(Reconstruction::view_indices));
+        maps.sort();
+        assert_eq!(maps, [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9]]);
+        assert!(mapping.others[0].points.len() > 100);
+        assert_no_keypoint_is_shared(&mapping);
+        assert_eq!(mapping.report.registered, 5);
+    }
+
+    #[test]
+    fn a_complete_map_stands_alone() {
+        let scene = test_scene::Scene::new(8);
+        let mapping = map_views(&scene.views, &scene.k, &MapperConfig::default());
+        assert_eq!(mapping.reconstruction.len(), 8);
+        assert!(mapping.others.is_empty());
     }
 
     #[test]

@@ -189,19 +189,40 @@ two maps; these are its results when 15 inliers instead of 30 are enough to regi
 | fr1/room, 60, every 6th | 60, 10.7 cm | 60, **3.1 cm**, 1.7° | 60, 3.3 cm |
 | fr1/room, 40, every 10th | 31, 10.8 cm | **28, 3.4 cm**, 2.1° | 23, 5.1 cm |
 
-COLMAP was not run on the following:
+Results without a COLMAP column (for fr1/room see the next table):
 
 | views | ORB | SIFT |
 | --- | ---: | ---: |
 | fr1/desk, 35, every 11th | 35, 2.7 cm | 35, 1.9 cm |
 | fr1/room, 55, every 7th | 55, 8.4 cm | 55, 6.9 cm |
-| fr1/room, 35, every 11th | 21, 5.0 cm | 21, 4.6 cm |
+| fr1/room, 35, every 11th | 21, 5.0 cm | 28, 4.3 cm |
 | fr3/long_office_household, 50, every 15th | 50, 1.0 cm | 50, 0.9 cm |
 
 The ORB results on fr1/room at every 6th, 8th and 10th image and on fr1/desk at every 11th
 are of the present mapper, the other ORB results of the one before it. A map takes 12 to
 63 s with SIFT and 6 or 8 threads for each of three or four runs at a time, on battery.
 COLMAP needs 5 to 25 s with 6 threads.
+
+**Few images for a long way.** The camera of fr1/room turns by 15 to 30 degrees between
+images this far apart, and at some of these turns three images in a row have no feature in
+common. No mapper can then tell from them alone how the parts lie to each other. The largest
+map, and in brackets all views that are in some map of at least three views:
+
+| fr1/room | RETINA | COLMAP |
+| --- | ---: | ---: |
+| 55, every 7th | **55**, 6.9 cm (55) | 44, 3.6 cm (55) |
+| 44, every 9th | **44**, 4.3 cm (44) | 32, 4.1 cm (43) |
+| 40, every 10th | **28**, 3.4 cm (37) | 23, 5.1 cm (**40**) |
+| 35, every 11th | **28**, 4.3 cm (28) | 20, 4.3 cm (**34**) |
+| 33, every 12th | 15, 2.2 cm (**29**) | 15, 2.0 cm (27) |
+| 30, every 13th | **14**, 1.9 cm (**27**) | 9, 1.4 cm (25) |
+| 30, every 14th | **13**, 3.3 cm (25) | 9, 5.7 cm (**26**) |
+| 28, every 15th | **12**, 2.2 cm (**24**) | 8, 2.0 cm (23) |
+
+COLMAP also accepts maps of three views here, and weaker seeds. The numbers are those of its
+first random seed. With another one the map at every 9th image has 3.6 cm, that at every 14th
+2.0 cm, and the views in brackets differ by one. The separate maps of RETINA are within 0.8 to
+2.5 cm of the truth.
 
 **Why SIFT.** The error on fr1/room comes from drift, and what takes it out are a few pairs
 of views that see the desk from opposite sides, 2 m apart and turned by up to 149 degrees.
@@ -245,13 +266,22 @@ What brought this about:
 - **Maps are joined** where a shared view gives the scale, or where the matches of at least
   two pairs of views between them agree on how they lie to each other. That is how 28 views
   of fr1/room at every tenth image come into one map.
+- **Maps that meet at a turn** share a view, but hardly a landmark in it, and only the scale
+  is open. All landmarks that views of the one map may see of the other vote on it, and the
+  best answers are compared once each has been adjusted. A pair of views has two to five right
+  matches there, too few to verify it; all pairs together have 25 to 89, and at least 14 more
+  than for any other scale. Of 72 maps that were turned to where nothing fits, none led by more
+  than 9. This brings fr1/room at every 11th image from 21 to 28 views.
+- **Maps that nothing joins are returned** in `Mapping::others`. They used to be dropped.
 - **A view that no verified pair links to the map** needs 30 landmarks. One that was placed by
   15 had bent that map by 74 cm.
 
 **What is still weak.** Three views of fr1/room at fast turns are 7 to 13 cm off, with COLMAP
 as well. A map can still end at such a turn: with every tenth image twelve views of fr1/room
-are missing, and COLMAP needs four maps there. With 40 views, one is missing, or not, depending
-on the seed. With ORB, fr1/room stays two to three times less accurate than with COLMAP.
+are missing from the largest map. Nine of them are in a map of their own, 1.4 cm from the
+truth. The two cannot be joined: put where the ground truth says, 19 matches agree, and 30 at
+a wrong place. With every eighth image the last view is missing. Its pose is found, but only 30
+of 81 matches with the view before agree with it. With ORB, fr1/room stays two to three times less accurate than with COLMAP.
 The ETH3D numbers in [performance.md](performance.md) are older
 than these changes, were made with ORB, and have not been measured again.
 

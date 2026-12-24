@@ -140,8 +140,16 @@ pub(super) fn place_by_pairs(
         (0..partners.len()).flat_map(|own| Line::all(&partners[own]).map(move |line| (own, line)));
     let best = lines
         .filter_map(|(own, line)| {
-            let mut found =
-                landmarks_on_line(est, view, &line, &partners[own], views, intrinsics, config);
+            let mut found = landmarks_on_line(
+                est,
+                view,
+                &line,
+                &around(est, partners[own].view),
+                partners[own].furthest,
+                config.f_ransac_threshold_px,
+                views,
+                intrinsics,
+            );
             found.extend(entries);
             let sightings = sightings(est, view, &found, views, intrinsics);
             Some((
@@ -194,33 +202,41 @@ pub(super) fn agreeing(
     entries.iter().copied().filter(agrees).collect()
 }
 
-/// Landmarks that `view` may see according to its pair with a registered view: the best
-/// match of each along the line that this leaves it on.
-fn landmarks_on_line(
-    est: &Est,
-    view: usize,
-    line: &Line,
-    partner: &Partner,
-    views: &[View],
-    intrinsics: &CameraIntrinsics,
-    config: &MapperConfig,
-) -> Vec<(usize, usize)> {
-    let kind = DescriptorKind::of(&views[view].descriptors).match_type();
-    let descriptors = |view: usize| &views[view].descriptors.descriptors;
-    let mut near = vec![false; views.len()];
+/// Which views share landmarks with `view`.
+fn around(est: &Est, view: usize) -> Vec<bool> {
+    let mut near = vec![false; est.cam_of_view.len()];
     for observations in &est.point_obs {
-        if observations.iter().any(|&(v, _)| v == partner.view) {
+        if observations.iter().any(|&(v, _)| v == view) {
             for &(v, _) in observations {
                 near[v] = true;
             }
         }
     }
+    near
+}
+
+/// Landmarks that `view` may see if it lies somewhere on `line`: the best match of each
+/// within `limit_px` of where that puts it, no further off than `furthest`. Only those are
+/// asked that one of the views `near` sees.
+#[expect(clippy::too_many_arguments)]
+pub(super) fn landmarks_on_line(
+    est: &Est,
+    view: usize,
+    line: &Line,
+    near: &[bool],
+    furthest: f32,
+    limit_px: f64,
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+) -> Vec<(usize, usize)> {
+    let kind = DescriptorKind::of(&views[view].descriptors).match_type();
+    let descriptors = |view: usize| &views[view].descriptors.descriptors;
     let seen: Vec<Vector2<f64>> = views[view]
         .keypoints
         .iter()
         .map(|k| intrinsics.unproject(k.pt(), 1.0).coords.xy())
         .collect();
-    let limit = limits(intrinsics, config).epipolar;
+    let limit = limit_px / (0.5 * (intrinsics.fx + intrinsics.fy));
     let mut best_for: std::collections::BTreeMap<usize, (f32, usize)> =
         std::collections::BTreeMap::new();
     for landmark in 0..est.points.len() {
@@ -252,7 +268,7 @@ fn landmarks_on_line(
         let next = found[1..]
             .iter()
             .find(|&&(_, k)| (views[view].keypoints[k].pt() - at).norm() > SAME_CORNER_PX);
-        if distance > partner.furthest || next.is_some_and(|&(d, _)| distance >= GUIDED_RATIO * d) {
+        if distance > furthest || next.is_some_and(|&(d, _)| distance >= GUIDED_RATIO * d) {
             continue;
         }
         let slot = best_for.entry(keypoint).or_insert((distance, landmark));
