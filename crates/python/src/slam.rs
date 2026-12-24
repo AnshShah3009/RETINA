@@ -1,12 +1,13 @@
 //! `cv_native.slam`: visual SLAM (cv-slam).
 
-use cv_core::{CameraIntrinsics, ExtendedDistortion, FisheyeDistortion};
-use numpy::{PyArray1, PyArray2, PyArray3, PyArrayMethods};
+use cv_core::CameraIntrinsics;
+use numpy::{PyArray1, PyArray2, PyArray3};
 use pyo3::prelude::*;
 
 use crate::errors::Error;
 use crate::helpers::{
-    Gray, index_array, matrix_to_py, pinhole, read, require, run, size as checked_size, value_error,
+    Gray, index_array, lens, matrix_to_py, pinhole, poses_to_py, read, require, run,
+    size as checked_size, value_error,
 };
 use crate::runtime;
 
@@ -51,7 +52,9 @@ impl Slam {
         let (width, height) = checked_size("size", size)?;
         let [fx, fy, cx, cy] = pinhole("camera_matrix", camera_matrix)?;
         let intrinsics = CameraIntrinsics::new(fx, fy, cx, cy, width, height);
-        let lens = dist_coeffs.map(|c| lens(c, fisheye)).transpose()?;
+        let lens = dist_coeffs
+            .map(|c| lens("dist_coeffs", c, fisheye))
+            .transpose()?;
         let inner = run(py, "Slam", || {
             let mut slam = cv_slam::Slam::new(runtime::group()?, intrinsics);
             slam.tracker.lens = lens;
@@ -170,23 +173,14 @@ impl Slam {
     ) -> PyResult<(Bound<'py, PyArray3<f64>>, Bound<'py, PyArray1<i64>>)> {
         self.finish(py)?;
         let places = self.inner.trajectory();
-        let mut poses = Vec::with_capacity(16 * places.len());
-        let mut parts = Vec::with_capacity(places.len());
-        for place in &places {
-            match place {
-                Some(place) => {
-                    let pose = place.world_to_camera.matrix();
-                    // nalgebra stores columns first; iterate the transpose to emit rows.
-                    poses.extend(pose.transpose().iter().copied());
-                    parts.push(place.part as i64);
-                }
-                None => {
-                    poses.extend([f64::NAN; 16]);
-                    parts.push(-1);
-                }
-            }
-        }
-        let poses = PyArray1::from_vec(py, poses).reshape([places.len(), 4, 4])?;
+        let missing = nalgebra::Matrix4::from_element(f64::NAN);
+        let pose = |place: &Option<cv_slam::Place>| {
+            let place = place.as_ref();
+            place.map_or(missing, |place| place.world_to_camera.matrix())
+        };
+        let part = |place: &Option<cv_slam::Place>| place.as_ref().map_or(-1, |p| p.part as i64);
+        let poses = poses_to_py(py, places.iter().map(pose))?;
+        let parts = places.iter().map(part).collect();
         Ok((poses, PyArray1::from_vec(py, parts)))
     }
 
@@ -219,25 +213,6 @@ impl Slam {
     #[getter]
     fn num_keyframes(&self) -> usize {
         self.inner.map.keyframes.len()
-    }
-}
-
-/// The lens with these coefficients of OpenCV.
-fn lens(coefficients: &Bound<'_, PyAny>, fisheye: bool) -> PyResult<cv_slam::Lens> {
-    let name = "dist_coeffs";
-    let c = read::<f64>(name, coefficients, "(N,)")?.data;
-    if !fisheye {
-        let lens = ExtendedDistortion::from_slice(&c);
-        return Ok(lens.map_err(|e| value_error(name, e.to_string()))?.into());
-    }
-    match c[..] {
-        [k1, k2, k3, k4] if c.iter().all(|v| v.is_finite()) => {
-            Ok(FisheyeDistortion::new(k1, k2, k3, k4).into())
-        }
-        _ => Err(value_error(
-            name,
-            "a fisheye lens has 4 finite coefficients".to_string(),
-        )),
     }
 }
 

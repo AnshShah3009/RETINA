@@ -5,6 +5,7 @@ from . import imgproc as imgproc
 from . import optimize as optimize
 from . import photo as photo
 from . import runtime as runtime
+from . import sfm as sfm
 from . import signal as signal
 from . import slam as slam
 from . import video as video
@@ -18,6 +19,7 @@ __all__ = [
     "optimize",
     "photo",
     "runtime",
+    "sfm",
     "signal",
     "slam",
     "video",

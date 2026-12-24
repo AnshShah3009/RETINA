@@ -24,12 +24,13 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use cv_core::tensor::{CpuTensor, TensorShape};
+use cv_core::{ExtendedDistortion, FisheyeDistortion};
 use image::{GrayImage, RgbImage};
-use nalgebra::{Point, Point3, SMatrix, Vector3};
+use nalgebra::{Matrix4, Point, Point3, SMatrix, Vector3};
 use numpy::ndarray::{Array1, Array2, ArrayD, IxDyn};
 use numpy::{
-    Element, IntoPyArray, PyArray1, PyArray2, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods,
-    PyUntypedArray, PyUntypedArrayMethods, dtype,
+    Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayDyn,
+    PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods, dtype,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -298,6 +299,24 @@ pub fn pinhole(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<[f64; 4]> {
     Ok([k[(0, 0)], k[(1, 1)], k[(0, 2)], k[(1, 2)]])
 }
 
+/// The lens with these coefficients of OpenCV.
+pub fn lens(name: &str, coefficients: &Bound<'_, PyAny>, fisheye: bool) -> PyResult<cv_slam::Lens> {
+    let c = read::<f64>(name, coefficients, "(N,)")?.data;
+    if !fisheye {
+        let lens = ExtendedDistortion::from_slice(&c);
+        return Ok(lens.map_err(|e| value_error(name, e.to_string()))?.into());
+    }
+    match c[..] {
+        [k1, k2, k3, k4] if c.iter().all(|v| v.is_finite()) => {
+            Ok(FisheyeDistortion::new(k1, k2, k3, k4).into())
+        }
+        _ => Err(value_error(
+            name,
+            "a fisheye lens has 4 finite coefficients".to_string(),
+        )),
+    }
+}
+
 /// Refuse points with a NaN or infinite coordinate, where the Rust function
 /// cannot give them a meaning.
 pub fn finite<const D: usize>(name: &str, points: &[Point<f32, D>]) -> PyResult<()> {
@@ -383,6 +402,20 @@ where
 {
     // nalgebra stores columns first; iterate the transpose to emit rows.
     array2(py, m.transpose().iter().map(|&v| v.into()).collect(), C)
+}
+
+/// Poses as (N, 4, 4) float64, laid out as NumPy shows them.
+pub fn poses_to_py(
+    py: Python<'_>,
+    poses: impl IntoIterator<Item = Matrix4<f64>>,
+) -> PyResult<Bound<'_, PyArray3<f64>>> {
+    let data: Vec<f64> = poses
+        .into_iter()
+        .flat_map(|pose| <[[f64; 4]; 4]>::from(pose.transpose()))
+        .flatten()
+        .collect();
+    let count = data.len() / 16;
+    array1(py, data).reshape([count, 4, 4])
 }
 
 // ── Images ───────────────────────────────────────────────────────────────────
