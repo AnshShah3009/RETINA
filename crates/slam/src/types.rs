@@ -208,7 +208,10 @@ pub enum Lens {
 
 impl Lens {
     /// [`cv_calib3d::undistort_features`] for this lens.
-    pub(crate) fn correct(
+    ///
+    /// # Errors
+    /// If a focal length is zero.
+    pub fn correct(
         &self,
         features: &mut Descriptors,
         k: &CameraIntrinsics,

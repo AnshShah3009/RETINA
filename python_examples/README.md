@@ -7,6 +7,7 @@ own input, prints what it found and ends after a few seconds.
 |---|---|
 | `inspect_parts.py` | threshold, connected components and contours to measure parts in an image |
 | `match_images.py` | ORB keypoints and descriptors, matching with ratio test and cross-check |
+| `map_images.py` | SIFT and structure from motion: camera positions and points from images alone |
 | `align_scans.py` | voxel grid, normals, FPFH, global registration and ICP |
 | `fuse_depth.py` | `TSDFVolume`: from depth images to a colored mesh |
 | `share_gpu.py` | choosing a device, and reserving GPU memory across processes |

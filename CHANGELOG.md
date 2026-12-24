@@ -17,6 +17,9 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   be dropped.
 - `cv_sfm::mapper` joins maps that share a view at a fast turn but hardly a landmark in it,
   by a vote of all their landmarks on the scale.
+- `cv_native.sfm`: structure from motion in Python. `map_views` takes what the feature
+  detectors return and gives cameras, points and observations.
+- `cv_slam::Lens::correct` is public.
 - `cv_imgproc::hough::hough_circles_with_params` with all parameters of
   `cv2.HoughCircles(HOUGH_GRADIENT)`, and `cv_native.imgproc.hough_circles`.
 - `cv_slam::tracking::Tracker::depth_refinement` says what the dense refinement of
