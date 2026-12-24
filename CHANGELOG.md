@@ -271,7 +271,7 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   mean error on TUM fr1/room. A frame takes about 1.6 times as long there.
 - `cv-slam` no longer follows a few matches that agree by accident when the camera turns
   fast: 1.7 instead of 2.1 cm mean error on TUM fr1/desk and 5.1 instead of 6.2 cm on
-  fr1/room, at about 1.4 times the time per frame.
+  fr1/room, at about 1.6 times the time per frame.
 - `cv-slam` finds more true loops and refuses doubtful ones, corrects maps whose scale has
   shrunk to a few percent, and joins two parts of a map where tracking tore.
 - `cv-sfm`: loops and matches between existing landmarks correct the map, landmarks of
