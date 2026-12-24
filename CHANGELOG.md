@@ -119,7 +119,7 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 ### Changed
 
 - `cv-sfm` maps all 120 views of the TUM fr1 benchmark instead of 99, with errors of 1.0,
-  2.1 and 7.8 cm instead of 2.3, 9.6 and 10.9 cm. It matches verified pairs again along
+  2.0 and 5.7 cm instead of 2.3, 9.6 and 10.9 cm. It matches verified pairs again along
   their epipolar lines (`MapperConfig::guided_matching`), registers the best supported
   view first, holds local adjustments by the cameras around them, and drops wrong
   observations. `ba_robust_kernel` is now on by default and means Huber's kernel. See
@@ -128,6 +128,12 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   quarter and more than half of the frames, and with a smaller error. It uses 1000
   evenly spread keypoints, weights reprojection errors by pyramid level and depth by its
   noise. See [docs/performance.md](docs/performance.md#slam-on-tum-rgb-d).
+- `cv-sfm` corrects its map from loops, joins maps grown from different seeds and matches
+  existing landmarks again. This takes up to seven times as long. In `MapperConfig`,
+  `seed_hypotheses` is now the number of maps that may be grown, `seed_candidates` the
+  number of seeds tried for them, and `min_pair_inliers` applies after guided matching.
+- `cv-slam`: `LoopCloser::refine_iterations` is 25 by default instead of 40, and local
+  bundle adjustment without depth covers twice `Tracker::local_ba_window` keyframes.
 - ORB takes about a third of the time per frame on one thread, with the same result.
 - **Breaking:** `cv_slam::KeyFrame` has new fields, `depths` and `part`, and `Slam` can no longer
   be written as a struct literal.
@@ -229,9 +235,11 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
-- `cv-slam` with one camera keeps its scale in fast turns: @MONO@.
+- `cv-slam` with one camera keeps its scale in fast turns: 10.5 instead of 54 cm
+  mean error on TUM fr1/room. A frame takes about 1.6 times as long there.
 - `cv-slam` no longer follows a few matches that agree by accident when the camera turns
-  fast: @RGBD@.
+  fast: 1.7 instead of 2.1 cm mean error on TUM fr1/desk and 5.1 instead of 6.2 cm on
+  fr1/room, at about 1.4 times the time per frame.
 - `cv-slam` finds more true loops and refuses doubtful ones, corrects maps whose scale has
   shrunk to a few percent, and joins two parts of a map where tracking tore.
 - `cv-sfm`: loops and matches between existing landmarks correct the map, landmarks of
