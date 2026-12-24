@@ -133,20 +133,20 @@ frames 0 to 30 the mean went from 4.8 to 5.3 cm, from frames 3 to 33 it went fro
 frames 23 and 33 are worse (4.2 and 4.1 cm instead of 2.9 and 1.8). The lens of the first
 series is corrected on the features (`Tracker::lens`).
 
-This costs time. Side by side on the same machine, on battery and in its quiet power
-profile, 12 threads, fr1/room from frame 0:
+This costs time. Side by side on mains power, 12 threads, fr1/room from frame 0, one run
+each:
 
 | ms per frame | mean | median | 95 % | longest |
 | --- | ---: | ---: | ---: | ---: |
-| RGB-D, 23 December | 28 | 21 | 80 | 216 |
-| RGB-D, now | 40 | 25 | 119 | 323 |
-| images only, 23 December | 37 | 21 | 89 | 1130 |
-| images only, now | 59 | 34 | 145 | 1098 |
+| RGB-D, 23 December | 21 | 13 | 65 | 173 |
+| RGB-D, now | 32 | 16 | 105 | 277 |
+| images only, 23 December | 29 | 14 | 76 | 769 |
+| images only, now | 46 | 23 | 121 | 782 |
 
-The images are 30 ms apart, so in this profile neither keeps up with the camera on
-average. On mains power the RGB-D tracker of 23 December took 20 ms on average and 12 ms
-in the median; the present one has not been timed there on the whole sequence. The
-longest frame without depth is the adjustment of the whole map after a loop.
+The images are 30 ms apart. Most frames are done in time, but on average neither keeps
+up with the camera on this sequence. On battery in the quiet power profile the means are
+40 and 59 ms. The longest frame without depth is the adjustment of the whole map after a
+loop; it can take 3 s in fr3/long_office_household.
 
 ### When the camera is covered
 
