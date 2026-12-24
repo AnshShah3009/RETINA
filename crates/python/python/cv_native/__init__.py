@@ -10,6 +10,7 @@ One submodule per domain. Images are ``(H, W)`` or ``(H, W, C)`` arrays, points 
 """
 
 from . import (
+    calib,
     dnn,
     features,
     geometry,
@@ -26,6 +27,7 @@ from ._native import __version__
 
 __all__ = [
     "__version__",
+    "calib",
     "dnn",
     "features",
     "geometry",

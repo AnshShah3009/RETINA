@@ -30,6 +30,7 @@ pub use project::{
     project_points_with_jacobian,
 };
 
+mod chessboard;
 pub mod pattern;
 pub use pattern::{SubpixCriteria, corner_subpix, corner_subpix_with, find_chessboard_corners};
 

@@ -28,6 +28,7 @@ cv-core = { workspace = true }
 cv-hal = { workspace = true }
 cv-features = { workspace = true }
 cv-3d = { workspace = true }
+cv-calib3d = { workspace = true }
 cv-pointcloud = { workspace = true }
 cv-registration = { workspace = true }
 cv-runtime = { workspace = true }

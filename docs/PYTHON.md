@@ -14,6 +14,7 @@ python -c "import cv_native; print(cv_native.__version__)"
 | `imgproc` | filters, edges, morphology, resize and warps, thresholds, histograms, contours, Hough lines and circles |
 | `features` | FAST, Harris, Shi-Tomasi, ORB, SIFT, AKAZE, BRIEF, LBD; matching |
 | `geometry` | `PointCloud`, `TriangleMesh`, `KDTree`, `TSDFVolume`; normals, registration, reconstruction |
+| `calib` | chessboards, camera and fisheye calibration, undistortion, PnP, homography, epipolar geometry, triangulation |
 | `slam` | RGB-D, stereo and monocular SLAM |
 | `sfm` | structure from motion: cameras and points from the features of a series of images |
 | `optimize` | factor graphs, iSAM2, Nelder-Mead, conjugate gradients |
@@ -51,7 +52,8 @@ A class exists only for something with state, such as a point cloud or a tracker
 dimensions of the input. Sizes such as `ksize` and `dsize` are `(width, height)`, as in
 OpenCV. Three-channel images are RGB: OpenCV loads BGR.
 
-**Points** are `(N, 3)` float32, or `(N, 2)` in the plane. Matrices and poses are
+**Points** are `(N, 3)` float32, or `(N, 2)` in the plane. Pixels that a computation needs
+exactly, such as keypoints and corners, are `(N, 2)` float64; `calib` takes either type. Matrices and poses are
 float64, `(3, 3)` or `(4, 4)`, laid out as NumPy prints them. Indices are int64. Binary
 descriptors are `(N, B)` uint8, float descriptors `(N, D)` float32. No function returns a
 Python list of numbers.
@@ -70,6 +72,12 @@ Any memory layout is accepted: slices with steps, Fortran order, read-only array
 GIL is released for the work. Borrowing would be faster by one `memcpy`, but another
 Python thread could write to the array while Rust reads it. Results are handed over
 without a copy. An input is never modified.
+
+NumPy's OpenBLAS keeps its threads spinning for a while after a matrix product, and they
+then compete with RETINA's threads. A short call right after a large product can take
+several times as long: `calib.find_chessboard_corners` took 19 ms instead of 3 ms, and
+OpenCV's version 4.5 ms instead of 2.5 ms. Where that matters, set
+`OPENBLAS_NUM_THREADS=1` before NumPy is imported.
 
 **Errors.** Invalid input is a `ValueError`, I/O an `OSError`, an unsupported operation
 a `NotImplementedError`, everything else a `RuntimeError`. A panic inside RETINA becomes

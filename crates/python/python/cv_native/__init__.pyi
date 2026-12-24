@@ -1,3 +1,4 @@
+from . import calib as calib
 from . import dnn as dnn
 from . import features as features
 from . import geometry as geometry
@@ -12,6 +13,7 @@ from . import video as video
 
 __all__ = [
     "__version__",
+    "calib",
     "dnn",
     "features",
     "geometry",

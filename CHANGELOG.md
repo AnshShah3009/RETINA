@@ -17,6 +17,8 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   be dropped.
 - `cv_sfm::mapper` joins maps that share a view at a fast turn but hardly a landmark in it,
   by a vote of all their landmarks on the scale.
+- `cv_native.calib`: calibration in Python. Chessboards, camera and fisheye calibration,
+  undistortion, PnP, homography, fundamental and essential matrix, triangulation.
 - `cv_native.sfm`: structure from motion in Python. `map_views` takes what the feature
   detectors return and gives cameras, points and observations.
 - `cv_slam::Lens::correct` is public.
@@ -291,6 +293,12 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Fixed
 
+- `cv-calib3d`: `find_chessboard_corners` finds boards in photos. It failed as soon as anything
+  else in the image looked like a corner of a board, or a lens bent the board: it found none
+  in OpenCV's 13 sample photos, and now finds all.
+- `cv-core`, `cv-calib3d`: `Ransac`, `LMedS`, `Prosac` and `estimate_usac`, and with them
+  `find_essential_mat_ransac` and others, give the same result for the same data. Their
+  samples were random in every call.
 - `cv-slam` with one camera keeps its scale in fast turns: 10.6 instead of 54 cm
   mean error on TUM fr1/room.
 - `cv-slam` no longer follows a few matches that agree by accident when the camera turns
