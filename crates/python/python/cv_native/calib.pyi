@@ -31,6 +31,9 @@ _F64: TypeAlias = NDArray[np.float64]
 _Bool: TypeAlias = NDArray[np.bool_]
 _Points: TypeAlias = _F32 | _F64
 _Scoring: TypeAlias = Literal["msac", "magsac", "ransac", "lmeds"]
+_Coefficient: TypeAlias = Literal[
+    "k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6", "s1", "s2", "s3", "s4", "tau_x", "tau_y"
+]
 
 def chessboard_points(pattern_size: tuple[int, int], square_size: float = 1.0) -> _F32: ...
 def find_chessboard_corners(image: _U8, pattern_size: tuple[int, int]) -> _F64 | None: ...
@@ -52,6 +55,10 @@ def calibrate_camera(
     fix_k3: bool = False,
     fix_aspect_ratio: float | None = None,
     fix_principal_point: tuple[float, float] | None = None,
+    camera_matrix: _F64 | None = None,
+    dist_coeffs: _F64 | None = None,
+    fix_focal_length: bool = False,
+    fix_coefficients: Sequence[_Coefficient] = (),
 ) -> tuple[_F64, _F64, _F64, float]: ...
 def calibrate_fisheye_camera(
     object_points: _Points | Sequence[_Points],
