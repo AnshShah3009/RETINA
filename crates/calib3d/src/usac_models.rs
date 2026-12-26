@@ -4,7 +4,7 @@
 use crate::Result;
 use crate::essential::EssentialSolver;
 use crate::pnp::{PnpSolver, solve_pnp_refine_lens};
-use crate::robust_fit::{Problem, UsacOptions, search};
+use crate::robust_fit::{BLOCK, Problem, Sampler, UsacOptions, samples_needed, search, within};
 use crate::two_view::{Pair, motion_from_essential};
 use crate::usac::UsacResult;
 use cv_core::{CameraIntrinsics, Error, LensModel, PinholeModel, Pose};
@@ -45,7 +45,7 @@ pub fn find_homography_usac(
     dst: &[Point2<f64>],
     options: &UsacOptions,
 ) -> Result<UsacResult<Matrix3<f64>>> {
-    let mut fit = search(&HomographyProblem(Images::new(src, dst)?), options)?;
+    let mut fit = search(&HomographyProblem(&Images::new(src, dst)?), options)?;
     let h = &mut fit.model;
     *h /= h.norm();
     if h[(2, 2)].abs() > 1e-9 {
@@ -57,6 +57,11 @@ pub fn find_homography_usac(
 /// The fundamental matrix that most of the matches agree on, as
 /// `cv::findFundamentalMat` finds it with a `USAC_*` method. Needs seven
 /// matches, not all in one plane.
+///
+/// Most of them may be: when a wall or a floor holds the greater part of the
+/// inliers, the matches off it decide between the many matrices that fit it.
+/// [`ScoreMethod::Lmeds`](crate::ScoreMethod::Lmeds) cannot do that, since
+/// these matches do not change the median.
 ///
 /// Inliers have a Sampson distance of at most `options.threshold` pixels. The
 /// model minimises those distances and has a Frobenius norm of 1.
@@ -222,20 +227,7 @@ impl Images {
         {
             return Err(Error::InvalidInput("the points must be finite".into()));
         }
-        let scaling = [a, b].map(|points| {
-            let per = 1.0 / points.len().max(1) as f64;
-            let mean = points.iter().map(|p| p.coords * per).sum::<Vector2<f64>>();
-            let spread = points
-                .iter()
-                .map(|p| (p.coords - mean).norm() * per)
-                .sum::<f64>();
-            let s = if spread > 0.0 {
-                std::f64::consts::SQRT_2 / spread
-            } else {
-                1.0
-            };
-            Matrix3::new(s, 0.0, -s * mean.x, 0.0, s, -s * mean.y, 0.0, 0.0, 1.0)
-        });
+        let scaling = [a, b].map(scaling);
         let scale = |points: &[Point2<f64>], m: &Matrix3<f64>| {
             points.iter().map(|p| m * p.to_homogeneous()).collect()
         };
@@ -247,7 +239,32 @@ impl Images {
     }
 }
 
-struct HomographyProblem(Images);
+/// The transform that gives most points coordinates near one.
+///
+/// From medians: with means, one outlier that is far enough away would move all
+/// the good points to one place.
+fn scaling(points: &[Point2<f64>]) -> Matrix3<f64> {
+    if points.is_empty() {
+        return Matrix3::identity();
+    }
+    let median = |mut values: Vec<f64>| {
+        let middle = values.len() / 2;
+        *values.select_nth_unstable_by(middle, f64::total_cmp).1
+    };
+    let x = median(points.iter().map(|p| p.x).collect());
+    let y = median(points.iter().map(|p| p.y).collect());
+    let distances: Vec<f64> = points.iter().map(|p| (p.x - x).hypot(p.y - y)).collect();
+    let mean = distances.iter().sum::<f64>() / distances.len() as f64;
+    // The mean when half of the points are in one place.
+    let spread = Some(median(distances)).filter(|d| *d > 0.0).unwrap_or(mean);
+    let s = std::f64::consts::SQRT_2 / spread;
+    if !(s > 0.0 && s.is_finite()) {
+        return Matrix3::identity();
+    }
+    Matrix3::new(s, 0.0, -s * x, 0.0, s, -s * y, 0.0, 0.0, 1.0)
+}
+
+struct HomographyProblem<'a>(&'a Images);
 
 /// The matrix that maps the first three unit points and `(1, 1, 1)` to `p`,
 /// and the coordinates of the fourth point in the first three. `None` when
@@ -261,7 +278,7 @@ fn projective_basis(p: [Vector3<f64>; 4]) -> Option<(Matrix3<f64>, Vector3<f64>)
     Some((m * Matrix3::from_diagonal(&weights), weights))
 }
 
-impl Problem for HomographyProblem {
+impl Problem for HomographyProblem<'_> {
     type Model = Matrix3<f64>;
     const SAMPLE: usize = 4;
 
@@ -369,7 +386,45 @@ impl Problem for HomographyProblem {
 
 struct FundamentalProblem(Images);
 
+/// The share of the inliers of a fundamental matrix on one plane, from which on
+/// samples from the plane may have decided it.
+const PLANE_SHARE: f64 = 0.6;
+
 impl FundamentalProblem {
+    /// The homography that at least [`PLANE_SHARE`] of `inliers` follow.
+    fn plane(&self, inliers: &[usize], limit: f64, sampler: &mut Sampler) -> Option<Matrix3<f64>> {
+        // A few hundred points show it as well as all of them.
+        let step = inliers.len().div_ceil(500).max(1);
+        let some: Vec<usize> = inliers.iter().copied().step_by(step).collect();
+        if some.len() < 8 {
+            return None;
+        }
+        let problem = HomographyProblem(&self.0);
+        let followers = |h: &Matrix3<f64>| within(&problem, h, some.iter().copied(), 4.0 * limit);
+        let mut best = Vec::new();
+        let mut plane = None;
+        let mut sample = [0; 4];
+        let mut models = Vec::new();
+        for _ in 0..samples_needed(PLANE_SHARE, 4, 0.999).ceil() as usize {
+            sampler.draw(some.len(), &mut sample);
+            models.clear();
+            problem.solve(&sample.map(|i| some[i]), &mut models);
+            for h in models.drain(..) {
+                let found = followers(&h);
+                if found.len() > best.len() {
+                    best = found;
+                    plane = Some(h);
+                }
+            }
+        }
+        let mut plane = plane?;
+        for _ in 0..2 {
+            plane = problem.refit(&best, &plane)?;
+            best = followers(&plane);
+        }
+        (best.len() as f64 >= PLANE_SHARE * some.len() as f64).then_some(plane)
+    }
+
     /// From scaled coordinates to pixels.
     fn to_pixels(&self, f: &Matrix3<f64>) -> Matrix3<f64> {
         let f = self.0.scaling[1].transpose() * f * self.0.scaling[0];
@@ -592,6 +647,69 @@ impl Problem for FundamentalProblem {
 
     fn positions(&self) -> Vec<Point2<f64>> {
         self.0.pixels[0].clone()
+    }
+
+    /// Five or more points of one plane in a sample give a matrix that holds the
+    /// whole plane, whatever the epipole. Two matches off the plane fix it: each
+    /// is on a line through the epipole with the place where the plane would
+    /// have put it (plane and parallax; Chum, Werner and Matas 2005).
+    fn beyond_degeneracy(
+        &self,
+        inliers: &[usize],
+        limit: f64,
+        sampler: &mut Sampler,
+    ) -> Option<Self::Model> {
+        let plane = self.plane(inliers, limit, sampler)?;
+        let mut near = vec![false; self.len()];
+        // Three times the threshold: next to the plane, noise turns the lines.
+        for i in within(
+            &HomographyProblem(&self.0),
+            &plane,
+            0..self.len(),
+            9.0 * limit,
+        ) {
+            near[i] = true;
+        }
+        let off: Vec<usize> = (0..self.len()).filter(|&i| !near[i]).collect();
+        if off.len() < 3 {
+            return None;
+        }
+        let [first, second] = &self.0.scaled;
+        let h = self.0.scaling[1] * plane * self.0.scaling[0].try_inverse()?;
+        let line = |i: usize| second[i].cross(&(h * first[i]));
+        let mut best = None;
+        let mut least = f64::INFINITY;
+        let mut needed = 1000.0;
+        let mut pair = [0; 2];
+        let mut errors = [0.0; BLOCK];
+        let mut iterations = 0.0;
+        while iterations < needed {
+            iterations += 1.0;
+            sampler.draw(off.len(), &mut pair);
+            let epipole = line(off[pair[0]]).cross(&line(off[pair[1]]));
+            let f = self.to_pixels(&(epipole.cross_matrix() * h));
+            // The matches on the plane fit all of these matrices.
+            let mut cost = 0.0;
+            let mut good = 0;
+            for block in off.chunks(BLOCK) {
+                self.squared_errors(&f, block.iter().copied(), &mut errors);
+                for e in &errors[..block.len()] {
+                    // `min` returns the other operand for a NaN.
+                    cost += e.min(limit);
+                    good += usize::from(*e <= limit);
+                }
+                if cost >= least {
+                    break;
+                }
+            }
+            if cost < least {
+                least = cost;
+                best = Some(f);
+                let share = good as f64 / off.len() as f64;
+                needed = samples_needed(share, 2, 0.999).min(needed);
+            }
+        }
+        best
     }
 }
 
