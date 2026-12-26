@@ -24,7 +24,6 @@ from harness import (  # noqa: E402
     filter_inputs,
     fmt,
     load,
-    morph_kernel,
     render_table,
     separable_f64,
     run_rust,
@@ -129,34 +128,16 @@ def main() -> int:
                 ))
 
     # ── erode / dilate ──────────────────────────────────────────────────────
-    # Two kernel cases per input:
-    #   *kernel_identical: cv2 gets exactly the Rust support (rect5, and the
-    #    Rust ellipse convention) - isolates the algorithm.
-    #   *kernel_opencv:    cv2 gets its own cv2.getStructuringElement - asks
-    #    the question a replacement actually faces.
-    opencv_ellipse5 = (cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)) > 0).astype(
-        np.float64
-    )
-    rust_ellipse5 = morph_kernel("ellipse", 5)
-    notes.append(
-        "The 5x5 **ellipse** structuring element differs between the two sides "
-        f"and that is a genuine definitional difference, not noise: the Rust "
-        f"`create_morph_kernel(MorphShape::Ellipse, 5, 5)` support has "
-        f"{int(rust_ellipse5.sum())} pixels, `cv2.getStructuringElement("
-        f"MORPH_ELLIPSE, (5,5))` has {int(opencv_ellipse5.sum())}. OpenCV uses a "
-        "radius-0.5 convention; the Rust code uses the inclusive radius with "
-        "cx = k/2. Both cases are reported."
-    )
+    # cv2 gets its own structuring elements; the Rust ones must equal them.
+    rect5 = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    ellipse5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     for iname, img in inputs.items():
-        for ktag, kmask, kocv in [
-            ("rect5", morph_kernel("rect", 5), morph_kernel("rect", 5)),
-            ("ellipse5", rust_ellipse5, opencv_ellipse5),
-        ]:
+        for ktag, kernel in [("rect5", rect5), ("ellipse5", ellipse5)]:
             src = u8(img)
             results.append(compare(Case(
                     f"dilate_{iname}_{ktag}",
                     rec.images[f"dilate_{iname}_{ktag}"],
-                    cv2.dilate(src, kocv.astype(np.uint8), iterations=1,
+                    cv2.dilate(src, kernel, iterations=1,
                                borderType=cv2.BORDER_REPLICATE).astype(np.float64),
                     rec.meta[f"dilate_{iname}_{ktag}"],
                     atol=ATOL_MORPH,
@@ -166,26 +147,13 @@ def main() -> int:
             results.append(compare(Case(
                     f"erode_{iname}_{ktag}",
                     rec.images[f"erode_{iname}_{ktag}"],
-                    cv2.erode(src, kocv.astype(np.uint8), iterations=1,
+                    cv2.erode(src, kernel, iterations=1,
                               borderType=cv2.BORDER_REPLICATE).astype(np.float64),
                     rec.meta[f"erode_{iname}_{ktag}"],
                     atol=ATOL_MORPH,
                     reason="min/max over integers; exact comparison",
                 )
             ))
-            # kernel_identical variants, using the Rust support on both sides
-            if not np.array_equal(kmask, kocv):
-                for op, cvop in [("dilate", cv2.dilate), ("erode", cv2.erode)]:
-                    results.append(compare(Case(
-                            f"{op}_{iname}_{ktag}_kernelidentical",
-                            rec.images[f"{op}_{iname}_{ktag}"],
-                            cvop(src, kmask.astype(np.uint8), iterations=1,
-                                 borderType=cv2.BORDER_REPLICATE).astype(np.float64),
-                            2,
-                            atol=ATOL_MORPH,
-                            reason="same support on both sides; isolates the algorithm",
-                        )
-                    ))
 
     # ── Sobel ───────────────────────────────────────────────────────────────
     for iname, img in inputs.items():
