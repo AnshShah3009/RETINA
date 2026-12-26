@@ -55,7 +55,7 @@ pub fn read_camera(
     Ok(CameraIntrinsics::new(fx, fy, cx, cy, width, height))
 }
 
-fn lens(coefficients: Option<&Bound<'_, PyAny>>, fisheye: bool) -> PyResult<Lens> {
+pub fn lens(coefficients: Option<&Bound<'_, PyAny>>, fisheye: bool) -> PyResult<Lens> {
     match coefficients {
         Some(c) => read_lens("dist_coeffs", c, fisheye),
         None if fisheye => Ok(FisheyeDistortion::new(0.0, 0.0, 0.0, 0.0).into()),
@@ -828,7 +828,7 @@ const SCORINGS: &[(&str, ScoreMethod)] = &[
     ("lmeds", ScoreMethod::Lmeds),
 ];
 
-fn robust(
+pub fn robust(
     threshold: f64,
     confidence: f64,
     max_iterations: usize,
@@ -913,10 +913,10 @@ fn solve_pnp_ransac<'py>(
 
 // ── Two views ────────────────────────────────────────────────────────────────
 
-type Pairs = (Vec<Point2<f64>>, Vec<Point2<f64>>);
+pub type Pairs = (Vec<Point2<f64>>, Vec<Point2<f64>>);
 
 /// Matching points of two images.
-fn read_pairs(
+pub fn read_pairs(
     (name1, points1): (&str, &Bound<'_, PyAny>),
     (name2, points2): (&str, &Bound<'_, PyAny>),
     least: usize,
@@ -1187,5 +1187,5 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         recover_pose,
         triangulate_points,
     );
-    Ok(())
+    crate::calib_rig::register(m)
 }

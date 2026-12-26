@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod calib;
+mod calib_rig;
 mod dnn;
 pub mod errors;
 mod features;
