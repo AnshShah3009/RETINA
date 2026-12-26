@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 
 use cv_hal::compute::ComputeDevice;
+use cv_hal::gpu::GpuContext;
 use cv_runtime::orchestrator::RuntimeRunner;
 
 /// RGBD Odometry result
@@ -85,50 +86,13 @@ pub fn compute_rgbd_odometry_ctx(
     let source_depth = &*missing_as_zero(source_depth);
     let target_depth = &*missing_as_zero(target_depth);
 
-    // Multi-scale pyramid
-    let transformation = Matrix4::identity();
+    // The kernel solves point-to-plane and reads no colour, so Intensity and Hybrid
+    // stay on the CPU.
+    let gpu = match group.device() {
+        Ok(ComputeDevice::Gpu(gpu)) if geometric_gpu_kernel_applies(method) => Some(gpu),
+        _ => None,
+    };
 
-    // GPU path. The kernel drops both colour buffers and solves point-to-plane,
-    // so Intensity and Hybrid — the methods that read colour — stay on the CPU
-    // implementation below. A successful GPU call used to return before `method`
-    // was consulted, and those two variants then reported a geometric pose.
-    if geometric_gpu_kernel_applies(method)
-        && let Ok(ComputeDevice::Gpu(gpu)) = group.device()
-    {
-        let intrinsics_array = [intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy];
-
-        // Convert color to u32 for HAL if provided
-        let src_color_u32 = source_color.map(|c| {
-            c.iter()
-                .map(|v| (v.x as u32) | ((v.y as u32) << 8) | ((v.z as u32) << 16))
-                .collect::<Vec<_>>()
-        });
-        let dst_color_u32 = target_color.map(|c| {
-            c.iter()
-                .map(|v| (v.x as u32) | ((v.y as u32) << 8) | ((v.z as u32) << 16))
-                .collect::<Vec<_>>()
-        });
-
-        if let Ok((transform, fitness, rmse)) = cv_hal::gpu_kernels::odometry_gpu::compute_odometry(
-            gpu,
-            source_depth,
-            target_depth,
-            src_color_u32.as_deref(),
-            dst_color_u32.as_deref(),
-            &intrinsics_array,
-            width as u32,
-            height as u32,
-            &transformation,
-        ) {
-            return Some(OdometryResult {
-                transformation: transform,
-                fitness,
-                inlier_rmse: rmse,
-            });
-        }
-    }
-
-    // CPU Fallback (Rayon)
     // Multi-scale pyramid
     let scales = vec![0.125, 0.25, 0.5, 1.0];
     let mut transformation = Matrix4::identity();
@@ -160,15 +124,27 @@ pub fn compute_rgbd_odometry_ctx(
 
         // Compute odometry at this scale
         let scale_result = match method {
-            OdometryMethod::PointToPlane => compute_point_to_plane_ctx(
-                &source_scaled,
-                &target_scaled,
-                &scaled_intrinsics,
-                scaled_width,
-                scaled_height,
-                &transformation,
-                group,
-            ),
+            OdometryMethod::PointToPlane => gpu
+                .and_then(|gpu| {
+                    compute_point_to_plane_gpu(
+                        gpu,
+                        &source_scaled,
+                        &target_scaled,
+                        &scaled_intrinsics,
+                        &transformation,
+                    )
+                })
+                .or_else(|| {
+                    compute_point_to_plane_ctx(
+                        &source_scaled,
+                        &target_scaled,
+                        &scaled_intrinsics,
+                        scaled_width,
+                        scaled_height,
+                        &transformation,
+                        group,
+                    )
+                }),
             OdometryMethod::Intensity => compute_intensity(
                 &source_scaled,
                 &target_scaled,
@@ -240,6 +216,40 @@ pub fn compute_rgbd_odometry_ctx(
         transformation,
         fitness,
         inlier_rmse: rmse,
+    })
+}
+
+/// One scale of [`compute_point_to_plane_ctx`] on the GPU, or `None` if it has too
+/// few points or the GPU fails.
+fn compute_point_to_plane_gpu(
+    gpu: &GpuContext,
+    source_depth: &[f32],
+    target_depth: &[f32],
+    k: &crate::tsdf::CameraIntrinsics,
+    init_transform: &Matrix4<f32>,
+) -> Option<OdometryResult> {
+    // The kernel cannot tell that a slice is shorter than the frame.
+    let pixels = k.width as usize * k.height as usize;
+    if pixels == 0 || source_depth.len() < pixels || target_depth.len() < pixels {
+        return None;
+    }
+    let (transformation, fitness, inlier_rmse) =
+        cv_hal::gpu_kernels::odometry_gpu::compute_odometry(
+            gpu,
+            source_depth,
+            target_depth,
+            None,
+            None,
+            &[k.fx, k.fy, k.cx, k.cy],
+            k.width,
+            k.height,
+            init_transform,
+        )
+        .ok()?;
+    Some(OdometryResult {
+        transformation,
+        fitness,
+        inlier_rmse,
     })
 }
 
