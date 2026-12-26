@@ -160,3 +160,28 @@ fn clouds_and_meshes_keep_colours_and_normals_when_written() {
     assert_eq!(back.colors, mesh.colors);
     assert_eq!(back.normals, mesh.normals);
 }
+
+/// Meshes often have vertices that no face uses. Our writer and that of Open3D
+/// number the normals like the vertices, so such a vertex still has one.
+#[test]
+fn a_vertex_without_a_face_keeps_its_normal() {
+    let mesh = ObjMesh {
+        vertices: (0..5).map(|i| Point3::new(i as f32, 0.0, 1.0)).collect(),
+        faces: vec![vec![0, 1, 3]],
+        colors: None,
+        normals: Some((0..5).map(|i| Vector3::new(1.0, 0.0, i as f32)).collect()),
+    };
+    let mut text = Vec::new();
+    mesh.write(&mut text).unwrap();
+    assert_eq!(normals(std::str::from_utf8(&text).unwrap()), mesh.normals);
+    // Other numbers say nothing about the vertex that is left over, and neither
+    // does a file whose faces name no normals.
+    let four = "v 5 5 5\nvn 1 0 0\nvn 0 1 0\nvn 0 0 1\nvn 0 0 -1\n";
+    for face in ["f 1//2 2//1 3//3\n", "f 1 2 3\n"] {
+        assert_eq!(
+            normals(&format!("{TRIANGLE}{four}{face}")),
+            None,
+            "{face:?}"
+        );
+    }
+}

@@ -55,7 +55,8 @@ fn unspaced_keyword(line: &str) -> Option<&'static str> {
 /// Colours come from `v x y z r g b` lines and are kept as they are if every
 /// vertex has one. Normals are assigned through the faces (`f 1//3 ...`) if
 /// that gives every vertex exactly one; in a file without faces the normals
-/// belong to the vertices in order. Colours and normals that cannot be read are
+/// belong to the vertices in order, and so does the normal of a vertex that no
+/// face uses if the others are numbered like their vertices. Colours and normals that cannot be read are
 /// left out; damaged coordinates are an error.
 ///
 /// Points are `f32`. For map coordinates, use [`ObjMesh::read_with_offset`].
@@ -163,17 +164,32 @@ impl Attributes {
         }
     }
 
+    /// Give the vertices that no face uses their own normal, which is known if
+    /// the file numbers normals and vertices alike, as writers of one normal per
+    /// vertex do. Returns whether every vertex then has an entry in `normal_of`.
+    fn number_unused_vertices(&mut self, vertices: usize) -> bool {
+        let alike = |(i, &normal): (usize, &usize)| normal == i || normal == NO_NORMAL;
+        if self.normals.len() == vertices
+            && !self.normal_of.is_empty()
+            && self.normal_of.iter().enumerate().all(alike)
+        {
+            self.normal_of = (0..vertices).collect();
+        }
+        self.normal_of.len() == vertices
+    }
+
     /// Store what covers every vertex in `mesh`.
-    fn finish(self, mesh: &mut ObjMesh) {
+    fn finish(mut self, mesh: &mut ObjMesh) {
         let n = mesh.vertices.len();
         if n == 0 {
             return;
         }
+        let all_numbered = self.number_unused_vertices(n);
         mesh.colors = Some(self.colors).filter(|c| c.len() == n);
         mesh.normals = if !self.has_faces {
             let normals: Option<Vec<_>> = self.normals.into_iter().collect();
             normals.filter(|v| v.len() == n)
-        } else if self.ambiguous || self.normal_of.len() != n {
+        } else if self.ambiguous || !all_numbered {
             None
         } else {
             // `NO_NORMAL` is out of range as well.
