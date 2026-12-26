@@ -1,0 +1,220 @@
+//! LAS classes and return numbers that do not fit the old point formats, the
+//! overlap class 12, and headers that promise more than the file holds.
+#![cfg(feature = "las")]
+
+use cv_io::{LasData, filter_by_classification, point_cloud_to_las, read_las, write_las};
+use nalgebra::Point3;
+use std::path::PathBuf;
+
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(name: &str) -> Self {
+        let name = format!("cv_io_las_{}_{name}", std::process::id());
+        Self(std::env::temp_dir().join(name))
+    }
+
+    fn with(name: &str, bytes: &[u8]) -> Self {
+        let file = Self::new(name);
+        std::fs::write(&file.0, bytes).unwrap();
+        file
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A LAS 1.2 header (227 bytes) for point format 0, as in the specification.
+fn header(points: u32, record_length: u16) -> Vec<u8> {
+    let mut h = b"LASF".to_vec();
+    h.extend([0; 20]); // source id, encoding, GUID
+    h.extend([1, 2]);
+    h.extend([0; 64]); // system and software
+    h.extend([1, 0]); // day
+    h.extend(2020u16.to_le_bytes());
+    h.extend(227u16.to_le_bytes());
+    h.extend(227u32.to_le_bytes()); // offset to the points
+    h.extend(0u32.to_le_bytes());
+    h.push(0);
+    h.extend(record_length.to_le_bytes());
+    h.extend(points.to_le_bytes());
+    h.extend([0; 20]); // points by return
+    for v in [
+        0.001, 0.001, 0.001, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0f64,
+    ] {
+        h.extend(v.to_le_bytes());
+    }
+    assert_eq!(h.len(), 227);
+    h
+}
+
+fn record(x: i32, class: u8) -> [u8; 20] {
+    let mut r = [0; 20];
+    r[..4].copy_from_slice(&x.to_le_bytes());
+    r[14] = 0b001_001; // return 1 of 1
+    r[15] = class;
+    r
+}
+
+fn cloud(classes: &[u8]) -> LasData {
+    let points = (0..classes.len()).map(|i| Point3::new(i as f32, 0.0, 0.0));
+    let mut data = point_cloud_to_las(&cv_core::PointCloud::new(points.collect()));
+    data.classifications = Some(classes.to_vec());
+    data
+}
+
+fn round_trip(data: &LasData, name: &str) -> LasData {
+    let file = TempFile::new(name);
+    write_las(&file.0, data).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let back = read_las(&file.0).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(back.points, data.points, "{name}");
+    back
+}
+
+/// The point data format of a written file, from byte 104 of its header.
+fn point_format(data: &LasData, name: &str) -> u8 {
+    let file = TempFile::new(name);
+    write_las(&file.0, data).unwrap();
+    std::fs::read(&file.0).unwrap()[104]
+}
+
+/// Class 12 marks overlap points in LAS 1.1 to 1.3. Class 28 has the same low
+/// four bits; the flag bits above the class must not matter either.
+#[test]
+fn the_overlap_class_is_read() {
+    let mut bytes = header(5, 20);
+    for (i, class) in [2, 12, 12, 28, 12 | 0x80].into_iter().enumerate() {
+        bytes.extend(record(500 * i as i32, class));
+    }
+    let file = TempFile::with("overlap.las", &bytes);
+    let data = read_las(&file.0).unwrap();
+    assert_eq!(data.classifications, Some(vec![2, 12, 12, 28, 12]));
+    assert_eq!(filter_by_classification(&data, 12).num_points, 3);
+}
+
+#[test]
+fn every_class_survives_a_round_trip() {
+    // 0..=31 fit the five bits of the old formats.
+    let old: Vec<u8> = (0..=31).collect();
+    assert_eq!(
+        round_trip(&cloud(&old), "old.las").classifications,
+        Some(old.clone())
+    );
+    assert_eq!(point_format(&cloud(&old), "old_format.las"), 0);
+
+    let all: Vec<u8> = (0..=255).collect();
+    for name in ["all.las", "all.laz"] {
+        let mut data = cloud(&all);
+        assert_eq!(round_trip(&data, name).classifications, Some(all.clone()));
+        data.colors = Some(vec![Point3::new(1.0, 0.0, 0.2); all.len()]);
+        data.gps_times = Some((0..all.len()).map(|i| i as f64 + 0.5).collect());
+        let back = round_trip(&data, name);
+        assert_eq!(back.classifications, Some(all.clone()));
+        assert_eq!(back.colors, data.colors);
+        assert_eq!(back.gps_times, data.gps_times);
+    }
+    assert_eq!(point_format(&cloud(&all), "all_format.las"), 6);
+}
+
+#[test]
+fn up_to_fifteen_returns_survive_a_round_trip() {
+    let mut data = cloud(&[1, 1, 1]);
+    data.return_numbers = Some(vec![9, 1, 15]);
+    data.number_of_returns = Some(vec![9, 1, 15]);
+    let back = round_trip(&data, "returns.las");
+    assert_eq!(back.return_numbers, data.return_numbers);
+    assert_eq!(back.number_of_returns, data.number_of_returns);
+}
+
+/// No LAS format holds a return number above 15. That is known before the file
+/// is created, so none may be left behind.
+#[test]
+fn a_return_number_above_fifteen_leaves_no_file() {
+    let file = TempFile::new("sixteen.las");
+    let mut data = cloud(&[1, 1]);
+    data.number_of_returns = Some(vec![1, 16]);
+    assert!(write_las(&file.0, &data).is_err());
+    assert!(!file.0.exists());
+}
+
+/// Peak resident memory of this process in bytes.
+#[cfg(target_os = "linux")]
+fn peak_memory() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+    1024 * line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+}
+
+/// The size of a batch followed from the header alone: 16384 records of 65535
+/// bytes were zeroed (1 GiB) before the first read found the file to be empty,
+/// and a million of them would have been 64 GiB.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_header_without_points_costs_no_memory() {
+    let before = peak_memory();
+    let file = TempFile::with("hostile.las", &header(1 << 14, 65535));
+    assert!(read_las(&file.0).is_err());
+    let grown = peak_memory() - before;
+    assert!(grown < 100 << 20, "the reader touched {grown} bytes");
+}
+
+/// LAS 1.4 may continue after the points with an "extended record" that states
+/// its own length in eight bytes.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_extended_record_longer_than_the_file_costs_no_memory() {
+    let file = TempFile::new("evlr.las");
+    write_las(&file.0, &cloud(&[1])).unwrap();
+    let mut bytes = std::fs::read(&file.0).unwrap();
+    let start = bytes.len() as u64;
+    bytes[235..243].copy_from_slice(&start.to_le_bytes());
+    bytes[243..247].copy_from_slice(&1u32.to_le_bytes());
+    bytes.extend([0; 60]);
+    let length = start as usize + 20;
+    let empty = TempFile::with("evlr_empty.las", &bytes);
+    assert_eq!(read_las(&empty.0).unwrap().num_points, 1);
+
+    bytes[length..length + 8].copy_from_slice(&(1u64 << 30).to_le_bytes());
+    let hostile = TempFile::with("evlr_hostile.las", &bytes);
+    let before = peak_memory();
+    assert!(read_las(&hostile.0).is_err());
+    let grown = peak_memory() - before;
+    assert!(grown < 100 << 20, "the reader touched {grown} bytes");
+}
+
+/// Truncated files are refused, whatever the header adds up to.
+#[test]
+fn a_count_that_overflows_is_an_error() {
+    let file = TempFile::new("count.las");
+    write_las(&file.0, &cloud(&[1])).unwrap();
+    let mut bytes = std::fs::read(&file.0).unwrap();
+    bytes[107..111].copy_from_slice(&0u32.to_le_bytes());
+    bytes[247..255].copy_from_slice(&u64::MAX.to_le_bytes());
+    let hostile = TempFile::with("count_hostile.las", &bytes);
+    assert!(read_las(&hostile.0).is_err());
+}
+
+/// Records with extra bytes are read in batches that depend on their size.
+#[test]
+fn long_records_are_read_completely() {
+    let n = 40_000;
+    let mut bytes = header(n, 4000);
+    for i in 0..n {
+        bytes.extend(record(i as i32, 2));
+        bytes.resize(bytes.len() + 3980, 0);
+    }
+    let file = TempFile::with("long.las", &bytes);
+    let data = read_las(&file.0).unwrap();
+    assert_eq!(data.num_points, n as usize);
+    for (i, p) in data.points.iter().enumerate() {
+        assert_eq!(p.x, (i as f64 * 0.001) as f32);
+    }
+}
