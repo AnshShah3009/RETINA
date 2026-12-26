@@ -471,6 +471,13 @@ impl NativeViewer {
         Ok(pc)
     }
 
+    /// Turn the camera towards a cloud of [`Self::from_image`]. The image lies
+    /// in the xy plane, so the eye has to be on +z, which is yaw 90.
+    fn face_image(&mut self) {
+        self.camera_yaw = 90.0;
+        self.camera_pitch = 0.0;
+    }
+
     /// Point the camera at the centre of the loaded clouds and pull back far
     /// enough to fit them.
     ///
@@ -928,6 +935,7 @@ pub fn run_native_viewer() -> Result<(), eframe::Error> {
                         // Frame the loaded cloud: a photograph is flat and wide, so
                         // the demo cube's camera - aimed at a point - would show it
                         // edge-on or off-centre.
+                        viewer.face_image();
                         viewer.frame_bounds();
                         eprintln!("viewer: loaded {} points from {}", n, path.display());
                     }
@@ -1189,10 +1197,8 @@ mod tests {
         // the same when M is the identity.
         let mut viewer = headless_viewer();
         if std::env::var("PC_IMAGE").is_ok() {
-            // Look at the image square-on. The image lies in the **xy** plane,
-            // so the camera has to be on +z: at yaw 0 the eye is on +x and the
-            // whole image collapses into a line - a flat olive slab, which is
-            // exactly what the first dump showed.
+            viewer.target = [0.0, 0.0, 0.28];
+            viewer.face_image();
         } else {
             viewer.target = [0.45, 0.45, 0.45];
             viewer.camera_yaw = 45.0;

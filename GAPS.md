@@ -88,8 +88,7 @@ How to read the tables:
 | `crates/registration` | Not found: public point-to-point ICP and generalised ICP. ICP needs target normals. On a GPU only plain point-to-plane ICP is available. | You estimate normals first. | Medium |
 | `crates/3d`, `crates/pointcloud` | Not found: tetrahedral meshes, line sets, texture atlases, mesh booleans, mesh deformation, Poisson-disk sampling. There is no capture from depth cameras. | The function is missing. | Medium |
 | `crates/io` | Mesh readers drop texture coordinates, textures and materials. | A textured model loads without its texture. | Medium |
-| `crates/viewer` | It shows point clouds only and has no depth buffer. The point drawn last wins, not the nearest one. | Points at the back show through, and meshes cannot be shown. | High |
-| `docs/VIEWER.md` | The document says that `--image` shows nothing. The camera code has changed since; whether the problem remains was not tested. | Possibly an empty window. | Low |
+| `crates/viewer` | It shows point clouds only: no meshes, lines, poses or labels. | Those cannot be shown. | High |
 
 ## Compared with the reference for 3D Gaussian Splatting
 
