@@ -7,19 +7,37 @@ from numpy.typing import NDArray
 __all__ = [
     "calibrate_camera",
     "calibrate_fisheye_camera",
+    "calibrate_hand_eye",
+    "calibrate_robot_world_hand_eye",
     "chessboard_points",
     "corner_subpix",
+    "correct_matches",
+    "decompose_homography",
+    "decompose_projection",
+    "epipolar_lines",
+    "estimate_affine_2d",
+    "estimate_affine_3d",
+    "estimate_similarity_2d",
+    "estimate_similarity_3d",
     "find_chessboard_corners",
     "find_essential_matrix",
     "find_fundamental_matrix",
     "find_homography",
+    "fit_similarity_3d",
     "optimal_camera_matrix",
     "optimal_fisheye_camera_matrix",
     "project_points",
     "recover_pose",
+    "refine_pose",
+    "rotation_matrix",
+    "rotation_vector",
+    "sampson_distances",
+    "solve_p3p",
     "solve_pnp",
     "solve_pnp_ransac",
     "triangulate_points",
+    "triangulate_tracks",
+    "two_view_geometry",
     "undistort_image",
     "undistort_maps",
     "undistort_points",
@@ -155,3 +173,83 @@ def recover_pose(
 def triangulate_points(
     projection1: _F64, projection2: _F64, points1: _Points, points2: _Points
 ) -> _F32: ...
+def refine_pose(
+    object_points: _Points,
+    image_points: _Points,
+    pose: _F64,
+    camera_matrix: _F64,
+    dist_coeffs: _F64 | None = None,
+    fisheye: bool = False,
+    max_iterations: int = 20,
+) -> _F64: ...
+def solve_p3p(
+    object_points: _Points,
+    image_points: _Points,
+    camera_matrix: _F64,
+    dist_coeffs: _F64 | None = None,
+    fisheye: bool = False,
+) -> _F64: ...
+def rotation_matrix(vectors: _Points) -> _F64: ...
+def rotation_vector(matrices: _F64) -> _F64: ...
+def calibrate_hand_eye(
+    gripper_to_base: _F64,
+    target_to_camera: _F64,
+    method: Literal["tsai", "park", "horaud", "andreff", "daniilidis"] = "park",
+) -> _F64: ...
+def calibrate_robot_world_hand_eye(
+    world_to_camera: _F64, base_to_gripper: _F64, method: Literal["shah", "li"] = "shah"
+) -> tuple[_F64, _F64]: ...
+def estimate_affine_2d(
+    source: _Points,
+    target: _Points,
+    threshold: float = 3.0,
+    confidence: float = 0.999,
+    max_iterations: int = 5000,
+    scoring: _Scoring = "msac",
+) -> tuple[_F64, _Bool]: ...
+def estimate_similarity_2d(
+    source: _Points,
+    target: _Points,
+    threshold: float = 3.0,
+    confidence: float = 0.999,
+    max_iterations: int = 5000,
+    scoring: _Scoring = "msac",
+) -> tuple[_F64, _Bool]: ...
+def estimate_affine_3d(
+    source: _Points,
+    target: _Points,
+    threshold: float,
+    confidence: float = 0.999,
+    max_iterations: int = 5000,
+    scoring: _Scoring = "msac",
+) -> tuple[_F64, _Bool]: ...
+def estimate_similarity_3d(
+    source: _Points,
+    target: _Points,
+    threshold: float,
+    with_scale: bool = True,
+    confidence: float = 0.999,
+    max_iterations: int = 5000,
+    scoring: _Scoring = "msac",
+) -> tuple[_F64, _Bool]: ...
+def fit_similarity_3d(source: _Points, target: _Points, with_scale: bool = True) -> _F64: ...
+def decompose_homography(
+    homography: _F64, camera_matrix: _F64, points1: _Points | None = None
+) -> tuple[_F64, _F64]: ...
+def two_view_geometry(
+    points1: _Points,
+    points2: _Points,
+    camera_matrix: _F64,
+    camera_matrix2: _F64 | None = None,
+    threshold: float = 1.5,
+    confidence: float = 0.999,
+    max_iterations: int = 1000,
+    min_inliers: int = 15,
+) -> tuple[Literal["general", "planar", "rotation"], _F64 | None, _Bool] | None: ...
+def epipolar_lines(points: _Points, fundamental: _F64, image: Literal[1, 2] = 1) -> _F64: ...
+def sampson_distances(fundamental: _F64, points1: _Points, points2: _Points) -> _F64: ...
+def correct_matches(
+    fundamental: _F64, points1: _Points, points2: _Points
+) -> tuple[_F64, _F64]: ...
+def triangulate_tracks(projections: _F64, points: _Points) -> _F32: ...
+def decompose_projection(projection: _F64) -> tuple[_F64, _F64]: ...

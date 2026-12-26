@@ -75,15 +75,24 @@ pub use essential_fundamental::{
     find_fundamental_mat_ransac, fundamental_from_essential,
 };
 
+/// Epipolar lines and distances, corrected matches, and the parts of a
+/// projection matrix.
+pub mod epipolar;
+pub use epipolar::{correct_matches, decompose_projection, epipolar_lines, sampson_distances};
+
 /// Which motion model explains a calibrated image pair, and its relative pose.
 pub mod two_view;
 pub use two_view::{
     HomographyMotion, TwoViewConfig, TwoViewGeometry, TwoViewModel, decompose_homography,
-    estimate_two_view_geometry,
+    estimate_two_view_geometry, visible_homography_motions,
 };
 
 pub mod triangulation;
 pub use triangulation::{recover_pose_from_essential, triangulate_points};
+
+/// Points from more than two views.
+pub mod tracks;
+pub use tracks::{Sighting, triangulate_tracks};
 
 pub mod calibration;
 mod calibration_solver;

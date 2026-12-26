@@ -8,7 +8,7 @@ use cv_calib3d::{
     solve_pnp_usac,
 };
 use cv_core::{CameraIntrinsics, Distortion};
-use nalgebra::{Point, Point2, Point3};
+use nalgebra::{Isometry3, Point, Point2, Point3, Vector3};
 
 const REFERENCE: &str = include_str!("fixtures/usac_cv2.txt");
 
@@ -217,6 +217,32 @@ fn closed_form_similarity() {
     assert!(fit_similarity_3d(&line, &line, true).is_err());
     assert!(fit_similarity_3d(&[], &[], true).is_err());
     assert!(fit_similarity_3d(&from, &to[1..], true).is_err());
+}
+
+/// A rotation does not fit three wrong pairs, so the first sample can leave no
+/// inlier at all. The search must go on.
+#[test]
+fn a_first_sample_without_inliers_does_not_end_the_search() {
+    let truth = Isometry3::new(Vector3::new(2.0, 0.0, 1.0), Vector3::new(0.4, -1.1, 0.3));
+    let from: Vec<_> = (0..80)
+        .map(|i| {
+            let i = f64::from(i);
+            Point3::new((1.7 * i).sin(), (2.9 * i).cos(), 4.5 + (0.7 * i).sin())
+        })
+        .collect();
+    let mut to: Vec<_> = from.iter().map(|p| truth * p).collect();
+    for p in to.iter_mut().step_by(4) {
+        p.coords += Vector3::repeat(1.0);
+    }
+    for seed in 0..50 {
+        let options = UsacOptions {
+            seed,
+            ..UsacOptions::new(0.01)
+        };
+        let fit = estimate_similarity_3d(&from, &to, false, &options).unwrap();
+        assert_eq!(fit.inliers, 60, "seed {seed}");
+        assert!((fit.model.isometry.to_homogeneous() - truth.to_homogeneous()).amax() < 1e-12);
+    }
 }
 
 #[test]
