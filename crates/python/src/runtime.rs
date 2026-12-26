@@ -570,7 +570,8 @@ fn leave_affinity_group(py: Python<'_>) -> PyResult<()> {
 ///     timeout_ms: longest wait in milliseconds; None uses `get_gpu_wait_timeout()`.
 ///
 /// Raises:
-///     RuntimeError: the wait timed out.
+///     RuntimeError: the wait timed out, the device is smaller than `needed_mb`, or
+///         there is no coordinator.
 ///
 /// Example:
 ///     >>> from cv_native import runtime
