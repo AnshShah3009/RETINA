@@ -30,6 +30,21 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl Error {
+    /// Put what the failure is about, such as the name of a file, in front of the message.
+    #[must_use]
+    pub fn about(self, what: impl std::fmt::Display) -> Self {
+        let named = |m: String| format!("{what}: {m}");
+        match self {
+            Self::Value(m) => Self::Value(named(m)),
+            Self::Io(m) => Self::Io(named(m)),
+            Self::Memory(m) => Self::Memory(named(m)),
+            Self::NotSupported(m) => Self::NotSupported(named(m)),
+            Self::Runtime(m) => Self::Runtime(named(m)),
+        }
+    }
+}
+
 impl From<Error> for PyErr {
     fn from(e: Error) -> Self {
         match e {

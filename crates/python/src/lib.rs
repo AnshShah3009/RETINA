@@ -12,6 +12,7 @@ mod geometry;
 pub mod helpers;
 mod imgproc;
 mod imu;
+mod io;
 mod objdetect;
 mod optimize;
 mod photo;
@@ -47,6 +48,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     submodule(m, "signal", signal::register)?;
     submodule(m, "photo", photo::register)?;
     submodule(m, "video", video::register)?;
+    submodule(m, "io", io::register)?;
     submodule(m, "dnn", dnn::register)?;
     submodule(m, "runtime", runtime::register)?;
     Ok(())

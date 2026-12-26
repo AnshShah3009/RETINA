@@ -3,6 +3,7 @@ from . import dnn as dnn
 from . import features as features
 from . import geometry as geometry
 from . import imgproc as imgproc
+from . import io as io
 from . import objdetect as objdetect
 from . import optimize as optimize
 from . import photo as photo
@@ -20,6 +21,7 @@ __all__ = [
     "features",
     "geometry",
     "imgproc",
+    "io",
     "objdetect",
     "optimize",
     "photo",
