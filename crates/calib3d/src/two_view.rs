@@ -706,6 +706,11 @@ impl Sampler {
 /// Unrefined models of [`ransac_motion`] that are refined at the end.
 const FINALISTS: usize = 10;
 
+/// Samples that are drawn beyond those that yield one without an outlier. If nearly all
+/// points have to be inliers, the latter are a handful, and a model from five noisy points
+/// often misses one of the others.
+const SPARE_SAMPLES: f64 = 100.0;
+
 /// RANSAC over 5-point samples, with a refinement of every new best model and,
 /// at the end, of the best unrefined ones.
 ///
@@ -714,8 +719,8 @@ const FINALISTS: usize = 10;
 /// local minimum. The refined model is then ahead of every unrefined one, better
 /// starts among them included, so those have to be tried as well.
 ///
-/// It stops once a model with `wanted_inliers` would have been found, with some samples
-/// to spare for five points that are noisy.
+/// It stops once a model with `wanted_inliers` would have been found, with
+/// [`SPARE_SAMPLES`] for five points that are noisy.
 fn ransac_motion(
     pairs: &[Pair],
     threshold: f64,
@@ -741,8 +746,8 @@ fn ransac_motion(
         }
         None
     };
-    let most = (3.0 * samples_needed(wanted_inliers as f64 / n as f64, 5, config.confidence))
-        .min(config.essential_iterations as f64);
+    let clean = samples_needed(wanted_inliers as f64 / n as f64, 5, config.confidence);
+    let most = (SPARE_SAMPLES + 3.0 * clean).min(config.essential_iterations as f64);
     let mut needed = most;
     let mut iteration = 0usize;
     while (iteration as f64) < needed {
