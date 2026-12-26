@@ -17,11 +17,60 @@ impl Drop for JobGuard {
     }
 }
 
+/// Log a panic that nobody waits for. The panic hook has already printed where
+/// it happened.
+fn report_panic(payload: Box<dyn std::any::Any + Send>) {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message");
+    tracing::error!(
+        "a job on thread '{}' panicked: {message}",
+        std::thread::current().name().unwrap_or("unnamed")
+    );
+    // Its destructor may panic too, which nothing would catch.
+    std::mem::forget(payload);
+}
+
+/// Pin the current thread to `core` and return whether that worked.
+fn pin_current_thread(core: usize) -> bool {
+    // The bits in the system's core mask. A larger id would panic.
+    const MASK_BITS: usize = if cfg!(windows) { 64 } else { 1024 };
+    core < MASK_BITS && core_affinity::set_for_current(core_affinity::CoreId { id: core })
+}
+
+/// Return an error if a thread cannot be pinned to one of `cores`.
+fn check_cores(cores: &[usize]) -> Result<()> {
+    // Trying it is the only test: the list of the system leaves out the cores
+    // that the calling thread itself is not pinned to. macOS takes an affinity
+    // as a mere hint, or not at all.
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let unusable = std::thread::scope(|scope| {
+        scope
+            .spawn(|| cores.iter().find(|&&core| !pin_current_thread(core)))
+            .join()
+    });
+    match unusable {
+        Ok(None) => Ok(()),
+        Ok(Some(core)) => Err(crate::Error::RuntimeError(format!(
+            "core_affinity: core {core} does not exist or may not be used"
+        ))),
+        Err(_) => Err(crate::Error::RuntimeError(
+            "core_affinity: checking the cores failed".into(),
+        )),
+    }
+}
+
 #[derive(Clone)]
 pub struct ExecutorConfig {
     pub num_threads: usize,
     pub name: String,
     pub work_stealing: bool,
+    /// The core for each thread, by thread index. Threads past the end of the
+    /// list are not pinned. A core that does not exist is an error.
     pub core_affinity: Option<Vec<usize>>,
 }
 
@@ -91,13 +140,15 @@ impl Executor {
 
         let mut builder = rayon::ThreadPoolBuilder::new()
             .num_threads(config.num_threads)
-            .thread_name(move |idx| format!("{}-{}", name_clone, idx));
+            .thread_name(move |idx| format!("{}-{}", name_clone, idx))
+            // Without a handler, rayon aborts the process when a job panics.
+            .panic_handler(report_panic);
 
         if let Some(cores) = cores_clone {
+            check_cores(&cores)?;
             builder = builder.start_handler(move |idx| {
-                if idx < cores.len() {
-                    let core_id = core_affinity::CoreId { id: cores[idx] };
-                    core_affinity::set_for_current(core_id);
+                if let Some(&core) = cores.get(idx) {
+                    pin_current_thread(core);
                 }
             });
         }
@@ -145,6 +196,8 @@ impl Executor {
         self.config.read().work_stealing
     }
 
+    /// Run `f` on the pool without waiting for it. If it panics, that is logged
+    /// and the pool goes on.
     pub fn spawn<F>(&self, f: F)
     where
         F: FnOnce() + Send + 'static,
@@ -442,6 +495,46 @@ mod tests {
         // ...and it must not leave the in-flight counter incremented, otherwise
         // resize()/set_core_affinity() would spin for 30s and fail forever.
         assert_eq!(executor.load(), 0);
+    }
+
+    /// Poll until no job is running.
+    fn wait_until_idle(executor: &Executor) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while executor.load() > 0 {
+            assert!(Instant::now() < deadline, "a job never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn test_a_panicking_job_leaves_the_pool_working() {
+        let executor = Executor::new(cv_hal::DeviceId(0), 1, "panics").unwrap();
+        executor.spawn(|| panic!("this panic is part of the test"));
+        // A job may give work to its pool with rayon's own functions too.
+        executor.spawn(|| rayon::spawn(|| std::panic::panic_any(7)));
+        wait_until_idle(&executor);
+        assert_eq!(executor.install(|| 7), 7);
+    }
+
+    #[test]
+    fn test_a_core_that_does_not_exist_is_an_error() {
+        // 1024 is one past the largest id that Linux's `cpu_set_t` can hold.
+        for core in [1023, 1024, 100_000] {
+            let config = ExecutorConfig {
+                num_threads: 1,
+                core_affinity: Some(vec![core]),
+                ..Default::default()
+            };
+            assert!(Executor::with_config(cv_hal::DeviceId(0), config).is_err());
+        }
+
+        let first = core_affinity::get_core_ids().unwrap()[0].id;
+        let executor = Executor::new(cv_hal::DeviceId(0), 1, "cores").unwrap();
+        executor.set_core_affinity(vec![first]).unwrap();
+        assert!(executor.set_core_affinity(vec![first, 1023]).is_err());
+        // The failed call left the pool pinned to the first core.
+        let pinned = executor.install(|| core_affinity::get_core_ids().unwrap());
+        assert_eq!(pinned, [core_affinity::CoreId { id: first }]);
     }
 
     /// A job may use the executor it runs on while another thread resizes it.

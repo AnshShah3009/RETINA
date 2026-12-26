@@ -123,11 +123,17 @@ impl PyTriangleMesh {
         rows(py, normals.into_iter().map(Into::into))
     }
 
-    /// Draw random points from the surface, uniformly by area; other ones at every call.
-    fn sample_points(&self, py: Python<'_>, num_points: usize) -> PyResult<PyPointCloud> {
+    /// Draw random points from the surface, uniformly by area; other ones for every seed.
+    #[pyo3(signature = (num_points, seed=0))]
+    fn sample_points(
+        &self,
+        py: Python<'_>,
+        num_points: usize,
+        seed: u64,
+    ) -> PyResult<PyPointCloud> {
         fits_in_memory("num_points", num_points, size_of::<[f32; 3]>())?;
         run(py, "TriangleMesh.sample_points", || {
-            Ok(PyPointCloud(self.0.sample_points(num_points)))
+            Ok(PyPointCloud(self.0.sample_points_seeded(num_points, seed)))
         })
     }
 
@@ -265,7 +271,7 @@ fn reconstruct(
 ///
 /// Returns:
 ///     A TriangleMesh; its vertices are not points of the cloud. Its triangles and normals
-///     face against the normals of the cloud, so inwards for normals that point outwards.
+///     face the way the normals of the cloud do.
 ///
 /// Raises:
 ///     RuntimeError: the points and normals do not enclose a surface.
@@ -379,14 +385,18 @@ fn smooth_taubin(
     })
 }
 
-/// Reduce the number of triangles by collapsing the shortest edges.
+/// Reduce the number of triangles by collapsing the edges that change the surface least.
+///
+/// The cost of an edge is its quadric error (Garland and Heckbert 1997). The border of the
+/// surface is held in place, no triangle is turned over, and colors are averaged.
 ///
 /// Args:
 ///     mesh: TriangleMesh.
 ///     target_ratio: fraction of the triangles to keep, 0 to 1.
 ///
 /// Returns:
-///     A new TriangleMesh. Vertices that are no longer used stay in it.
+///     A new TriangleMesh. It has more triangles than asked for if no edge can go without
+///     folding or tearing the surface.
 ///
 /// Example:
 ///     >>> from cv_native import geometry

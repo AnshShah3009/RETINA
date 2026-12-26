@@ -310,26 +310,36 @@ pub fn points2(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<[f64; 2]>> {
     Ok(input.data.as_chunks::<2>().0.to_vec())
 }
 
+/// A float32 or float64 array, computed with as `f64`.
+pub fn read_f64(name: &str, obj: &Bound<'_, PyAny>, shape: &str) -> PyResult<Input<f64>> {
+    if has_dtype::<f32>(obj) {
+        let input = read::<f32>(name, obj, shape)?;
+        return Ok(Input {
+            data: input.data.into_iter().map(f64::from).collect(),
+            shape: input.shape,
+        });
+    }
+    read::<f64>(name, obj, shape)
+}
+
 /// An `(N, D)` array of finite points, float32 or float64, computed with as `f64`.
 pub fn points_f64<const D: usize>(
     name: &str,
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<Vec<Point<f64, D>>> {
-    let shape = format!("(N, {D})");
-    let data: Vec<f64> = if has_dtype::<f32>(obj) {
-        let input = read::<f32>(name, obj, &shape)?;
-        input.data.into_iter().map(f64::from).collect()
-    } else {
-        read::<f64>(name, obj, &shape)?.data
-    };
-    let points: Vec<Point<f64, D>> = data
-        .as_chunks::<D>()
-        .0
-        .iter()
-        .map(|&p| Point::from(p))
-        .collect();
+    let points = points_or_nan(name, obj)?;
     finite(name, &points)?;
     Ok(points)
+}
+
+/// [`points_f64`] where a NaN marks a point that is missing.
+pub fn points_or_nan<const D: usize>(
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Vec<Point<f64, D>>> {
+    let data = read_f64(name, obj, &format!("(N, {D})"))?.data;
+    let points = data.as_chunks::<D>().0.iter();
+    Ok(points.map(|&p| Point::from(p)).collect())
 }
 
 /// Check that a per-item array has one row per item.
@@ -358,15 +368,32 @@ pub fn matrix<const R: usize, const C: usize>(
 
 /// A `(4, 4)` float64 rigid transform.
 pub fn pose(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Pose> {
-    let m = matrix::<4, 4>(name, obj)?;
+    to_pose(&matrix::<4, 4>(name, obj)?).map_err(|e| value_error(name, e))
+}
+
+/// An `(N, 4, 4)` float64 array of rigid transforms.
+pub fn poses(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<Pose>> {
+    let data = read::<f64>(name, obj, "(N, 4, 4)")?.data;
+    let poses = data.as_chunks::<16>().0.iter().enumerate();
+    poses
+        .map(|(i, m)| {
+            to_pose(&Matrix4::from_row_slice(m))
+                .map_err(|e| value_error(name, format!("transform {i}: {e}")))
+        })
+        .collect()
+}
+
+fn to_pose(m: &Matrix4<f64>) -> std::result::Result<Pose, String> {
+    if !m.iter().all(|v| v.is_finite()) {
+        return Err("expected finite values".into());
+    }
     if m.row(3) != nalgebra::RowVector4::new(0.0, 0.0, 0.0, 1.0) {
-        return Err(value_error(name, "expected [0, 0, 0, 1] as the last row"));
+        return Err("expected [0, 0, 0, 1] as the last row".into());
     }
     Pose::try_new(
         m.fixed_view::<3, 3>(0, 0).into(),
         m.fixed_view::<3, 1>(0, 3).into(),
     )
-    .map_err(|e| value_error(name, e))
 }
 
 /// The `[fx, fy, cx, cy]` of a `(3, 3)` float64 pinhole camera matrix.
@@ -387,9 +414,16 @@ pub fn lens(name: &str, coefficients: &Bound<'_, PyAny>, fisheye: bool) -> PyRes
     if fisheye {
         return Ok(fisheye_lens(name, coefficients)?.into());
     }
+    Ok(perspective_lens(name, coefficients)?.into())
+}
+
+/// The lens with these coefficients of OpenCV's perspective model.
+pub fn perspective_lens(
+    name: &str,
+    coefficients: &Bound<'_, PyAny>,
+) -> PyResult<ExtendedDistortion> {
     let c = read::<f64>(name, coefficients, "(N,)")?.data;
-    let lens = ExtendedDistortion::from_slice(&c);
-    Ok(lens.map_err(|e| value_error(name, e.to_string()))?.into())
+    ExtendedDistortion::from_slice(&c).map_err(|e| value_error(name, e.to_string()))
 }
 
 /// The lens with these four coefficients of OpenCV's `fisheye` model.
@@ -470,7 +504,7 @@ pub fn rows<T: Element + Copy, const D: usize>(
     py: Python<'_>,
     rows: impl IntoIterator<Item = [T; D]>,
 ) -> PyResult<Bound<'_, PyArray2<T>>> {
-    array2(py, rows.into_iter().flatten().collect(), D)
+    array2(py, rows.into_iter().collect::<Vec<_>>().into_flattened(), D)
 }
 
 /// Indices as the int64 array NumPy uses for indexing.

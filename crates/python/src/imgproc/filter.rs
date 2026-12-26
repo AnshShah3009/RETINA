@@ -366,7 +366,7 @@ fn scharr<'py>(
             delta,
             border,
             &runner()?,
-        ))
+        )?)
     })
 }
 
@@ -532,10 +532,7 @@ fn structuring_element<'py>(
     let mut cells = vec![0u8; w as usize * h as usize];
     for (dx, dy) in cv_imgproc::create_morph_kernel(shape, w, h) {
         let (x, y) = (dx + w as i32 / 2, dy + h as i32 / 2);
-        // The arms of a cross with an even side reach one cell too far.
-        if x < w as i32 && y < h as i32 {
-            cells[y as usize * w as usize + x as usize] = 1;
-        }
+        cells[y as usize * w as usize + x as usize] = 1;
     }
     array2(py, cells, w as usize)
 }

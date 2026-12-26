@@ -9,23 +9,27 @@
 
 use super::{DisparityMap, StereoMatcher, StereoMatcherCtx};
 use crate::Result;
-use cv_core::Error;
+use cv_core::{CpuTensor, Error, TensorShape};
+use cv_hal::GpuTensor;
+use cv_hal::compute::ComputeDevice;
+use cv_hal::context::{ComputeContext, StereoSgmParams};
+use cv_hal::gpu::GpuContext;
+use cv_hal::tensor_ext::{TensorToCpu, TensorToGpu};
 use cv_runtime::orchestrator::RuntimeRunner;
 use image::GrayImage;
 use rayon::prelude::*;
 use std::sync::Mutex;
 
-/// Largest `p2`: eight path costs must fit a 16-bit sum.
-const MAX_P2: u32 = 4000;
 /// Rows whose costs are held in memory together. A constant, so the result
 /// does not depend on the number of threads.
-const BAND: usize = 32;
+const BAND: usize = StereoSgmParams::BAND_ROWS;
 /// Rows beyond a band in which the vertical and diagonal paths settle.
-const LEAD: usize = 8;
-/// The difference in brightness that halves `p2`.
-const EDGE: i32 = 10;
+const LEAD: usize = StereoSgmParams::LEAD_ROWS;
 /// Memory for the cost volumes of the bands that run at the same time.
 const BUDGET: usize = 512 << 20;
+/// Pixels times disparities from which on a GPU is faster than the CPU. At this
+/// size it took 2 ms, transfers included, and four threads took 8 ms.
+const WORTH_THE_GPU: u64 = 4_000_000;
 
 /// Semi-global stereo matcher for rectified images.
 ///
@@ -33,6 +37,9 @@ const BUDGET: usize = 512 << 20;
 /// columns next to the border that cannot be compared at every disparity of
 /// the range, as in OpenCV: the first `max_disparity` columns, and with a
 /// negative range the last `-min_disparity`.
+///
+/// If the runner is a GPU, that finds the disparities of all but small images.
+/// The filters run on the CPU, and the result has the same bits on either.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SgmMatcher {
     pub min_disparity: i32,
@@ -91,24 +98,35 @@ impl StereoMatcherCtx for SgmMatcher {
                 "Left and right images must have the same dimensions".to_string(),
             ));
         }
-        if self.p1 > self.p2 || self.p2 > MAX_P2 {
-            return Err(Error::InvalidInput(format!(
-                "SgmMatcher needs p1 <= p2 <= {MAX_P2}, got {} and {}",
-                self.p1, self.p2
-            )));
-        }
+        let params = self.params();
+        params.validate().map_err(|e| match e {
+            cv_hal::Error::InvalidInput(what) => Error::InvalidInput(what),
+            e => Error::InvalidInput(e.to_string()),
+        })?;
         let mut map = DisparityMap::new(
             left.width(),
             left.height(),
             self.min_disparity,
             self.max_disparity,
         );
-        let columns = self.testable_columns(left.width() as usize);
+        let columns = params.testable_columns(left.width() as usize);
         if self.max_disparity < self.min_disparity || columns.is_empty() || left.height() == 0 {
             return Ok(map);
         }
+        let volume = columns.len() as u64
+            * u64::from(left.height())
+            * u64::from(params.num_disparities().unwrap_or(0));
+        let on_gpu = match group.device() {
+            Ok(ComputeDevice::Gpu(gpu)) if volume >= WORTH_THE_GPU => {
+                match_on_gpu(gpu, &params, left, right).ok()
+            }
+            _ => None,
+        };
         group.run(|| {
-            Matching::new(self, left, right, columns).run(&mut map.data);
+            match on_gpu {
+                Some(data) => map.data = data,
+                None => Matching::new(self, left, right, columns).run(&mut map.data),
+            }
             median3(&mut map);
             super::filter_speckles(&mut map, self.speckle_size, self.speckle_range);
         });
@@ -133,13 +151,31 @@ impl SgmMatcher {
         self
     }
 
-    /// Columns whose match stays inside the right image at every disparity of
-    /// the range, the ones `cv2.StereoSGBM` reports too.
-    fn testable_columns(&self, width: usize) -> std::ops::Range<usize> {
-        let first = i64::from(self.max_disparity).max(0);
-        let end = width as i64 + i64::from(self.min_disparity).min(0);
-        first as usize..end.max(first) as usize
+    fn params(&self) -> StereoSgmParams {
+        StereoSgmParams {
+            min_disparity: self.min_disparity,
+            max_disparity: self.max_disparity,
+            p1: self.p1,
+            p2: self.p2,
+            uniqueness_ratio: self.uniqueness_ratio,
+            max_left_right_difference: self.max_left_right_difference,
+        }
     }
+}
+
+/// What [`Matching::run`] writes, from a GPU.
+fn match_on_gpu(
+    gpu: &GpuContext,
+    params: &StereoSgmParams,
+    left: &GrayImage,
+    right: &GrayImage,
+) -> cv_hal::Result<Vec<f32>> {
+    let upload = |image: &GrayImage| {
+        let shape = TensorShape::new(1, image.height() as usize, image.width() as usize);
+        CpuTensor::from_vec(image.as_raw().clone(), shape)?.to_gpu_ctx(gpu)
+    };
+    let map: GpuTensor<f32> = gpu.stereo_sgm(&upload(left)?, &upload(right)?, params)?;
+    Ok(map.to_cpu_ctx(gpu)?.as_slice()?.to_vec())
 }
 
 /// One pair of images with everything that the bands share.
@@ -213,7 +249,6 @@ impl<'a> Matching<'a> {
         census_right
             .par_chunks_mut(right.width() as usize)
             .for_each(|row| row.reverse());
-        let (p1, p2) = (options.p1 as i16, options.p2 as i32);
         Self {
             options,
             left,
@@ -221,7 +256,7 @@ impl<'a> Matching<'a> {
             count: (options.max_disparity - options.min_disparity) as usize + 1,
             census_left: census(left),
             census_right,
-            p2: std::array::from_fn(|step| ((p2 * EDGE / (EDGE + step as i32)) as i16).max(p1)),
+            p2: options.params().jumps(),
         }
     }
 
@@ -416,7 +451,7 @@ impl<'a> Matching<'a> {
     /// Picks the disparities of one row from the sums over all paths.
     fn select(&self, sums: &[i16], winners: &mut Winners, out: &mut [f32]) {
         let min = self.options.min_disparity;
-        let keep = 100 - self.options.uniqueness_ratio.min(99) as i32;
+        let keep = self.options.params().kept_percent();
         winners.cost.fill(i16::MAX);
         for (x, sums) in self.columns.clone().zip(sums.chunks_exact(self.count)) {
             let least = smallest(sums);
@@ -626,3 +661,6 @@ pub fn stereo_sgm(left: &GrayImage, right: &GrayImage, max_disparity: i32) -> Re
         .with_disparity_range(0, max_disparity)
         .compute(left, right)
 }
+
+#[cfg(test)]
+mod gpu_tests;
