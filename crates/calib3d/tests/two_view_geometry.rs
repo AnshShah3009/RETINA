@@ -229,7 +229,7 @@ fn huge_coordinates_are_outliers() {
         (cloud as Depth, TwoViewModel::General),
         (wall, TwoViewModel::Planar),
     ] {
-        for huge in [1e30, -1e100, 1e160, 1e300, f64::MAX] {
+        for huge in [1e6, -1e8, 1e9, 1e30, -1e100, 1e160, 1e300, f64::MAX] {
             let mut case = case(depth, &r, &t, (500, 0.3, 0), 5);
             for (i, p) in case.second[..100].iter_mut().enumerate() {
                 if i % 3 != 0 {
@@ -320,15 +320,15 @@ fn homography_decomposition_matches_opencv() {
 /// The determinant of a large one overflows, that of a small one underflows.
 #[test]
 fn the_scale_of_a_homography_does_not_matter() {
-    let k = CameraIntrinsics::new(1.0, 1.0, 0.0, 0.0, 1, 1);
+    let k = camera();
     let r = Rotation3::from_euler_angles(0.1, -0.2, 0.3).into_inner();
     let (t, n) = (
         Vector3::new(0.3, -0.1, 0.2),
         Vector3::new(0.2, 0.1, 1.0).normalize(),
     );
-    let h = r + t * n.transpose();
+    let h = k.matrix() * (r + t * n.transpose()) * k.try_inverse_matrix().unwrap();
     for scale in [
-        1.0, -1.0, 1e110, -1e110, 1e200, -1e300, 1e-120, -1e-120, -1e-200,
+        1.0, -1.0, 1e110, -1e110, 1e200, -1e305, 1e-120, -1e-120, -1e-300,
     ] {
         let solutions = decompose_homography(&(h * scale), &k).unwrap();
         assert_eq!(solutions.len(), 4, "{scale:e}");

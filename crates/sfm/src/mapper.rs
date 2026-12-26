@@ -4411,7 +4411,7 @@ mod tests {
         let mapping = map_views(&whole.views, &whole.k, &config);
         assert_eq!(mapping.reconstruction.view_indices(), registered);
 
-        for bad in [f64::NAN, f64::INFINITY, 1e300, -1e160, 1e30] {
+        for bad in [f64::NAN, f64::INFINITY, 1e300, -1e160, 1e30, 1e9, -1e8, 1e6] {
             let mut scene = scene_with_a_far_view();
             // One in the view that the map finds, and many in one of a pair.
             scene.views[7].keypoints[7].x = bad;
@@ -4431,6 +4431,34 @@ mod tests {
                 seen_by_1 += observations.iter().filter(|o| o.0 == 1).count();
             }
             assert_eq!(seen_by_1, 120, "{bad}");
+        }
+    }
+
+    /// The maps beside the best one count the keypoints as the caller does, too.
+    #[test]
+    fn unusable_features_do_not_shift_the_numbers_of_any_map() {
+        let (mut views, k) = two_places();
+        let maps = |views: &[View]| {
+            let mapping = map_views(views, &k, &MapperConfig::default());
+            let mut maps = vec![mapping.reconstruction];
+            maps.extend(mapping.others);
+            maps.sort_by_key(Reconstruction::view_indices);
+            maps
+        };
+        let whole = maps(&views);
+        views[1].keypoints[0].x = f64::NAN;
+        views[6].keypoints[0].x = f64::NAN;
+        let maps = maps(&views);
+        assert_eq!((whole.len(), maps.len()), (2, 2));
+        for (map, whole) in maps.iter().zip(&whole) {
+            assert_eq!(map.view_indices(), whole.view_indices());
+            // Keypoints that belong together have the same number in this scene.
+            assert!(
+                map.observations
+                    .iter()
+                    .all(|seen| seen.iter().all(|o| o.1 == seen[0].1))
+            );
+            assert_eq!(map.observation_count(), whole.observation_count() - 1);
         }
     }
 
