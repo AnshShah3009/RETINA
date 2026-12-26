@@ -60,7 +60,7 @@ fn a_plane_has_no_key_points() {
         (0..2500).map(place).collect(),
     ] {
         let cloud = PointCloud::new(points.into_iter().map(Point3::from).collect());
-        assert_eq!(key_points(&cloud, &ISSDetector::default()), []);
+        assert!(key_points(&cloud, &ISSDetector::default()).is_empty());
     }
 }
 

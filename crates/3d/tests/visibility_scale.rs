@@ -80,7 +80,7 @@ fn odd_input_is_no_problem() {
     assert_eq!(got[300..], [false; 3]);
     let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
     assert!(differ <= 1, "{differ}");
-    assert_eq!(see(&[], eye), []);
+    assert!(see(&[], eye).is_empty());
     assert_eq!(see(&[Point3::origin()], eye), [true]);
 
     let along = depth_buffer_visibility(
