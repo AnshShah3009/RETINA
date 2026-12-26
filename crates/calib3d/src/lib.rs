@@ -90,6 +90,17 @@ pub use two_view::{
     estimate_two_view_geometry, visible_homography_motions,
 };
 
+/// Whether a pair of images has a calibrated, uncalibrated, planar or no geometry.
+pub mod image_pair;
+pub use image_pair::{ImagePair, ImagePairClass, classify_image_pair};
+
+pub mod rig;
+pub use rig::{
+    MountedCamera, PosePrior, PoseRefineOptions, RefinedPose, estimate_rig_motion_usac,
+    refine_rig_pose, solve_pnp_refine_prior, solve_rig_p3p, solve_rig_p4p_scale,
+    solve_rig_pnp_scale_usac, solve_rig_pnp_usac,
+};
+
 pub mod triangulation;
 pub use triangulation::{recover_pose_from_essential, triangulate_points};
 

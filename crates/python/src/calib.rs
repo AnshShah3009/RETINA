@@ -46,6 +46,7 @@ macro_rules! with_lens {
 mod epipolar;
 mod hand_eye;
 mod pose;
+mod rig;
 mod transforms;
 
 fn camera(obj: &Bound<'_, PyAny>, size: (u32, u32)) -> PyResult<CameraIntrinsics> {
@@ -1275,5 +1276,5 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         epipolar::triangulate_tracks,
         epipolar::decompose_projection,
     );
-    Ok(())
+    rig::register(m)
 }
