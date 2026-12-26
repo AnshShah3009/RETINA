@@ -604,7 +604,7 @@ fn reprojection_error_px_dist<L: LensModel>(
     image_point: &Point2<f64>,
 ) -> f64 {
     // A point behind the camera is not an inlier, whatever pixel it would
-    // mirror to. `project_point_dist` maps such points to (0, 0), so an
+    // mirror to. `project_camera_point` maps such points to (0, 0), so an
     // observation near the image origin used to score a behind-camera pose
     // as a good fit.
     let pc = extrinsics.rotation * object_point.coords + extrinsics.translation;
@@ -836,7 +836,17 @@ fn refine_pose<L: LensModel>(
     }
     require_finite_correspondences(object_points, image_points)?;
 
-    let mut params = extrinsics_to_params(initial);
+    // The points turn about their centroid. A turn about a distant origin would
+    // move them so far that the steps would have to be tiny.
+    let centroid =
+        object_points.iter().map(|p| p.coords).sum::<Vector3<f64>>() / object_points.len() as f64;
+    let shifted = |pose: &Pose, by: Vector3<f64>| {
+        Pose::new(
+            pose.rotation_matrix(),
+            pose.rotation * by + pose.translation,
+        )
+    };
+    let mut params = extrinsics_to_params(&shifted(initial, centroid));
     let mut lambda = 0.001;
 
     // Points are processed in fixed chunks whose sums are added in order, so
@@ -847,7 +857,8 @@ fn refine_pose<L: LensModel>(
             o.iter()
                 .zip(i)
                 .map(|(p3, p2)| {
-                    let pred = project_point_dist(intrinsics, distortion, pose, p3);
+                    let pc = pose.rotation * (p3.coords - centroid) + pose.translation;
+                    let pred = project_camera_point(intrinsics, distortion, &pc);
                     (pred.x - p2.x).powi(2) + (pred.y - p2.y).powi(2)
                 })
                 .sum::<f64>()
@@ -874,7 +885,7 @@ fn refine_pose<L: LensModel>(
             let mut ata = nalgebra::Matrix6::<f64>::zeros();
             let mut atb = nalgebra::Vector6::<f64>::zeros();
             for (p3, p2) in o.iter().zip(i) {
-                let rotated = base.rotation * p3.coords;
+                let rotated = base.rotation * (p3.coords - centroid);
                 let pc = rotated + base.translation;
                 // Such a point has the same residual at every pose nearby.
                 if pc.z.abs() <= 1e-12 {
@@ -952,7 +963,7 @@ fn refine_pose<L: LensModel>(
         }
     }
 
-    Ok(params_to_extrinsics(&params))
+    Ok(shifted(&params_to_extrinsics(&params), -centroid))
 }
 
 fn extrinsics_to_params(ext: &Pose) -> [f64; 6] {
@@ -983,16 +994,6 @@ fn params_to_extrinsics(params: &[f64; 6]) -> Pose {
     let rot = Rotation3::new(Vector3::new(params[0], params[1], params[2])).into_inner();
     let t = Vector3::new(params[3], params[4], params[5]);
     Pose::new(rot, t)
-}
-
-fn project_point_dist<L: LensModel>(
-    intrinsics: &CameraIntrinsics,
-    distortion: &L,
-    ext: &Pose,
-    p: &Point3<f64>,
-) -> Point2<f64> {
-    let pc = ext.rotation * p.coords + ext.translation;
-    project_camera_point(intrinsics, distortion, &pc)
 }
 
 fn project_camera_point<L: LensModel>(

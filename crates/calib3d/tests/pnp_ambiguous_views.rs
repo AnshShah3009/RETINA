@@ -158,6 +158,37 @@ fn a_few_points_far_away_get_the_best_pose() {
     assert!(missed.iter().all(|&m| m <= 5), "missed {missed:?} of 1000");
 }
 
+/// Where the origin of the object points lies must not matter, but the
+/// refinement turned the points about it, and hardly got anywhere with a board
+/// 50 units from it.
+#[test]
+fn a_board_far_from_its_origin_gets_the_best_pose() {
+    let away = Vector3::new(50.0, 20.0, -10.0);
+    let object: Vec<_> = board(7, 5, 0.03).iter().map(|p| p + away).collect();
+    let mut rng = Lcg(1);
+    let mut missed = [0; 4];
+    for _ in 0..300 {
+        let mut truth = rng.pose(3.0);
+        truth.translation -= truth.rotation * away;
+        let mut image = project_points(&object, &camera(), &truth).unwrap();
+        for p in &mut image {
+            *p += nalgebra::Vector2::new(rng.normal(), rng.normal()) * 0.3;
+        }
+        // The same view with the origin in the board.
+        let near = board(7, 5, 0.03);
+        let start = Pose::new(
+            truth.rotation_matrix(),
+            truth.rotation * away + truth.translation,
+        );
+        let best = solve_pnp_refine(&start, &near, &image, &camera(), None, 500).unwrap();
+        let limit = 1.02 * rms(&best, &near, &image);
+        for (missed, (_, solve)) in missed.iter_mut().zip(SOLVERS) {
+            *missed += usize::from(rms(&solve(&object, &image), &object, &image) > limit);
+        }
+    }
+    assert!(missed.iter().all(|&m| m <= 3), "missed {missed:?} of 300");
+}
+
 fn points3<const N: usize>(p: [[f64; 3]; N]) -> Vec<Point3<f64>> {
     p.map(Point3::from).to_vec()
 }
