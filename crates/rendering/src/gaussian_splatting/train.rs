@@ -183,6 +183,13 @@ impl<'a> SceneTrainer<'a> {
             .chain(&scene.test)
             .try_for_each(View::check)?;
         let extent = scene.extent();
+        // Nothing would be drawn, and nothing learned.
+        if let Some(view) = scene.train.iter().find(|view| view.camera.near >= extent) {
+            return Err(Error::InvalidInput(format!(
+                "view '{}' draws nothing nearer than {}, but the extent of the scene is {extent}",
+                view.name, view.camera.near
+            )));
+        }
         let mut optimizer = config.optimizer.clone();
         optimizer.densification.size_threshold *= extent;
         Ok(Self {

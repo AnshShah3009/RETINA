@@ -51,6 +51,18 @@ fn folder_becomes_cameras_images_and_points() {
         assert!((e - f64::from(f)).abs() < 1e-4, "{f} instead of {e}");
     }
 
+    // The unit of the model is arbitrary, so the depth range follows its size.
+    for view in scene.train.iter().chain(&scene.test) {
+        let (near, far) = (0.01 * scene.extent(), 100.0 * scene.extent());
+        assert_eq!((view.camera.near, view.camera.far), (near, far));
+        // z / w is -1 at the near plane and 1 at the far one.
+        let projection = view.camera.projection_matrix;
+        for (z, end) in [(near, -1.0), (far, 1.0)] {
+            let clip = -projection[(2, 2)] * z + projection[(2, 3)];
+            assert!((clip / z - end).abs() < 1e-3, "{} at {z}", clip / z);
+        }
+    }
+
     assert_eq!(scene.points.points.len(), 40);
     let color = scene.points.colors.as_ref().unwrap()[4];
     let expected = surface_points(40)[4].color;
@@ -306,6 +318,9 @@ fn unusable_scenes_and_settings_are_errors() {
     empty.points.points.clear();
     empty.points.colors = None;
     assert!(train_scene(&empty, &config).is_err());
+    let mut unseen = scene.clone();
+    unseen.train[0].camera.near = 1.01 * scene.extent();
+    assert!(train_scene(&unseen, &config).is_err());
     let mut short = scene.clone();
     short.train[0].pixels.pop();
     assert!(train_scene(&short, &config).is_err());
@@ -322,8 +337,10 @@ fn training_does_not_depend_on_the_unit() {
     let run = |unit: f32| {
         let mut scene = scene.clone();
         for view in &mut scene.train {
-            let mut column = view.camera.view_matrix.column_mut(3);
-            column *= unit;
+            let mut camera = view.camera.clone();
+            let (near, far) = (unit * camera.near, unit * camera.far);
+            camera.view_matrix.column_mut(3).scale_mut(unit);
+            view.camera = camera.with_depth_range(near, far);
         }
         for p in &mut scene.points.points {
             *p *= unit;
