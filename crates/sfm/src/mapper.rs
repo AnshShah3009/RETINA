@@ -69,10 +69,12 @@
 //!
 //! 9. **Several seeds.** A map that has all views which verified pairs link to it, and
 //!    explains the matches between them, is final. Otherwise further ones are grown, first
-//!    from seeds outside of all that are there. The one that explains most of the images is
-//!    kept, and extended by the others where a view that both have, or the matches between
+//!    from seeds outside of all that are there. Of a map with two sides that contradict the
+//!    matches between them, only the larger side is kept. The map that explains most of the
+//!    images is extended by the others where a view that both have, or the matches between
 //!    their views, show how they lie to each other. Those for which nothing does are
-//!    returned beside it.
+//!    returned beside it. One or two views that are still missing are placed with wider
+//!    limits.
 //!
 //! 10. **Output.** [`Reconstruction`] holds the cameras in ascending view order,
 //!    the 3D points in creation order and each point's surviving observations.
@@ -133,6 +135,7 @@ mod partners;
 mod parts;
 mod placement;
 mod revision;
+mod sides;
 #[cfg(test)]
 mod test_scene;
 use loops::{
@@ -145,6 +148,7 @@ use partners::{
 };
 use parts::join;
 use revision::revise_views;
+use sides::is_refuted;
 
 /// A single input view: its keypoints, their descriptors and the image size.
 ///
@@ -361,10 +365,10 @@ pub struct MapperConfig {
     pub pnp_ransac_threshold_px: f64,
     /// PnP RANSAC iterations (`cv-calib3d` enforces a floor of 64).
     ///
-    /// The minimal sample is 6 points, so this has to be large to have a chance
-    /// of drawing a clean sample: for an inlier ratio `w` the required count for
-    /// 99 % confidence is `ln(0.01) / ln(1 - w^6)`, i.e. ~1300 iterations at
-    /// `w = 0.4` and ~11500 at `w = 0.3`.
+    /// This is an upper limit. The search ends earlier once a better pose is unlikely, or
+    /// one that would be accepted. With a share `w` of inliers, and three points for
+    /// a sample, that is after `10 ln(0.0001) / ln(1 - w^3)` samples: 130 at `w = 0.8`
+    /// and 690 at `w = 0.5`.
     pub pnp_ransac_iters: usize,
     /// Minimum PnP inliers for a registration to be accepted.
     pub min_pnp_inliers: usize,
@@ -809,8 +813,12 @@ fn map_usable_views(
         if revise_views(&mut part.est, &verified, views, intrinsics, config) > 0 {
             part = run_incremental(part, &verified, &mut loop_pairs, views, intrinsics, config);
         }
+        part.keep_one_side(&verified, views, intrinsics, config);
         part.judge(&verified, views, intrinsics, config);
         parts.push(part);
+        if same_views_twice(&parts) {
+            break;
+        }
     }
     // The one that explains most of the images first; the sort keeps the first of equals.
     parts.sort_by_key(|part| std::cmp::Reverse(part.explained));
@@ -869,6 +877,7 @@ fn map_usable_views(
                 at += 1;
             }
         }
+        best.place_stragglers(&verified, views, intrinsics, config);
         let separate = separate(&best.est, others);
         (best, separate)
     });
@@ -961,11 +970,99 @@ struct Hypothesis {
     seed: SeedChoice,
     /// How many observations of landmarks and matches of verified pairs agree with it.
     explained: usize,
-    /// Whether enough of the matches between its views do to rely on it.
+    /// Whether enough of the matches between its views do to rely on it, and it
+    /// has no two sides that contradict each other.
     settled: bool,
 }
 
+/// Whether two seeds led to maps without the same few views. Another seed will not reach
+/// these either. Where more is missing, it may cross the gap from the other side.
+fn same_views_twice(parts: &[Hypothesis]) -> bool {
+    let missing = |part: &Hypothesis| -> Vec<usize> {
+        let cams = part.est.cam_of_view.iter().enumerate();
+        cams.filter(|(_, cam)| cam.is_none())
+            .map(|(v, _)| v)
+            .collect()
+    };
+    let nearly_all: Vec<Vec<usize>> = parts
+        .iter()
+        .filter(|part| part.settled)
+        .map(missing)
+        .filter(|missing| missing.len() < MIN_SEPARATE_VIEWS)
+        .collect();
+    (1..nearly_all.len()).any(|i| nearly_all[..i].contains(&nearly_all[i]))
+}
+
+/// How much wider the limits of [`Hypothesis::place_stragglers`] are. COLMAP allows 12
+/// pixels for every view.
+const STRAGGLER_LIMITS: f64 = 3.0;
+
 impl Hypothesis {
+    /// Place the last few views with wider limits.
+    ///
+    /// While a camera turns fast, its shutter reads the bottom of an image from another
+    /// direction than the top: at 65 degrees per second, by 2 degrees or 19 pixels. No
+    /// pose then explains most of the matches to a pixel or two. The usual limits are
+    /// right as long as other views are built on this one. If hardly any are left, a rough
+    /// pose does no harm.
+    fn place_stragglers(
+        &mut self,
+        verified: &[VerifiedPair],
+        views: &[View],
+        intrinsics: &CameraIntrinsics,
+        config: &MapperConfig,
+    ) {
+        let est = &mut self.est;
+        let missing: Vec<usize> = (0..views.len())
+            .filter(|&v| est.cam_of_view[v].is_none())
+            .collect();
+        if missing.len() >= MIN_SEPARATE_VIEWS {
+            return;
+        }
+        let wide = MapperConfig {
+            pnp_ransac_threshold_px: STRAGGLER_LIMITS * config.pnp_ransac_threshold_px,
+            f_ransac_threshold_px: STRAGGLER_LIMITS * config.f_ransac_threshold_px,
+            max_reproj_px: STRAGGLER_LIMITS * config.max_reproj_px,
+            ..config.clone()
+        };
+        for view in missing {
+            // An image of another place finds something to agree with if the limits are wide.
+            let is_registered = |v: usize| est.cam_of_view[v].is_some();
+            let linked = |p: &VerifiedPair| {
+                (p.a == view && is_registered(p.b)) || (p.b == view && is_registered(p.a))
+            };
+            if !verified.iter().any(linked) {
+                continue;
+            }
+            // Its neighbours were taken in the same turn, and lack the landmarks that did
+            // not fit them. These do for this one view, but do not stay.
+            let mut rough = est.clone();
+            triangulate_new_tracks(&mut rough, views, intrinsics, &wide);
+            let mut corr = track_correspondences(&rough);
+            if config.map_matching {
+                MapMatcher::new(views).match_map(&rough, views, &mut corr, config);
+            }
+            let entries = corr.swap_remove(view);
+            let placed = place_view(&rough, view, &entries, verified, views, intrinsics, &wide);
+            let Ok(mut placement) = placed else {
+                continue;
+            };
+            placement
+                .placed
+                .retain(|&(landmark, _)| landmark < est.points.len());
+            est.add_camera(view, placement.pose);
+            attach_matches(est, view, &placement.placed);
+            extend_tracks_for_view(est, view, verified, views, intrinsics, config);
+            self.outcomes[view] = Some(ViewOutcome {
+                view,
+                registered: true,
+                correspondences: entries.len(),
+                inliers: placement.inliers,
+                failure: None,
+            });
+        }
+    }
+
     /// Count what agrees with the map as it is now.
     fn judge(
         &mut self,
@@ -976,7 +1073,8 @@ impl Hypothesis {
     ) {
         let (agree, matches) = explained(&self.est, verified, views, intrinsics, config);
         self.explained = self.est.point_obs.iter().map(Vec::len).sum::<usize>() + agree;
-        self.settled = agree as f64 >= SETTLED * matches as f64;
+        self.settled = agree as f64 >= SETTLED * matches as f64
+            && !is_refuted(&self.est, verified, views, intrinsics, config);
     }
 }
 
@@ -2176,7 +2274,7 @@ fn place_by_landmarks(
         intrinsics,
         None,
         config.pnp_ransac_threshold_px,
-        config.pnp_ransac_iters,
+        pnp_samples(least_inliers(entries.len(), config), entries.len(), config),
     )
     .map_err(|_| (RegistrationFailure::PnpEstimationFailed, 0))?;
     let placed: Vec<(usize, usize)> = entries
@@ -2189,10 +2287,7 @@ fn place_by_landmarks(
     // inlier count alone (COLMAP-style) registered one more view, but that view's pose
     // was wrong (12 inliers of 73). The ratio is what rejects a confident-looking pose
     // built from mostly wrong correspondences.
-    if inliers < config.min_pnp_inliers
-        || (inliers as f64) < config.min_pnp_inlier_ratio * entries.len() as f64
-        || !pose_is_finite(&pose)
-    {
+    if inliers < least_inliers(entries.len(), config) || !pose_is_finite(&pose) {
         return Err((RegistrationFailure::TooFewInliers, inliers));
     }
     let (pose, placed) = guided_registration(est, view, pose, placed, views, intrinsics, config);
@@ -2202,6 +2297,21 @@ fn place_by_landmarks(
         placed,
         confidence: 0.0,
     })
+}
+
+/// Inliers among `n` correspondences that a pose needs to be taken.
+fn least_inliers(n: usize, config: &MapperConfig) -> usize {
+    let share = (config.min_pnp_inlier_ratio * n as f64).ceil() as usize;
+    share.max(config.min_pnp_inliers)
+}
+
+/// Samples that find a pose with at least `wanted` inliers among `n` correspondences, if
+/// there is one, with room for noise. What is found after more of them would not be taken.
+fn pnp_samples(wanted: usize, n: usize, config: &MapperConfig) -> usize {
+    let clean = (wanted as f64 / n.max(1) as f64).min(1.0).powi(3);
+    // Infinitely many for none.
+    let needed = 10.0 * (1e-4_f64).ln() / (-clean).ln_1p();
+    config.pnp_ransac_iters.min(needed.ceil() as usize)
 }
 
 /// How well the placed landmarks determine the pose of a view: their number, each
@@ -2379,7 +2489,7 @@ fn guided_registration(
             intrinsics,
             None,
             config.pnp_ransac_threshold_px,
-            config.pnp_ransac_iters,
+            pnp_samples(best.1.len(), pairs.len(), config),
         ) else {
             break;
         };
@@ -4206,6 +4316,113 @@ mod tests {
         assert_eq!(next_seed(&seeds[..1], &parts, &pairs, &config), None);
         parts[0].settled = false;
         assert_eq!(next_seed(&seeds[..1], &parts, &pairs, &config), Some(0));
+    }
+
+    #[test]
+    fn two_maps_without_the_same_few_views_are_enough() {
+        let scene = test_scene::Scene::new(6);
+        let of = |views: &[usize], settled| Hypothesis {
+            est: scene.map(views),
+            outcomes: Vec::new(),
+            ba_runs: 0,
+            local_ba_runs: 0,
+            loop_closures: 0,
+            seed: SeedChoice {
+                a: 0,
+                b: 1,
+                pose_b: Pose::identity(),
+                score: 0.0,
+            },
+            explained: 0,
+            settled,
+        };
+        let without_5 = |settled| of(&[0, 1, 2, 3, 4], settled);
+        let without_0 = of(&[1, 2, 3, 4, 5], true);
+        assert!(!same_views_twice(&[without_5(true)]));
+        assert!(!same_views_twice(&[without_5(true), without_0.clone()]));
+        // One that contradicts the matches does not count.
+        assert!(!same_views_twice(&[without_5(true), without_5(false)]));
+        assert!(same_views_twice(&[
+            without_5(true),
+            without_0,
+            without_5(true)
+        ]));
+        // What lacks more may be a map of its own, and another seed may reach it.
+        let half = || of(&[0, 1, 2], true);
+        assert!(!same_views_twice(&[half(), half()]));
+    }
+
+    /// The last camera turns by 3 degrees while its shutter reads the image, and sees few
+    /// landmarks.
+    #[test]
+    fn the_last_view_may_have_been_taken_in_a_fast_turn() {
+        let spread = |i: usize, step: f64| 2.0 * (i as f64 * step).fract() - 1.0;
+        let points = (0..20).map(|i| {
+            let depth = 5.0 + 1.5 * spread(i, 0.732_051);
+            let (x, y) = (0.5 * spread(i, 0.618_034), 0.45 * spread(i, 0.414_214));
+            Point3::new(x * depth + 0.5, y * depth, depth)
+        });
+        let mut scene = test_scene::Scene::of(points.collect(), test_scene::Scene::new(6).poses);
+        let turn = 3.0_f64.to_radians();
+        for (keypoint, point) in scene.views[5].keypoints.iter_mut().zip(&scene.points) {
+            let row = keypoint.y / 480.0 - 0.5;
+            let at = nalgebra::Rotation3::from_axis_angle(&Vector3::y_axis(), turn * row);
+            let pixel = scene
+                .k
+                .project(&(at * scene.poses[5].transform_point(point)));
+            (keypoint.x, keypoint.y) = (pixel.x, pixel.y);
+        }
+        let verified = [scene.pair(3, 5), scene.pair(4, 5)];
+        let config = MapperConfig::default();
+        let map = |views: &[usize]| Hypothesis {
+            est: scene.map(views),
+            outcomes: vec![None; 6],
+            ba_runs: 0,
+            local_ba_runs: 0,
+            loop_closures: 0,
+            seed: SeedChoice {
+                a: 0,
+                b: 1,
+                pose_b: Pose::identity(),
+                score: 0.0,
+            },
+            explained: 0,
+            settled: true,
+        };
+        let mut part = map(&[0, 1, 2, 3, 4]);
+        let entries = track_correspondences(&part.est).swap_remove(5);
+        let usual = place_view(
+            &part.est,
+            5,
+            &entries,
+            &verified,
+            &scene.views,
+            &scene.k,
+            &config,
+        );
+        assert!(usual.is_err());
+        part.place_stragglers(&[], &scene.views, &scene.k, &config);
+        assert_eq!(part.est.poses.len(), 5);
+        part.place_stragglers(&verified, &scene.views, &scene.k, &config);
+        // The landmarks are 5 m away.
+        let error = scene.error(&part.est, 5);
+        assert!(error < 0.08, "{error}");
+        assert!(part.outcomes[5].as_ref().is_some_and(|o| o.registered));
+
+        // Where more is missing, other views may yet be built on this one.
+        let mut half = map(&[0, 1, 2]);
+        half.place_stragglers(&verified, &scene.views, &scene.k, &config);
+        assert_eq!(half.est.poses.len(), 3);
+    }
+
+    #[test]
+    fn pnp_samples_follow_the_inliers_that_are_needed() {
+        let config = MapperConfig::default();
+        // 10 ln(1e-4) / ln(1 - w^3) for w = 0.5.
+        assert_eq!(pnp_samples(50, 100, &config), 690);
+        assert_eq!(pnp_samples(25, 100, &config), config.pnp_ransac_iters);
+        assert_eq!(pnp_samples(0, 100, &config), config.pnp_ransac_iters);
+        assert!(pnp_samples(100, 100, &config) < 64);
     }
 
     /// Views of two places that have nothing in common, five of each.
