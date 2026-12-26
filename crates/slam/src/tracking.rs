@@ -118,8 +118,9 @@ const UNSURE_SAMPLES: usize = 1000;
 /// about and along each axis: this many radians and this part of the depth of the scene...
 const SURPRISING_TURN: f64 = 0.006;
 const SURPRISING_WAY: f64 = 0.0025;
-/// ...and this part of its last step. In TUM fr1/room, a hand-held camera, the ground truth
-/// has 0.6 degrees and 3 mm in all (root mean square), at 2 m from most things.
+/// ...and this part of its last step. For TUM fr1/room, a hand-held camera about 2 m from most
+/// things, the ground truth gives 0.5 degrees and 1.6 mm for the three axes together (root
+/// mean square). The way has more room than that.
 const SURPRISING_CHANGE: f64 = 0.25;
 /// Search radius (pixels) around a map point projected with the coarse pose.
 const REFINE_SEARCH_RADIUS: f64 = 5.0;

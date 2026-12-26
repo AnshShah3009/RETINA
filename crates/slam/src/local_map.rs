@@ -357,8 +357,8 @@ fn projection_jacobian(k: &CameraIntrinsics, c: &Vector3<f64>) -> Matrix2x3<f64>
 /// bounds of the chi-square distribution for two and for one dimension.
 const HUBER_PIXEL: f64 = 2.447;
 const HUBER_DEPTH: f64 = 1.96;
-/// The same for [`Expected`]. In TUM fr1/room, one frame in a hundred is that far off, and
-/// in fr1/desk six are.
+/// The same for [`Expected`]. Of the frames of TUM fr1/room, 0.4 % are that far off, and 3 %
+/// of those of fr1/desk, by the ground truth interpolated to the times of the images.
 const HUBER_MOTION: f64 = 3.0;
 
 /// Where a camera should be that goes on as before.
