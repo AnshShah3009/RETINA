@@ -20,6 +20,12 @@ through the entries marked **Breaking** before an update.
 
 ### Added
 
+- `cv-hal` (`cubecl`): `cubecl_stereo_sgm::stereo_sgm`, semi-global stereo matching with
+  the bits of the CPU matcher and the WGSL kernels. 1280x720 with 128 disparities takes
+  7.3 ms on CUDA, transfers included, against 10.0 ms in WGSL.
+- `cv-hal` (`cubecl`): `cubecl_volume::rgbd_odometry`, the solver of the WGSL odometry
+  with a CubeCL kernel: 4.1 ms on CUDA against 7.1 ms at 640x480.
+- `cv-calib3d` has the features `cubecl` and `cubecl-cuda`, which pass on to `cv-hal`.
 - Semi-global stereo matching (`SgmMatcher`) now runs on the GPU when the runner is a
   GPU and the image is large enough. The disparities have the same bits as on the CPU.
   On an RTX 5070 Ti Laptop, matching 1920x1080 with 128 disparities took 56 ms including
