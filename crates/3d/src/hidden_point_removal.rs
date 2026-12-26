@@ -40,15 +40,17 @@ pub struct HprResult {
 /// # Arguments
 /// * `points`    – Input point cloud as a slice of 3D points.
 /// * `viewpoint` – Camera / eye position.
-/// * `radius`    – Flipping radius parameter.  Larger values produce more
-///   aggressive culling.  Pass `0.0` to auto-compute as `100 * diameter`.
+/// * `radius`    – Flipping radius parameter.  Larger values leave more
+///   points visible.  Pass `0.0` for 2.5 times the distance from the viewpoint
+///   to the farthest point.
 ///
 /// # Returns
 /// An [`HprResult`] containing both the visible indices and a boolean mask.
 ///
 /// # Errors
-/// Returns `Err` if the point cloud has fewer than 4 non-degenerate points
-/// (a convex hull in 3D requires at least 4 non-coplanar points).
+/// Returns `Err` if the point cloud has fewer than 4 finite points
+/// (a convex hull in 3D requires at least 4 non-coplanar points). Points with a
+/// coordinate that is not finite are never visible.
 ///
 /// It also returns `Err` when the *flipped* point set is degenerate —
 /// collinear, coplanar or coincident — which happens when the input cloud has no
@@ -81,37 +83,46 @@ pub fn hidden_point_removal(
     };
 
     // 2. Spherical flip (parallel).
-    let n = translated.len();
-    let mut flipped: Vec<Point3<f64>> = translated
+    let flipped: Vec<Point3<f64>> = translated
         .par_iter()
         .map(|p| {
-            let norm = (p.x * p.x + p.y * p.y + p.z * p.z).sqrt();
-            if norm < 1e-15 {
+            let norm = p.coords.norm();
+            if norm == 0.0 {
                 Point3::origin()
             } else {
-                let factor = 2.0 * (r - norm) / norm;
-                Point3::new(p.x + factor * p.x, p.y + factor * p.y, p.z + factor * p.z)
+                Point3::from(p.coords * (1.0 + 2.0 * (r - norm) / norm))
             }
         })
         .collect();
-    // Add the origin (viewpoint).
-    flipped.push(Point3::origin());
 
-    // 3. Convex hull of flipped points.  A degenerate hull (collinear, coplanar
-    //    or coincident points) is reported rather than answered with "everything
-    //    is visible".
-    let on_hull = convex_hull_3d_membership(&flipped)
+    // 3. Convex hull of flipped points and the origin (viewpoint).  A degenerate
+    //    hull (collinear, coplanar or coincident points) is reported rather than
+    //    answered with "everything is visible".
+    let is_finite = |p: &Point3<f64>| p.iter().all(|c| c.is_finite());
+    let finite: Vec<usize> = (0..flipped.len())
+        .filter(|&i| is_finite(&flipped[i]))
+        .collect();
+    if finite.len() < 4 {
+        return Err("Need at least 4 finite points for HPR".into());
+    }
+    let hull_points: Vec<Point3<f64>> = finite
+        .iter()
+        .map(|&i| flipped[i])
+        .chain([Point3::origin()])
+        .collect();
+    let on_hull = convex_hull_3d_membership(&hull_points)
         .map_err(|why| format!("Degenerate point set for HPR: {why}"))?;
 
-    // 4. Points whose flipped versions are on the hull (excluding the origin point)
-    //    are visible.
-    let mut visibility_mask = vec![false; n];
-    let mut visible_indices = Vec::new();
-    for i in 0..n {
-        if on_hull[i] {
-            visibility_mask[i] = true;
-            visible_indices.push(i);
-        }
+    // 4. Points whose flipped versions are on the hull are visible.
+    let visible_indices: Vec<usize> = finite
+        .iter()
+        .zip(&on_hull)
+        .filter(|&(_, &on)| on)
+        .map(|(&i, _)| i)
+        .collect();
+    let mut visibility_mask = vec![false; points.len()];
+    for &i in &visible_indices {
+        visibility_mask[i] = true;
     }
 
     Ok(HprResult {
@@ -139,14 +150,12 @@ pub fn select_visible_points(
 /// discrimination vanishes.  We use `R = gamma * max_dist` where gamma is
 /// tuned to provide good results for typical point clouds.
 fn auto_radius(points: &[Point3<f64>]) -> f64 {
-    let mut max_dist = 0.0_f64;
-    for p in points {
-        let d = (p.x * p.x + p.y * p.y + p.z * p.z).sqrt();
-        if d > max_dist {
-            max_dist = d;
-        }
-    }
-    if max_dist < 1e-15 {
+    let max_dist = points
+        .iter()
+        .map(|p| p.coords.norm())
+        .filter(|d| d.is_finite())
+        .fold(0.0, f64::max);
+    if max_dist == 0.0 {
         return 1.0;
     }
     // gamma ~ 2-3 works well in practice (Open3D uses a similar range).
@@ -154,159 +163,178 @@ fn auto_radius(points: &[Point3<f64>]) -> f64 {
     2.5 * max_dist
 }
 
-// ── 3D Convex Hull (incremental, QHull-style) ───────────────────────────────
+// ── 3D convex hull (quickhull) ──────────────────────────────────────────────
 //
-// We only need to know *which* point indices lie on the hull, not the full
-// face topology.  The implementation below builds the hull incrementally and
-// returns a boolean membership vector.
+// We only need to know *which* point indices are corners of the hull, so the
+// result is a boolean membership vector.
+//
+// Every "is this point beyond that facet" is the exact predicate
+// `robust::orient3d`. The first version compared an unnormalised plane distance,
+// which grows with the cube of the unit of length, with an absolute 1e-10: in a
+// cloud of a few centimetres only some of the facets that a point sees passed,
+// the hole they left had no closed rim, and wrong facets were added faster than
+// they were removed, until memory ran out.
 
-/// Epsilon for convex hull geometric predicates.
-const HULL_EPS: f64 = 1e-10;
+/// How far from a line or plane, relative to the size of the point set, the
+/// first tetrahedron must reach. Below it the set counts as flat.
+const FLAT: f64 = 1e-10;
 
-/// A triangular face of the convex hull, with vertices ordered so that the
-/// outward normal follows the right-hand rule.
-#[derive(Clone)]
-struct HullFace {
+/// A triangle of the hull, counter-clockwise seen from outside.
+struct Facet {
     v: [usize; 3],
-    /// Outward-pointing normal (not necessarily unit length).
-    normal: [f64; 3],
-    /// Signed distance from the origin along the normal (for the plane equation).
-    offset: f64,
-    /// Whether this face is still active (not removed).
-    alive: bool,
+    /// The facet across the edge `v[k] -> v[k + 1]`.
+    neighbor: [usize; 3],
+    /// Points beyond this facet that are not part of the hull yet.
+    outside: Vec<usize>,
+    /// The last corner that saw this facet, which then removed it.
+    seen_by: Option<usize>,
 }
 
-impl HullFace {
-    fn new(points: &[Point3<f64>], a: usize, b: usize, c: usize) -> Self {
-        let (nx, ny, nz, d) = face_plane(points, a, b, c);
-        HullFace {
-            v: [a, b, c],
-            normal: [nx, ny, nz],
-            offset: d,
-            alive: true,
+struct Hull<'a> {
+    points: &'a [Point3<f64>],
+    facets: Vec<Facet>,
+}
+
+impl Hull<'_> {
+    /// Positive if `p` lies beyond facet `f`, zero if in its plane; the size is
+    /// proportional to the distance from the plane.
+    fn beyond(&self, f: usize, p: usize) -> f64 {
+        let [a, b, c] = self.facets[f].v;
+        -orient(self.points, [a, b, c, p])
+    }
+
+    fn push(&mut self, v: [usize; 3], neighbor: [usize; 3]) {
+        self.facets.push(Facet {
+            v,
+            neighbor,
+            outside: Vec::new(),
+            seen_by: None,
+        });
+    }
+
+    /// Hand each point to the first of the facets `from..` it lies beyond. A
+    /// point beyond none of them is inside the hull.
+    fn distribute(&mut self, points: impl Iterator<Item = usize>, from: usize) {
+        for p in points {
+            if let Some(f) = (from..self.facets.len()).find(|&f| self.beyond(f, p) > 0.0) {
+                self.facets[f].outside.push(p);
+            }
         }
     }
 
-    /// Signed distance from point to this face's plane.
-    /// Positive = outside (visible from outside the hull).
-    fn signed_distance(&self, p: &Point3<f64>) -> f64 {
-        self.normal[0] * p.x + self.normal[1] * p.y + self.normal[2] * p.z - self.offset
+    /// The facets that `p` sees, starting at `first`, and the rim around them:
+    /// the edges `(a, b)` in the direction of the facet that is removed, with
+    /// the facet that stays.
+    ///
+    /// Facets in one plane with `p` count as seen. That keeps the rim a single
+    /// loop and leaves no triangle whose corners are on one line.
+    fn seen_from(&mut self, first: usize, p: usize) -> (Vec<usize>, Vec<(usize, usize, usize)>) {
+        let mut seen = vec![first];
+        self.facets[first].seen_by = Some(p);
+        let mut rim = Vec::new();
+        let mut next = 0;
+        while next < seen.len() {
+            let Facet { v, neighbor, .. } = self.facets[seen[next]];
+            for k in 0..3 {
+                let other = neighbor[k];
+                if self.facets[other].seen_by == Some(p) {
+                    continue;
+                }
+                if self.beyond(other, p) >= 0.0 {
+                    self.facets[other].seen_by = Some(p);
+                    seen.push(other);
+                } else {
+                    rim.push((v[k], v[(k + 1) % 3], other));
+                }
+            }
+            next += 1;
+        }
+        (seen, rim)
+    }
+
+    /// Replace the facets that `p` sees by a cone from their rim to `p`.
+    /// `facet_at` is scratch space with one entry per point.
+    fn add_corner(&mut self, first: usize, p: usize, facet_at: &mut [usize]) {
+        let (seen, rim) = self.seen_from(first, p);
+        let start = self.facets.len();
+        for (i, &(a, _, _)) in rim.iter().enumerate() {
+            facet_at[a] = start + i;
+        }
+        for &(a, b, other) in &rim {
+            let new = self.facets.len();
+            self.push([a, b, p], [other, facet_at[b], new]);
+            let stays = &mut self.facets[other];
+            for k in 0..3 {
+                if stays.v[k] == b && stays.v[(k + 1) % 3] == a {
+                    stays.neighbor[k] = new;
+                }
+            }
+        }
+        for new in start..self.facets.len() {
+            let after = self.facets[new].neighbor[1];
+            self.facets[after].neighbor[2] = new;
+        }
+        for f in seen {
+            let orphans = std::mem::take(&mut self.facets[f].outside);
+            self.distribute(orphans.into_iter().filter(|&q| q != p), start);
+        }
     }
 }
 
-/// Compute the plane equation for triangle (a, b, c).
-/// Returns (nx, ny, nz, d) where nx*x + ny*y + nz*z = d.
-fn face_plane(points: &[Point3<f64>], a: usize, b: usize, c: usize) -> (f64, f64, f64, f64) {
-    let pa = &points[a];
-    let pb = &points[b];
-    let pc = &points[c];
-    // edge vectors
-    let ux = pb.x - pa.x;
-    let uy = pb.y - pa.y;
-    let uz = pb.z - pa.z;
-    let vx = pc.x - pa.x;
-    let vy = pc.y - pa.y;
-    let vz = pc.z - pa.z;
-    // cross product u x v
-    let nx = uy * vz - uz * vy;
-    let ny = uz * vx - ux * vz;
-    let nz = ux * vy - uy * vx;
-    let d = nx * pa.x + ny * pa.y + nz * pa.z;
-    (nx, ny, nz, d)
+/// Shewchuk's exact test: positive if `d` is on the side of the triangle
+/// `a, b, c` from which it looks clockwise.
+fn orient(points: &[Point3<f64>], [a, b, c, d]: [usize; 4]) -> f64 {
+    let coord = |i: usize| robust::Coord3D {
+        x: points[i].x,
+        y: points[i].y,
+        z: points[i].z,
+    };
+    robust::orient3d(coord(a), coord(b), coord(c), coord(d))
 }
 
-/// Find an initial tetrahedron from the point set.
-/// Returns 4 indices of non-coplanar points, or Err if the points are degenerate.
+/// Four points that span a volume, or what is wrong with the point set.
 fn find_initial_tetrahedron(points: &[Point3<f64>]) -> Result<[usize; 4], String> {
-    let n = points.len();
-    if n < 4 {
-        return Err("Need at least 4 points for convex hull".into());
-    }
-
-    // Pick the first point.
-    let i0 = 0;
-
-    // Find the point farthest from i0.
-    let i1 = (0..n)
-        .max_by(|&a, &b| {
-            let da = dist_sq(&points[a], &points[i0]);
-            let db = dist_sq(&points[b], &points[i0]);
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .unwrap();
-
-    if dist_sq(&points[i0], &points[i1]) < HULL_EPS * HULL_EPS {
+    let farthest = |distance: &dyn Fn(&Point3<f64>) -> f64| -> (usize, f64) {
+        let mut best = (0, 0.0);
+        for (i, p) in points.iter().enumerate() {
+            let d = distance(p);
+            if d > best.1 {
+                best = (i, d);
+            }
+        }
+        best
+    };
+    let origin = points[0];
+    let (i1, size) = farthest(&|p| (p - origin).norm());
+    if size == 0.0 {
         return Err("All points are coincident".into());
     }
-
-    // Find the point farthest from line (i0, i1).
-    let dir = [
-        points[i1].x - points[i0].x,
-        points[i1].y - points[i0].y,
-        points[i1].z - points[i0].z,
-    ];
-    let i2 = (0..n)
-        .max_by(|&a, &b| {
-            let da = point_line_dist_sq(&points[a], &points[i0], &dir);
-            let db = point_line_dist_sq(&points[b], &points[i0], &dir);
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .unwrap();
-
-    if point_line_dist_sq(&points[i2], &points[i0], &dir) < HULL_EPS * HULL_EPS {
+    let along = (points[i1] - origin) / size;
+    let (i2, width) = farthest(&|p| (p - origin).cross(&along).norm());
+    if width <= FLAT * size {
         return Err("All points are collinear".into());
     }
-
-    // Find the point farthest from the plane (i0, i1, i2).
-    let (nx, ny, nz, d) = face_plane(points, i0, i1, i2);
-    let nl = (nx * nx + ny * ny + nz * nz).sqrt();
-    if nl < HULL_EPS {
-        return Err("Degenerate triangle in initial tetrahedron".into());
-    }
-    let i3 = (0..n)
-        .max_by(|&a, &b| {
-            let da = ((nx * points[a].x + ny * points[a].y + nz * points[a].z - d) / nl).abs();
-            let db = ((nx * points[b].x + ny * points[b].y + nz * points[b].z - d) / nl).abs();
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .unwrap();
-
-    let dist_i3 = ((nx * points[i3].x + ny * points[i3].y + nz * points[i3].z - d) / nl).abs();
-    if dist_i3 < HULL_EPS {
+    let normal = along.cross(&(points[i2] - origin)) / width;
+    let (i3, height) = farthest(&|p| (p - origin).dot(&normal).abs());
+    if height <= FLAT * size || orient(points, [0, i1, i2, i3]) == 0.0 {
         return Err("All points are coplanar".into());
     }
-
-    Ok([i0, i1, i2, i3])
+    Ok([0, i1, i2, i3])
 }
 
-fn dist_sq(a: &Point3<f64>, b: &Point3<f64>) -> f64 {
-    (a.x - b.x).powi(2) + (a.y - b.y).powi(2) + (a.z - b.z).powi(2)
-}
-
-fn point_line_dist_sq(p: &Point3<f64>, line_origin: &Point3<f64>, line_dir: &[f64; 3]) -> f64 {
-    let ap = [
-        p.x - line_origin.x,
-        p.y - line_origin.y,
-        p.z - line_origin.z,
-    ];
-    // cross product ap x dir
-    let cx = ap[1] * line_dir[2] - ap[2] * line_dir[1];
-    let cy = ap[2] * line_dir[0] - ap[0] * line_dir[2];
-    let cz = ap[0] * line_dir[1] - ap[1] * line_dir[0];
-    let cross_sq = cx * cx + cy * cy + cz * cz;
-    let dir_sq = line_dir[0].powi(2) + line_dir[1].powi(2) + line_dir[2].powi(2);
-    if dir_sq < HULL_EPS * HULL_EPS {
-        return 0.0;
+/// The corners of the convex hull of finite points, as a mask, or why there is
+/// none. Of several equal points one is marked, and none inside a facet or an
+/// edge.
+fn convex_hull_3d_membership(points: &[Point3<f64>]) -> Result<Vec<bool>, String> {
+    let mut on_hull = vec![false; points.len()];
+    for v in convex_hull_facets(points)?.into_iter().flatten() {
+        on_hull[v] = true;
     }
-    cross_sq / dir_sq
+    Ok(on_hull)
 }
 
-/// An edge represented as an ordered pair of vertex indices.
-#[derive(Hash, Eq, PartialEq, Clone, Copy)]
-struct Edge(usize, usize);
-
-/// Build the 3D convex hull incrementally and return a boolean vector indicating
-/// which input points lie on the hull.
+/// The triangles of the convex hull of finite points, counter-clockwise seen
+/// from outside.
 ///
 /// # Errors
 /// Returns `Err` with the degeneracy's description when no initial tetrahedron
@@ -316,124 +344,53 @@ struct Edge(usize, usize);
 /// returned a full mask anyway. That is not a conservative fallback, it is a
 /// confident wrong answer: with 11 collinear points on the z-axis viewed from
 /// `(0, 0, 20)`, the nearest point is the only visible one and the other 10 are
-/// exactly occluded by it, yet the function reported 11/11 visible. An
-/// incremental 3D hull genuinely cannot answer here — it has no faces to start
-/// from — so the degeneracy is reported instead.
-fn convex_hull_3d_membership(points: &[Point3<f64>]) -> Result<Vec<bool>, String> {
-    let n = points.len();
-    let mut on_hull = vec![false; n];
+/// exactly occluded by it, yet the function reported 11/11 visible. A 3D hull
+/// genuinely cannot answer here — it has no facets to start from — so the
+/// degeneracy is reported instead.
+fn convex_hull_facets(points: &[Point3<f64>]) -> Result<Vec<[usize; 3]>, String> {
+    if points.len() < 4 {
+        return Err("Need at least 4 points for convex hull".into());
+    }
+    let [a, mut b, mut c, d] = find_initial_tetrahedron(points)?;
+    // Wind `a, b, c` so that `d` is behind it.
+    if orient(points, [a, b, c, d]) < 0.0 {
+        std::mem::swap(&mut b, &mut c);
+    }
+    let mut hull = Hull {
+        points,
+        facets: Vec::new(),
+    };
+    hull.push([a, b, c], [1, 2, 3]);
+    hull.push([b, a, d], [0, 3, 2]);
+    hull.push([c, b, d], [0, 1, 3]);
+    hull.push([a, c, d], [0, 2, 1]);
+    let corners = [a, b, c, d];
+    hull.distribute((0..points.len()).filter(|p| !corners.contains(p)), 0);
 
-    let tet = find_initial_tetrahedron(points)?;
-
-    let [i0, i1, i2, i3] = tet;
-
-    // Build initial tetrahedron with 4 faces, normals pointing outward.
-    // Determine winding: if i3 is on the positive side of face (i0,i1,i2),
-    // reverse the face winding so normals point away from the interior.
-    let mut faces: Vec<HullFace> = Vec::new();
-
-    let test_face = HullFace::new(points, i0, i1, i2);
-    if test_face.signed_distance(&points[i3]) > 0.0 {
-        // i3 is outside face (i0,i1,i2) — flip this face
-        faces.push(HullFace::new(points, i0, i2, i1));
-        faces.push(HullFace::new(points, i0, i1, i3));
-        faces.push(HullFace::new(points, i1, i2, i3));
-        faces.push(HullFace::new(points, i0, i3, i2));
-    } else {
-        faces.push(HullFace::new(points, i0, i1, i2));
-        faces.push(HullFace::new(points, i0, i3, i1));
-        faces.push(HullFace::new(points, i1, i3, i2));
-        faces.push(HullFace::new(points, i0, i2, i3));
+    // Each round adds one corner, which never comes up again, so this ends
+    // after at most one round per point.
+    let mut facet_at = vec![0; points.len()];
+    let mut f = 0;
+    while f < hull.facets.len() {
+        let mut farthest = (0.0, usize::MAX);
+        for &p in &hull.facets[f].outside {
+            let distance = hull.beyond(f, p);
+            if distance > farthest.0 {
+                farthest = (distance, p);
+            }
+        }
+        if farthest.1 != usize::MAX {
+            hull.add_corner(f, farthest.1, &mut facet_at);
+        }
+        f += 1;
     }
 
-    // Incrementally add each remaining point.
-    let initial_set: std::collections::HashSet<usize> = [i0, i1, i2, i3].iter().copied().collect();
-
-    for pi in 0..n {
-        if initial_set.contains(&pi) {
-            continue;
-        }
-
-        let p = &points[pi];
-
-        // Find all visible (alive) faces.
-        let mut visible = Vec::new();
-        for (fi, face) in faces.iter().enumerate() {
-            if face.alive && face.signed_distance(p) > HULL_EPS {
-                visible.push(fi);
-            }
-        }
-
-        if visible.is_empty() {
-            // Point is inside the current hull — not on the final hull.
-            continue;
-        }
-
-        // Find horizon edges: edges shared by exactly one visible face.
-        let mut edge_count: std::collections::HashMap<Edge, (usize, [usize; 3])> =
-            std::collections::HashMap::new();
-
-        for &fi in &visible {
-            let fv = faces[fi].v;
-            for k in 0..3 {
-                let a = fv[k];
-                let b = fv[(k + 1) % 3];
-                let key = if a < b { Edge(a, b) } else { Edge(b, a) };
-                let entry = edge_count.entry(key).or_insert((0, fv));
-                entry.0 += 1;
-            }
-        }
-
-        // Kill visible faces.
-        for &fi in &visible {
-            faces[fi].alive = false;
-        }
-
-        // Create new faces from horizon edges to the new point.
-        for (&edge, &(count, fv)) in &edge_count {
-            if count != 1 {
-                continue; // internal edge between two visible faces
-            }
-            let Edge(a, b) = edge;
-
-            // We need correct winding. The horizon edge (a, b) in the surviving
-            // adjacent face has a specific order. The new face should have the
-            // reverse order of that edge + the new point, so that its normal
-            // points outward.
-            //
-            // The visible face that contained this edge had vertices in order
-            // such that the edge appears as (a, b) or (b, a). We need the new
-            // triangle to be wound so the new point is on the outside.
-            // Try both windings and pick the one consistent with the rest.
-            let f1 = HullFace::new(points, a, b, pi);
-            let f2 = HullFace::new(points, b, a, pi);
-
-            // The centroid of the old tetrahedron should be inside the hull.
-            // Use one of the vertices from the visible face that isn't on this edge.
-            let other = fv.iter().find(|&&v| v != a && v != b);
-            if let Some(&ov) = other {
-                // The new face should have the "other" vertex on the inside.
-                if f1.signed_distance(&points[ov]) < 0.0 {
-                    faces.push(f1);
-                } else {
-                    faces.push(f2);
-                }
-            } else {
-                faces.push(f1);
-            }
-        }
-    }
-
-    // Collect all vertex indices referenced by alive faces.
-    for face in &faces {
-        if face.alive {
-            for &v in &face.v {
-                on_hull[v] = true;
-            }
-        }
-    }
-
-    Ok(on_hull)
+    Ok(hull
+        .facets
+        .iter()
+        .filter(|facet| facet.seen_by.is_none())
+        .map(|facet| facet.v)
+        .collect())
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -606,6 +563,51 @@ mod tests {
             assert!(on_hull[i]);
         }
         assert!(!on_hull[8]);
+    }
+
+    /// On small integers many points share planes, lines and positions, and
+    /// every test is exact.
+    #[test]
+    fn hull_of_points_with_many_ties() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        let mut rng = StdRng::seed_from_u64(3);
+        let beyond = |points: &[Point3<f64>], [a, b, c]: [usize; 3], p: usize| {
+            orient(points, [a, b, c, p]) < 0.0
+        };
+        for round in 0..300 {
+            let side = 2 + round % 5;
+            let points: Vec<Point3<f64>> = (0..30)
+                .map(|_| Point3::from([0; 3].map(|_| f64::from(rng.random_range(0..side)))))
+                .collect();
+            let facets = convex_hull_facets(&points).unwrap();
+            // Closed: each edge is used once in each direction.
+            let mut edges: Vec<_> = facets
+                .iter()
+                .flat_map(|&[a, b, c]| [(a, b), (b, c), (c, a)])
+                .collect();
+            let mut reversed: Vec<_> = edges.iter().map(|&(a, b)| (b, a)).collect();
+            edges.sort_unstable();
+            reversed.sort_unstable();
+            assert_eq!(edges, reversed, "round {round}");
+            edges.dedup();
+            assert_eq!(edges.len(), 3 * facets.len(), "round {round}");
+            // Nothing is outside ...
+            for p in 0..points.len() {
+                assert!(facets.iter().all(|&f| !beyond(&points, f, p)));
+            }
+            // ... and without one of its corners the hull is smaller.
+            let on_hull = convex_hull_3d_membership(&points).unwrap();
+            for p in (0..points.len()).filter(|&p| on_hull[p]) {
+                let mut others = points.clone();
+                others.retain(|q| *q != points[p]);
+                let Ok(rest) = convex_hull_facets(&others) else {
+                    continue;
+                };
+                others.push(points[p]);
+                let last = others.len() - 1;
+                assert!(rest.iter().any(|&f| beyond(&others, f, last)));
+            }
+        }
     }
 
     #[test]

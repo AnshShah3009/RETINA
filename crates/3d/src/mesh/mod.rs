@@ -6,3 +6,4 @@ pub use cv_core::mesh::TriangleMesh;
 
 pub mod processing;
 pub mod reconstruction;
+mod simplify;
