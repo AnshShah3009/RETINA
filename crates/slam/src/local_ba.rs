@@ -240,16 +240,16 @@ fn product<const N: usize, const K: usize, const M: usize>(
     out
 }
 
-/// Numbers by the group they are in.
-struct Groups {
+/// Items by the group they are in.
+struct Groups<T> {
     /// Where each group begins in `members`, and where the last one ends.
     starts: Vec<usize>,
-    members: Vec<usize>,
+    members: Vec<T>,
 }
 
-impl Groups {
+impl<T: Copy + Default> Groups<T> {
     /// From pairs of a group and a member, whose order is kept.
-    fn new(groups: usize, pairs: impl Iterator<Item = (usize, usize)> + Clone) -> Self {
+    fn new(groups: usize, pairs: impl Iterator<Item = (usize, T)> + Clone) -> Self {
         let mut starts = vec![0; groups + 1];
         for (group, _) in pairs.clone() {
             starts[group + 1] += 1;
@@ -258,7 +258,7 @@ impl Groups {
             starts[i + 1] += starts[i];
         }
         let mut next = starts.clone();
-        let mut members = vec![0; starts[groups]];
+        let mut members = vec![T::default(); starts[groups]];
         for (group, member) in pairs {
             members[next[group]] = member;
             next[group] += 1;
@@ -270,7 +270,7 @@ impl Groups {
         self.starts.len() - 1
     }
 
-    fn of(&self, group: usize) -> &[usize] {
+    fn of(&self, group: usize) -> &[T] {
         &self.members[self.starts[group]..self.starts[group + 1]]
     }
 }
@@ -281,79 +281,73 @@ struct Problem<'a> {
     k: &'a CameraIntrinsics,
     obs: &'a [Obs],
     depths: &'a [DepthRef],
-    /// The place of each camera among those that are optimised.
-    cam_param: &'a [Option<usize>],
     /// The entries of each point.
-    of_point: Groups,
-    /// The entries of each optimised camera, in the order of their points.
-    of_camera: Groups,
+    of_point: Groups<usize>,
+    /// The entries of each optimised camera, in the order of their points, which are given
+    /// too.
+    of_camera: Groups<(usize, usize)>,
+    /// The optimised cameras that see each point, and where that is in `of_camera`.
+    seen_by: Groups<(usize, usize)>,
 }
 
 impl<'a> Problem<'a> {
+    /// `cam_param` is the place of each camera among those that are optimised.
     fn new(
         k: &'a CameraIntrinsics,
         obs: &'a [Obs],
         depths: &'a [DepthRef],
         points: usize,
-        cam_param: &'a [Option<usize>],
+        cam_param: &[Option<usize>],
     ) -> Self {
-        let point = obs.iter().map(|o| o.point);
-        let point = point.chain(depths.iter().map(|d| d.point)).enumerate();
-        let mut problem = Self {
+        let ends: Vec<(usize, usize)> = obs
+            .iter()
+            .map(|o| (o.cam, o.point))
+            .chain(depths.iter().map(|d| (d.cam, d.point)))
+            .collect();
+        let of_point = Groups::new(points, ends.iter().enumerate().map(|(i, e)| (e.1, i)));
+        let entries = of_point.members.iter();
+        let moving = entries.filter_map(|&i| Some((cam_param[ends[i].0]?, (i, ends[i].1))));
+        let of_camera = Groups::new(cam_param.iter().flatten().count(), moving.clone());
+        let mut known = vec![0; of_camera.len()];
+        let seen: Vec<_> = moving
+            .map(|(c, (_, point))| {
+                known[c] += 1;
+                (point, (c, known[c] - 1))
+            })
+            .collect();
+        let seen_by = Groups::new(points, seen.into_iter());
+        Self {
             k,
             obs,
             depths,
-            cam_param,
-            of_point: Groups::new(points, point.map(|(entry, point)| (point, entry))),
-            of_camera: Groups::new(0, std::iter::empty()),
-        };
-        let entries = problem.of_point.members.iter();
-        let cameras = entries.filter_map(|&entry| Some((problem.ends(entry).0?, entry)));
-        problem.of_camera = Groups::new(cam_param.iter().flatten().count(), cameras);
-        problem
-    }
-
-    /// The optimised camera and the point of an entry.
-    fn ends(&self, entry: usize) -> (Option<usize>, usize) {
-        let (cam, point) = match entry.checked_sub(self.obs.len()) {
-            None => (self.obs[entry].cam, self.obs[entry].point),
-            Some(i) => (self.depths[i].cam, self.depths[i].point),
-        };
-        (self.cam_param[cam], point)
+            of_point,
+            of_camera,
+            seen_by,
+        }
     }
 }
 
-/// An entry at the present poses and points: residual, weight, and gradients.
-enum Term {
-    Seen {
-        r: Vector2<f64>,
-        weight: f64,
-        j_point: Matrix2x3<f64>,
-        j_cam: Matrix2x6<f64>,
-    },
-    Depth {
-        r: f64,
-        weight: f64,
-        g_point: Vector3<f64>,
-        g_cam: Vector6<f64>,
-    },
-    /// The point is behind the camera.
-    Behind,
+/// An observation at the present poses and points.
+struct Seen {
+    r: Vector2<f64>,
+    weight: f64,
+    /// Gradients for the point, in the axes of the camera and of the world.
+    j_camera: Matrix2x3<f64>,
+    j_point: Matrix2x3<f64>,
 }
 
-impl Term {
-    fn of_observation(
+impl Seen {
+    /// `None` if the point is behind the camera.
+    fn new(
         k: &CameraIntrinsics,
         o: &Obs,
         pose: &Pose,
         r_mat: &Matrix3<f64>,
         x: &Vector3<f64>,
-    ) -> Self {
-        let Some((r, c)) = residual(k, pose, x, &o.uv) else {
-            return Self::Behind;
-        };
+    ) -> Option<Self> {
+        let (r, c) = residual(k, pose, x, &o.uv)?;
         let r = r / o.sigma;
-        let jp = Matrix2x3::new(
+        let j_camera = Matrix2x3::new(
             k.fx / c.z,
             0.0,
             -k.fx * c.x / (c.z * c.z),
@@ -361,167 +355,103 @@ impl Term {
             k.fy / c.z,
             -k.fy * c.y / (c.z * c.z),
         ) / o.sigma;
-        // Camera update: R <- exp(w) R, t <- t + v. This is jp * [-skew(R x), I].
-        let rx = r_mat * x;
-        let (a, b, e, f) = (jp.m11, jp.m13, jp.m22, jp.m23);
+        Some(Self {
+            r,
+            weight: huber_weight(r.norm()),
+            j_camera,
+            j_point: product(&j_camera, r_mat),
+        })
+    }
+
+    /// Gradient for the update of the camera, R <- exp(w) R, t <- t + v:
+    /// `j_camera * [-skew(rx), I]`, where `rx` is the point turned into the camera.
+    fn j_pose(&self, rx: &Vector3<f64>) -> Matrix2x6<f64> {
+        let j = &self.j_camera;
+        let (a, b, e, f) = (j.m11, j.m13, j.m22, j.m23);
         #[rustfmt::skip]
-        let j_cam = Matrix2x6::new(
+        let j_pose = Matrix2x6::new(
             b * rx.y, a * rx.z - b * rx.x, -a * rx.y, a, 0.0, b,
             f * rx.y - e * rx.z, -f * rx.x, e * rx.x, 0.0, e, f,
         );
-        Self::Seen {
-            r,
-            weight: huber_weight(r.norm()),
-            j_point: product(&jp, r_mat),
-            j_cam,
-        }
+        j_pose
     }
+}
 
-    fn of_depth(k: &CameraIntrinsics, d: &DepthRef, pose: &Pose, x: &Vector3<f64>) -> Self {
-        match depth_jac(k, pose, x, d.z_meas, d.weight) {
-            Some((r, g_point, g_cam)) => Self::Depth {
-                r,
-                weight: huber_weight(r.abs()),
-                g_point,
-                g_cam,
-            },
-            None => Self::Behind,
-        }
-    }
-
-    fn add_to_point(&self, h: &mut Matrix3<f64>, b: &mut Vector3<f64>) {
-        match self {
-            Self::Seen {
-                r, weight, j_point, ..
-            } => {
-                let jt_w = *weight * j_point.transpose();
-                *h += product(&jt_w, j_point);
-                *b -= product(&jt_w, r);
-            }
-            Self::Depth {
-                r, weight, g_point, ..
-            } => {
-                *h += *weight * g_point * g_point.transpose();
-                *b -= *weight * g_point * *r;
-            }
-            Self::Behind => {}
-        }
-    }
-
-    fn add_to_camera(&self, h: &mut Matrix6<f64>, b: &mut Vector6<f64>) {
-        match self {
-            Self::Seen {
-                r, weight, j_cam, ..
-            } => {
-                let jt_w = *weight * j_cam.transpose();
-                *h += product(&jt_w, j_cam);
-                *b -= product(&jt_w, r);
-            }
-            Self::Depth {
-                r, weight, g_cam, ..
-            } => {
-                *h += *weight * g_cam * g_cam.transpose();
-                *b -= *weight * g_cam * *r;
-            }
-            Self::Behind => {}
-        }
-    }
-
-    /// Between camera and point.
-    fn block(&self) -> Option<Matrix6x3<f64>> {
-        match self {
-            Self::Seen {
-                weight,
-                j_point,
-                j_cam,
-                ..
-            } => Some(product(&(*weight * j_cam.transpose()), j_point)),
-            Self::Depth {
-                weight,
-                g_point,
-                g_cam,
-                ..
-            } => Some(*weight * g_cam * g_point.transpose()),
-            Self::Behind => None,
-        }
-    }
+/// The part of an optimised camera in the normal equations.
+struct OfCamera {
+    h: Matrix6<f64>,
+    b: Vector6<f64>,
+    /// With the point of each entry in [`Problem::of_camera`], `None` if that is behind the
+    /// camera.
+    blocks: Vec<Option<Matrix6x3<f64>>>,
 }
 
 /// The normal equations at the present poses and points.
 struct Linear {
-    /// Of each optimised camera.
-    cameras: Vec<(Matrix6<f64>, Vector6<f64>)>,
-    /// Of each point.
+    cameras: Vec<OfCamera>,
     points: Vec<(Matrix3<f64>, Vector3<f64>)>,
-    /// Between the two, for each entry. `None` if the camera is fixed or the point is
-    /// behind it.
-    w_blocks: Vec<Option<Matrix6x3<f64>>>,
 }
 
-/// Every sum runs over its entries in their order, whatever the threads do.
+/// Every sum runs over the observations in their order, then over the depths, whatever the
+/// threads do.
 fn linearise(problem: &Problem, poses: &[Pose], pts: &[Vector3<f64>]) -> Linear {
+    let Problem { k, obs, depths, .. } = problem;
     let rotations: Vec<Matrix3<f64>> = poses.iter().map(Pose::rotation_matrix).collect();
-    let n = problem.obs.len();
-    let term = |entry: usize| match entry.checked_sub(n) {
-        None => {
-            let o = &problem.obs[entry];
-            let (pose, r_mat) = (&poses[o.cam], &rotations[o.cam]);
-            Term::of_observation(problem.k, o, pose, r_mat, &pts[o.point])
-        }
-        Some(i) => {
-            let d = &problem.depths[i];
-            Term::of_depth(problem.k, d, &poses[d.cam], &pts[d.point])
-        }
-    };
-    let terms: Vec<Term> = (0..n + problem.depths.len())
-        .into_par_iter()
-        .with_min_len(PER_TASK)
-        .map(term)
-        .collect();
+    let seen = |o: &Obs| Seen::new(k, o, &poses[o.cam], &rotations[o.cam], &pts[o.point]);
+    let depth = |d: &DepthRef| depth_jac(k, &poses[d.cam], &pts[d.point], d.z_meas, d.weight);
+
     let of_camera = |c: usize| {
         let (mut h, mut b) = (Matrix6::zeros(), Vector6::zeros());
-        let (seen, measured): (Vec<usize>, Vec<usize>) = problem
-            .of_camera
-            .of(c)
-            .iter()
-            .partition(|entry| **entry < n);
-        for entry in seen.into_iter().chain(measured) {
-            terms[entry].add_to_camera(&mut h, &mut b);
+        let mut measured = Vec::new();
+        let block = |&(entry, point): &(usize, usize)| match obs.get(entry) {
+            Some(o) => {
+                let s = seen(o)?;
+                let j_pose = s.j_pose(&(rotations[o.cam] * pts[point]));
+                let jt_w = s.weight * j_pose.transpose();
+                h += product(&jt_w, &j_pose);
+                b -= product(&jt_w, &s.r);
+                Some(product(&jt_w, &s.j_point))
+            }
+            None => {
+                let (r, g_point, g_cam) = depth(&depths[entry - obs.len()])?;
+                let w = huber_weight(r.abs());
+                measured.push((r, w, g_cam));
+                Some(w * g_cam * g_point.transpose())
+            }
+        };
+        let blocks = problem.of_camera.of(c).iter().map(block).collect();
+        for (r, w, g_cam) in measured {
+            h += w * g_cam * g_cam.transpose();
+            b -= w * g_cam * r;
         }
-        (h, b)
+        OfCamera { h, b, blocks }
     };
     let of_point = |p: usize| {
         let (mut h, mut b) = (Matrix3::zeros(), Vector3::zeros());
         for &entry in problem.of_point.of(p) {
-            terms[entry].add_to_point(&mut h, &mut b);
+            if let Some(o) = obs.get(entry) {
+                let Some(s) = seen(o) else { continue };
+                let jt_w = s.weight * s.j_point.transpose();
+                h += product(&jt_w, &s.j_point);
+                b -= product(&jt_w, &s.r);
+            } else if let Some((r, g_point, _)) = depth(&depths[entry - obs.len()]) {
+                let w = huber_weight(r.abs());
+                h += w * g_point * g_point.transpose();
+                b -= w * g_point * r;
+            }
         }
         (h, b)
     };
-    let block = |(entry, term): (usize, &Term)| {
-        let (camera, _) = problem.ends(entry);
-        camera.and_then(|_| term.block())
-    };
-    let cameras = 0..problem.of_camera.len();
-    let ((cameras, points), w_blocks) = rayon::join(
+    let cameras = (0..problem.of_camera.len()).into_par_iter();
+    let points = (0..pts.len()).into_par_iter();
+    let (cameras, points) = rayon::join(
+        || cameras.map(of_camera).collect(),
         || {
-            rayon::join(
-                || cameras.into_par_iter().map(of_camera).collect(),
-                || {
-                    let points = (0..pts.len()).into_par_iter();
-                    points.with_min_len(PER_TASK / 4).map(of_point).collect()
-                },
-            )
-        },
-        || {
-            let terms = terms.par_iter().enumerate();
-            terms.with_min_len(PER_TASK).map(block).collect()
+            let points = points.with_min_len(PER_TASK / 4);
+            points.map(of_point).collect()
         },
     );
-    Linear {
-        cameras,
-        points,
-        w_blocks,
-    }
+    Linear { cameras, points }
 }
 
 /// Adjust the newest `window` keyframes and every map point they observe.
@@ -685,14 +615,11 @@ pub fn local_bundle_adjust(
 
     for _ in 0..iterations {
         // After a rejected step nothing has moved.
-        let Linear {
-            cameras,
-            points,
-            w_blocks,
-        } = linear.get_or_insert_with(|| linearise(&problem, &poses, &pts));
+        let Linear { cameras, points } =
+            linear.get_or_insert_with(|| linearise(&problem, &poses, &pts));
         let mut s = DMatrix::<f64>::zeros(nc, nc);
         let mut rhs = DVector::<f64>::zeros(nc);
-        for (c, (h, b)) in cameras.iter().enumerate() {
+        for (c, OfCamera { h, b, .. }) in cameras.iter().enumerate() {
             s.fixed_view_mut::<6, 6>(6 * c, 6 * c).copy_from(h);
             rhs.fixed_rows_mut::<6>(6 * c).copy_from(b);
         }
@@ -717,14 +644,15 @@ pub fn local_bundle_adjust(
             .map(|ca| {
                 let mut row = s.view((6 * ca, 0), (6, 6 * (ca + 1))).into_owned();
                 let mut r: Vector6<f64> = rhs.fixed_rows::<6>(6 * ca).into_owned();
-                for &a in problem.of_camera.of(ca) {
-                    let Some(wa) = &w_blocks[a] else { continue };
-                    let (_, p) = problem.ends(a);
+                for (&(_, p), wa) in problem.of_camera.of(ca).iter().zip(&cameras[ca].blocks) {
+                    let Some(wa) = wa else { continue };
                     let wa_vi = product(wa, &v_inv[p]);
                     r -= product(&wa_vi, &points[p].1);
-                    for &b in problem.of_point.of(p) {
-                        let cb = problem.ends(b).0.unwrap_or(usize::MAX);
-                        if let (true, Some(wb)) = (cb <= ca, &w_blocks[b]) {
+                    for &(cb, at) in problem.seen_by.of(p) {
+                        if cb > ca {
+                            continue;
+                        }
+                        if let Some(wb) = &cameras[cb].blocks[at] {
                             let mut block = row.fixed_view_mut::<6, 6>(0, 6 * cb);
                             block -= product(&wa_vi, &wb.transpose());
                         }
@@ -750,8 +678,8 @@ pub fn local_bundle_adjust(
 
         let new_point = |p: usize| {
             let mut rhs_p = points[p].1;
-            for &a in problem.of_point.of(p) {
-                if let (Some(c), Some(wa)) = (problem.ends(a).0, &w_blocks[a]) {
+            for &(c, at) in problem.seen_by.of(p) {
+                if let Some(wa) = &cameras[c].blocks[at] {
                     let step: Vector6<f64> = dc.fixed_rows::<6>(6 * c).into_owned();
                     rhs_p -= product(&wa.transpose(), &step);
                 }
@@ -1091,6 +1019,41 @@ mod tests {
         let one = adjusted(1);
         for threads in [2, 7] {
             assert!(adjusted(threads) == one, "{threads} threads differ");
+        }
+    }
+
+    /// The cost decides whether a step is taken, so its last bit counts too. Added up in
+    /// pieces, these terms, from 1e-6 to 1e3, would give other bits.
+    #[test]
+    fn the_cost_does_not_depend_on_the_number_of_threads() {
+        let n = 20 * PER_TASK;
+        let off = |i: usize| 1e-3 * (1.0 + i as f64).powf(1.5) % 31.7;
+        let sight = |i: usize| Obs {
+            cam: 0,
+            point: 0,
+            uv: Point2::new(k().cx + off(i), k().cy),
+            sigma: 1.0,
+            kf_id: 0,
+            kp_idx: 0,
+        };
+        let depth = |i: usize| DepthRef {
+            cam: 0,
+            point: 0,
+            z_meas: 2.0 + off(i),
+            weight: 1.0,
+        };
+        let obs: Vec<Obs> = (0..n).map(sight).collect();
+        let depths: Vec<DepthRef> = (0..n).map(depth).collect();
+        let x = Vector3::new(0.0, 0.0, 2.0);
+        let sum = |of: &dyn Fn(usize) -> f64| (0..n).map(of).sum::<f64>();
+        let huber = |i: usize| scalar_robust((k().cx + off(i)) - k().cx);
+        let truth = sum(&huber) + sum(&|i| depth_penalty(&k(), &Pose::identity(), &x, &depths[i]));
+        for threads in [1, 2, 7] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            let cost = || robust_cost(&k(), &[Pose::identity()], &[x], &obs, &depths);
+            let cost = pool.build().unwrap().install(cost);
+            assert!(cost > 1e4, "{cost}");
+            assert_eq!(cost.to_bits(), truth.to_bits(), "{threads} threads");
         }
     }
 
