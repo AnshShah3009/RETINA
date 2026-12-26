@@ -292,7 +292,8 @@ fn samples_needed(inliers: usize, n: usize, sample: usize, confidence: f64) -> f
     if clean >= 1.0 {
         return 1.0;
     }
-    ((1.0 - confidence.clamp(0.0, 1.0 - 1e-12)).ln() / (1.0 - clean).ln()).max(1.0)
+    // `ln_1p` keeps a tiny share apart from none, which needs endless samples.
+    ((1.0 - confidence.clamp(0.0, 1.0 - 1e-12)).ln() / (-clean).ln_1p()).max(1.0)
 }
 
 /// Finds the model that `problem`'s points agree on best.
@@ -431,4 +432,20 @@ pub(crate) fn search<P: Problem>(
         mask,
         iterations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::samples_needed;
+
+    #[test]
+    fn a_tiny_share_of_inliers_needs_many_samples() {
+        // ln(0.001) / ln(1 - 0.5^4).
+        assert!((samples_needed(50, 100, 4, 0.999) - 107.033).abs() < 1e-3);
+        // 1 - 1e-24 rounds to 1, whose logarithm once made one sample enough.
+        let needed = samples_needed(1, 10_000, 6, 0.999);
+        assert!((needed / 6.907_755e24 - 1.0).abs() < 1e-6, "{needed}");
+        assert_eq!(samples_needed(0, 100, 4, 0.999), f64::INFINITY);
+        assert_eq!(samples_needed(100, 100, 4, 0.999), 1.0);
+    }
 }
