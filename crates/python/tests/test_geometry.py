@@ -107,6 +107,8 @@ def test_triangle_mesh_of_a_cube():
     on_surface = np.minimum(np.abs(sample), np.abs(sample - 1)).min(axis=1)
     assert on_surface.max() < 1e-6 and sample.min() >= 0 and sample.max() <= 1
     np.testing.assert_allclose(sample.mean(axis=0), 0.5, atol=0.05)
+    assert np.array_equal(mesh.sample_points(3000).points, sample)
+    assert not np.array_equal(mesh.sample_points(3000, seed=1).points, sample)
 
     lines = mesh.to_obj().splitlines()
     assert lines[1] == "v 0 0 1" and lines[8] == "f 1 2 4" and len(lines) == 20
@@ -415,7 +417,7 @@ def test_poisson_closes_a_sphere():
     np.testing.assert_allclose(np.linalg.norm(mesh.vertices, axis=1), 1, atol=0.02)
     assert mesh.surface_area == pytest.approx(4 * np.pi, rel=0.01)
     side = np.sum(mesh.compute_face_normals() * mesh.vertices[mesh.faces[:, 0]], axis=1)
-    assert len(np.unique(np.sign(side))) == 1
+    assert np.all(side > 0), "the triangles face inwards"
     with pytest.raises(ValueError, match="^cloud: expected a PointCloud with normals"):
         geometry.poisson(SPHERE.points)
 
@@ -436,6 +438,8 @@ def test_mesh_processing_on_a_sphere():
     half = geometry.simplify_edge_collapse(mesh, 0.5)
     assert 0.4 * len(mesh.faces) < len(half.faces) <= 0.5 * len(mesh.faces)
     assert np.abs(radius(half) - 1).max() < 0.05
+
+    assert np.all(edge_use(half) == 2) and len(half.vertices) == len(np.unique(half.faces))
 
     coarse = geometry.simplify_vertex_clustering(mesh, 0.2)
     assert len(coarse.vertices) < len(mesh.vertices) / 2
@@ -483,6 +487,21 @@ def test_tsdf_fuses_views_of_a_ball():
         volume.integrate(np.ones((48, 64), np.float32), camera, color=color[1:])
     empty = geometry.TSDFVolume(0.02, 0.08)
     assert len(empty.extract_mesh().faces) == 0 and len(empty.extract_point_cloud()) == 0
+
+
+def test_tsdf_integrates_far_depth():
+    camera = np.array([[60.0, 0, 32], [0, 60, 24], [0, 0, 1]])
+    wall = np.full((48, 64), 20.0, np.float32)
+    volume = geometry.TSDFVolume(0.1, 0.4, depth_scale=1.0)
+    volume.integrate(wall, camera)
+    mesh = volume.extract_mesh()
+    assert len(mesh.faces) > 10000
+    np.testing.assert_allclose(mesh.vertices[:, 2], 20, atol=0.05)
+    near = geometry.TSDFVolume(0.1, 0.4, depth_scale=1.0, max_depth=10.0)
+    near.integrate(wall, camera)
+    assert len(near.extract_mesh().faces) == 0
+    with pytest.raises(ValueError, match="^max_depth: "):
+        geometry.TSDFVolume(0.1, 0.4, max_depth=0.0)
 
 
 # In the plane
