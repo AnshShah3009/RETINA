@@ -1,12 +1,16 @@
-//! The joint least-squares problem of calibrating one camera or a stereo pair,
-//! for any lens model.
+//! The joint least-squares problem of calibrating cameras that are fixed to
+//! each other, for any lens model. One camera is the smallest such rig.
 //!
-//! Every residual depends on the cameras and on one view's pose. The poses are
-//! eliminated view by view, so a step costs one 6x6 system per view and one
-//! system in the camera parameters, however many views there are.
+//! Every residual depends on one camera, on its place in the rig and on the
+//! board's pose in one view. The boards are eliminated view by view, so a step
+//! costs one 6x6 system per view and one system in the parameters of the
+//! cameras, however many views there are.
 
+use crate::Lens;
 use crate::project::camera_point_jacobian;
-use cv_core::{CameraIntrinsics, LensModel, Pose};
+use cv_core::{
+    CameraIntrinsics, Distortion, ExtendedDistortion, FisheyeDistortion, LensModel, Pose,
+};
 use nalgebra::{
     DMatrix, DVector, Matrix2x3, Matrix6, Point2, Point3, UnitQuaternion, Vector3, Vector6,
 };
@@ -14,8 +18,8 @@ use rayon::prelude::*;
 
 /// fx, fy, cx, cy and the largest number of lens coefficients.
 pub(crate) const MAX_CAMERA: usize = 4 + 14;
-/// Two cameras and the pose of the second one relative to the first.
-const MAX_PAIR: usize = 2 * MAX_CAMERA + 6;
+/// A camera and its pose in the rig.
+const MAX_BLOCK: usize = MAX_CAMERA + 6;
 
 /// Which camera parameters keep their value.
 #[derive(Debug, Clone, Copy, Default)]
@@ -29,6 +33,21 @@ pub(crate) struct Fixed {
 }
 
 impl Fixed {
+    /// Keeps a known camera, or with `refine` only the coefficients of its lens
+    /// that are zero.
+    pub(crate) fn known<L: LensModel>(lens: &L, refine: bool) -> Self {
+        let mut fixed = Self {
+            focal: !refine,
+            aspect: None,
+            center: !refine,
+            lens: [true; MAX_CAMERA - 4],
+        };
+        for (fixed, c) in fixed.lens.iter_mut().zip(lens.coefficients().as_ref()) {
+            *fixed = !refine || *c == 0.0;
+        }
+        fixed
+    }
+
     /// The free parameters of a camera with a lens of so many coefficients.
     fn free(&self, coefficients: usize) -> Vec<usize> {
         let is_fixed = |parameter: usize| match parameter {
@@ -47,76 +66,156 @@ impl Fixed {
     }
 }
 
-/// What a camera saw: the points of every view, and where they appeared.
-#[derive(Clone, Copy)]
-pub(crate) struct Views<'a> {
-    pub object: &'a [Vec<Point3<f64>>],
-    pub image: &'a [Vec<Point2<f64>>],
+/// What one camera saw in one view.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sight<'a> {
+    pub camera: usize,
+    pub object: &'a [Point3<f64>],
+    pub image: &'a [Point2<f64>],
 }
 
-/// A least-squares problem over shared parameters and one pose per view, with
-/// at most `M` shared parameters.
-trait Problem<const M: usize>: Clone + Sync {
-    fn views(&self) -> usize;
-    /// Number of shared parameters that move.
-    fn free(&self) -> usize;
-    /// Sum of squared pixel errors of one view.
-    fn cost(&self, view: usize) -> f64;
-    fn equations(&self, view: usize) -> View<M>;
-    /// Whether every lens rises by more than `slope` between its points, see
-    /// [`LensModel::rises_within`].
-    fn rises(&self, slope: f64) -> bool;
-    /// The problem after subtracting a step.
-    fn moved(&self, shared: &DVector<f64>, poses: &[Vector6<f64>]) -> Self;
+/// The sights of one camera that saw every view.
+pub(crate) fn sights<'a>(
+    object: &'a [Vec<Point3<f64>>],
+    image: &'a [Vec<Point2<f64>>],
+) -> Vec<Vec<Sight<'a>>> {
+    let views = object.iter().zip(image);
+    views
+        .map(|(object, image)| {
+            vec![Sight {
+                camera: 0,
+                object,
+                image,
+            }]
+        })
+        .collect()
 }
 
-#[derive(Clone)]
-pub(crate) struct Camera<L> {
-    pub intrinsics: CameraIntrinsics,
-    pub lens: L,
+/// Cameras that are fixed to each other, and the boards they saw.
+#[derive(Debug, Clone)]
+pub(crate) struct Rig<E> {
+    pub cameras: Vec<E>,
+    /// From the first camera's frame to that of each camera. The first is the
+    /// identity and stays so.
     pub poses: Vec<Pose>,
+    /// From the board of every view to the first camera.
+    pub boards: Vec<Pose>,
 }
 
-/// One view's part of the normal equations.
-struct View<const M: usize> {
-    /// Shared by shared, shared by pose, pose by pose.
-    cc: [[f64; M]; M],
-    cp: [[f64; 6]; M],
-    pp: Matrix6<f64>,
-    /// `J^T r` by shared parameter and by pose.
-    gc: [f64; M],
-    gp: Vector6<f64>,
+/// What a point costs that is `e` pixels off.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Loss {
+    /// `e^2`
+    Squares,
+    /// `c^2 ln(1 + e^2 / c^2)`, which hardly rises for wrong points.
+    Cauchy(f64),
 }
 
-impl<const M: usize> View<M> {
-    fn new() -> Self {
-        Self {
-            cc: [[0.0; M]; M],
-            cp: [[0.0; 6]; M],
-            pp: Matrix6::zeros(),
-            gc: [0.0; M],
-            gp: Vector6::zeros(),
+impl Loss {
+    fn cost(self, [dx, dy]: [f64; 2]) -> f64 {
+        let squared = dx * dx + dy * dy;
+        match self {
+            Self::Squares => squared,
+            Self::Cauchy(c) => c * c * (squared / (c * c)).ln_1p(),
         }
     }
 
-    /// Adds a residual with its derivatives by the shared parameters from
-    /// number `first` on, and by the pose.
-    fn add(&mut self, r: f64, first: usize, shared: &[f64], pose: &[f64; 6]) {
-        for (a, &c) in shared.iter().enumerate() {
-            let row = &mut self.cc[first + a][first..=first + a];
-            for (out, &other) in row.iter_mut().zip(shared) {
-                *out += c * other;
+    /// The derivative of the cost by the squared error.
+    fn weight(self, [dx, dy]: [f64; 2]) -> f64 {
+        match self {
+            Self::Squares => 1.0,
+            Self::Cauchy(c) => 1.0 / (1.0 + (dx * dx + dy * dy) / (c * c)),
+        }
+    }
+}
+
+/// The free parameters of a camera.
+pub(crate) struct Free {
+    parameters: Vec<usize>,
+    ratio: Option<f64>,
+    /// Number of the camera's first parameter among those of all cameras. Its
+    /// pose in the rig follows the camera's own.
+    first: usize,
+}
+
+/// One camera's part of the normal equations of one view.
+struct Block {
+    first: usize,
+    /// Number of parameters.
+    n: usize,
+    /// Camera by camera, below and on the diagonal, and camera by board.
+    cc: [[f64; MAX_BLOCK]; MAX_BLOCK],
+    cp: [[f64; 6]; MAX_BLOCK],
+    /// `J^T r`.
+    gc: [f64; MAX_BLOCK],
+}
+
+/// One view's part of the normal equations.
+pub(crate) struct View {
+    /// In the order of the cameras.
+    blocks: Vec<Block>,
+    /// Board by board, and its `J^T r`.
+    pp: Matrix6<f64>,
+    gp: Vector6<f64>,
+    weights: Weights,
+}
+
+/// Sums over points, from which the size of the errors follows if some of them
+/// had little weight.
+#[derive(Default)]
+struct Weights {
+    points: f64,
+    /// [`Loss::weight`] and its square.
+    first: f64,
+    second: f64,
+    /// Squared error times squared weight.
+    errors: f64,
+}
+
+impl Weights {
+    fn add(&mut self, weight: f64, [dx, dy]: [f64; 2]) {
+        self.points += 1.0;
+        self.first += weight;
+        self.second += weight * weight;
+        self.errors += weight * weight * (dx * dx + dy * dy);
+    }
+
+    /// What the inverse of the weighted normal equations must be multiplied
+    /// with to be the covariance of the result, from Huber's formula for
+    /// M-estimators (Robust Statistics, section 7.6). `excess` is the number of
+    /// residuals beyond that of parameters. For least squares this is the mean
+    /// squared residual.
+    fn variance(views: &[View], excess: f64) -> f64 {
+        let sum = |part: fn(&Self) -> f64| views.iter().map(|v| part(&v.weights)).sum::<f64>();
+        let points = sum(|w| w.points);
+        // The derivative of a weighted error by the error, averaged over both
+        // axes, is the square of the weight for both kinds of `Loss`.
+        let slope = sum(|w| w.second) / points;
+        sum(|w| w.errors) / excess * (sum(|w| w.first) / points) / (slope * slope)
+    }
+}
+
+impl View {
+    /// Adds a residual with its derivatives by the last block's camera and by
+    /// the board's pose.
+    #[inline]
+    fn add(&mut self, r: f64, camera: &[f64], board: &[f64; 6]) {
+        if let Some(block) = self.blocks.last_mut() {
+            for (a, &c) in camera.iter().enumerate() {
+                for (out, &other) in block.cc[a][..=a].iter_mut().zip(camera) {
+                    *out += c * other;
+                }
+                for (out, &p) in block.cp[a].iter_mut().zip(board) {
+                    *out += c * p;
+                }
+                block.gc[a] += c * r;
             }
-            for (out, &p) in self.cp[first + a].iter_mut().zip(pose) {
-                *out += c * p;
-            }
-            self.gc[first + a] += c * r;
         }
         for a in 0..6 {
             for b in 0..6 {
-                self.pp[(a, b)] += pose[a] * pose[b];
+                self.pp[(a, b)] += board[a] * board[b];
             }
-            self.gp[a] += pose[a] * r;
+            self.gp[a] += board[a] * r;
         }
     }
 }
@@ -138,8 +237,8 @@ fn by_pose(by_point: &Matrix2x3<f64>, turned: &Vector3<f64>) -> [[f64; 6]; 2] {
     })
 }
 
-/// A camera without poses.
-#[derive(Clone)]
+/// A camera with a lens.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Eye<L> {
     pub intrinsics: CameraIntrinsics,
     pub lens: L,
@@ -150,6 +249,14 @@ struct Pixel {
     residual: [f64; 2],
     by_camera: [[f64; MAX_CAMERA]; 2],
     by_point: Matrix2x3<f64>,
+}
+
+impl Pixel {
+    fn scale(&mut self, by: f64) {
+        self.residual = self.residual.map(|r| r * by);
+        self.by_camera = self.by_camera.map(|row| row.map(|d| d * by));
+        self.by_point *= by;
+    }
 }
 
 impl<L: LensModel> Eye<L> {
@@ -194,32 +301,6 @@ impl<L: LensModel> Eye<L> {
             by_point: camera_point_jacobian(k, &self.lens, pc, x, y),
         })
     }
-
-    fn moved<'a>(
-        &self,
-        free: &[usize],
-        ratio: Option<f64>,
-        step: impl Iterator<Item = &'a f64>,
-    ) -> Self {
-        let mut k = self.intrinsics;
-        let mut coefficients = self.lens.coefficients();
-        for (&parameter, step) in free.iter().zip(step) {
-            match parameter {
-                0 => k.fx -= step,
-                1 => k.fy -= step,
-                2 => k.cx -= step,
-                3 => k.cy -= step,
-                i => coefficients.as_mut()[i - 4] -= step,
-            }
-        }
-        if let Some(ratio) = ratio {
-            k.fx = ratio * k.fy;
-        }
-        Self {
-            intrinsics: k,
-            lens: L::from_coefficients(coefficients),
-        }
-    }
 }
 
 fn moved_pose(pose: &Pose, step: &Vector6<f64>) -> Pose {
@@ -230,321 +311,455 @@ fn moved_pose(pose: &Pose, step: &Vector6<f64>) -> Pose {
     )
 }
 
-#[derive(Clone)]
-struct Single<'a, L> {
-    eye: Eye<L>,
-    poses: Vec<Pose>,
-    seen: Views<'a>,
-    free: &'a [usize],
-    ratio: Option<f64>,
+/// Where a camera and a board are.
+pub(crate) struct Placed<'a> {
+    /// `None` for the first camera, which the rig is measured from.
+    camera: Option<&'a Pose>,
+    board: &'a Pose,
 }
 
-impl<L: LensModel> Problem<MAX_CAMERA> for Single<'_, L> {
-    fn views(&self) -> usize {
-        self.seen.object.len()
+/// A camera whose parameters can be fitted.
+pub(crate) trait Optics: Clone + Send + Sync {
+    /// Number of coefficients of the lens.
+    fn coefficients(&self) -> usize;
+
+    /// What the points of a board cost.
+    fn cost(&self, from_board: &Pose, sight: &Sight, loss: Loss) -> f64;
+
+    /// Adds the points of a board to a view whose last block is this camera's.
+    fn equations(&self, free: &Free, at: &Placed, sight: &Sight, loss: Loss, out: &mut View);
+
+    /// [`LensModel::rises_within`] of the lens.
+    fn rises_within(&self, radius: f64, slope: f64) -> bool;
+
+    /// The camera after subtracting a step. A fixed aspect ratio holds
+    /// afterwards, also after an empty step.
+    fn moved(&self, free: &Free, step: &[f64]) -> Self;
+}
+
+impl<L: LensModel> Optics for Eye<L> {
+    fn coefficients(&self) -> usize {
+        self.lens.coefficients().as_ref().len()
     }
 
-    fn free(&self) -> usize {
-        self.free.len()
+    fn cost(&self, from_board: &Pose, sight: &Sight, loss: Loss) -> f64 {
+        let points = sight.object.iter().zip(sight.image);
+        points
+            .filter_map(|(p, q)| {
+                self.error(
+                    &(from_board.rotation * p.coords + from_board.translation),
+                    q,
+                )
+            })
+            .map(|error| loss.cost(error))
+            .sum()
     }
 
-    fn cost(&self, view: usize) -> f64 {
-        view_cost(&self.eye, &self.poses[view], self.seen, view)
-    }
-
-    fn equations(&self, view: usize) -> View<MAX_CAMERA> {
-        let mut out = View::new();
-        let pose = &self.poses[view];
-        let rotation = pose.rotation_matrix();
-        for (p, q) in self.seen.object[view].iter().zip(&self.seen.image[view]) {
+    fn equations(&self, free: &Free, at: &Placed, sight: &Sight, loss: Loss, out: &mut View) {
+        let rotation = at.board.rotation_matrix();
+        let in_rig = at.camera.map(|pose| (pose.rotation_matrix(), pose));
+        let n = free.parameters.len();
+        for (p, q) in sight.object.iter().zip(sight.image) {
             let turned = rotation * p.coords;
-            let pc = turned + pose.translation;
-            let Some(pixel) = self.eye.pixel(&pc, q, self.free, self.ratio) else {
+            let in_first = turned + at.board.translation;
+            let moved = in_rig.map(|(rotation, pose)| (rotation, rotation * in_first, pose));
+            let pc = moved.map_or(in_first, |(_, turned, pose)| turned + pose.translation);
+            let Some(mut pixel) = self.pixel(&pc, q, &free.parameters, free.ratio) else {
                 continue;
             };
-            let by_pose = by_pose(&pixel.by_point, &turned);
+            let weight = loss.weight(pixel.residual);
+            out.weights.add(weight, pixel.residual);
+            if matches!(loss, Loss::Cauchy(_)) {
+                pixel.scale(weight.sqrt());
+            }
+            // All cameras but the first see the board's pose through the rig.
+            let (by_board, by_rig) = match &moved {
+                None => (by_pose(&pixel.by_point, &turned), None),
+                Some((rotation, in_camera, _)) => (
+                    by_pose(&(pixel.by_point * rotation), &turned),
+                    Some(by_pose(&pixel.by_point, in_camera)),
+                ),
+            };
             for i in 0..2 {
-                let by_camera = &pixel.by_camera[i][..self.free.len()];
-                out.add(pixel.residual[i], 0, by_camera, &by_pose[i]);
+                let mut by_camera = [0.0; MAX_BLOCK];
+                let mut used = n;
+                by_camera[..n].copy_from_slice(&pixel.by_camera[i][..n]);
+                if let Some(by_rig) = &by_rig {
+                    by_camera[n..n + 6].copy_from_slice(&by_rig[i]);
+                    used += 6;
+                }
+                out.add(pixel.residual[i], &by_camera[..used], &by_board[i]);
             }
         }
-        out
     }
 
-    fn rises(&self, slope: f64) -> bool {
-        let radius = farthest(self.seen.object, |view| self.poses[view]);
-        self.eye.lens.rises_within(radius, slope)
+    fn rises_within(&self, radius: f64, slope: f64) -> bool {
+        self.lens.rises_within(radius, slope)
     }
 
-    fn moved(&self, shared: &DVector<f64>, poses: &[Vector6<f64>]) -> Self {
+    fn moved(&self, free: &Free, step: &[f64]) -> Self {
+        let mut k = self.intrinsics;
+        let mut coefficients = self.lens.coefficients();
+        for (&parameter, step) in free.parameters.iter().zip(step) {
+            match parameter {
+                0 => k.fx -= step,
+                1 => k.fy -= step,
+                2 => k.cx -= step,
+                3 => k.cy -= step,
+                i => coefficients.as_mut()[i - 4] -= step,
+            }
+        }
+        if let Some(ratio) = free.ratio {
+            k.fx = ratio * k.fy;
+        }
         Self {
-            eye: self.eye.moved(self.free, self.ratio, shared.iter()),
-            poses: move_all(&self.poses, poses),
-            ..*self
+            intrinsics: k,
+            lens: L::from_coefficients(coefficients),
         }
     }
 }
 
-/// The largest distance from the axis of the points of the views, whose poses
-/// are `pose`, at depth one.
-fn farthest(object: &[Vec<Point3<f64>>], pose: impl Fn(usize) -> Pose) -> f64 {
-    let mut farthest = 0.0f64;
-    for (view, points) in object.iter().enumerate() {
-        let pose = pose(view);
-        let rotation = pose.rotation_matrix();
-        for p in points {
-            let pc = rotation * p.coords + pose.translation;
-            if pc.z.abs() > 1e-12 {
-                farthest = farthest.max((pc.x * pc.x + pc.y * pc.y) / (pc.z * pc.z));
-            }
+/// A camera of a rig whose lens models differ.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AnyEye {
+    /// The five coefficients that most lenses need, which are faster alone.
+    Plain(Eye<Distortion>),
+    Perspective(Eye<ExtendedDistortion>),
+    Fisheye(Eye<FisheyeDistortion>),
+}
+
+impl AnyEye {
+    pub(crate) fn new(intrinsics: CameraIntrinsics, lens: Lens, fixed: &Fixed) -> Self {
+        let plain = |lens: ExtendedDistortion| {
+            (lens.as_brown_conrady()).filter(|_| fixed.lens[5..].iter().all(|&fixed| fixed))
+        };
+        match lens {
+            Lens::Perspective(lens) => match plain(lens) {
+                Some(lens) => Self::Plain(Eye { intrinsics, lens }),
+                None => Self::Perspective(Eye { intrinsics, lens }),
+            },
+            Lens::Fisheye(lens) => Self::Fisheye(Eye { intrinsics, lens }),
         }
     }
-    farthest.sqrt()
+
+    pub(crate) fn camera(&self) -> (CameraIntrinsics, Lens) {
+        match self {
+            Self::Plain(eye) => (eye.intrinsics, eye.lens.into()),
+            Self::Perspective(eye) => (eye.intrinsics, eye.lens.into()),
+            Self::Fisheye(eye) => (eye.intrinsics, eye.lens.into()),
+        }
+    }
 }
 
-fn view_cost<L: LensModel>(eye: &Eye<L>, pose: &Pose, seen: Views, view: usize) -> f64 {
-    let points = seen.object[view].iter().zip(&seen.image[view]);
-    points
-        .filter_map(|(p, q)| eye.error(&(pose.rotation * p.coords + pose.translation), q))
-        .map(|[dx, dy]| dx * dx + dy * dy)
-        .sum()
-}
-
-fn move_all(poses: &[Pose], steps: &[Vector6<f64>]) -> Vec<Pose> {
-    let steps = poses.iter().zip(steps);
-    steps.map(|(pose, step)| moved_pose(pose, step)).collect()
-}
-
-/// Two cameras that saw the same boards at the same time.
-#[derive(Clone)]
-pub(crate) struct Pair<L> {
-    pub left: Eye<L>,
-    pub right: Eye<L>,
-    /// From the left camera's frame to the right one's.
-    pub right_from_left: Pose,
-    /// From the board of every view to the left camera.
-    pub poses: Vec<Pose>,
-}
-
-#[derive(Clone)]
-struct Double<'a, L> {
-    pair: Pair<L>,
-    seen: [Views<'a>; 2],
-    /// Free parameters and aspect ratio of each camera.
-    free: [(&'a [usize], Option<f64>); 2],
-}
-
-/// Shared parameters: the left camera, the right camera, the pose between.
-impl<L: LensModel> Problem<MAX_PAIR> for Double<'_, L> {
-    fn views(&self) -> usize {
-        self.pair.poses.len()
+impl Optics for AnyEye {
+    fn coefficients(&self) -> usize {
+        match self {
+            Self::Plain(eye) => eye.coefficients(),
+            Self::Perspective(eye) => eye.coefficients(),
+            Self::Fisheye(eye) => eye.coefficients(),
+        }
     }
 
-    fn free(&self) -> usize {
-        self.free[0].0.len() + self.free[1].0.len() + 6
+    fn cost(&self, from_board: &Pose, sight: &Sight, loss: Loss) -> f64 {
+        match self {
+            Self::Plain(eye) => eye.cost(from_board, sight, loss),
+            Self::Perspective(eye) => eye.cost(from_board, sight, loss),
+            Self::Fisheye(eye) => eye.cost(from_board, sight, loss),
+        }
     }
 
-    fn cost(&self, view: usize) -> f64 {
-        let pose = &self.pair.poses[view];
-        view_cost(&self.pair.left, pose, self.seen[0], view)
-            + view_cost(
-                &self.pair.right,
-                &self.pair.right_from_left.compose(pose),
-                self.seen[1],
-                view,
-            )
+    fn equations(&self, free: &Free, at: &Placed, sight: &Sight, loss: Loss, out: &mut View) {
+        match self {
+            Self::Plain(eye) => eye.equations(free, at, sight, loss, out),
+            Self::Perspective(eye) => eye.equations(free, at, sight, loss, out),
+            Self::Fisheye(eye) => eye.equations(free, at, sight, loss, out),
+        }
     }
 
-    fn equations(&self, view: usize) -> View<MAX_PAIR> {
-        let mut out = View::new();
-        let pose = &self.pair.poses[view];
-        let rotation = pose.rotation_matrix();
-        let between = self.pair.right_from_left.rotation_matrix();
-        let sides = [&self.pair.left, &self.pair.right];
-        for (side, eye) in sides.into_iter().enumerate() {
-            let (free, ratio) = self.free[side];
-            let first = if side == 0 { 0 } else { self.free[0].0.len() };
-            let seen = self.seen[side];
-            for (p, q) in seen.object[view].iter().zip(&seen.image[view]) {
-                let turned = rotation * p.coords;
-                let in_left = turned + pose.translation;
-                let in_right = between * in_left;
-                let pc = match side {
-                    0 => in_left,
-                    _ => in_right + self.pair.right_from_left.translation,
+    fn rises_within(&self, radius: f64, slope: f64) -> bool {
+        match self {
+            Self::Plain(eye) => eye.rises_within(radius, slope),
+            Self::Perspective(eye) => eye.rises_within(radius, slope),
+            Self::Fisheye(eye) => eye.rises_within(radius, slope),
+        }
+    }
+
+    fn moved(&self, free: &Free, step: &[f64]) -> Self {
+        match self {
+            Self::Plain(eye) => Self::Plain(eye.moved(free, step)),
+            Self::Perspective(eye) => Self::Perspective(eye.moved(free, step)),
+            Self::Fisheye(eye) => Self::Fisheye(eye.moved(free, step)),
+        }
+    }
+}
+
+/// What the parameters of a rig are fitted to.
+struct Problem<'a> {
+    /// By view, in the order of the cameras.
+    sights: &'a [Vec<Sight<'a>>],
+    free: Vec<Free>,
+    /// Number of free parameters of all cameras and of their poses.
+    n: usize,
+    loss: Loss,
+}
+
+impl<'a> Problem<'a> {
+    fn new<E: Optics>(
+        cameras: &[E],
+        sights: &'a [Vec<Sight<'a>>],
+        fixed: &[Fixed],
+        loss: Loss,
+    ) -> Self {
+        let mut n = 0;
+        let free = cameras.iter().zip(fixed).enumerate();
+        let free = free
+            .map(|(i, (camera, fixed))| {
+                let free = Free {
+                    parameters: fixed.free(camera.coefficients()),
+                    ratio: fixed.ratio(),
+                    first: n,
                 };
-                let Some(pixel) = eye.pixel(&pc, q, free, ratio) else {
-                    continue;
-                };
-                // The right camera sees the board's pose through the rig.
-                let (by_board, by_rig) = match side {
-                    0 => (by_pose(&pixel.by_point, &turned), None),
-                    _ => (
-                        by_pose(&(pixel.by_point * between), &turned),
-                        Some(by_pose(&pixel.by_point, &in_right)),
-                    ),
-                };
-                for i in 0..2 {
-                    let mut shared = [0.0; MAX_CAMERA + 6];
-                    let mut n = free.len();
-                    shared[..n].copy_from_slice(&pixel.by_camera[i][..n]);
-                    if let Some(by_rig) = &by_rig {
-                        shared[n..n + 6].copy_from_slice(&by_rig[i]);
-                        n += 6;
+                n += free.parameters.len() + if i == 0 { 0 } else { 6 };
+                free
+            })
+            .collect();
+        Self {
+            sights,
+            free,
+            n,
+            loss,
+        }
+    }
+
+    fn cost<E: Optics>(&self, rig: &Rig<E>) -> f64 {
+        let costs: Vec<f64> = (self.sights.par_iter().zip(&rig.boards))
+            .map(|(sights, board)| {
+                let costs = sights.iter().map(|sight| {
+                    let camera = &rig.cameras[sight.camera];
+                    match sight.camera {
+                        0 => camera.cost(board, sight, self.loss),
+                        i => camera.cost(&rig.poses[i].compose(board), sight, self.loss),
                     }
-                    out.add(pixel.residual[i], first, &shared[..n], &by_board[i]);
+                });
+                costs.sum()
+            })
+            .collect();
+        costs.iter().sum()
+    }
+
+    fn equations<E: Optics>(&self, rig: &Rig<E>) -> Vec<View> {
+        (self.sights.par_iter().zip(&rig.boards))
+            .map(|(sights, board)| {
+                let mut out = View {
+                    blocks: Vec::with_capacity(sights.len()),
+                    pp: Matrix6::zeros(),
+                    gp: Vector6::zeros(),
+                    weights: Weights::default(),
+                };
+                for sight in sights {
+                    let i = sight.camera;
+                    let free = &self.free[i];
+                    out.blocks.push(Block {
+                        first: free.first,
+                        n: free.parameters.len() + if i == 0 { 0 } else { 6 },
+                        cc: [[0.0; MAX_BLOCK]; MAX_BLOCK],
+                        cp: [[0.0; 6]; MAX_BLOCK],
+                        gc: [0.0; MAX_BLOCK],
+                    });
+                    let camera = (i > 0).then(|| &rig.poses[i]);
+                    let at = Placed { camera, board };
+                    rig.cameras[i].equations(free, &at, sight, self.loss, &mut out);
+                }
+                out
+            })
+            .collect()
+    }
+
+    /// The largest distance from its axis, at depth one, of the points that
+    /// each camera saw.
+    fn radii<E>(&self, rig: &Rig<E>) -> Vec<f64> {
+        let mut squared = vec![0.0f64; rig.cameras.len()];
+        for (sights, board) in self.sights.iter().zip(&rig.boards) {
+            for sight in sights {
+                let pose = rig.poses[sight.camera].compose(board);
+                let rotation = pose.rotation_matrix();
+                for p in sight.object {
+                    let pc = rotation * p.coords + pose.translation;
+                    if pc.z.abs() > 1e-12 {
+                        let r2 = (pc.x * pc.x + pc.y * pc.y) / (pc.z * pc.z);
+                        squared[sight.camera] = squared[sight.camera].max(r2);
+                    }
                 }
             }
         }
-        out
+        squared.into_iter().map(f64::sqrt).collect()
     }
 
-    fn rises(&self, slope: f64) -> bool {
-        let Pair { left, right, .. } = &self.pair;
-        let from_board = &self.pair.poses;
-        let left_radius = farthest(self.seen[0].object, |view| from_board[view]);
-        let right_radius = farthest(self.seen[1].object, |view| {
-            self.pair.right_from_left.compose(&from_board[view])
-        });
-        left.lens.rises_within(left_radius, slope) && right.lens.rises_within(right_radius, slope)
+    /// The smallest slope that the lens of each camera may be fitted to, or
+    /// `None` for a lens that is not fitted or that turns back already.
+    fn slopes<E: Optics>(&self, rig: &Rig<E>) -> Vec<Option<f64>> {
+        // A fit often ends at the limit. At zero the lens would stand still at
+        // some radius, and the inverse would be useless around it. The smaller
+        // limit is for starts that ended at the larger one before.
+        const SLOPES: [f64; 2] = [0.02, 0.01];
+        let cameras = rig.cameras.iter().zip(&self.free).zip(self.radii(rig));
+        cameras
+            .map(|((camera, free), radius)| {
+                let fitted = free.parameters.iter().any(|&parameter| parameter >= 4);
+                let mut slopes = SLOPES.into_iter().filter(|_| fitted);
+                slopes.find(|&slope| camera.rises_within(radius, slope))
+            })
+            .collect()
     }
 
-    fn moved(&self, shared: &DVector<f64>, poses: &[Vector6<f64>]) -> Self {
-        let [(left, left_ratio), (right, right_ratio)] = self.free;
-        let (l, r) = (left.len(), right.len());
-        let rig = Vector6::from_iterator(shared.iter().skip(l + r).copied());
-        Self {
-            pair: Pair {
-                left: self.pair.left.moved(left, left_ratio, shared.iter()),
-                right: (self.pair.right).moved(right, right_ratio, shared.iter().skip(l)),
-                right_from_left: moved_pose(&self.pair.right_from_left, &rig),
-                poses: move_all(&self.pair.poses, poses),
-            },
-            ..*self
+    /// Whether every lens rises by more than its entry in `least` between its
+    /// points, see [`LensModel::rises_within`].
+    fn rises<E: Optics>(&self, rig: &Rig<E>, least: &[Option<f64>]) -> bool {
+        if least.iter().all(Option::is_none) {
+            return true;
         }
+        let mut cameras = rig.cameras.iter().zip(self.radii(rig)).zip(least);
+        cameras.all(|((camera, radius), least)| {
+            least.is_none_or(|slope| camera.rises_within(radius, slope))
+        })
+    }
+
+    /// The rig after subtracting a step.
+    fn moved<E: Optics>(&self, rig: &Rig<E>, step: &Step) -> Rig<E> {
+        let mut moved = rig.clone();
+        for (i, free) in self.free.iter().enumerate() {
+            let step = &step.cameras.as_slice()[free.first..];
+            moved.cameras[i] = rig.cameras[i].moved(free, step);
+            if i > 0 {
+                let step = Vector6::from_column_slice(&step[free.parameters.len()..][..6]);
+                moved.poses[i] = moved_pose(&rig.poses[i], &step);
+            }
+        }
+        for (board, step) in moved.boards.iter_mut().zip(&step.boards) {
+            *board = moved_pose(board, step);
+        }
+        moved
     }
 }
 
-/// Minimises the reprojection error from `start` with Levenberg-Marquardt.
-/// Never returns a camera that fits worse than `start`, nor one whose lens
-/// turns back between the points, or nearly so, unless that of `start` does.
+/// Minimises the reprojection error from `rig` with Levenberg-Marquardt, over
+/// the boards, the poses in the rig, and what `fixed` leaves free of each
+/// camera. Never returns a rig that fits worse than the one given, nor a fitted
+/// lens that turns back between the points, or nearly so, unless it did before.
 ///
-/// The number of poses and of views, and of points in each view, must agree.
-pub(crate) fn minimize<L: LensModel>(
-    start: Camera<L>,
-    seen: Views,
-    fixed: &Fixed,
+/// `sights` holds what was seen in every view, in the order of the cameras. A
+/// sight must have as many pixels as points.
+pub(crate) fn minimize<E: Optics>(
+    mut rig: Rig<E>,
+    sights: &[Vec<Sight>],
+    fixed: &[Fixed],
+    loss: Loss,
     max_iters: usize,
-) -> Camera<L> {
-    let free = fixed.free(start.lens.coefficients().as_ref().len());
-    let ratio = fixed.ratio();
-    let mut intrinsics = start.intrinsics;
-    if let Some(ratio) = ratio {
-        intrinsics.fx = ratio * intrinsics.fy;
+) -> Rig<E> {
+    let problem = Problem::new(&rig.cameras, sights, fixed, loss);
+    for (camera, free) in rig.cameras.iter_mut().zip(&problem.free) {
+        *camera = camera.moved(free, &[]);
     }
-    let problem = Single {
-        eye: Eye {
-            intrinsics,
-            lens: start.lens,
-        },
-        poses: start.poses,
-        seen,
-        free: &free,
-        ratio,
-    };
-    let best = solve(problem, max_iters);
-    Camera {
-        intrinsics: best.eye.intrinsics,
-        lens: best.eye.lens,
-        poses: best.poses,
-    }
+    solve(rig, &problem, max_iters)
 }
 
-/// [`minimize`] for a pair of cameras, over all poses, the pose between the
-/// cameras and what `fixed` leaves free of the left and of the right camera.
-pub(crate) fn minimize_pair<L: LensModel>(
-    mut start: Pair<L>,
-    seen: [Views; 2],
-    fixed: [&Fixed; 2],
-    max_iters: usize,
-) -> Pair<L> {
-    let coefficients = start.left.lens.coefficients().as_ref().len();
-    let free = fixed.map(|fixed| fixed.free(coefficients));
-    let ratio = fixed.map(Fixed::ratio);
-    for (eye, ratio) in [&mut start.left, &mut start.right].into_iter().zip(ratio) {
-        if let Some(ratio) = ratio {
-            eye.intrinsics.fx = ratio * eye.intrinsics.fy;
-        }
-    }
-    let problem = Double {
-        pair: start,
-        seen,
-        free: [(&free[0], ratio[0]), (&free[1], ratio[1])],
-    };
-    solve(problem, max_iters).pair
+/// How uncertain a camera is.
+pub(crate) struct Spread {
+    /// Standard deviation of fx, fy, cx, cy and the coefficients of the lens,
+    /// zero for a fixed one and infinite where the points do not determine it.
+    pub camera: [f64; MAX_CAMERA],
+    /// Covariance of a turn and a shift of the camera's pose in the rig, in
+    /// the camera's frame.
+    pub pose: Matrix6<f64>,
 }
 
-fn total_cost<const M: usize>(problem: &impl Problem<M>) -> f64 {
-    let costs: Vec<f64> = (0..problem.views())
-        .into_par_iter()
-        .map(|view| problem.cost(view))
-        .collect();
-    costs.iter().sum()
+/// The uncertainty of every camera of a rig that [`minimize`] returned, from
+/// the errors that are left.
+pub(crate) fn spread<E: Optics>(
+    rig: &Rig<E>,
+    sights: &[Vec<Sight>],
+    fixed: &[Fixed],
+    loss: Loss,
+) -> Vec<Spread> {
+    let problem = Problem::new(&rig.cameras, sights, fixed, loss);
+    let n = problem.n;
+    let views = problem.equations(rig);
+    let points: usize = sights
+        .iter()
+        .flatten()
+        .map(|sight| sight.object.len())
+        .sum();
+    // Residuals beyond what the parameters can absorb.
+    let excess = (2 * points) as f64 - (n + 6 * sights.len()) as f64;
+    let covariance = (excess > 0.0)
+        .then(|| Some(reduce(&views, n, 0.0)?.inverse() * Weights::variance(&views, excess)))
+        .flatten()
+        .unwrap_or_else(|| DMatrix::from_diagonal_element(n, n, f64::INFINITY));
+    let cameras = problem.free.iter().enumerate();
+    cameras
+        .map(|(i, free)| {
+            let mut camera = [0.0; MAX_CAMERA];
+            for (a, &parameter) in free.parameters.iter().enumerate() {
+                let i = free.first + a;
+                camera[parameter] = covariance[(i, i)].sqrt();
+            }
+            if let Some(ratio) = free.ratio {
+                camera[0] = ratio * camera[1];
+            }
+            let first = free.first + free.parameters.len();
+            let pose = match i {
+                0 => Matrix6::zeros(),
+                _ => covariance.fixed_view::<6, 6>(first, first).into_owned(),
+            };
+            Spread { camera, pose }
+        })
+        .collect()
 }
 
 /// The minimum downhill of `start`. The rational model often fits noise best
 /// with a pole between the points; then the way down is walked again without
 /// the steps to such lenses.
-fn solve<const M: usize, P: Problem<M>>(start: P, max_iters: usize) -> P {
-    // The second way often ends at the limit. At zero the lens would stand
-    // still at some radius, and the inverse would be useless around it. The
-    // smaller limit is for starts that ended at the larger one before.
-    const SLOPES: [f64; 2] = [0.02, 0.01];
-    let found = descend(start.clone(), max_iters, None);
-    if found.rises(SLOPES[0]) {
+fn solve<E: Optics>(start: Rig<E>, problem: &Problem, max_iters: usize) -> Rig<E> {
+    let found = descend(start.clone(), problem, max_iters, &[]);
+    let least = problem.slopes(&start);
+    if problem.rises(&found, &least) {
         return found;
     }
-    match SLOPES.into_iter().find(|&slope| start.rises(slope)) {
-        Some(slope) => descend(start, max_iters, Some(slope)),
-        None => found,
-    }
+    descend(start, problem, max_iters, &least)
 }
 
-/// `least` is the smallest slope of a lens that a step may lead to.
-fn descend<const M: usize, P: Problem<M>>(
-    mut problem: P,
+/// `least` is what [`Problem::rises`] asks of every step. Empty, it allows all.
+fn descend<E: Optics>(
+    mut rig: Rig<E>,
+    problem: &Problem,
     max_iters: usize,
-    least: Option<f64>,
-) -> P {
-    let n = problem.free();
-    let mut cost = total_cost(&problem);
+    least: &[Option<f64>],
+) -> Rig<E> {
+    let mut cost = problem.cost(&rig);
     // Nielsen's damping: a step as good as predicted divides it by up to
     // three, and repeated failures raise it ever faster. Fixed factors make
     // every second step fail in the long valleys of calibration problems.
     let mut lambda = 1e-3;
     let mut raise = 2.0;
-    let mut equations: Vec<View<M>> = Vec::new();
+    let mut equations: Vec<View> = Vec::new();
     for _ in 0..max_iters {
         if cost <= 1e-24 || lambda > 1e12 {
             break;
         }
         if equations.is_empty() {
-            equations = (0..problem.views())
-                .into_par_iter()
-                .map(|view| problem.equations(view))
-                .collect();
+            equations = problem.equations(&rig);
         }
-        let Some(step) = step(&equations, n, lambda) else {
+        let Some(step) = step(&equations, problem.n, lambda) else {
             lambda *= raise;
             raise *= 2.0;
             continue;
         };
-        let next = problem.moved(&step.shared, &step.poses);
-        let next_cost = total_cost(&next);
+        let next = problem.moved(&rig, &step);
+        let next_cost = problem.cost(&next);
         let converged = step.size <= 1e-20 * cost;
-        if next_cost < cost && least.is_none_or(|slope| next.rises(slope)) {
+        if next_cost < cost && problem.rises(&next, least) {
             let gain = (cost - next_cost) / step.predicted;
-            problem = next;
+            rig = next;
             cost = next_cost;
             lambda = (lambda * (1.0 - (2.0 * gain - 1.0).powi(3)).max(1.0 / 3.0)).max(1e-15);
             raise = 2.0;
@@ -557,80 +772,161 @@ fn descend<const M: usize, P: Problem<M>>(
             break;
         }
     }
-    problem
+    rig
 }
 
 struct Step {
-    shared: DVector<f64>,
-    poses: Vec<Vector6<f64>>,
+    /// By parameter of the cameras and their poses.
+    cameras: DVector<f64>,
+    boards: Vec<Vector6<f64>>,
     /// Squared pixels that the step moves the parameters by, one at a time.
     size: f64,
     /// The decrease of the cost if the problem were linear.
     predicted: f64,
 }
 
-/// The damped step, or `None` when the damping is too small to make the system
-/// definite.
-fn step<const M: usize>(views: &[View<M>], n: usize, lambda: f64) -> Option<Step> {
+/// `V^-1 W^T` by block and `V^-1 g` of one view, for its board's block V.
+type Eliminated = (Vec<[Vector6<f64>; MAX_BLOCK]>, Vector6<f64>);
+
+/// The normal equations after elimination of the boards, in units that make
+/// the diagonal one before it. Pixels, radians and coefficients of r^6 differ
+/// by many orders of magnitude.
+struct Reduced {
+    unit: DVector<f64>,
+    /// Below and on the diagonal.
+    matrix: DMatrix<f64>,
+    rhs: DVector<f64>,
+    boards: Vec<Eliminated>,
+    /// Parameters without influence on any pixel.
+    idle: Vec<usize>,
+}
+
+impl Reduced {
+    /// The inverse of the matrix without units. A parameter that takes part in
+    /// a combination of parameters without influence on any pixel gets infinity
+    /// on the diagonal and zero beside it.
+    fn inverse(self) -> DMatrix<f64> {
+        let n = self.unit.len();
+        let mut inverse = DMatrix::<f64>::zeros(n, n);
+        let mut open = vec![false; n];
+        if n > 0 {
+            // The units make rounding errors of about 1e-15.
+            let eigen = self.matrix.symmetric_eigen();
+            for (&value, vector) in eigen
+                .eigenvalues
+                .iter()
+                .zip(eigen.eigenvectors.column_iter())
+            {
+                if value > 1e-12 {
+                    inverse.ger(1.0 / value, &vector, &vector, 1.0);
+                } else {
+                    for (open, v) in open.iter_mut().zip(&vector) {
+                        *open |= v.abs() > 1e-6;
+                    }
+                }
+            }
+        }
+        inverse.component_mul_assign(&(&self.unit * self.unit.transpose()));
+        for i in (0..n).filter(|&i| open[i] || self.idle.contains(&i)) {
+            inverse.row_mut(i).fill(0.0);
+            inverse.column_mut(i).fill(0.0);
+            inverse[(i, i)] = f64::INFINITY;
+        }
+        inverse
+    }
+}
+
+/// Eliminates the boards, or `None` when the damping is too small to make a
+/// board's block definite.
+fn reduce(views: &[View], n: usize, lambda: f64) -> Option<Reduced> {
     let mut diagonal = DVector::<f64>::zeros(n);
-    for view in views {
-        for a in 0..n {
-            diagonal[a] += view.cc[a][a];
+    for block in views.iter().flat_map(|view| &view.blocks) {
+        for a in 0..block.n {
+            diagonal[block.first + a] += block.cc[a][a];
         }
     }
-    // Pixels, radians and coefficients of r^6 differ by many orders of
-    // magnitude; solve in units that make the diagonal one.
     let unit = diagonal.map(|d| if d > 0.0 { 1.0 / d.sqrt() } else { 1.0 });
-    let mut reduced = DMatrix::<f64>::from_diagonal(&DVector::repeat(n, lambda));
+    let mut matrix = DMatrix::<f64>::from_diagonal(&DVector::repeat(n, lambda));
     let mut rhs = DVector::<f64>::zeros(n);
-    let mut eliminated = Vec::with_capacity(views.len());
+    let mut boards = Vec::with_capacity(views.len());
     for view in views {
         let mut pp = view.pp;
         for i in 0..6 {
             pp[(i, i)] += lambda * pp[(i, i)] + 1e-300;
         }
-        // V^-1 W^T and V^-1 g, for this view's pose block V.
         let inverse = pp.cholesky()?.inverse();
-        let solved: Vec<Vector6<f64>> = (0..n)
-            .map(|a| inverse * Vector6::from(view.cp[a]) * unit[a])
-            .collect();
         let gp = inverse * view.gp;
-        for a in 0..n {
-            for b in 0..=a {
-                let w = Vector6::from(view.cp[b]) * unit[b];
-                reduced[(a, b)] += view.cc[a][b] * unit[a] * unit[b] - w.dot(&solved[a]);
+        let mut solved = Vec::with_capacity(view.blocks.len());
+        for row in &view.blocks {
+            let mut by_board = [Vector6::zeros(); MAX_BLOCK];
+            for a in 0..row.n {
+                let (i, w) = (row.first + a, Vector6::from(row.cp[a]));
+                by_board[a] = inverse * w * unit[i];
+                rhs[i] += (row.gc[a] - w.dot(&gp)) * unit[i];
+                for b in 0..=a {
+                    matrix[(i, row.first + b)] += row.cc[a][b] * unit[i] * unit[row.first + b];
+                }
             }
-            rhs[a] += (view.gc[a] - Vector6::from(view.cp[a]).dot(&gp)) * unit[a];
+            solved.push(by_board);
         }
-        eliminated.push((solved, gp));
+        for (x, column) in view.blocks.iter().enumerate() {
+            for b in 0..column.n {
+                let j = column.first + b;
+                let w = Vector6::from(column.cp[b]) * unit[j];
+                for (row, solved) in view.blocks[x..].iter().zip(&solved[x..]) {
+                    let from = if row.first == column.first { b } else { 0 };
+                    for (a, solved) in solved.iter().enumerate().take(row.n).skip(from) {
+                        matrix[(row.first + a, j)] -= w.dot(solved);
+                    }
+                }
+            }
+        }
+        boards.push((solved, gp));
     }
     // A parameter without influence stays where it is.
-    for a in 0..n {
-        if diagonal[a] <= 0.0 {
-            reduced[(a, a)] = 1.0;
-        }
+    let idle: Vec<usize> = (0..n).filter(|&a| diagonal[a] <= 0.0).collect();
+    for &a in &idle {
+        matrix[(a, a)] = 1.0;
     }
+    Some(Reduced {
+        idle,
+        unit,
+        matrix,
+        rhs,
+        boards,
+    })
+}
+
+/// The damped step, or `None` when the damping is too small to make the system
+/// definite.
+fn step(views: &[View], n: usize, lambda: f64) -> Option<Step> {
+    let Reduced {
+        unit,
+        matrix,
+        rhs,
+        boards,
+        ..
+    } = reduce(views, n, lambda)?;
     let scaled = if n == 0 {
         rhs
     } else {
         // Cholesky reads the lower triangle only.
-        reduced.cholesky()?.solve(&rhs)
+        matrix.cholesky()?.solve(&rhs)
     };
     // Each scaled camera parameter has a diagonal of one.
     let mut size = scaled.norm_squared();
     let mut along = 0.0;
-    for view in views {
-        for a in 0..n {
-            along += view.gc[a] * unit[a] * scaled[a];
-        }
-    }
-    let poses: Vec<Vector6<f64>> = eliminated
+    let boards: Vec<Vector6<f64>> = boards
         .iter()
         .zip(views)
         .map(|((solved, gp), view)| {
             let mut step = *gp;
-            for (column, &s) in solved.iter().zip(scaled.iter()) {
-                step -= column * s;
+            for (block, solved) in view.blocks.iter().zip(solved) {
+                for a in 0..block.n {
+                    let i = block.first + a;
+                    step -= solved[a] * scaled[i];
+                    along += block.gc[a] * unit[i] * scaled[i];
+                }
             }
             size += (0..6)
                 .map(|i| view.pp[(i, i)] * step[i] * step[i])
@@ -642,8 +938,8 @@ fn step<const M: usize>(views: &[View<M>], n: usize, lambda: f64) -> Option<Step
     // With `(H + lambda D) s = g` the decrease `2 g.s - s.H s` is this sum.
     let predicted = along + lambda * size;
     size.is_finite().then(|| Step {
-        shared: scaled.component_mul(&unit),
-        poses,
+        cameras: scaled.component_mul(&unit),
+        boards,
         size,
         predicted,
     })
