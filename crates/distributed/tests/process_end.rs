@@ -178,3 +178,46 @@ fn a_forked_child_does_not_release_what_its_parent_holds() {
     assert_eq!(ours.active_slot_count(), 1);
     assert!(region.path().exists());
 }
+
+/// A forked child can attach on its own. Its slot is not one of the parent's,
+/// even if it has the index of a slot the parent held at the time of the fork.
+#[test]
+fn a_forked_child_releases_the_slot_it_takes_itself() {
+    let region = Region::new("fork_attach");
+    // Fork in a process that runs only this test: another thread could hold a
+    // lock that the child needs.
+    if std::env::var(NAME).is_err() {
+        let name = "a_forked_child_releases_the_slot_it_takes_itself";
+        assert!(region.spawn(name).wait().unwrap().success());
+        return;
+    }
+    let path = region.path();
+    let ours = region.attach();
+
+    // SAFETY: no other thread holds a lock here (see above); the child uses only
+    // the region and leaves with `_exit`.
+    let child = unsafe { libc::fork() };
+    assert!(child >= 0);
+    if child == 0 {
+        // Wait until the parent has left.
+        let start = Instant::now();
+        while path.exists() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let status = match ShmCoordinator::new(&region.0, SHM_TOTAL_SIZE) {
+            Ok(own) => {
+                drop(own);
+                i32::from(path.exists())
+            }
+            Err(_) => 2,
+        };
+        // SAFETY: ends the process without running any handler.
+        unsafe { libc::_exit(status) };
+    }
+    drop(ours);
+    let mut status = 0;
+    // SAFETY: waits for our own child and writes to a local variable.
+    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert!(libc::WIFEXITED(status));
+    assert_eq!(libc::WEXITSTATUS(status), 0, "1: the region is still there");
+}
