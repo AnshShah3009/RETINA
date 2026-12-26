@@ -150,7 +150,7 @@ fn empty_and_zero_sized_inputs_give_no_lines() {
 
 // HLINE: cv2.HoughLinesWithAccumulator(img, 1.0, pi/180, 50)
 const HLINE: &[(f32, f32, u32)] = &[
-    (50.0, 1.570_796_4, 100),
+    (50.0, std::f32::consts::FRAC_PI_2, 100),
     (51.0, 1.553_343, 57),
     (49.0, 1.588_249_6, 57),
 ];
@@ -189,7 +189,10 @@ const MULTI_COARSE: &[(f32, f32, u32)] = &[
     (-6.0, 2.443_461, 26),
 ];
 // DASHED: cv2.HoughLinesWithAccumulator(img, 1.0, pi/180, 40)
-const DASHED: &[(f32, f32, u32)] = &[(71.0, 0.785_398_2, 90), (30.0, 1.570_796_4, 81)];
+const DASHED: &[(f32, f32, u32)] = &[
+    (71.0, std::f32::consts::FRAC_PI_4, 90),
+    (30.0, std::f32::consts::FRAC_PI_2, 81),
+];
 // P_HLINE: cv2.HoughLinesP(img, 1.0, pi/180, 50, minLineLength=30, maxLineGap=5)
 const P_HLINE: &[(i32, i32, i32, i32)] = &[(0, 50, 99, 50)];
 // P_MULTI: cv2.HoughLinesP(img, 1.0, pi/180, 20, minLineLength=15, maxLineGap=3)
