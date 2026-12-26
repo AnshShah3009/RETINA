@@ -4,8 +4,8 @@
 //! the nearest neighbours follow the ring, the two smaller eigenvalues are
 //! then a rounding error apart, and a vector inside the plane came back as the
 //! normal: 41325 of 46800 normals of a noise-free tilted ground plane were
-//! more than 5 degrees off. Open3D 0.20 has a largest error below 0.1 degree
-//! on the same points.
+//! more than 5 degrees off. Open3D 0.20 has a largest error of 0.009 degrees on
+//! the same points.
 
 use cv_3d::gpu::point_cloud as pc;
 use nalgebra::{Point3, Rotation3, Vector3};
@@ -34,8 +34,8 @@ fn lidar_ground(tilt: &Rotation3<f64>) -> Vec<Point3<f32>> {
     let mut points = Vec::new();
     for ring in 0..26 {
         let radius = 5.0 + f64::from(ring);
-        for step in 0..900 {
-            let azimuth = (0.4 * f64::from(step)).to_radians();
+        for step in 0..1800 {
+            let azimuth = (0.2 * f64::from(step)).to_radians();
             let p = Point3::new(radius * azimuth.cos(), radius * azimuth.sin(), -1.8);
             points.push((tilt * p).cast::<f32>());
         }
@@ -53,8 +53,8 @@ fn lidar_rings_on_a_plane() {
         let truth = tilt * Vector3::z();
         for (name, normals) in METHODS {
             let worst = worst_angle(&normals(&points, 15), &truth);
-            // The points themselves are rounded to f32.
-            assert!(worst < 0.1, "{name}: {worst} degrees");
+            // The points themselves are rounded to f32: Open3D is 0.009 off.
+            assert!(worst < 0.02, "{name}: {worst} degrees");
         }
     }
 }
