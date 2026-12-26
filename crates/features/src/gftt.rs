@@ -88,6 +88,8 @@ struct Spacing {
 
 impl Spacing {
     fn new(width: usize, height: usize, min_distance: f64) -> Self {
+        // No point is closer than a negative distance.
+        let min_distance = min_distance.max(0.0);
         // A cell need not be larger than the image, whatever the distance.
         let cell = min_distance.max(4.0).min(width.max(height).max(4) as f64);
         let columns = (width as f64 / cell) as usize + 1;
@@ -194,6 +196,8 @@ mod tests {
             ((state >> 16) % m) as f64
         };
         let points: Vec<(f64, f64)> = (0..3000).map(|_| (next(97), next(61))).collect();
+        let mut none = Spacing::new(97, 61, -9.0);
+        assert!(points.iter().all(|&(x, y)| none.accept(x, y)));
         for min_distance in [0.0, 1.0, 2.5, 4.0, 7.3, 40.0, 1e300, f64::INFINITY] {
             let mut spacing = Spacing::new(97, 61, min_distance);
             let mut kept: Vec<(f64, f64)> = Vec::new();
