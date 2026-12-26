@@ -175,7 +175,7 @@ impl Model {
     /// # Errors
     /// [`Error::InvalidInput`] if
     /// - an id occurs twice, or something refers to a camera, image, rig or
-    ///   sensor that does not exist,
+    ///   camera of a rig that does not exist,
     /// - a track names an observation that does not exist or belongs to another
     ///   point,
     /// - the model has rigs or frames but an image is not in exactly one frame,
@@ -183,6 +183,10 @@ impl Model {
     ///   one of the frame, so whoever moves the images must move the frames too,
     /// - the first sensor of a rig, its reference, has another pose than the
     ///   identity.
+    ///
+    /// An observation that names a point which does not exist, or whose track
+    /// lacks it, is no error: tools that drop points leave such observations
+    /// behind, and COLMAP reads and writes them as they are.
     pub fn check(&self) -> Result<()> {
         self.check_references()?;
         self.rigs.iter().try_for_each(check_rig)?;
@@ -243,6 +247,9 @@ impl Model {
                 }
                 if !rig.sensors.iter().any(|s| s.sensor == d.sensor) {
                     return Err(missing("frame", frame.id, "camera on its rig", d.sensor.id));
+                }
+                if !u32::try_from(d.data_id).is_ok_and(|id| images.contains_key(&id)) {
+                    return Err(missing("frame", frame.id, "image", d.data_id));
                 }
                 if camera_of_image.insert(d.data_id, d.sensor.id).is_some() {
                     return Err(Error::InvalidInput(format!(
@@ -324,7 +331,7 @@ fn read_if_present<'a, T>(
     }
 }
 
-fn missing(what: &str, id: u32, target: &str, target_id: u32) -> Error {
+fn missing(what: &str, id: u32, target: &str, target_id: impl std::fmt::Display) -> Error {
     Error::InvalidInput(format!(
         "{what} {id} refers to {target} {target_id}, which does not exist"
     ))

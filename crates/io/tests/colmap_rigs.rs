@@ -192,7 +192,7 @@ fn frames_give_the_poses() {
 #[test]
 fn parts_that_do_not_fit_together_are_errors() {
     type Damage = (&'static str, fn(&mut Model));
-    let damages: [Damage; 12] = [
+    let damages: [Damage; 14] = [
         ("camera 1 occurs twice", |m| m.cameras[1].id = 1),
         ("image 21 occurs twice", |m| m.images[1].id = 21),
         ("point 1 occurs twice", |m| m.points[1].id = 1),
@@ -206,6 +206,15 @@ fn parts_that_do_not_fit_together_are_errors() {
         }),
         ("image 21 is in two frames", |m| {
             m.frames[1].data[0].data_id = 21
+        }),
+        // pycolmap 4.2.1 reads both, but cannot count the observations or write
+        // the model: "The reconstruction object is broken".
+        ("frame 12 refers to image 24", |m| {
+            m.images.pop();
+            m.points.clear();
+        }),
+        ("frame 11 refers to image 4294967317", |m| {
+            m.frames[0].data[0].data_id = (1 << 32) + 21;
         }),
         ("no frame has image 22", |m| {
             m.frames[0].data.pop();
