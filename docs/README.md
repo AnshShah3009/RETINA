@@ -16,7 +16,7 @@
 | [PARITY.md](PARITY.md) | Agreement with OpenCV, Open3D, SciPy and Matplotlib: what matches, how it was measured, known differences |
 | [bug-log.md](bug-log.md) | Every defect fixed, how it was found, and the evidence for the fix |
 | [wgsl_int_div_audit.md](wgsl_int_div_audit.md) | Proof that every integer division in the WGSL shaders has a nonzero divisor |
-| [../GAPS.md](../GAPS.md) | Review findings and their status |
+| [../GAPS.md](../GAPS.md) | What is missing or weaker than the reference libraries today |
 
 ## Performance and evaluation
 

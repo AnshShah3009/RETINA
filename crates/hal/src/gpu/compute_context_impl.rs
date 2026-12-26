@@ -1469,11 +1469,7 @@ impl ComputeContext for GpuContext {
         }
     }
 
-    /// Resize with an explicit interpolation mode.
-    ///
-    /// The plain `resize` above hard-codes bilinear, so a caller could not ask
-    /// for anything else - which is what left the ORB ctx detection path unable
-    /// to reproduce the `Triangle` filtering the CPU pyramid uses.
+    /// Linear, and Lanczos4 for `Cubic` and `Lanczos`.
     fn resize_with<
         T: cv_core::Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
