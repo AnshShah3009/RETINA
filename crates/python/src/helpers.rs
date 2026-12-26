@@ -339,9 +339,16 @@ pub fn lens(name: &str, coefficients: &Bound<'_, PyAny>, fisheye: bool) -> PyRes
     if fisheye {
         return Ok(fisheye_lens(name, coefficients)?.into());
     }
+    Ok(perspective_lens(name, coefficients)?.into())
+}
+
+/// The lens with these coefficients of OpenCV's perspective model.
+pub fn perspective_lens(
+    name: &str,
+    coefficients: &Bound<'_, PyAny>,
+) -> PyResult<ExtendedDistortion> {
     let c = read::<f64>(name, coefficients, "(N,)")?.data;
-    let lens = ExtendedDistortion::from_slice(&c);
-    Ok(lens.map_err(|e| value_error(name, e.to_string()))?.into())
+    ExtendedDistortion::from_slice(&c).map_err(|e| value_error(name, e.to_string()))
 }
 
 /// The lens with these four coefficients of OpenCV's `fisheye` model.

@@ -63,6 +63,8 @@ trait Problem<const M: usize>: Clone + Sync {
     /// Sum of squared pixel errors of one view.
     fn cost(&self, view: usize) -> f64;
     fn equations(&self, view: usize) -> View<M>;
+    /// Whether a lens turns back between the points that it shows.
+    fn folds(&self) -> bool;
     /// The problem after subtracting a step.
     fn moved(&self, shared: &DVector<f64>, poses: &[Vector6<f64>]) -> Self;
 }
@@ -268,6 +270,10 @@ impl<L: LensModel> Problem<MAX_CAMERA> for Single<'_, L> {
         out
     }
 
+    fn folds(&self) -> bool {
+        lens_folds(&self.eye.lens, self.seen.object, |view| self.poses[view])
+    }
+
     fn moved(&self, shared: &DVector<f64>, poses: &[Vector6<f64>]) -> Self {
         Self {
             eye: self.eye.moved(self.free, self.ratio, shared.iter()),
@@ -275,6 +281,27 @@ impl<L: LensModel> Problem<MAX_CAMERA> for Single<'_, L> {
             ..*self
         }
     }
+}
+
+/// Whether the lens turns back closer to the axis than the farthest point of
+/// the views, whose poses are `pose`.
+pub(crate) fn lens_folds<L: LensModel>(
+    lens: &L,
+    object: &[Vec<Point3<f64>>],
+    pose: impl Fn(usize) -> Pose,
+) -> bool {
+    let mut farthest = 0.0f64;
+    for (view, points) in object.iter().enumerate() {
+        let pose = pose(view);
+        let rotation = pose.rotation_matrix();
+        for p in points {
+            let pc = rotation * p.coords + pose.translation;
+            if pc.z.abs() > 1e-12 {
+                farthest = farthest.max((pc.x * pc.x + pc.y * pc.y) / (pc.z * pc.z));
+            }
+        }
+    }
+    lens.folds_within(farthest.sqrt())
 }
 
 fn view_cost<L: LensModel>(eye: &Eye<L>, pose: &Pose, seen: Views, view: usize) -> f64 {
@@ -374,6 +401,15 @@ impl<L: LensModel> Problem<MAX_PAIR> for Double<'_, L> {
         out
     }
 
+    fn folds(&self) -> bool {
+        let Pair { left, right, .. } = &self.pair;
+        let poses = &self.pair.poses;
+        lens_folds(&left.lens, self.seen[0].object, |view| poses[view])
+            || lens_folds(&right.lens, self.seen[1].object, |view| {
+                self.pair.right_from_left.compose(&poses[view])
+            })
+    }
+
     fn moved(&self, shared: &DVector<f64>, poses: &[Vector6<f64>]) -> Self {
         let [(left, left_ratio), (right, right_ratio)] = self.free;
         let (l, r) = (left.len(), right.len());
@@ -391,7 +427,8 @@ impl<L: LensModel> Problem<MAX_PAIR> for Double<'_, L> {
 }
 
 /// Minimises the reprojection error from `start` with Levenberg-Marquardt.
-/// Never returns a camera that fits worse than `start`.
+/// Never returns a camera that fits worse than `start`, nor one whose lens
+/// turns back between the points unless that of `start` does.
 ///
 /// The number of poses and of views, and of points in each view, must agree.
 pub(crate) fn minimize<L: LensModel>(
@@ -456,7 +493,18 @@ fn total_cost<const M: usize>(problem: &impl Problem<M>) -> f64 {
     costs.iter().sum()
 }
 
-fn solve<const M: usize, P: Problem<M>>(mut problem: P, max_iters: usize) -> P {
+/// The minimum downhill of `start`. The rational model often fits noise best
+/// with a pole between the points; then the way down is walked again without
+/// the steps to such lenses.
+fn solve<const M: usize, P: Problem<M>>(start: P, max_iters: usize) -> P {
+    let found = descend(start.clone(), max_iters, true);
+    if !found.folds() || start.folds() {
+        return found;
+    }
+    descend(start, max_iters, false)
+}
+
+fn descend<const M: usize, P: Problem<M>>(mut problem: P, max_iters: usize, may_fold: bool) -> P {
     let n = problem.free();
     let mut cost = total_cost(&problem);
     // Nielsen's damping: a step as good as predicted divides it by up to
@@ -483,7 +531,7 @@ fn solve<const M: usize, P: Problem<M>>(mut problem: P, max_iters: usize) -> P {
         let next = problem.moved(&step.shared, &step.poses);
         let next_cost = total_cost(&next);
         let converged = step.size <= 1e-20 * cost;
-        if next_cost < cost {
+        if next_cost < cost && (may_fold || !next.folds()) {
             let gain = (cost - next_cost) / step.predicted;
             problem = next;
             cost = next_cost;

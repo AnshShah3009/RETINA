@@ -4,7 +4,10 @@ use crate::essential_fundamental::*;
 use crate::new_camera::{fisheye_new_camera_matrix, ideal, require_camera, turned};
 use crate::new_camera::{undistorted_border, valid_part};
 use crate::pattern::find_chessboard_corners;
-use cv_core::{CameraIntrinsics, Distortion, Error, FisheyeDistortion, LensModel, Pose, Rect};
+use cv_core::{
+    CameraIntrinsics, Distortion, Error, ExtendedDistortion, FisheyeDistortion, LensModel, Pose,
+    Rect,
+};
 use image::GrayImage;
 use nalgebra::{Matrix3, Matrix3x4, Matrix4, Point2, Point3, UnitQuaternion, Vector3};
 use std::path::Path;
@@ -129,20 +132,8 @@ pub fn stereo_calibrate_lens<L: LensModel>(
             right_image_points.len()
         )));
     }
-    for (view, object) in object_points.iter().enumerate() {
-        let images = [&left_image_points[view], &right_image_points[view]];
-        let same = images.iter().all(|image| image.len() == object.len());
-        let finite = object
-            .iter()
-            .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.abs() <= 1e-9)
-            && (images.iter().copied().flatten()).all(|p| p.x.is_finite() && p.y.is_finite());
-        if object.len() < 4 || !same || !finite {
-            return Err(Error::InvalidInput(format!(
-                "stereo_calibrate_lens: view {view} needs at least four finite points with \
-                 z = 0, each seen by both cameras"
-            )));
-        }
-    }
+    check_views(object_points, left_image_points, least)?;
+    check_views(object_points, right_image_points, least)?;
 
     let sides = [(left, left_image_points), (right, right_image_points)];
     let mut cameras = Vec::with_capacity(2);
@@ -169,6 +160,69 @@ pub fn stereo_calibrate_lens<L: LensModel>(
     let (Some(right), Some(left)) = (cameras.pop(), cameras.pop()) else {
         unreachable!("two cameras went in");
     };
+    calibrate_pair(
+        object_points,
+        [left_image_points, right_image_points],
+        [left, right],
+        [&fixed[0], &fixed[1]],
+    )
+}
+
+/// [`stereo_calibrate_lens`] with the choice of what is fitted of each camera,
+/// left and right, which is that of [`calibrate_camera_extended`]: with or
+/// without a camera to start from, and with any of the 14 coefficients free or
+/// fixed.
+///
+/// First calibrates each camera on its own, then both together with the one
+/// pose between them. Needs at least three views, or one if both cameras have an
+/// initial one.
+///
+/// ```
+/// use cv_calib3d::{
+///     ExtendedCalibrationOptions, generate_chessboard_object_points,
+///     project_points_with_distortion, stereo_calibrate_extended,
+/// };
+/// use cv_core::{CameraIntrinsics, ExtendedDistortion, Pose};
+/// use nalgebra::{Rotation3, Vector3};
+///
+/// let k = CameraIntrinsics::new(500.0, 505.0, 322.0, 238.0, 640, 480);
+/// let lens = ExtendedDistortion::from_slice(&[0.9, 0.3, 0.0, 0.0, 0.02, 1.2, 0.5, 0.08]).unwrap();
+/// let pose = |r: [f64; 3], t: [f64; 3]| {
+///     Pose::new(Rotation3::from_scaled_axis(r.into()).into_inner(), Vector3::from(t))
+/// };
+/// let right_from_left = pose([0.0, 0.05, 0.0], [-0.1, 0.0, 0.0]);
+/// let board = generate_chessboard_object_points((9, 6), 0.05);
+/// let (mut left, mut right) = (Vec::new(), Vec::new());
+/// for r in [[0.3, 0.1, 0.0], [-0.3, 0.2, 0.1], [0.1, -0.4, 0.2], [0.2, 0.4, -0.1]] {
+///     let view = pose(r, [-0.15, -0.12, 0.5]);
+///     let see = |pose| project_points_with_distortion(&board, &k, &pose, &lens).unwrap();
+///     left.push(see(view));
+///     right.push(see(right_from_left.compose(&view)));
+/// }
+/// let boards = vec![board; left.len()];
+/// let options = ExtendedCalibrationOptions { rational: true, ..Default::default() };
+/// let sizes = [(640, 480); 2];
+/// let rig = stereo_calibrate_extended(&boards, &left, &right, sizes, [&options; 2]).unwrap();
+/// assert!(rig.rms_reprojection_error < 1e-3);
+/// assert!((rig.relative_extrinsics.translation.x + 0.1).abs() < 1e-4);
+/// ```
+///
+/// # Errors
+/// As [`calibrate_camera_extended`] for either camera, and different numbers
+/// of views.
+pub fn stereo_calibrate_extended(
+    object_points: &[Vec<Point3<f64>>],
+    left_image_points: &[Vec<Point2<f64>>],
+    right_image_points: &[Vec<Point2<f64>>],
+    image_sizes: [(u32, u32); 2],
+    options: [&ExtendedCalibrationOptions; 2],
+) -> Result<StereoCalibrationResult<ExtendedDistortion>> {
+    let calibrate = |points, side: usize| {
+        calibrate_camera_extended(object_points, points, image_sizes[side], *options[side])
+    };
+    let left = calibrate(left_image_points, 0)?;
+    let right = calibrate(right_image_points, 1)?;
+    let fixed = options.map(ExtendedCalibrationOptions::fixed);
     calibrate_pair(
         object_points,
         [left_image_points, right_image_points],
