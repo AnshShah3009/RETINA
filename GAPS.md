@@ -19,12 +19,11 @@ How to read the tables:
 
 ## What matters most
 
-1. RGB-D odometry accepts matches at any distance, so occlusions and moving objects disturb the pose.
-2. Structure from motion needs one known, fixed camera and images in order, and it gives no dense model.
-3. Most image filters take 8-bit images only.
-4. The Python package has no trackers, optical flow, background subtraction, odometry, plotting or splat training.
-5. Several functions that take a GPU context, or sit in a module named `gpu`, do the work on the CPU.
-6. Webcams work only on Linux, only with a build feature, and only in the YUYV format.
+1. Structure from motion needs one known, fixed camera and images in order, and it gives no dense model.
+2. Most image filters take 8-bit images only.
+3. The Python package has no trackers, optical flow, background subtraction, odometry, plotting or splat training.
+4. Several functions that take a GPU context, or sit in a module named `gpu`, do the work on the CPU.
+5. Webcams work only on Linux, only with a build feature, and only in the YUYV format.
 
 ## Devices and the hardware layer (`cv-hal`, `cv-runtime`)
 
@@ -77,7 +76,6 @@ How to read the tables:
 
 | Where | What is missing or different | How you notice | Severity |
 |---|---|---|---|
-| `crates/3d/src/odometry`, `crates/hal/src/gpu_kernels/rgbd_odometry.wgsl` | RGB-D odometry has no limit on the distance between matched points, on the CPU or the GPU. A match counts as soon as the projected pixel has a depth and a normal. Open3D has a limit for the depth difference. | Occlusion edges and moving objects pull the pose, and `fitness` counts them as good matches. | High |
 | `crates/3d/src/odometry` | The intensity and hybrid methods run on the CPU only. The number of iterations and the pyramid levels cannot be set. | No GPU speed with colour. | Medium |
 | `crates/3d/src/gpu` | The module says that it accelerates all major 3D algorithms. Transforms, point-to-plane ICP, Laplacian smoothing, ray casting and depth integration in it run on the CPU, and the normals search their neighbours there. | A GPU context does not make them faster. | Medium |
 | `crates/3d/src/gpu` | `match_stereo_ctx` returns an error without a GPU. `voxel_based_normals_simple` ignores the voxel size, and `approximate_normals_simple` ignores `epsilon` (both documented). | `NotSupported`, or a parameter without effect. | Low |

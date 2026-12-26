@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
@@ -21,7 +20,6 @@ num_cpus = { workspace = true }
 wgpu = { workspace = true }
 bytemuck = { workspace = true }
 parking_lot = { workspace = true }
-atomic-wait = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 tracing = { workspace = true }

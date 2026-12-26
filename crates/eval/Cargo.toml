@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "Evaluation metrics for visual localization, SfM and SLAM: trajectory ATE/RPE, reconstruction quality, retrieval metrics and image similarity"
 

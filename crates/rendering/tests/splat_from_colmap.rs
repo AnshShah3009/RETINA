@@ -105,6 +105,41 @@ fn binary_model_beside_the_photographs_reads_the_same() {
     }
 }
 
+/// Since COLMAP 3.12 the pose of a photograph is that of its frame. A tool that
+/// moves the frames may leave the old poses in `images.bin`.
+#[test]
+fn poses_come_from_the_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    write_folder(dir.path(), SIZE, K, 3, 10);
+    let text = SplatScene::from_colmap(dir.path(), &all_views()).unwrap();
+
+    let binary = tempfile::tempdir().unwrap();
+    let model = colmap::Model {
+        cameras: vec![camera("PINHOLE", SIZE, &K)],
+        images: colmap_images(&poses(3)),
+        points: surface_points(10),
+        ..Default::default()
+    };
+    model.write_binary(binary.path()).unwrap();
+    let mut images = model.images;
+    images.rotate_left(1);
+    let stale: Vec<_> = images.iter().map(|image| image.pose).collect();
+    images.rotate_right(1);
+    for (image, pose) in images.iter_mut().zip(stale) {
+        image.pose = pose;
+    }
+    colmap::write_images_binary(binary.path().join("images.bin"), &images).unwrap();
+
+    let options = ColmapSceneOptions {
+        images: Some(dir.path().join("images")),
+        ..all_views()
+    };
+    let scene = SplatScene::from_colmap(binary.path(), &options).unwrap();
+    for (a, b) in scene.train.iter().zip(&text.train) {
+        assert!((a.camera.view_matrix - b.camera.view_matrix).norm() < 1e-6);
+    }
+}
+
 /// Mean absolute difference, in grey levels, of the valid pixels of a view and
 /// an image, leaving out the pixels at the outline of the ball and the floor.
 fn difference(view: &View, truth: &image::RgbImage) -> f64 {

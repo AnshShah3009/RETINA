@@ -143,7 +143,8 @@ pub fn interp1d_cubic(x: &[f64], y: &[f64], x_new: &[f64]) -> Result<Vec<f64>, S
 
 /// 2D bilinear interpolation on a regular grid.
 ///
-/// `x` and `y` define the grid axes (sorted, at least 2 elements each).
+/// `x` and `y` define the grid axes (ascending, at least 2 elements each; an
+/// error otherwise).
 /// `z` contains values in row-major order: `z[iy * x.len() + ix]`.
 /// `xi` and `yi` are query points (must have the same length).
 pub fn interp2d_linear(
@@ -155,6 +156,11 @@ pub fn interp2d_linear(
 ) -> Result<Vec<f64>, String> {
     if x.len() < 2 || y.len() < 2 {
         return Err("Grid axes must have at least 2 points".to_string());
+    }
+    // Also false for NaN.
+    let ascending = |axis: &[f64]| axis.windows(2).all(|w| w[0] <= w[1]);
+    if !(ascending(x) && ascending(y)) {
+        return Err("Grid axes must be ascending".to_string());
     }
     if z.len() != y.len() * x.len() {
         return Err(format!(
@@ -179,12 +185,12 @@ pub fn interp2d_linear(
             let ix = find_interval(x, xq);
             let iy = find_interval(y, yq);
 
-            let tx = if (x[ix + 1] - x[ix]).abs() < 1e-15 {
+            let tx = if x[ix + 1] == x[ix] {
                 0.0
             } else {
                 (xq - x[ix]) / (x[ix + 1] - x[ix])
             };
-            let ty = if (y[iy + 1] - y[iy]).abs() < 1e-15 {
+            let ty = if y[iy + 1] == y[iy] {
                 0.0
             } else {
                 (yq - y[iy]) / (y[iy + 1] - y[iy])

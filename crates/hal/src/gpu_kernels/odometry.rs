@@ -1,10 +1,10 @@
 //! GPU RGBD Odometry — iterative Gauss-Newton with analytical Jacobians and SE(3) exp map.
 //!
 //! Each iteration:
-//!   1. Dispatch per-pixel shader to compute 29 numbers (21 JTJ + 6 JTr + r² + match count)
+//!   1. Dispatch per-pixel shader to compute 30 numbers (21 JTJ + 6 JTr + cost + two counts)
 //!   2. GPU parallel reduction to sum across all pixels
-//!   3. Read back the 29 sums, assemble 6x6 A and 6-vec b on CPU
-//!   4. Solve A*delta = -b, apply SE(3) exponential map to update pose
+//!   3. Read back the 30 sums, assemble 6x6 A and 6-vec b on CPU
+//!   4. Solve the damped A*delta = -b, and take the step if it lowers the mean cost
 //!
 //! The Jacobian matches the CPU reference:
 //!   J = [n_x, n_y, n_z, (p x n)_x, (p x n)_y, (p x n)_z]
@@ -19,12 +19,8 @@ use wgpu::util::DeviceExt;
 struct OdometryParams {
     width: u32,
     height: u32,
-    max_iterations: u32,
-    min_depth: f32,
-    max_depth: f32,
-    _pad1: u32,
-    _pad2: u32,
-    _pad3: u32,
+    max_distance: f32,
+    _pad: u32,
 }
 
 /// SE(3) exponential map: maps a 6-vector [tx, ty, tz, rx, ry, rz] to a 4x4 transformation.
@@ -66,16 +62,18 @@ fn exponential_map_se3(delta: &Vector6<f32>) -> Matrix4<f32> {
 }
 
 /// What the shader writes for every pixel: the upper triangle of `J^T J` (21),
-/// `J^T r` (6), `r²`, and 1 if the pixel has a partner.
-const SUMS: usize = 29;
+/// `J^T r` (6), `r²` or at most the square of the limit, 1 if the pixel has a partner
+/// within the limit, and 1 if it falls on the target surface.
+const SUMS: usize = 30;
 
 /// With fewer pairs than this the CPU implementation gives up as well.
 const MIN_PAIRS: f32 = 100.0;
 
 /// Point-to-plane odometry from `source_depth` to `target_depth`.
 ///
-/// Returns the pose, the fraction of the source points that have a partner in the
-/// target, and the RMS distance of these points to the plane of their partner.
+/// A source point has a partner if the target surface it falls on is not further
+/// than `max_distance`. Returns the pose, the fraction of the source points that
+/// have a partner, and the RMS distance of these to the plane of their partner.
 ///
 /// # Errors
 ///
@@ -88,6 +86,7 @@ pub fn compute_odometry(
     width: u32,
     height: u32,
     init_transform: &Matrix4<f32>,
+    max_distance: f32,
 ) -> Result<(Matrix4<f32>, f32, f32)> {
     let num_pixels = (width * height) as usize;
     let max_iterations = 10u32;
@@ -214,12 +213,8 @@ pub fn compute_odometry(
         let params = OdometryParams {
             width,
             height,
-            max_iterations: 1,
-            min_depth: 0.1,
-            max_depth: 10.0,
-            _pad1: 0,
-            _pad2: 0,
-            _pad3: 0,
+            max_distance,
+            _pad: 0,
         };
         let params_buf = ctx
             .device
@@ -351,44 +346,54 @@ pub fn compute_odometry(
         }
         Ok(sums)
     };
-    let rmse = |sums: &[f32]| (sums[27] / sums[28]).sqrt();
+    let mean_cost = |sums: &[f32]| sums[27] / sums[29];
 
-    // ── Step 4: Gauss-Newton ────────────────────────────────────────────
+    // ── Step 4: Levenberg-Marquardt, as on the CPU ──────────────────────
     let mut transformation = *init_transform;
-    let mut prev_rmse = f32::MAX;
-
+    let mut sums = sums_at(&transformation)?;
+    let mut lambda = 1e-3;
     for _ in 0..max_iterations {
-        let sums = sums_at(&transformation)?;
-
-        let mut ata = Matrix6::<f32>::zeros();
+        let mut ata = Matrix6::<f64>::zeros();
         let mut idx = 0;
         for i in 0..6 {
             for j in i..6 {
-                ata[(i, j)] = sums[idx];
-                ata[(j, i)] = sums[idx]; // symmetric
+                ata[(i, j)] = f64::from(sums[idx]);
+                ata[(j, i)] = f64::from(sums[idx]); // symmetric
                 idx += 1;
             }
         }
-        let atb = Vector6::from_column_slice(&sums[21..27]);
-
-        // Convergence check
-        let rmse = rmse(&sums);
-        if (prev_rmse - rmse).abs() < 1e-6 {
-            break;
+        for i in 0..6 {
+            ata[(i, i)] += lambda * ata[(i, i)].max(1e-12);
         }
-        prev_rmse = rmse;
-
-        // Solve A * delta = -b
-        let Some(ata_inv) = ata.try_inverse() else {
+        let atb = Vector6::from_iterator(sums[21..27].iter().map(|&v| f64::from(v)));
+        let Some(step) = ata.cholesky().map(|c| -c.solve(&atb)) else {
             break;
         };
-        transformation = exponential_map_se3(&-(ata_inv * atb)) * transformation;
+        let trial_pose = exponential_map_se3(&step.cast()) * transformation;
+        match sums_at(&trial_pose) {
+            Ok(trial) if mean_cost(&trial) < mean_cost(&sums) => {
+                let gain = 1.0 - mean_cost(&trial) / mean_cost(&sums);
+                transformation = trial_pose;
+                sums = trial;
+                lambda = (lambda / 3.0).max(1e-9);
+                if gain < 1e-5 {
+                    break;
+                }
+            }
+            _ => {
+                lambda *= 10.0;
+                if lambda >= 1e6 {
+                    break;
+                }
+            }
+        }
     }
 
     // ── Step 5: Fitness and RMSE of the final pose ──────────────────────
-    let sums = sums_at(&transformation)?;
     let source_points = source_depth.iter().filter(|&&d| d > 0.0).count();
-    Ok((transformation, sums[28] / source_points as f32, rmse(&sums)))
+    let beyond = (sums[29] - sums[28]) * max_distance * max_distance;
+    let rmse = ((sums[27] - beyond).max(0.0) / sums[28]).sqrt();
+    Ok((transformation, sums[28] / source_points as f32, rmse))
 }
 
 #[cfg(test)]

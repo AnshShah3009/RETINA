@@ -1,8 +1,7 @@
 use rayon::ThreadPoolBuilder;
 use std::env;
+use std::error::Error;
 use std::sync::{Mutex, OnceLock};
-
-static THREAD_POOL_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
 /// Initialize the global Rayon thread pool used by CPU-parallel routines.
 ///
@@ -10,33 +9,42 @@ static THREAD_POOL_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 /// 1. `num_threads` argument
 /// 2. `RUSTCV_CPU_THREADS` environment variable
 /// 3. Rayon default
+///
+/// The pool of a process cannot be changed once it runs, which it does from the
+/// first parallel call on. If it runs already, this succeeds unless
+/// `num_threads` asks for another number of threads; the environment variable
+/// only counts for the call that starts the pool.
+///
+/// # Errors
+/// For a thread count of 0 or one that cannot be read, if the threads cannot
+/// be started, and if the pool already runs with another number of threads than
+/// `num_threads`.
 pub fn init_global_thread_pool(num_threads: Option<usize>) -> Result<(), String> {
-    let res = THREAD_POOL_INIT.get_or_init(|| {
-        let configured_threads = match num_threads {
-            Some(n) => Some(n),
-            None => read_cpu_threads_from_env()?,
-        };
+    let requested = match num_threads {
+        Some(0) => return Err("the number of threads must be >= 1".to_string()),
+        Some(n) => Some(n),
+        None => read_cpu_threads_from_env()?,
+    };
 
-        let mut builder = ThreadPoolBuilder::new();
-        if let Some(n) = configured_threads {
-            if n == 0 {
-                return Err("RUSTCV_CPU_THREADS must be >= 1".to_string());
-            }
-            builder = builder.num_threads(n);
-        }
-
-        builder
-            .build_global()
-            .map_err(|e| e.to_string())
-            .or_else(|e| {
-                if e.contains("already initialized") {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            })
-    });
-    res.clone()
+    // 0 is Rayon's own default.
+    let built = ThreadPoolBuilder::new()
+        .num_threads(requested.unwrap_or(0))
+        .build_global();
+    let Err(error) = built else {
+        return Ok(());
+    };
+    // Only the failure to start a thread has a source; the other reason is
+    // that the pool runs already.
+    if error.source().is_some() {
+        return Err(error.to_string());
+    }
+    let running = current_cpu_threads();
+    match num_threads {
+        Some(n) if n != running => Err(format!(
+            "the global thread pool already runs with {running} threads, {n} were requested"
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub fn current_cpu_threads() -> usize {

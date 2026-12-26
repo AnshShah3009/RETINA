@@ -190,7 +190,11 @@ impl TriangleMesh {
         }
 
         // Build weighted index for sampling faces by area
-        let face_areas: Vec<f64> = self.face_areas().collect();
+        // A face with a non-finite vertex has no area, and no points.
+        let face_areas: Vec<f64> = self
+            .face_areas()
+            .map(|area| if area.is_finite() { area } else { 0.0 })
+            .collect();
         let dist: WeightedIndex<f64> = match WeightedIndex::new(&face_areas) {
             Ok(d) => d,
             Err(_) => return PointCloud::new(Vec::new()), // All zero area faces

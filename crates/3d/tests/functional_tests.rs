@@ -162,6 +162,7 @@ fn test_odometry_gpu_cpu_parity() {
         width as u32,
         height as u32,
         &init_transform,
+        0.07,
     );
 
     // --- CPU path (via best_runner which will use CPU fallback) ---

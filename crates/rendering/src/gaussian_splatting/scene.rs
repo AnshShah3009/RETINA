@@ -133,7 +133,12 @@ impl SplatScene {
     /// ```
     pub fn from_colmap<P: AsRef<Path>>(dir: P, options: &ColmapSceneOptions) -> Result<Self> {
         let dir = dir.as_ref();
-        let (cameras, mut images, points) = read_model(dir)?;
+        let colmap::Model {
+            cameras,
+            mut images,
+            points,
+            ..
+        } = read_model(dir)?;
         let photos = options.images.clone().unwrap_or_else(|| dir.join("images"));
         let cameras: HashMap<u32, &colmap::Camera> = cameras.iter().map(|c| (c.id, c)).collect();
         images.sort_by(|a, b| a.name.cmp(&b.name));
@@ -203,41 +208,22 @@ impl SplatScene {
     }
 }
 
-type ColmapModel = (
-    Vec<colmap::Camera>,
-    Vec<colmap::Image>,
-    Vec<colmap::Point3D>,
-);
-
-/// Reads the model below `dir`; the binary form if both are there, like COLMAP.
-fn read_model(dir: &Path) -> Result<ColmapModel> {
-    for folder in [dir.join("sparse/0"), dir.join("sparse"), dir.to_path_buf()] {
-        let file = |name: &str| folder.join(name);
-        let complete = |extension: &str| {
-            ["cameras", "images", "points3D"]
-                .iter()
-                .all(|name| file(&format!("{name}.{extension}")).is_file())
-        };
-        if complete("bin") {
-            return Ok((
-                colmap::read_cameras_binary(file("cameras.bin"))?,
-                colmap::read_images_binary(file("images.bin"))?,
-                colmap::read_points3d_binary(file("points3D.bin"))?,
-            ));
-        }
-        if complete("txt") {
-            return Ok((
-                colmap::read_cameras_text(file("cameras.txt"))?,
-                colmap::read_images_text(file("images.txt"))?,
-                colmap::read_points3d_text(file("points3D.txt"))?,
-            ));
-        }
+/// Reads the first model in `dir/sparse/0`, `dir/sparse` or `dir`.
+fn read_model(dir: &Path) -> Result<colmap::Model> {
+    let folders = [dir.join("sparse/0"), dir.join("sparse"), dir.to_path_buf()];
+    let holds_model = |folder: &&PathBuf| {
+        ["bin", "txt"]
+            .iter()
+            .any(|e| folder.join(format!("cameras.{e}")).is_file())
+    };
+    match folders.iter().find(holds_model) {
+        Some(folder) => colmap::Model::read(folder),
+        None => Err(Error::IoError(format!(
+            "{}: no COLMAP model (cameras, images and points3D as .bin or .txt) here, \
+             in sparse or in sparse/0",
+            dir.display()
+        ))),
     }
-    Err(Error::IoError(format!(
-        "{}: no COLMAP model (cameras, images and points3D as .bin or .txt) here, \
-         in sparse or in sparse/0",
-        dir.display()
-    )))
 }
 
 /// A COLMAP camera: focal lengths and principal point in COLMAP's coordinates,

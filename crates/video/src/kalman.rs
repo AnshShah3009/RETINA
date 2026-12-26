@@ -68,12 +68,8 @@ impl DynamicKalmanFilter {
     pub fn correct(&mut self, measurement: &DVector<f64>) -> &DVector<f64> {
         let s = &self.meas_matrix * &self.error_cov_pre * self.meas_matrix.transpose()
             + &self.meas_noise_cov;
-        // Fixed: capture dimensions before moving s
-        let s_dims = (s.nrows(), s.ncols());
-        let s_inv = s
-            .pseudo_inverse(1e-6)
-            .unwrap_or_else(|_| DMatrix::identity(s_dims.0, s_dims.1));
-        self.gain = &self.error_cov_pre * self.meas_matrix.transpose() * s_inv;
+        self.gain =
+            &self.error_cov_pre * self.meas_matrix.transpose() * innovation_covariance_inverse(&s);
         let innovation = measurement - &self.meas_matrix * &self.state_pre;
         self.state_post = &self.state_pre + &self.gain * innovation;
         let i = DMatrix::identity(self.state_post.len(), self.state_post.len());
@@ -134,30 +130,37 @@ impl<const N: usize> KalmanFilterState<N> {
 /// pseudo-inverse, which for that same input gives `S⁺ = [[1, 0], [0, 0]]` and
 /// therefore a gain of 1.0 on `x` - the measurement is taken. The pseudo-inverse
 /// also agrees with the true inverse to numerical precision whenever `S` is
-/// invertible, so this is not a special case: it is the general answer, and it
-/// is what `DynamicKalmanFilter::correct` in this same module already used.
+/// invertible, so this is not a special case: it is the general answer.
 ///
-/// The epsilon is relative to the largest singular value, so one value is valid
-/// across all problem scales.
-fn innovation_covariance_inverse<const M: usize>(s: &SMatrix<f64, M, M>) -> SMatrix<f64, M, M> {
-    // Via `DMatrix` because `SMatrix::pseudo_inverse` is not callable for a
-    // *generic* const dimension: this nalgebra version bounds it on
-    // `Const<M>: ToTypenum`, which is only implemented for concrete sizes, so
-    // the same call compiles for `Matrix6` (a literal 6) and not for `SMatrix<f64,
-    // M, M>`. `DMatrix` has no such bound. `M` is the measurement dimension -
-    // 2 to 6 in practice - so the allocation is negligible, and the dynamic
-    // filter in this module takes the same route.
-    let dense = DMatrix::from_row_slice(M, M, s.as_slice());
-    // `pseudo_inverse` returns `Ok` for every input that can reach here,
-    // including singular and non-finite matrices - measured for `[[1,0],[0,0]]`,
-    // the zero matrix, and NaN. `Err` means the SVD itself failed to converge,
-    // and then there is no usable inverse to fabricate. Propagating NaN keeps
-    // the failure visible in the state the caller reads, rather than
-    // substituting a plausible matrix that hides it.
-    match dense.pseudo_inverse(1e-6) {
-        Ok(inv) => SMatrix::from_row_slice(inv.as_slice()),
-        Err(_) => SMatrix::from_element(f64::NAN),
+/// Singular values below `1e-13` of the largest one count as zero. The threshold
+/// must be relative: with a fixed `1e-6`, a filter in normalised image
+/// coordinates, whose variances are smaller than that, ignored every
+/// measurement. It must also be small, because sensors with different units have
+/// variances of different sizes. A matrix with a non-finite entry gives NaN, which
+/// keeps the failure visible in the state.
+///
+/// Not `DMatrix::pseudo_inverse`: nalgebra 0.35 gives wrong singular values for
+/// some matrices without full rank, see [`cv_math::linalg::svd`].
+fn innovation_covariance_inverse(s: &DMatrix<f64>) -> DMatrix<f64> {
+    let (rows, columns) = s.shape();
+    let Ok((mut u, sigma, vt)) = cv_math::linalg::svd(s) else {
+        return DMatrix::from_element(columns, rows, f64::NAN);
+    };
+    let least = 1e-13 * sigma.max();
+    for (mut column, &value) in u.column_iter_mut().zip(&sigma) {
+        column *= if value > least { 1.0 / value } else { 0.0 };
     }
+    vt.tr_mul(&u.transpose())
+}
+
+/// The gain `P Hᵀ S⁻¹`.
+fn gain<const N: usize, const M: usize>(
+    p: &SMatrix<f64, N, N>,
+    h: &SMatrix<f64, M, N>,
+    s: &SMatrix<f64, M, M>,
+) -> SMatrix<f64, N, M> {
+    let inverse = innovation_covariance_inverse(&DMatrix::from_column_slice(M, M, s.as_slice()));
+    p * h.transpose() * SMatrix::<f64, M, M>::from_column_slice(inverse.as_slice())
 }
 
 #[derive(Debug, Clone)]
@@ -188,7 +191,7 @@ impl<const N: usize, const M: usize> KalmanFilter<N, M> {
     pub fn update(&self, state: &mut KalmanFilterState<N>, z: &SVector<f64, M>) {
         let y = z - self.h * state.x;
         let s = self.h * state.p * self.h.transpose() + self.r;
-        let k = state.p * self.h.transpose() * innovation_covariance_inverse(&s);
+        let k = gain(&state.p, &self.h, &s);
         state.x += k * y;
         let i = SMatrix::<f64, N, N>::identity();
         let i_kh = i - k * self.h;
@@ -230,7 +233,7 @@ impl<const N: usize, const M: usize> ExtendedKalmanFilter<N, M> {
     ) {
         let y = z - h(&state.x);
         let s = jacobian_h * state.p * jacobian_h.transpose() + self.r;
-        let k = state.p * jacobian_h.transpose() * innovation_covariance_inverse(&s);
+        let k = gain(&state.p, jacobian_h, &s);
         state.x += k * y;
         let i = SMatrix::<f64, N, N>::identity();
         let i_kh = i - k * jacobian_h;

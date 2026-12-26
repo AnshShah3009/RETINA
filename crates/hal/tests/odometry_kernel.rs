@@ -8,6 +8,8 @@ const W: usize = 96;
 const H: usize = 64;
 /// fx, fy, cx, cy
 const K: [f32; 4] = [83.0, 81.0, 47.3, 31.7];
+/// Few points of the test surfaces are further apart than this.
+const LIMIT: f32 = 0.05;
 
 fn gpu() -> Option<&'static GpuContext> {
     let context = GpuContext::global().or_else(|_| pollster::block_on(GpuContext::init_global()));
@@ -47,8 +49,11 @@ fn fitness_and_rmse(source: &[f32], target: &[f32], pose: &Matrix4<f32>) -> (f64
         // The pixels at the border have no normal.
         if u >= 1.0 && v >= 1.0 && u < (W - 1) as f64 && v < (H - 1) as f64 {
             let (u, v) = (u as usize, v as usize);
-            sum += (p - at(u, v)).dot(&normal(u, v)).powi(2);
-            matched += 1;
+            let distance = (p - at(u, v)).dot(&normal(u, v));
+            if distance.abs() <= f64::from(LIMIT) {
+                sum += distance.powi(2);
+                matched += 1;
+            }
         }
     }
     let matched = f64::from(matched);
@@ -63,10 +68,11 @@ fn fitness_and_rmse_are_those_of_the_nearest_pixels() {
     let (source, target) = (depth(1.5, 0.0), depth(1.52, 0.4));
     let start = Matrix4::identity();
     let (pose, fitness, rmse) = compute_odometry(
-        ctx, &source, &target, None, None, &K, W as u32, H as u32, &start,
+        ctx, &source, &target, None, None, &K, W as u32, H as u32, &start, LIMIT,
     )
     .unwrap();
     let (true_fitness, true_rmse) = fitness_and_rmse(&source, &target, &pose);
+    assert!((0.5..0.95).contains(&true_fitness), "{true_fitness}");
     // Points within rounding of the edge of a pixel may fall on either side.
     let difference = (f64::from(fitness) - true_fitness).abs();
     assert!(difference < 1e-3, "{fitness} {true_fitness}");
@@ -81,7 +87,7 @@ fn points_behind_the_camera_have_no_partner() {
     let depth = depth(1.5, 0.0);
     let mirror = Matrix4::new_nonuniform_scaling(&Vector3::repeat(-1.0));
     let result = compute_odometry(
-        ctx, &depth, &depth, None, None, &K, W as u32, H as u32, &mirror,
+        ctx, &depth, &depth, None, None, &K, W as u32, H as u32, &mirror, LIMIT,
     );
     assert!(result.is_err(), "{result:?}");
 }

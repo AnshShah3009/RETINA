@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 description = "Native Rust computer vision library with multi-backend acceleration"
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 readme = "README.md"
 keywords = ["computer-vision", "image-processing", "point-cloud", "gpu", "opencv"]
@@ -126,7 +125,6 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/AnshShah3009/RETINA"
-homepage = "https://github.com/AnshShah3009/RETINA"
 authors = ["Ansh Shah and the RETINA contributors"]
 
 [workspace.dependencies]
@@ -198,7 +196,6 @@ cv-signal = { version = "0.2.0", path = "./crates/signal_proc" }
 cv-pointcloud = { version = "0.2.0", path = "./crates/pointcloud" }
 cv-distributed = { version = "0.2.0", path = "./crates/distributed", features = ["tracing"] }
 cv-eval = { version = "0.2.0", path = "./crates/eval" }
-cv-cli = { version = "0.2.0", path = "./crates/cli" }
 cv-localization = { version = "0.2.0", path = "./crates/localization" }
 cv-objdetect = { version = "0.2.0", path = "./crates/objdetect" }
 

@@ -98,7 +98,7 @@ pub mod point_cloud {
         // kNN step is CPU and is documented as such above.
         match cv_hal::gpu_kernels::pointcloud::compute_normals_from_covariances_gpu(
             gpu,
-            &compute_covariances_parallel(points, k),
+            &pack_covariances(&compute_covariances_parallel(points, k)),
         ) {
             Ok(normals) => normals,
             Err(e) => {
@@ -295,35 +295,29 @@ pub mod point_cloud {
         if neighbors.len() < 3 {
             return Vector3::z();
         }
-
-        let mut centroid = nalgebra::Vector3::zeros();
-        for &(_, idx) in neighbors.iter() {
-            let p = points[idx];
-            centroid += nalgebra::Vector3::new(p.x, p.y, p.z);
-        }
-        centroid /= neighbors.len() as f32;
-
-        let mut covariance = nalgebra::Matrix3::zeros();
-        for &(_, idx) in neighbors.iter() {
-            let p = points[idx];
-            let diff = nalgebra::Vector3::new(p.x, p.y, p.z) - centroid;
-            covariance += diff * diff.transpose();
-        }
-
-        // 3-stage deflated power iteration: finds MINIMUM eigenvector of a 3×3
-        // symmetric PSD matrix in 10 matrix-vector multiplications + cross product.
-        // Significantly faster than full SVD for this single-result use case.
-        min_eigenvector_3x3(&covariance)
+        cv_math::linalg::min_eigenvector_3x3(&covariance(neighbors, points)).cast()
     }
 
-    /// Analytic minimum eigenvector of a 3×3 symmetric matrix.
+    /// Covariance of the positions of `neighbors`, of which there must be some.
     ///
-    /// Matches Open3D PointCloudImpl.h / Geometric Tools RobustEigenSymmetric3x3.
-    /// Uses the trigonometric (Cardano) method for eigenvalues and a cross-product
-    /// approach for the eigenvector — no iteration, exact closed-form.
+    /// In f64: where the neighbours lie almost on a line, as on the rings of a
+    /// lidar scan, the spread across the line is below the rounding error of an
+    /// f32 covariance, and the normal is lost with it.
+    fn covariance(neighbors: &[(f32, usize)], points: &[Point3<f32>]) -> nalgebra::Matrix3<f64> {
+        let position = |&(_, idx): &(f32, usize)| points[idx].coords.cast::<f64>();
+        let scale = 1.0 / neighbors.len() as f64;
+        let centroid = neighbors.iter().map(position).sum::<Vector3<f64>>() * scale;
+        neighbors
+            .iter()
+            .map(position)
+            .map(|p| (p - centroid) * (p - centroid).transpose())
+            .sum::<nalgebra::Matrix3<f64>>()
+            * scale
+    }
+
+    /// Analytic eigenvector for the smallest eigenvalue of a symmetric 3×3
+    /// matrix: [`cv_math::linalg::min_eigenvector_3x3`], which also takes f64.
     pub fn min_eigenvector_3x3(m: &nalgebra::Matrix3<f32>) -> Vector3<f32> {
-        // Single shared implementation lives in `cv-math` (also used by the
-        // f64 CPU normal-estimation path and `cv-pointcloud`).
         cv_math::linalg::min_eigenvector_3x3(m)
     }
 
@@ -677,7 +671,8 @@ pub mod point_cloud {
         if let Some(ref r) = runner {
             if let Ok(cv_hal::compute::ComputeDevice::Gpu(gpu)) = r.device() {
                 match cv_hal::gpu_kernels::pointcloud::compute_normals_from_covariances_gpu(
-                    gpu, &covs,
+                    gpu,
+                    &pack_covariances(&covs),
                 ) {
                     Ok(normals) => {
                         info!(
@@ -700,79 +695,37 @@ pub mod point_cloud {
         // CPU fallback: analytic eigenvectors in parallel.
         warn!("Hybrid normals Phase 2: falling back to CPU eigenvectors");
         covs.par_iter()
-            .map(|c| {
-                let mut m = nalgebra::Matrix3::zeros();
-                m[(0, 0)] = c[0];
-                m[(0, 1)] = c[1];
-                m[(1, 0)] = c[1];
-                m[(0, 2)] = c[2];
-                m[(2, 0)] = c[2];
-                m[(1, 1)] = c[3];
-                m[(1, 2)] = c[4];
-                m[(2, 1)] = c[4];
-                m[(2, 2)] = c[5];
-                min_eigenvector_3x3(&m)
-            })
+            .map(|c| cv_math::linalg::min_eigenvector_3x3(c).cast())
             .collect()
     }
 
     /// Phase 1 of the hybrid pipeline: parallel voxel-hash kNN → covariance matrices.
-    /// Returns one `[cxx, cxy, cxz, cyy, cyz, czz]` per point, from the same
-    /// neighbours as [`compute_normals_cpu`]; all zero for a point with fewer
-    /// than 3 of them or without a position.
-    fn compute_covariances_parallel(points: &[Point3<f32>], k: usize) -> Vec<[f32; 6]> {
+    /// One per point, from the same neighbours as [`compute_normals_cpu`]; all
+    /// zero for a point with fewer than 3 of them or without a position.
+    fn compute_covariances_parallel(
+        points: &[Point3<f32>],
+        k: usize,
+    ) -> Vec<nalgebra::Matrix3<f64>> {
         let k = k.min(points.len().saturating_sub(1)).max(3);
         let vs = compute_adaptive_voxel_size(points, k);
 
         map_nearest(points, k, vs, |cands| {
             if cands.len() < 3 {
-                return [0.0f32; 6];
+                return nalgebra::Matrix3::zeros();
             }
-
-            let mut cx = 0.0f32;
-            let mut cy = 0.0f32;
-            let mut cz = 0.0f32;
-            for &(_, idx) in cands {
-                let p = points[idx];
-                cx += p.x;
-                cy += p.y;
-                cz += p.z;
-            }
-            let inv_n = 1.0 / cands.len() as f32;
-            cx *= inv_n;
-            cy *= inv_n;
-            cz *= inv_n;
-
-            let mut cxx = 0.0f32;
-            let mut cxy = 0.0f32;
-            let mut cxz = 0.0f32;
-            let mut cyy = 0.0f32;
-            let mut cyz = 0.0f32;
-            let mut czz = 0.0f32;
-            for &(_, idx) in cands {
-                let p = points[idx];
-                let dx = p.x - cx;
-                let dy = p.y - cy;
-                let dz = p.z - cz;
-                cxx += dx * dx;
-                cxy += dx * dy;
-                cxz += dx * dz;
-                cyy += dy * dy;
-                cyz += dy * dz;
-                czz += dz * dz;
-            }
-            [
-                cxx * inv_n,
-                cxy * inv_n,
-                cxz * inv_n,
-                cyy * inv_n,
-                cyz * inv_n,
-                czz * inv_n,
-            ]
+            covariance(cands, points)
         })
         .into_iter()
-        .map(|c| c.unwrap_or_default())
+        .map(Option::unwrap_or_default)
         .collect()
+    }
+
+    /// `[cxx, cxy, cxz, cyy, cyz, czz]` of each matrix, as the GPU kernel takes it.
+    fn pack_covariances(covariances: &[nalgebra::Matrix3<f64>]) -> Vec<[f32; 6]> {
+        covariances
+            .iter()
+            .map(|c| [c.m11, c.m12, c.m13, c.m22, c.m23, c.m33].map(|v| v as f32))
+            .collect()
     }
 
     /// **Honest contract:** `_voxel_size` is currently **ignored** and the result is

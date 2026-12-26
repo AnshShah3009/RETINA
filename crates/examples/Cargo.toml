@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 publish = false
 description = "Examples for rust-cv-native"
@@ -55,11 +54,7 @@ name = "orb_benchmark"
 path = "src/orb_benchmark.rs"
 
 [dependencies]
-cv-plot = { workspace = true }
 cv-core = { workspace = true }
-cv-registration = { workspace = true }
-cv-rendering = { workspace = true }
-cv-3d = { workspace = true }
 cv-features = { workspace = true, features = ["gpu"] }
 cv-hal = { workspace = true }
 cv-runtime = { workspace = true }
@@ -69,6 +64,10 @@ rand = { workspace = true }
 image = { workspace = true }
 
 [dev-dependencies]
+cv-3d = { workspace = true }
+cv-plot = { workspace = true }
+cv-registration = { workspace = true }
+cv-rendering = { workspace = true }
 cv-imgproc = { workspace = true }
 cv-sfm = { workspace = true }
 cv-video = { workspace = true }

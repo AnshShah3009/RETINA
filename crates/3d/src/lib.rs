@@ -107,7 +107,10 @@ pub use gpu::{
     tsdf as gpu_tsdf,
 };
 pub use mesh::TriangleMesh;
-pub use odometry::{OdometryMethod, OdometryResult, compute_rgbd_odometry};
+pub use odometry::{
+    OdometryMethod, OdometryOptions, OdometryResult, compute_rgbd_odometry,
+    compute_rgbd_odometry_with,
+};
 pub use raycasting::{
     Ray, RayHit, cast_ray_mesh, cast_rays_mesh, closest_point_on_mesh, closest_points_on_mesh,
     mesh_to_mesh_distance, point_inside_mesh,

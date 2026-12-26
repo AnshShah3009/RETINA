@@ -1791,6 +1791,7 @@ dependencies = [
  "cv-core",
  "cv-hal",
  "cv-imgproc",
+ "cv-math",
  "cv-runtime",
  "image",
  "nalgebra",
@@ -2136,7 +2137,6 @@ dependencies = [
 name = "cv-runtime"
 version = "0.2.0"
 dependencies = [
- "atomic-wait",
  "bytemuck",
  "core_affinity",
  "cv-core",
@@ -2209,6 +2209,7 @@ version = "0.2.0"
 dependencies = [
  "cv-core",
  "cv-hal",
+ "cv-math",
  "fearless_simd",
  "image",
  "nalgebra",
