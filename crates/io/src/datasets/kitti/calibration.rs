@@ -53,12 +53,17 @@ impl Calibration {
     /// How far camera `right` is to the right of camera `left`, in metres. This
     /// is the baseline of the stereo pair.
     ///
+    /// The colour cameras are also about 3 mm further back than the grey ones,
+    /// which is taken into account. The common formula `-P[0][3] / P[0][0]`
+    /// leaves it out and is 2 mm off for a pair of a grey and a colour camera.
+    ///
     /// # Panics
     /// If `left` or `right` is not 0 to 3.
     pub fn baseline(&self, left: usize, right: usize) -> f64 {
         let x = |camera: usize| {
+            // P is K [I | t], so its first row ends with fx * tx + cx * tz.
             let p = &self.projections[camera];
-            -p[(0, 3)] / p[(0, 0)]
+            (p[(0, 2)] * p[(2, 3)] - p[(0, 3)]) / p[(0, 0)]
         };
         x(right) - x(left)
     }
@@ -182,7 +187,8 @@ pub fn read_raw_calibration<P: AsRef<Path>>(dir: P) -> Result<Calibration> {
 /// Read the cameras of `calib_cam_to_cam.txt`, from camera `00` upwards.
 ///
 /// # Errors
-/// If a camera lacks one of its entries or has values that make no camera.
+/// If a camera lacks one of its entries or has values that make no camera, or if
+/// the numbers of the cameras have a gap.
 pub fn read_raw_cameras<P: AsRef<Path>>(path: P) -> Result<Vec<RawCamera>> {
     let path = path.as_ref();
     let text = fs::read_to_string(path)?;
@@ -190,6 +196,13 @@ pub fn read_raw_cameras<P: AsRef<Path>>(path: P) -> Result<Vec<RawCamera>> {
     let mut cameras = Vec::new();
     while entries.has_camera(cameras.len()) || cameras.is_empty() {
         cameras.push(entries.raw_camera(cameras.len())?);
+    }
+    if let Some(later) = (cameras.len()..100).find(|&i| entries.has_camera(i)) {
+        return Err(Error::ParseError(format!(
+            "{}: has camera {later:02} but not camera {:02}",
+            path.display(),
+            cameras.len()
+        )));
     }
     Ok(cameras)
 }

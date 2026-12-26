@@ -170,9 +170,6 @@ fn raw_calibration_projects_laser_points_like_pykitti() {
     let p = projection(2) * (rotation(0.004, -0.008, 0.01) * p).to_homogeneous();
     assert!((pixel.x - p.x / p.z).hypot(pixel.y - p.y / p.z) < 1e-4);
 
-    // P has fx times the position of camera 0 seen from the camera.
-    assert!((calibration.baseline(0, 1) - 0.54).abs() < 1e-9);
-    assert!((calibration.baseline(2, 3) - 0.53).abs() < 1e-9);
     let behind = Point3::new(-10.0, 2.0, -1.0);
     assert!(
         calibration
@@ -185,6 +182,35 @@ fn raw_calibration_projects_laser_points_like_pykitti() {
     // T_cam0_imu of pykitti.
     let expected = Point3::new(-2.6419528320881493, 1.5219531029010855, 8.870707025455562);
     assert!((p - expected).norm() < 2e-6, "{p}");
+}
+
+/// The colour cameras of KITTI sit 2.7 mm off the plane of the grey ones, which
+/// also moves the first number of the last column of P, by cx times as much.
+#[test]
+fn baseline_is_the_distance_along_x_between_the_cameras() {
+    let k = Matrix3::new(721.5, 0.0, 609.5, 0.0, 721.5, 172.8, 0.0, 0.0, 1.0);
+    // Camera 0 seen from each camera.
+    let offsets = [
+        Vector3::zeros(),
+        Vector3::new(-0.54, 0.0, 0.0),
+        Vector3::new(0.06, -0.0004, 0.0027),
+        Vector3::new(-0.47, 0.002, -0.0051),
+    ];
+    let mut text = String::new();
+    for (camera, t) in offsets.iter().enumerate() {
+        let p = k * Matrix3x4::new(1.0, 0.0, 0.0, t.x, 0.0, 1.0, 0.0, t.y, 0.0, 0.0, 1.0, t.z);
+        let p: Vec<String> = rows(&p).iter().map(|v| format!("{v:.12e}")).collect();
+        writeln!(text, "P{camera}: {}", p.join(" ")).unwrap();
+    }
+    let dir = TempDir::new();
+    let c = read_calibration(dir.write("calib.txt", &text)).unwrap();
+    for (left, right, expected) in [(0, 1, 0.54), (0, 2, -0.06), (2, 3, 0.53), (3, 2, -0.53)] {
+        let baseline = c.baseline(left, right);
+        assert!(
+            (baseline - expected).abs() < 1e-12,
+            "{left} to {right}: {baseline}"
+        );
+    }
 }
 
 #[test]
@@ -316,6 +342,10 @@ fn damaged_calibration_is_an_error() {
     let text = raw.replacen("1.392000e3", "1.392500e3", 1);
     assert!(read_raw_cameras(dir.write("cam.txt", &text)).is_err());
     assert!(read_raw_cameras(dir.write("cam.txt", "")).is_err());
+    // Without camera 2, camera 3 must not be dropped silently.
+    let (start, end) = (raw.find("S_02").unwrap(), raw.find("S_03").unwrap());
+    let gap = format!("{}{}", &raw[..start], &raw[end..]);
+    assert!(read_raw_cameras(dir.write("cam.txt", &gap)).is_err());
     let one = &raw[..raw.find("S_01").unwrap()];
     dir.write("calib_cam_to_cam.txt", one);
     assert!(
