@@ -200,7 +200,9 @@ impl Isam2Solver {
             }
             self.tree.clear();
             self.solve((0..self.factors.len()).collect(), &BTreeSet::new())?;
-            let squares = self.delta.values().map(DVector::norm_squared).sum::<f64>();
+            // In order of the keys, so that rounding is the same in every run.
+            let steps = all.iter().filter_map(|k| self.delta.get(k));
+            let squares: f64 = steps.map(DVector::norm_squared).sum();
             if squares.sqrt() < self.config.gauss_newton_params.tolerance {
                 break;
             }

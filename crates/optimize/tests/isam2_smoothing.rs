@@ -72,7 +72,7 @@ fn dense(rows: &[Row], n: usize) -> DVector<f64> {
 /// Random graphs that grow by one to three variables per update, with loop closures,
 /// factors whose variable comes later, and updates that add only a factor. The factors
 /// are linear, so every update must give the exact solution of all of them, up to the
-/// damping of 1e-10 on variables whose standard deviations differ by a factor of 20.
+/// damping of 1e-11 on variables whose standard deviations differ by a factor of 20.
 #[test]
 fn every_update_solves_the_whole_linear_problem() {
     for seed in 0..20 {
@@ -116,7 +116,7 @@ fn every_update_solves_the_whole_linear_problem() {
             let want = dense(&rows, n);
             for k in 0..n {
                 let error = (value(&solver, k) - want[k]).abs();
-                assert!(error < 1e-6, "seed {seed}, step {step}, x{k}: {error:e}");
+                assert!(error < 1e-7, "seed {seed}, step {step}, x{k}: {error:e}");
             }
         }
         assert_eq!(
@@ -137,7 +137,7 @@ fn a_loop_closure_moves_the_whole_chain() {
     let n = 20;
     let mut solver = Isam2Solver::new(Isam2Config::default());
     let row = |i, j, value| {
-        let sigma = if i == Some(j) { 1.0 } else { 0.1 };
+        let sigma = 0.1;
         Row { i, j, value, sigma }.factor()
     };
     for k in 0..=n {
@@ -208,8 +208,8 @@ fn a_pose_loop_ends_near_the_batch_solution() {
     }
 }
 
-/// A variable without factors keeps its value, and a chain without a prior keeps its
-/// centre.
+/// A variable without factors keeps its value. A chain without a prior keeps its centre up
+/// to rounding (1e-16) over damping (1e-11), and its length, which is measured, exactly.
 #[test]
 fn undetermined_variables_stay_where_they_are() {
     let mut solver = Isam2Solver::new(Isam2Config::default());
@@ -224,10 +224,60 @@ fn undetermined_variables_stay_where_they_are() {
         sigma: 1e3,
     };
     solver.update(vec![row.factor()], values).unwrap();
-    for (k, want) in [(0, -0.1), (1, 0.9), (7, 5.0)] {
-        let got = value(&solver, k);
-        assert!((got - want).abs() < 1e-6, "x{k} = {got}");
+    let [x0, x1, x7] = [0, 1, 7].map(|k| value(&solver, k));
+    assert_eq!(x7, 5.0);
+    assert!((x1 - x0 - 1.0).abs() < 1e-10, "{x0} {x1}");
+    assert!((x0 + 0.1).abs() < 1e-5, "{x0}");
+}
+
+/// A chain with a stiff step of 1 cm and an origin that is known to 100 m only: weak,
+/// but determined, so the start value does not matter.
+#[test]
+fn a_weak_prior_is_not_damped_away() {
+    let n = 30;
+    let mut solver = Isam2Solver::new(Isam2Config::default());
+    let (mut factors, mut values) = (Vec::new(), Values::new());
+    for k in 0..n {
+        let (i, value, sigma) = match k {
+            0 => (None, 0.0, 1e2),
+            _ => (Some(k - 1), 1.0, 1e-2),
+        };
+        let row = Row {
+            i,
+            j: k,
+            value,
+            sigma,
+        };
+        factors.push(row.factor());
+        values.insert(Key(k as u64), scalar(k as f64 + 50.0));
     }
+    solver.update(factors, values).unwrap();
+    for k in 0..n {
+        let got = value(&solver, k);
+        assert!((got - k as f64).abs() < 1e-6, "x{k} = {got}");
+    }
+}
+
+/// After a value that is not a number, a new value makes the solver work again.
+#[test]
+fn a_failed_update_can_be_repaired() {
+    let mut solver = Isam2Solver::new(Isam2Config::default());
+    let row = |i, j, value| {
+        let sigma = 0.1;
+        Row { i, j, value, sigma }.factor()
+    };
+    let one = |k, v| {
+        let mut values = Values::new();
+        values.insert(Key(k), scalar(v));
+        values
+    };
+    solver.update(vec![row(None, 0, 1.0)], one(0, 0.0)).unwrap();
+    let step = vec![row(Some(0), 1, 1.0)];
+    assert!(solver.update(step, one(1, f64::NAN)).is_err());
+    assert!((value(&solver, 0) - 1.0).abs() < 1e-9);
+    solver.update(Vec::new(), one(1, 7.0)).unwrap();
+    assert!((value(&solver, 0) - 1.0).abs() < 1e-9);
+    assert!((value(&solver, 1) - 2.0).abs() < 1e-9);
 }
 
 /// A new value for an old variable is where the solution starts again.
@@ -264,4 +314,65 @@ fn a_measurement_that_is_no_number_is_an_error() {
     };
     assert!(solver.update(vec![row.factor()], values).is_err());
     assert_eq!(value(&solver, 0), 0.0);
+}
+
+/// `A x + B y - c` for two variables with two elements.
+struct Affine {
+    keys: [Key; 2],
+    parts: [DMatrix<f64>; 2],
+    c: DVector<f64>,
+    noise: NoiseModel,
+}
+
+impl Factor for Affine {
+    fn keys(&self) -> &[Key] {
+        &self.keys
+    }
+
+    fn dim(&self) -> usize {
+        2
+    }
+
+    fn error(&self, values: &Values) -> DVector<f64> {
+        let [x, y] = self.keys.map(|k| values.get(&k).unwrap().to_vector());
+        &self.parts[0] * x + &self.parts[1] * y - &self.c
+    }
+
+    fn noise_model(&self) -> &NoiseModel {
+        &self.noise
+    }
+
+    fn jacobians(&self, _: &Values) -> Option<Vec<DMatrix<f64>>> {
+        Some(self.parts.to_vec())
+    }
+}
+
+/// With both keys the same the factor is `(A + B) x - c`.
+#[test]
+fn a_factor_may_name_a_variable_twice() {
+    let factor = || Affine {
+        keys: [Key(4), Key(4)],
+        parts: [
+            DMatrix::from_row_slice(2, 2, &[1.0, 2.0, 0.5, 3.0]),
+            DMatrix::from_row_slice(2, 2, &[2.0, -1.0, 4.0, 1.0]),
+        ],
+        c: DVector::from_vec(vec![5.0, 1.0]),
+        noise: NoiseModel::Isotropic(0.5, 2),
+    };
+    let prior = Variable::Vector(DVector::from_vec(vec![3.0, -2.0]));
+    let mut values = Values::new();
+    values.insert(Key(4), Variable::Vector(DVector::zeros(2)));
+    let mut solver = Isam2Solver::new(Isam2Config::default());
+    let factors: Vec<Box<dyn Factor>> = vec![
+        Box::new(factor()),
+        Box::new(PriorFactor::new(Key(4), prior.clone(), NoiseModel::Unit(2))),
+    ];
+    solver.update(factors, values).unwrap();
+
+    let a = &factor().parts[0] + &factor().parts[1];
+    let h = a.tr_mul(&a) * 4.0 + DMatrix::identity(2, 2);
+    let b = a.tr_mul(&factor().c) * 4.0 + prior.to_vector();
+    let want = h.cholesky().unwrap().solve(&b);
+    let got = solver.estimate(&Key(4)).unwrap().to_vector();
+    assert!((&got - &want).norm() < 1e-9, "{got} {want}");
 }

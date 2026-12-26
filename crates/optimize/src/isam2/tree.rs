@@ -14,9 +14,12 @@ use std::collections::{BTreeSet, HashMap};
 
 /// Share of the diagonal of `H` that is added to it, the later ones when rounding makes
 /// the first fail. It decides where the solution lies along directions that no factor
-/// determines, such as the origin of a chain without a prior, and is too small to be seen
-/// along any other.
-const DAMPING: [f64; 3] = [1e-10, 1e-7, 1e-4];
+/// determines, such as the origin of a chain without a prior.
+///
+/// The first is a compromise. The shares of a long chain add up, and at 1e-10 they hide a
+/// prior that is 10000 times weaker than each step. At 1e-12 the rounding errors, 1e-16,
+/// move a chain without a prior so far in each iteration that it never converges.
+const DAMPING: [f64; 3] = [1e-11, 1e-8, 1e-4];
 
 /// A factor's part of `H` and `b` in `H δ = b`, for its variables in order.
 pub struct Linear {
