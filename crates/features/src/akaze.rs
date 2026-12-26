@@ -222,8 +222,9 @@ struct Maxima {
 }
 
 impl Maxima {
-    /// The pixels whose response is above `threshold`, that of its 8 neighbours
-    /// and that of the candidates within the level's radius.
+    /// The pixels whose response is above `threshold`, that of their 8 neighbours
+    /// and that of the candidates within the level's radius. OpenCV drops a peak
+    /// whose top lies between pixels of equal response; here one of them stays.
     fn on(level: &Level, threshold: f32) -> Self {
         let (width, height) = (level.response.width, level.response.height);
         let mut found = Self {
@@ -243,12 +244,12 @@ impl Maxima {
                 let (above, here, below) = (row(y - 1), row(y), row(y + 1));
                 (border..width - border).filter_map(move |x| {
                     let v = here[x];
-                    let lower = |n: &f32| *n < v;
+                    // Of equal neighbours the last in raster order is the peak.
                     let is_peak = v > threshold
-                        && lower(&here[x - 1])
-                        && lower(&here[x + 1])
-                        && above[x - 1..=x + 1].iter().all(lower)
-                        && below[x - 1..=x + 1].iter().all(lower);
+                        && here[x - 1] <= v
+                        && here[x + 1] < v
+                        && above[x - 1..=x + 1].iter().all(|n| *n <= v)
+                        && below[x - 1..=x + 1].iter().all(|n| *n < v);
                     is_peak.then_some((x, y))
                 })
             })
@@ -357,18 +358,53 @@ mod tests {
     /// size 5.7 to 11.4.
     #[test]
     fn blobs_of_every_size_are_found_once_or_on_a_few_levels() {
-        for sigma in [3.0f64, 6.0, 10.0] {
+        for (centre, sigma) in [(100.0, 3.0f64), (100.0, 6.0), (100.0, 10.0), (99.5, 6.0)] {
             let pixels = (0..200 * 200)
                 .map(|i| {
-                    let (x, y) = (f64::from(i % 200) - 100.0, f64::from(i / 200) - 100.0);
+                    let (x, y) = (f64::from(i % 200) - centre, f64::from(i / 200) - centre);
                     (60.0 + 150.0 * (-(x * x + y * y) / (2.0 * sigma * sigma)).exp()) as u8
                 })
                 .collect();
             let found = detect(200, 200, pixels);
             assert!((1..=3).contains(&found.len()), "{sigma}: {}", found.len());
             for kp in found.iter() {
-                assert!((kp.x - 100.0).abs() < 1.0 && (kp.y - 100.0).abs() < 1.0);
+                assert!((kp.x - centre).abs() < 0.2 && (kp.y - centre).abs() < 0.2);
             }
+        }
+    }
+
+    /// The centre of a blob can lie between pixels, which then have the same
+    /// response. One of them must stay; all used to reject each other.
+    #[test]
+    fn a_peak_shared_by_neighbouring_pixels_is_one_candidate() {
+        let plane = |data: Vec<f32>| Plane {
+            width: 40,
+            height: 40,
+            data,
+        };
+        let zeros = plane(vec![0.0; 40 * 40]);
+        for tied in [
+            &[(20, 20), (21, 20)][..],
+            &[(20, 20), (21, 20), (20, 21), (21, 21)],
+        ] {
+            let mut response = zeros.clone();
+            for (x, y) in tied {
+                response.data[y * 40 + x] = 0.5;
+            }
+            let level = Level {
+                image: zeros.clone(),
+                lx: zeros.clone(),
+                ly: zeros.clone(),
+                response,
+                sigma: 1.6,
+                octave: 0,
+                radius: 2,
+                border: 15,
+            };
+            let found: Vec<_> = Maxima::on(&level, 0.001).remaining().collect();
+            assert_eq!(found.len(), 1, "{tied:?}");
+            let kp = refine(&level, found[0].0, found[0].1).unwrap();
+            assert!((kp.x - 20.5).abs() < 0.2, "{}", kp.x);
         }
     }
 
