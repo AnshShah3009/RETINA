@@ -1,7 +1,9 @@
 use crate::channels::{
     Image8, RowPadding, border_value, from_planes, map_coord, round_to_u8, to_planes,
 };
-use crate::rows::{BOX_LANES, Divisor, round_to_bytes, slide_box, to_f32, weighted_sum};
+use crate::rows::{
+    BOX_LANES, Divisor, MAX_U32_WEIGHT, WindowSum, round_to_bytes, slide_box, to_f32, weighted_sum,
+};
 use cv_core::{Tensor, TensorShape};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::context::BorderMode as HalBorderMode;
@@ -112,7 +114,8 @@ pub fn gaussian_kernel(sigma: f32, size: usize) -> Kernel {
     }
     let mut data = Vec::with_capacity(size * size);
     let center = size / 2;
-    let sigma2 = sigma * sigma;
+    // Not 0, which would make the centre tap 0 / 0.
+    let sigma2 = (sigma * sigma).max(f32::MIN_POSITIVE);
     let mut sum = 0.0f32;
 
     for y in 0..size {
@@ -181,7 +184,8 @@ pub fn gaussian_kernel_1d(sigma: f32, size: usize) -> Vec<f32> {
     }
     let mut kernel = Vec::with_capacity(size);
     let center = (size / 2) as isize;
-    let sigma2 = sigma * sigma;
+    // Not 0, which would make the centre tap 0 / 0.
+    let sigma2 = (sigma * sigma).max(f32::MIN_POSITIVE);
     let mut sum = 0.0f32;
 
     for i in 0..size {
@@ -698,11 +702,9 @@ pub fn box_blur_ctx<P: Pixel<Subpixel = u8>>(
 
 /// `box_blur_with_border` on an explicit runner.
 ///
-/// GPU runners take the generic `convolve_2d` shader. The CPU path returns
-/// the same bytes as
-/// `convolve_with_border_into_ctx(image, out, &box_kernel(size), border, _)`
-/// (the dense O(size^2)-per-pixel loop) but runs in O(1) per pixel: see
-/// [`box_blur_cpu_with_border_into`].
+/// GPU runners take the generic `convolve_2d` shader, which sums `f32`
+/// products of [`box_kernel`]; the CPU path is exact and takes the same time
+/// for every size: see [`box_blur_cpu_with_border_into`].
 pub fn box_blur_with_border_ctx<P: Pixel<Subpixel = u8>>(
     image: &Image8<P>,
     size: usize,
@@ -717,17 +719,7 @@ pub fn box_blur_with_border_ctx<P: Pixel<Subpixel = u8>>(
     out
 }
 
-/// Largest box side the running-sum path handles. The rounding argument in
-/// [`box_blur_cpu_into`] needs `size^2 * 2^-24` well below 1 (the classic
-/// `gamma_n` bound only holds for `n * u < 1`); 1024 keeps it under 1/16, and
-/// also keeps `size^2` exact in `f32` and `255 * size^2` inside `u32`.
-const BOX_BLUR_MAX_FAST_SIZE: usize = 1024;
-
-/// Sentinel in the window-sum lookup table: replay the dense loop.
-const BOX_BLUR_REPLAY: u16 = u16::MAX;
-
-/// Replicate-border box filter, byte-identical to the dense convolution with
-/// [`box_kernel`] but O(1) per pixel. Kept with its original border; see
+/// Replicate-border box filter. Kept with its original border; see
 /// [`box_blur_cpu_with_border_into`] for the general form.
 pub fn box_blur_cpu_into<P: Pixel<Subpixel = u8>>(
     image: &Image8<P>,
@@ -737,20 +729,16 @@ pub fn box_blur_cpu_into<P: Pixel<Subpixel = u8>>(
     box_blur_cpu_with_border_into(image, out, size, BorderMode::Replicate);
 }
 
-/// Box filter with any [`BorderMode`], byte-identical to the dense
-/// convolution with [`box_kernel`] but O(1) per pixel.
+/// Box filter with any [`BorderMode`] in O(1) per pixel: each output is the
+/// exact mean of the `size * size` pixels under the box, from running integer
+/// sums, rounded to the nearest.
 ///
-/// The dense loop computes `round_ties_even(sum_f32(p_i * w))` with
-/// `w = 1 / (size*size) as f32`, accumulating `n = size^2` products in kernel
-/// order. That float sum is within `(n + 3) * 2^-24 * m` of the exact mean
-/// `m = S / n`, `S` the integer window sum (each product and each of the `n`
-/// additions rounds once, and `w` itself is `1/n` to half an ulp, all terms
-/// non-negative). Whenever `m` lies farther than twice that bound from the
-/// nearest `j + 0.5`, both the float sum and `m` round to the same integer, so
-/// the exact integer `S` (from separable running sums) decides the byte. The
-/// rest - exact ties for even `n`, and the rare near-ties of large kernels -
-/// replay the dense loop for that pixel, so every output byte is the one the
-/// dense loop produced.
+/// Only even sizes have ties. As in `cv2.blur`, they go up for sizes up to 16
+/// and to even for larger ones. (For sizes 2, 4, 8 and 16 OpenCV also rounds
+/// up some means below the tie, such as 0.25 for size 2; this does not.)
+///
+/// The time does not depend on `size`, but the memory of a padded row does.
+/// `size` 0 gives a black image.
 pub fn box_blur_cpu_with_border_into<P: Pixel<Subpixel = u8>>(
     image: &Image8<P>,
     out: &mut Image8<P>,
@@ -768,12 +756,6 @@ fn box_blur_cpu_on<P: Pixel<Subpixel = u8>>(
     border: BorderMode,
     group: &RuntimeRunner,
 ) {
-    if size == 0 || size > BOX_BLUR_MAX_FAST_SIZE {
-        // size 0: the dense loop sums nothing and writes 0 everywhere; huge
-        // kernels: keep the dense loop rather than widen the accumulators.
-        convolve_with_border_into_ctx(image, out, &box_kernel(size), border, group);
-        return;
-    }
     if out.dimensions() != image.dimensions() {
         *out = Image8::new(image.width(), image.height());
     }
@@ -785,20 +767,27 @@ fn box_blur_cpu_on<P: Pixel<Subpixel = u8>>(
     let channels = usize::from(P::CHANNEL_COUNT);
     let (src, out): (&[u8], &mut [u8]) = (image, out);
     match size {
+        0 => out.fill(0),
         1 => out.copy_from_slice(src),
         2..=BOX_BLUR_MAX_SMALL_SIZE => {
             group.run(|| box_blur_small(src, out, width, height, channels, size, border));
         }
-        _ => group.run(|| box_blur_rows(src, out, width, height, channels, size, border)),
+        _ if (size as u64).saturating_pow(2) <= MAX_U32_WEIGHT => {
+            group.run(|| box_blur_rows::<u32>(src, out, width, height, channels, size, border));
+        }
+        _ => {
+            group.run(|| box_blur_rows::<u64>(src, out, width, height, channels, size, border));
+        }
     }
 }
 
 /// Largest box whose window sums, of `u16`, [`Divisor`] divides exactly.
 const BOX_BLUR_MAX_SMALL_SIZE: usize = 11;
 
-/// [`box_blur_rows`] for `size` from 2 to [`BOX_BLUR_MAX_SMALL_SIZE`]. The
-/// means of these sizes are exact ties or at least `1 / (2 n)` from one, far
-/// beyond the error of the dense loop. Only even sizes have ties.
+/// Largest box whose ties go up, as OpenCV's do.
+const BOX_BLUR_MAX_HALF_UP_SIZE: usize = 16;
+
+/// [`box_blur_rows`] for `size` from 2 to [`BOX_BLUR_MAX_SMALL_SIZE`].
 fn box_blur_small(
     src: &[u8],
     out: &mut [u8],
@@ -849,26 +838,13 @@ fn box_blur_small(
                 slide_to(y as isize + hi, &mut sums);
                 divisor.divide(&sums, &mut mean);
                 out.copy_from_slice(&mean[..row_len]);
-                if size % 2 == 1 {
-                    continue;
-                }
-                let w = 1.0 / n as f32;
-                for (i, (out, &sum)) in out.iter_mut().zip(&sums).enumerate() {
-                    // A tie: the quotient was rounded up without remainder.
-                    if usize::from(sum) + n / 2 == usize::from(*out) * n {
-                        *out = box_blur_dense_pixel(
-                            src, width, height, channels, i, y, lo, hi, w, border,
-                        );
-                    }
-                }
             }
         });
 }
 
-/// The running sums of [`box_blur_cpu_with_border_into`], which documents
-/// them, for an image that is not empty and `size` up to
-/// [`BOX_BLUR_MAX_FAST_SIZE`].
-fn box_blur_rows(
+/// The running sums of [`box_blur_cpu_with_border_into`] for an image that is
+/// not empty. `T` holds `255 * size^2` and half of `size^2` more.
+fn box_blur_rows<T: WindowSum>(
     src: &[u8],
     out: &mut [u8],
     width: usize,
@@ -880,134 +856,86 @@ fn box_blur_rows(
     let row_len = width * channels;
     let lo = -((size / 2) as isize);
     let hi = lo + size as isize - 1;
-    let fill = border_value(border);
     let padding = RowPadding::new(width, channels, size / 2, (size - 1) / 2, border);
 
     // Horizontal window sums.
-    let mut hsum = vec![0u32; row_len * height];
+    let mut hsum = vec![T::default(); row_len * height];
     hsum.par_chunks_mut(row_len)
         .zip(src.par_chunks(row_len))
         .for_each_init(
-            || vec![0u32; padding.row_len()],
+            || vec![0u8; padding.row_len()],
             |padded, (sums, row)| {
-                padding.pad(row, padded, |row, out| {
-                    for (out, &v) in out.iter_mut().zip(row) {
-                        *out = u32::from(v);
-                    }
-                });
+                padding.pad(row, padded, |row, out| out.copy_from_slice(row));
                 for c in 0..channels {
-                    let leaving = padded.iter().skip(c).step_by(channels);
-                    let entering = padded[size * channels..].iter().skip(c).step_by(channels);
-                    let mut sums = sums.iter_mut().skip(c).step_by(channels);
-                    let mut sum: u32 = leaving.clone().take(size).sum();
-                    if let Some(first) = sums.next() {
-                        *first = sum;
+                    let samples = padded.iter().skip(c).step_by(channels);
+                    let samples = samples.map(|&v| T::from(u32::from(v)));
+                    let leaving = samples.clone();
+                    let mut entering = samples;
+                    let mut sum = T::default();
+                    for v in entering.by_ref().take(size - 1) {
+                        sum += v;
                     }
-                    for ((out, &new), &old) in sums.zip(entering).zip(leaving) {
-                        sum = sum + new - old;
+                    let sums = sums.iter_mut().skip(c).step_by(channels);
+                    for ((out, new), old) in sums.zip(entering).zip(leaving) {
+                        sum += new;
                         *out = sum;
+                        sum -= old;
                     }
                 }
             },
         );
     // Window sum of an out-of-image row under a `Constant` border.
-    let constant_row = vec![u32::from(fill) * size as u32; row_len];
-    let hrow_at = |r: isize| -> &[u32] {
-        match map_coord(r, height, border) {
-            Some(iy) => &hsum[iy * row_len..][..row_len],
-            None => &constant_row,
-        }
+    let outside = T::from(u32::from(border_value(border))) * T::from(size as u32);
+    let outside = vec![outside; row_len];
+    let hrow_at = |y: isize| match map_coord(y, height, border) {
+        Some(y) => &hsum[y * row_len..][..row_len],
+        None => &outside,
     };
 
-    let n = size * size;
-    let w = 1.0 / n as f32;
-    // Twice the float-sum error bound, relative to the mean (see doc comment).
-    let rel_tol = 2.0 * (n as f64 + 3.0) * f64::from(f32::EPSILON) * 0.5 * 1.01;
-    // Output byte for window sum `S`, or `BOX_BLUR_REPLAY` where the float
-    // loop's rounding must be replayed.
-    let decide = |s: u32| -> u16 {
-        let m = s as f64 / n as f64;
-        let dist_to_half = (m - (m.floor() + 0.5)).abs();
-        if dist_to_half > m * rel_tol {
-            m.round() as u16
-        } else {
-            BOX_BLUR_REPLAY
-        }
-    };
-    // Tabulate every possible `S` in `0..=255 n` when that is small (boxes up
-    // to 64x64, ~1 M entries); larger boxes decide per pixel.
-    let lut: Option<Vec<u16>> = (n <= 64 * 64).then(|| (0..=255 * n as u32).map(decide).collect());
-
-    // Vertical running sums over bands of rows.
-    const BAND: usize = 32;
-    out.par_chunks_mut(row_len * BAND)
+    // Vertical running sums over bands of rows. A band starts with the sum of
+    // up to `min(size, height)` different rows, so large boxes get few bands.
+    let band_rows = size.clamp(32, height.div_ceil(8).max(32));
+    let weight = (size * size) as u64;
+    let ties_even = size > BOX_BLUR_MAX_HALF_UP_SIZE;
+    out.par_chunks_mut(row_len * band_rows)
         .enumerate()
         .for_each(|(band, out_band)| {
-            let y0 = band * BAND;
-            let rows = out_band.len() / row_len;
-            let mut col: Vec<u32> = vec![0; row_len];
-            for k in lo..=hi {
-                let r = hrow_at(y0 as isize + k);
-                for (c, &v) in col.iter_mut().zip(r) {
-                    *c += v;
+            let y0 = (band * band_rows) as isize;
+            let mut sums = vec![T::default(); row_len];
+            for (row, times) in repeated_rows(y0 + lo..=y0 + hi, height, border) {
+                let row = row.map_or(&outside[..], |y| &hsum[y * row_len..][..row_len]);
+                let times = T::from(times);
+                for (sum, &v) in sums.iter_mut().zip(row) {
+                    *sum += v * times;
                 }
             }
-            for dy in 0..rows {
-                let y = y0 + dy;
-                if dy > 0 {
-                    let add = hrow_at(y as isize + hi);
-                    let sub = hrow_at(y as isize - 1 + lo);
-                    for ((c, &a), &s) in col.iter_mut().zip(add).zip(sub) {
-                        *c = *c + a - s;
+            for (y, out) in (y0..).zip(out_band.chunks_mut(row_len)) {
+                if y > y0 {
+                    let (entering, leaving) = (hrow_at(y + hi), hrow_at(y - 1 + lo));
+                    for ((sum, &new), &old) in sums.iter_mut().zip(entering).zip(leaving) {
+                        *sum += new;
+                        *sum -= old;
                     }
                 }
-                let out_row = &mut out_band[dy * row_len..][..row_len];
-                for (i, (o, &s)) in out_row.iter_mut().zip(&col).enumerate() {
-                    let v = match &lut {
-                        Some(lut) => lut[s as usize],
-                        None => decide(s),
-                    };
-                    *o = if v != BOX_BLUR_REPLAY {
-                        v as u8
-                    } else {
-                        box_blur_dense_pixel(src, width, height, channels, i, y, lo, hi, w, border)
-                    };
-                }
+                T::divide(&sums, weight, ties_even, out);
             }
         });
 }
 
-/// Sample `i` of row `y` of the dense box convolution, in the dense loop's exact
-/// accumulation order (rows outer, columns inner) and border handling.
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn box_blur_dense_pixel(
-    src: &[u8],
-    width: usize,
+/// The different rows of the image that `rows` read, `None` for the border's
+/// constant, and how often.
+fn repeated_rows(
+    rows: std::ops::RangeInclusive<isize>,
     height: usize,
-    channels: usize,
-    i: usize,
-    y: usize,
-    lo: isize,
-    hi: isize,
-    w: f32,
     border: BorderMode,
-) -> u8 {
-    let (x, c) = (i / channels, i % channels);
-    let constant = f32::from(border_value(border));
-    let mut sum = 0.0f32;
-    for ky in lo..=hi {
-        let iy = map_coord(y as isize + ky, height, border);
-        for kx in lo..=hi {
-            let ix = map_coord(x as isize + kx, width, border);
-            let v = match (ix, iy) {
-                (Some(ix), Some(iy)) => src[(iy * width + ix) * channels + c] as f32,
-                _ => constant,
-            };
-            sum += v * w;
-        }
+) -> impl Iterator<Item = (Option<usize>, u32)> {
+    let mut times = vec![0; height];
+    let mut outside = 0;
+    for y in rows {
+        *map_coord(y, height, border).map_or(&mut outside, |y| &mut times[y]) += 1;
     }
-    round_to_u8(sum)
+    let inside = times.into_iter().enumerate().map(|(y, n)| (Some(y), n));
+    inside.chain([(None, outside)]).filter(|&(_, n)| n > 0)
 }
 
 pub fn sharpen<P: Pixel<Subpixel = u8>>(image: &Image8<P>, amount: f32) -> Image8<P> {

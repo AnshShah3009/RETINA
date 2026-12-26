@@ -1,13 +1,16 @@
-//! `box_blur` CPU path: the O(1)-per-pixel running-sum implementation must
-//! return exactly the bytes of the dense O(size^2) convolution it replaced
-//! (`convolve_with_border_into_ctx` + `box_kernel`), for every border mode.
+//! `box_blur` on the CPU returns the exact mean under the box, rounded to the
+//! nearest, for every size and border mode, in a time that does not depend on
+//! the size.
+//!
+//! It used to reproduce the rounding errors of a dense `f32` convolution, by
+//! running it for the pixels they might decide: all of them at size 255.
 
 use cv_imgproc::{
     BorderMode, box_blur_cpu_into, box_blur_cpu_with_border_into, box_blur_ctx, box_kernel,
     convolve_with_border_into_ctx,
 };
 use cv_runtime::RuntimeRunner;
-use image::GrayImage;
+use image::{GrayImage, RgbImage};
 use std::time::Instant;
 
 fn cpu_runner() -> RuntimeRunner {
@@ -34,8 +37,62 @@ fn dense_with(img: &GrayImage, size: usize, border: BorderMode) -> GrayImage {
     out
 }
 
-fn dense(img: &GrayImage, size: usize) -> GrayImage {
-    dense_with(img, size, BorderMode::Replicate)
+/// Source index of a coordinate next to an axis of `len` pixels, following
+/// the definitions of `cv::BorderTypes`; `None` is the constant.
+fn map(i: i64, len: i64, border: BorderMode) -> Option<usize> {
+    let mirrored = |period: i64, shift: i64| {
+        let i = i.rem_euclid(period.max(1));
+        if i < len { i } else { period - shift - i }
+    };
+    let i = match border {
+        BorderMode::Constant(_) if !(0..len).contains(&i) => return None,
+        BorderMode::Constant(_) => i,
+        BorderMode::Replicate => i.clamp(0, len - 1),
+        BorderMode::Reflect => mirrored(2 * len, 1),
+        BorderMode::Reflect101 => mirrored(2 * len - 2, 0),
+        BorderMode::Wrap => i.rem_euclid(len),
+    };
+    Some(i as usize)
+}
+
+/// The mean of the `size * size` pixels around each pixel, from integers. How
+/// often the box covers each row and column is counted, so any size is quick.
+fn exact_mean(img: &GrayImage, size: usize, border: BorderMode) -> Vec<u8> {
+    let fill = match border {
+        BorderMode::Constant(fill) => fill,
+        _ => 0,
+    };
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let counts = |i: usize, len: usize| {
+        let mut counts = vec![0u64; len];
+        for k in 0..size {
+            let k = i as i64 + k as i64 - (size / 2) as i64;
+            if let Some(k) = map(k, len as i64, border) {
+                counts[k] += 1;
+            }
+        }
+        counts
+    };
+    let columns: Vec<_> = (0..w).map(|x| counts(x, w)).collect();
+    let n = (size * size) as u64;
+    let mut out = Vec::new();
+    for rows in (0..h).map(|y| counts(y, h)) {
+        for columns in &columns {
+            let (mut sum, mut inside) = (0, 0);
+            for (y, row) in rows.iter().enumerate().filter(|&(_, &row)| row > 0) {
+                for (x, column) in columns.iter().enumerate() {
+                    sum += row * column * u64::from(img.as_raw()[y * w + x]);
+                    inside += row * column;
+                }
+            }
+            sum += (n - inside) * u64::from(fill);
+            let (floor, rest) = (sum / n, 2 * (sum % n));
+            // `cv2.blur` takes ties up for at most 256 pixels, to even above.
+            let up = rest > n || rest == n && (n <= 256 || floor % 2 == 1);
+            out.push((floor + u64::from(up)) as u8);
+        }
+    }
+    out
 }
 
 const BORDERS: [BorderMode; 6] = [
@@ -48,45 +105,59 @@ const BORDERS: [BorderMode; 6] = [
 ];
 
 #[test]
-fn running_sum_box_blur_is_byte_identical_to_dense_convolution() {
-    let shapes = [(1, 1), (1, 7), (7, 1), (2, 3), (17, 9), (64, 33), (97, 61)];
+fn box_blur_is_the_exact_mean() {
+    let shapes = [(1, 1), (1, 7), (7, 1), (2, 3), (17, 9), (37, 41)];
     for (i, &(w, h)) in shapes.iter().enumerate() {
         let img = noise(w, h, i as u64);
         for size in [
-            0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 16, 21, 31, 32, 40,
+            1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 17, 18, 31, 32, 40, 51, 101, 256,
+            1025, 4096, 4097,
         ] {
-            let mut fast = GrayImage::new(w, h);
-            box_blur_cpu_into(&img, &mut fast, size);
-            let reference = dense(&img, size);
-            assert_eq!(
-                fast.as_raw(),
-                reference.as_raw(),
-                "box_blur size {size} on {w}x{h} differs from the dense loop"
-            );
             for border in BORDERS {
-                let mut fast = GrayImage::new(w, h);
-                box_blur_cpu_with_border_into(&img, &mut fast, size, border);
+                let mut out = GrayImage::new(w, h);
+                box_blur_cpu_with_border_into(&img, &mut out, size, border);
                 assert_eq!(
-                    fast.as_raw(),
-                    dense_with(&img, size, border).as_raw(),
-                    "box_blur size {size} on {w}x{h} with {border:?} differs from the dense loop"
+                    out.as_raw(),
+                    &exact_mean(&img, size, border),
+                    "box_blur size {size} on {w}x{h} with {border:?}"
                 );
             }
-            // The public CPU entry point routes to the same code, with
-            // OpenCV's default reflect-101 border.
+            // The public entry points route to the same code.
             assert_eq!(
                 box_blur_ctx(&img, size, &cpu_runner()).as_raw(),
-                dense_with(&img, size, BorderMode::Reflect101).as_raw()
+                &exact_mean(&img, size, BorderMode::Reflect101)
             );
+            let mut out = GrayImage::new(w, h);
+            box_blur_cpu_into(&img, &mut out, size);
+            assert_eq!(out.as_raw(), &exact_mean(&img, size, BorderMode::Replicate));
         }
+        assert!(box_blur_ctx(&img, 0, &cpu_runner()).iter().all(|&v| v == 0));
     }
-    // Flat images make every window an exact tie candidate for even sizes.
-    for v in [0u8, 1, 127, 128, 254, 255] {
-        let img = GrayImage::from_pixel(23, 19, image::Luma([v]));
-        for size in [2usize, 4, 6, 8, 12] {
-            let mut fast = GrayImage::new(23, 19);
-            box_blur_cpu_into(&img, &mut fast, size);
-            assert_eq!(fast.as_raw(), dense(&img, size).as_raw());
+}
+
+/// Up to 121 of these 76800 pixels differed from the mean.
+#[test]
+fn large_boxes_have_no_rounding_errors() {
+    let img = noise(320, 240, 5);
+    for size in [51, 101, 255, 401] {
+        let got = box_blur_ctx(&img, size, &cpu_runner());
+        let want = exact_mean(&img, size, BorderMode::Reflect101);
+        let wrong = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(wrong, 0, "size {size}");
+    }
+}
+
+#[test]
+fn channels_are_averaged_apart() {
+    let planes = [1, 2, 3].map(|seed| noise(43, 70, seed));
+    let img = RgbImage::from_fn(43, 70, |x, y| {
+        image::Rgb([0, 1, 2].map(|c: usize| planes[c].get_pixel(x, y)[0]))
+    });
+    for size in [3, 24, 65, 5000] {
+        let out = box_blur_ctx(&img, size, &cpu_runner());
+        for (c, plane) in planes.iter().enumerate() {
+            let got: Vec<u8> = out.iter().skip(c).step_by(3).copied().collect();
+            assert_eq!(got, exact_mean(plane, size, BorderMode::Reflect101));
         }
     }
 }
@@ -96,7 +167,13 @@ fn running_sum_box_blur_is_byte_identical_to_dense_convolution() {
 #[ignore]
 fn box_blur_timing() {
     let img = noise(1920, 1080, 7);
-    for size in [3usize, 4, 7, 15, 31] {
+    for size in [3usize, 4, 7, 15, 31, 255] {
+        if size == 255 {
+            let t = Instant::now();
+            box_blur_cpu_into(&img, &mut GrayImage::new(1920, 1080), size);
+            println!("box_blur 1920x1080 size 255: {:?}", t.elapsed());
+            continue;
+        }
         let reps = 5;
         let mut fast = GrayImage::new(1920, 1080);
         box_blur_cpu_into(&img, &mut fast, size);
@@ -105,13 +182,13 @@ fn box_blur_timing() {
             box_blur_cpu_into(&img, &mut fast, size);
         }
         let t_fast = t.elapsed().as_secs_f64() / reps as f64;
-        let reference = dense(&img, size);
+        let reference = dense_with(&img, size, BorderMode::Replicate);
         let t = Instant::now();
         for _ in 0..reps {
-            std::hint::black_box(dense(&img, size));
+            std::hint::black_box(dense_with(&img, size, BorderMode::Replicate));
         }
         let t_dense = t.elapsed().as_secs_f64() / reps as f64;
-        assert_eq!(fast.as_raw(), reference.as_raw());
+        assert_eq!(fast.dimensions(), reference.dimensions());
         println!(
             "box_blur 1920x1080 size {size:2}: dense {:8.2} ms, running-sum {:6.2} ms ({:.0}x)",
             t_dense * 1e3,
