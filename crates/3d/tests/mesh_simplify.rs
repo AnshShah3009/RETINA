@@ -239,3 +239,32 @@ fn colors_follow_the_vertices() {
     simplify_edge_collapse(&mut mesh, 0.5);
     assert_eq!(mesh.colors, None);
 }
+
+/// A ring with a triangle for a cross section. Its three corners share no face,
+/// so merging two of them would press the ring flat there.
+#[test]
+fn a_thin_ring_is_not_pinched() {
+    let (around, across) = (60, 3);
+    let turn = |i: usize, n: usize| (std::f32::consts::TAU * i as f32 / n as f32).sin_cos();
+    let vertices = (0..around * across)
+        .map(|v| {
+            let ((s, c), (t, r)) = (turn(v / across, around), turn(v % across, across));
+            let radius = 1.0 + 0.02 * r;
+            Point3::new(radius * c, radius * s, 0.02 * t)
+        })
+        .collect();
+    let at = |i: usize, k: usize| i % around * across + k % across;
+    let faces = (0..around * across)
+        .flat_map(|v| {
+            let (i, k) = (v / across, v % across);
+            let (a, b, c, d) = (at(i, k), at(i + 1, k), at(i + 1, k + 1), at(i, k + 1));
+            [[a, b, c], [a, c, d]]
+        })
+        .collect();
+    let mut mesh = TriangleMesh::with_vertices_and_faces(vertices, faces);
+    simplify_edge_collapse(&mut mesh, 0.2);
+    assert_eq!(mesh.faces.len(), 72);
+    assert!(edge_uses(&mesh).values().all(|&n| n == 2));
+    // Still a ring: V - E + F = 0.
+    assert_eq!(2 * mesh.vertices.len(), mesh.faces.len());
+}
