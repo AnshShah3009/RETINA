@@ -72,10 +72,10 @@ def test_one_camera_is_solve_pnp():
     points, pixels = points[camera == 1], pixels[camera == 1]
     start = FROM_RIG[1] @ POSE
     expected = calib.solve_pnp(points, pixels, CAMERA, LENS)
-    found, information = calib.refine_pnp(start, points, pixels, CAMERA, LENS)
+    found, information = calib.refine_pose_with_prior(points, pixels, start, CAMERA, LENS)
     np.testing.assert_allclose(found, expected, atol=1e-7)
-    rig, _ = calib.refine_rig_pnp(
-        start, points, pixels, np.zeros(50, int), [CAMERA], [np.eye(4)], [LENS]
+    rig, _ = calib.refine_rig_pose(
+        points, pixels, np.zeros(50, int), start, [CAMERA], [np.eye(4)], [LENS]
     )
     np.testing.assert_allclose(rig, found, atol=1e-12)
     np.testing.assert_allclose(information, information.T)
@@ -83,22 +83,22 @@ def test_one_camera_is_solve_pnp():
 
 def test_weights_and_priors_change_the_pose():
     points, pixels, camera = scene(80)
-    rig = (MATRICES, FROM_RIG)
+    given = (points, pixels, camera, POSE, MATRICES, FROM_RIG)
     # A weight of zero takes a wrong pixel out.
     pixels[0] += 30
     weights = np.ones(80)
     weights[0] = 0
-    found, information = calib.refine_rig_pnp(POSE, points, pixels, camera, *rig, weights=weights)
+    found, information = calib.refine_rig_pose(*given, weights=weights)
     np.testing.assert_allclose(found, POSE, atol=1e-8)
-    robust, _ = calib.refine_rig_pnp(POSE, points, pixels, camera, *rig, cauchy_scale=0.5)
-    plain, _ = calib.refine_rig_pnp(POSE, points, pixels, camera, *rig)
+    robust, _ = calib.refine_rig_pose(*given, cauchy_scale=0.5)
+    plain, _ = calib.refine_rig_pose(*given)
     assert np.abs(robust - POSE).max() < 1e-3 < np.abs(plain - POSE).max()
     # A sure prior is the result, whatever the pixels say.
     prior = make_pose([0.2, -0.9, 0.11], [1.5, -0.4, 2.1])
-    kept, sure = calib.refine_pnp(
-        FROM_RIG[0] @ POSE,
+    kept, sure = calib.refine_pose_with_prior(
         points[camera == 0],
         pixels[camera == 0],
+        FROM_RIG[0] @ POSE,
         CAMERA,
         prior_pose=prior,
         prior_information=np.eye(6) * 1e14,
@@ -189,7 +189,7 @@ def test_bad_input_names_the_argument():
     points, pixels, camera = scene(20)
     solve = calib.solve_rig_pnp_ransac
     rig = (MATRICES, FROM_RIG)
-    refine = calib.refine_pnp
+    refine = calib.refine_pose_with_prior
     pair = calib.classify_image_pair
     cases = [
         ("image_points", lambda: solve(points, pixels[1:], camera, *rig)),
@@ -204,10 +204,10 @@ def test_bad_input_names_the_argument():
         ("dist_coeffs", lambda: solve(points, pixels, camera, *rig, [LENS])),
         ("dist_coeffs", lambda: solve(points, pixels, camera, *rig, [LENS[:3]] * 4, True)),
         ("threshold", lambda: solve(points, pixels, camera, *rig, threshold=0.0)),
-        ("prior_information", lambda: refine(POSE, points, pixels, CAMERA, prior_pose=POSE)),
-        ("prior_pose", lambda: refine(POSE, points, pixels, CAMERA, prior_information=np.eye(6))),
-        ("cauchy_scale", lambda: refine(POSE, points, pixels, CAMERA, cauchy_scale=0.0)),
-        ("refine_rig_pose: ", lambda: refine(POSE, points, pixels, CAMERA, weights=np.ones(3))),
+        ("prior_information", lambda: refine(points, pixels, POSE, CAMERA, prior_pose=POSE)),
+        ("prior_pose", lambda: refine(points, pixels, POSE, CAMERA, prior_information=np.eye(6))),
+        ("cauchy_scale", lambda: refine(points, pixels, POSE, CAMERA, cauchy_scale=0.0)),
+        ("refine_rig_pose: ", lambda: refine(points, pixels, POSE, CAMERA, weights=np.ones(3))),
         ("points2", lambda: pair(pixels, pixels[1:])),
         ("camera_matrix2", lambda: pair(pixels, pixels, CAMERA)),
         ("threshold", lambda: pair(pixels, pixels, threshold=-1.0)),

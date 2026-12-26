@@ -232,9 +232,9 @@ fn solve_rig_pnp_scale_ransac<'py>(
 
 /// Find how a rig of cameras moved between two moments, from matches of which some are wrong.
 ///
-/// Unlike one camera, a rig tells the length of its motion too. That length is unknown,
-/// and the one returned arbitrary, if the rig moves without a turn and no camera sees again
-/// what another one saw.
+/// Unlike one camera, a rig tells the length of its motion too. That is an error if the rig
+/// moves without a turn and no camera sees again what another one saw. A rig that stands still
+/// has a translation of zero.
 ///
 /// Args:
 ///     points1, points2: (N, 2) float32 or float64, matching pixels before and after the
@@ -361,15 +361,14 @@ fn refined_to_py<'py>(py: Python<'py>, fit: &RefinedPose) -> PyResult<(Matrix<'p
 
 /// Improve the pose of a camera, with weights, a robust loss and what is known about the pose.
 ///
-/// Without options it finds the pose of `cv2.solvePnPRefineLM`. With a prior any number of
-/// points will do.
+/// Without options it finds the pose of `refine_pose`, and says how well it is known. With a
+/// prior any number of points will do.
 ///
 /// Args:
-///     initial_pose: (4, 4) float64, a pose near the right one, from the frame of the points
-///         to that of the camera.
-///     object_points: (N, 3) float32 or float64. Points that `initial_pose` puts behind the
-///         camera are ignored.
+///     object_points: (N, 3) float32 or float64. Points that `pose` puts behind the camera are
+///         ignored.
 ///     image_points: (N, 2) float32 or float64, the pixel of each.
+///     pose: (4, 4) float64, from the frame of the points to that of the camera: the start.
 ///     camera_matrix, dist_coeffs, fisheye: see `project_points`.
 ///     weights: (N,) float64, 1 over the variance of each pixel. None for 1.
 ///     cauchy_scale: distance in pixels, times the root of the weight, from which on a point
@@ -389,22 +388,23 @@ fn refined_to_py<'py>(py: Python<'py>, fit: &RefinedPose) -> PyResult<(Matrix<'p
 ///     >>> K = np.array([[500.0, 0, 320], [0, 500, 240], [0, 0, 1]])
 ///     >>> board, pose, start = calib.chessboard_points((4, 3)), np.eye(4), np.eye(4)
 ///     >>> pose[:3, 3], start[:3, 3] = [-1, 0, 8], [-0.9, 0.1, 7.5]
-///     >>> found, information = calib.refine_pnp(start, board, calib.project_points(board, pose, K), K)
+///     >>> found, information = calib.refine_pose_with_prior(
+///     ...     board, calib.project_points(board, pose, K), start, K)
 ///     >>> bool(np.allclose(found, pose, atol=1e-6))
 ///     True
 ///     >>> np.sqrt(np.diag(np.linalg.inv(information)))[3:].round(3)  # of the position
 ///     array([0.036, 0.036, 0.013])
 #[pyfunction]
 #[pyo3(signature = (
-    initial_pose, object_points, image_points, camera_matrix, dist_coeffs=None, fisheye=false,
+    object_points, image_points, pose, camera_matrix, dist_coeffs=None, fisheye=false,
     weights=None, cauchy_scale=None, prior_pose=None, prior_information=None
 ))]
 #[allow(clippy::too_many_arguments)]
-fn refine_pnp<'py>(
+fn refine_pose_with_prior<'py>(
     py: Python<'py>,
-    initial_pose: &Bound<'py, PyAny>,
     object_points: &Bound<'py, PyAny>,
     image_points: &Bound<'py, PyAny>,
+    pose: &Bound<'py, PyAny>,
     camera_matrix: &Bound<'py, PyAny>,
     dist_coeffs: Option<&Bound<'py, PyAny>>,
     fisheye: bool,
@@ -413,14 +413,14 @@ fn refine_pnp<'py>(
     prior_pose: Option<&Bound<'py, PyAny>>,
     prior_information: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Matrix<'py>, Matrix<'py>)> {
-    let initial = read_pose("initial_pose", initial_pose)?;
+    let initial = read_pose("pose", pose)?;
     let object = points_f64::<3>("object_points", object_points)?;
     let image = points_f64::<2>("image_points", image_points)?;
     same_length("image_points", image.len(), object.len())?;
     let camera = read_camera("camera_matrix", camera_matrix, (0, 0))?;
     let lens = lens(dist_coeffs, fisheye)?;
     let refinement = Refinement::read(weights, cauchy_scale, prior_pose, prior_information)?;
-    let fit = run(py, "refine_pnp", || {
+    let fit = run(py, "refine_pose_with_prior", || {
         let options = refinement.options();
         Ok::<_, Error>(match &lens {
             Lens::Perspective(l) => {
@@ -434,18 +434,17 @@ fn refine_pnp<'py>(
     refined_to_py(py, &fit)
 }
 
-/// Improve the pose of a rig of cameras on the pixels of all of them, as `refine_pnp`.
+/// Improve the pose of a rig of cameras on the pixels of all of them, as `refine_pose_with_prior`.
 ///
 /// Args:
-///     initial_pose: (4, 4) float64, a pose near the right one, from the frame of the points
-///         to that of the rig.
 ///     object_points, image_points, camera_indices, camera_matrices, cams_from_rig, dist_coeffs,
 ///         fisheye: see `solve_rig_pnp_ransac`.
-///     weights, cauchy_scale, prior_pose, prior_information: see `refine_pnp`, with the rig in
+///     pose: (4, 4) float64, from the frame of the points to that of the rig: the start.
+///     weights, cauchy_scale, prior_pose, prior_information: see `refine_pose_with_prior`, with the rig in
 ///         place of the camera.
 ///
 /// Returns:
-///     (pose, information): see `refine_pnp`.
+///     (pose, information): see `refine_pose_with_prior`.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -459,23 +458,23 @@ fn refine_pnp<'py>(
 ///     ...                          calib.project_points(board, right @ pose, K)])
 ///     >>> start = pose.copy()
 ///     >>> start[:3, 3] += 0.1
-///     >>> found, _ = calib.refine_rig_pnp(start, np.concatenate([board, board]), pixels,
-///     ...                                 np.repeat([0, 1], 12), [K, K], [left, right])
+///     >>> found, _ = calib.refine_rig_pose(np.concatenate([board, board]), pixels,
+///     ...                                  np.repeat([0, 1], 12), start, [K, K], [left, right])
 ///     >>> bool(np.allclose(found, pose, atol=1e-6))
 ///     True
 #[pyfunction]
 #[pyo3(signature = (
-    initial_pose, object_points, image_points, camera_indices, camera_matrices, cams_from_rig,
+    object_points, image_points, camera_indices, pose, camera_matrices, cams_from_rig,
     dist_coeffs=None, fisheye=false, weights=None, cauchy_scale=None, prior_pose=None,
     prior_information=None
 ))]
 #[allow(clippy::too_many_arguments)]
-fn refine_rig_pnp<'py>(
+fn refine_rig_pose<'py>(
     py: Python<'py>,
-    initial_pose: &Bound<'py, PyAny>,
     object_points: &Bound<'py, PyAny>,
     image_points: &Bound<'py, PyAny>,
     camera_indices: &Bound<'py, PyAny>,
+    pose: &Bound<'py, PyAny>,
     camera_matrices: &Bound<'py, PyAny>,
     cams_from_rig: &Bound<'py, PyAny>,
     dist_coeffs: Option<&Bound<'py, PyAny>>,
@@ -485,11 +484,11 @@ fn refine_rig_pnp<'py>(
     prior_pose: Option<&Bound<'py, PyAny>>,
     prior_information: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Matrix<'py>, Matrix<'py>)> {
-    let initial = read_pose("initial_pose", initial_pose)?;
+    let initial = read_pose("pose", pose)?;
     let (object, image, of) = read_rig_scene(object_points, image_points, camera_indices)?;
     let rig = read_rig(camera_matrices, cams_from_rig, dist_coeffs, fisheye)?;
     let refinement = Refinement::read(weights, cauchy_scale, prior_pose, prior_information)?;
-    let fit = run(py, "refine_rig_pnp", || {
+    let fit = run(py, "refine_rig_pose", || {
         let options = refinement.options();
         Ok::<_, Error>(with_rig!(&rig, cameras => {
             cv_calib3d::refine_rig_pose(&initial, &object, &image, &of, cameras, &options)?
@@ -645,8 +644,8 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m,
         solve_rig_pnp_ransac,
         solve_rig_pnp_scale_ransac,
-        refine_pnp,
-        refine_rig_pnp,
+        refine_pose_with_prior,
+        refine_rig_pose,
         estimate_rig_motion,
         classify_image_pair,
     );

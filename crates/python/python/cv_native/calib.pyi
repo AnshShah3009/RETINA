@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias, final
 
 import numpy as np
 from numpy.typing import NDArray
@@ -31,9 +31,9 @@ __all__ = [
     "optimal_fisheye_camera_matrix",
     "project_points",
     "recover_pose",
-    "refine_pnp",
     "refine_pose",
-    "refine_rig_pnp",
+    "refine_pose_with_prior",
+    "refine_rig_pose",
     "rotation_matrix",
     "rotation_vector",
     "sampson_distances",
@@ -305,10 +305,10 @@ def estimate_rig_motion(
     max_iterations: int = 5000,
     scoring: _Scoring = "msac",
 ) -> tuple[_F64, _Bool]: ...
-def refine_pnp(
-    initial_pose: _F64,
+def refine_pose_with_prior(
     object_points: _Points,
     image_points: _Points,
+    pose: _F64,
     camera_matrix: _F64,
     dist_coeffs: _F64 | None = None,
     fisheye: bool = False,
@@ -317,11 +317,11 @@ def refine_pnp(
     prior_pose: _F64 | None = None,
     prior_information: _F64 | None = None,
 ) -> tuple[_F64, _F64]: ...
-def refine_rig_pnp(
-    initial_pose: _F64,
+def refine_rig_pose(
     object_points: _Points,
     image_points: _Points,
     camera_indices: NDArray[np.int64],
+    pose: _F64,
     camera_matrices: _PerCamera,
     cams_from_rig: _PerCamera,
     dist_coeffs: _PerCamera | None = None,
