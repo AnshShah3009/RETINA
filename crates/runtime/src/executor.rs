@@ -2,7 +2,7 @@ use crate::Result;
 use cv_hal::DeviceId;
 use parking_lot::RwLock;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const RESIZE_TIMEOUT_SECS: u64 = 30;
@@ -43,6 +43,8 @@ pub struct Executor {
     /// lock, that inner call would queue behind a resize that is itself waiting
     /// for the job to end.
     pool: RwLock<Arc<rayon::ThreadPool>>,
+    /// The process that the threads of `pool` belong to.
+    pid: AtomicU32,
     config: RwLock<ExecutorConfig>,
     inflight_jobs: Arc<AtomicUsize>,
     resizing: AtomicBool,
@@ -76,6 +78,7 @@ impl Executor {
         Ok(Self {
             device_id,
             pool: RwLock::new(Arc::new(pool)),
+            pid: AtomicU32::new(std::process::id()),
             config: RwLock::new(config),
             inflight_jobs: Arc::new(AtomicUsize::new(0)),
             resizing: AtomicBool::new(false),
@@ -104,6 +107,32 @@ impl Executor {
             .map_err(|e| crate::Error::RuntimeError(format!("Failed to build thread pool: {}", e)))
     }
 
+    /// The threads that run the jobs.
+    ///
+    /// Only the thread that calls `fork()` goes on in the child process. The
+    /// pool of the parent would take jobs there and never run one, so the child
+    /// gets a pool of its own at its first job.
+    fn pool(&self) -> Arc<rayon::ThreadPool> {
+        self.pool_in(std::process::id())
+    }
+
+    fn pool_in(&self, pid: u32) -> Arc<rayon::ThreadPool> {
+        if self.pid.load(Ordering::Acquire) == pid {
+            return self.pool.read().clone();
+        }
+        let mut pool = self.pool.write();
+        if self.pid.load(Ordering::Acquire) != pid {
+            let fresh = Self::build_pool(&self.config.read())
+                .expect("threads for the executor of a forked process");
+            // Dropping the old pool would wake threads that do not exist.
+            std::mem::forget(std::mem::replace(&mut *pool, Arc::new(fresh)));
+            // The jobs that were running are those of the parent.
+            self.inflight_jobs.store(0, Ordering::SeqCst);
+            self.pid.store(pid, Ordering::Release);
+        }
+        pool.clone()
+    }
+
     pub fn device_id(&self) -> DeviceId {
         self.device_id
     }
@@ -120,10 +149,10 @@ impl Executor {
     where
         F: FnOnce() + Send + 'static,
     {
+        let pool = self.pool();
         let inflight = self.inflight_jobs.clone();
         inflight.fetch_add(1, Ordering::SeqCst);
 
-        let pool = self.pool.read().clone();
         pool.spawn(move || {
             let _guard = JobGuard(inflight);
             f();
@@ -135,10 +164,10 @@ impl Executor {
         F: FnOnce() -> R + Send,
         R: Send,
     {
+        let pool = self.pool();
         let inflight = self.inflight_jobs.clone();
         inflight.fetch_add(1, Ordering::SeqCst);
         let _guard = JobGuard(inflight);
-        let pool = self.pool.read().clone();
         pool.install(f)
     }
 
@@ -174,6 +203,8 @@ impl Executor {
     /// Wait until no job is running, then swap in a pool built from the changed
     /// configuration. `what` names the operation in a timeout error.
     fn rebuild_pool(&self, what: &str, change: impl FnOnce(&mut ExecutorConfig)) -> Result<()> {
+        // In a forked child this also forgets the jobs of the parent.
+        self.pool();
         let timeout = Duration::from_secs(RESIZE_TIMEOUT_SECS);
         let start = Instant::now();
         let mut sleep_duration = Duration::from_micros(100);
@@ -256,11 +287,11 @@ impl Executor {
         T: Send + Sync,
         F: Fn(&T) + Send + Sync,
     {
+        let pool = self.pool();
         let inflight = self.inflight_jobs.clone();
         inflight.fetch_add(1, Ordering::SeqCst);
         let _guard = JobGuard(inflight);
 
-        let pool = self.pool.read().clone();
         pool.install(|| {
             use rayon::prelude::*;
             items.par_iter().for_each(|item| {
@@ -327,6 +358,23 @@ mod tests {
         let executor = Executor::new(cv_hal::DeviceId(0), 4, "test").unwrap();
         assert_eq!(executor.num_threads(), 4);
         assert_eq!(executor.load(), 0);
+    }
+
+    /// The Python tests run jobs in a process that was really forked.
+    #[test]
+    fn a_forked_process_gets_threads_of_its_own() {
+        let executor = Executor::new(cv_hal::DeviceId(0), 2, "test").unwrap();
+        let parent = executor.pool();
+        assert!(Arc::ptr_eq(&parent, &executor.pool()));
+
+        executor.inflight_jobs.store(3, Ordering::SeqCst);
+        let child_pid = std::process::id() + 1;
+        let child = executor.pool_in(child_pid);
+        assert!(!Arc::ptr_eq(&parent, &child));
+        assert!(Arc::ptr_eq(&child, &executor.pool_in(child_pid)));
+        assert_eq!(executor.load(), 0);
+        assert_eq!(child.current_num_threads(), 2);
+        assert_eq!(child.install(|| 6 * 7), 42);
     }
 
     #[test]
