@@ -221,6 +221,21 @@ fn every_option_agrees_with_the_shader() {
     }
 }
 
+/// The example of `gray_image` passes one image twice.
+#[test]
+fn one_image_can_be_left_and_right() {
+    let (height, width) = (40, 90);
+    for (rt, ctx) in runtimes() {
+        let image = gray_image(ctx.client(), &noise(3, height * width), height, width).unwrap();
+        let map = stereo_sgm(&ctx, &image, &image, &PLAIN).unwrap();
+        let map = proto::tensor_to_slice(ctx.client(), &map).unwrap();
+        for (i, d) in map.iter().enumerate() {
+            let expected = if i % width < 12 { f32::NAN } else { 0.0 };
+            assert_same_bits(&[*d], &[expected], &format!("{rt}, {i}"));
+        }
+    }
+}
+
 /// With a budget that no launch keeps to, every kernel runs in many slices.
 #[test]
 fn slices_change_nothing() {

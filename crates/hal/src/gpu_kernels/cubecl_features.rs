@@ -3121,7 +3121,8 @@ mod stereo {
 /// either can win. Pixels whose block does not fit in the images for any
 /// disparity get -1.
 ///
-/// Semi-global matching and blocks over 4096 pixels are `NotSupported`.
+/// Blocks over 4096 pixels are `NotSupported`, and so is semi-global matching:
+/// see [`cubecl_stereo_sgm::stereo_sgm`](crate::gpu_kernels::cubecl_stereo_sgm::stereo_sgm).
 pub fn stereo_match(
     ctx: &AdvancedContext,
     left: &TensorHandle,
@@ -3139,7 +3140,7 @@ pub fn stereo_match(
     }
     if params.method == StereoMatchMethod::SemiGlobalMatching {
         return Err(crate::Error::NotSupported(
-            "stereo_match does block matching only, not semi-global matching".into(),
+            "stereo_match does block matching only; see cubecl_stereo_sgm::stereo_sgm".into(),
         ));
     }
     let block = params.block_size;
