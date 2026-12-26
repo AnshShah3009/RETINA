@@ -55,7 +55,6 @@ path = "src/orb_benchmark.rs"
 
 [dependencies]
 cv-core = { workspace = true }
-cv-3d = { workspace = true }
 cv-features = { workspace = true, features = ["gpu"] }
 cv-hal = { workspace = true }
 cv-runtime = { workspace = true }
@@ -65,6 +64,7 @@ rand = { workspace = true }
 image = { workspace = true }
 
 [dev-dependencies]
+cv-3d = { workspace = true }
 cv-plot = { workspace = true }
 cv-registration = { workspace = true }
 cv-rendering = { workspace = true }
