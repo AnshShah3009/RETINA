@@ -493,6 +493,46 @@ mod tests {
         }
     }
 
+    /// Where the gradients are far below the contrast the diffusion is linear, a
+    /// Gaussian blur. A spot of variance `v` then has variance `v + sigma^2` on a
+    /// level of blur `sigma`, and its top is lower by the ratio of the two. The
+    /// texture on the left sets the contrast. The long steps
+    /// of a cycle leave up to 2.4 % of error, as in an independent linear
+    /// computation with the same steps. With OpenCV's times, 4 and 16 times as
+    /// long on the halved images, the top falls to 0.57 and 0.11 of what it is.
+    #[test]
+    fn levels_of_every_octave_are_blurred_by_their_sigma() {
+        let (side, centre, variance, top) = (320, 200.0, 64.0, 0.01);
+        let spot = |x: f64, y: f64, sigma: f64| {
+            let wide = variance + sigma * sigma;
+            let square = (x - centre).powi(2) + (y - centre).powi(2);
+            top * variance / wide * (-square / (2.0 * wide)).exp()
+        };
+        let mut image = noise(side, side);
+        for (i, v) in image.data.iter_mut().enumerate() {
+            if i % side >= 40 {
+                *v = spot((i % side) as f64, (i / side) as f64, 0.0) as f32;
+            }
+        }
+        let levels = build(&image, &AkazeParams::default());
+        assert_eq!(levels.len(), 12);
+        for level in &levels {
+            let ratio = (1 << level.octave) as f64;
+            let at = (centre / ratio) as usize;
+            let place = (at as f64 + 0.5) * ratio - 0.5;
+            // A pixel is the mean over its area, which blurs by its variance.
+            let blur = (level.sigma.powi(2) + (ratio * ratio - 1.0) / 12.0).sqrt();
+            let expect = spot(place, place, blur);
+            let share = f64::from(level.image.row(at)[at]) / expect;
+            assert!(
+                (share - 1.0).abs() < 0.03,
+                "octave {}, sigma {}: {share}",
+                level.octave,
+                level.sigma
+            );
+        }
+    }
+
     /// Exact on a quadratic: `d/dx (x^2 / 2 + 3 x y + 2 y^2) = x + 3 y`.
     #[test]
     fn derivatives_of_a_quadratic_are_exact() {

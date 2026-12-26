@@ -183,6 +183,9 @@ mod tests {
                 let on_crossing = |v: f64| v > 0.0 && v % f64::from(square) == 0.0;
                 assert!(on_crossing(kp.x) && on_crossing(kp.y), "{}, {}", kp.x, kp.y);
             }
+            // Without a distance cv2 returns all four pixels of each and no other.
+            let all = gftt_detect(&img, 1000, 0.01, 0.0);
+            assert_eq!(all.len(), 4 * count, "square {square}");
         }
     }
 
