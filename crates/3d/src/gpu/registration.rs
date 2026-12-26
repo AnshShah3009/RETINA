@@ -1,11 +1,25 @@
-use crate::odometry::exponential_map_se3;
-use nalgebra::{Matrix4, Point3, Vector3, Vector6};
+use nalgebra::{
+    Isometry3, Matrix4, Matrix6, Point3, Translation3, UnitQuaternion, Vector3, Vector6,
+};
 use rayon::prelude::*;
+
+/// Eigenvalues of the normal equations below this fraction of the largest count
+/// as zero. The points are f32, so a direction that nothing determines (sliding
+/// along a plane) shows up as the square of f32 rounding, about 1e-14.
+const RCOND: f64 = 1e-10;
 
 /// Simple ICP point-to-plane registration.
 ///
+/// Motions that the pairs do not determine are not made: on a plane the source
+/// moves along the normal and tilts, but neither slides nor spins.
+///
 /// For full-featured ICP (multi-scale, robust kernels, colored),
 /// use the `cv-registration` crate instead.
+///
+/// # Errors
+///
+/// Empty input, a normal missing or too many, or fewer than 6 pairs within
+/// `max_dist`.
 pub fn icp_point_to_plane(
     source: &[Point3<f32>],
     target: &[Point3<f32>],
@@ -22,74 +36,62 @@ pub fn icp_point_to_plane(
     let mut items: Vec<(Point3<f32>, usize)> =
         target.iter().copied().zip(0..target.len()).collect();
     let tree = KDTree::build(&mut items);
-    let mut transform = Matrix4::identity();
     let max_dist_sq = max_dist * max_dist;
 
+    // The equations are set up about the centre of the source and in units of
+    // its radius. About the world origin a cloud 500 m away has nearly equal
+    // columns for turning and for sliding, and the squares in J^T J lose what
+    // tells them apart.
+    let (centre, radius) = centre_and_radius(source);
+    let to_centre = Translation3::from(-centre);
+    // World to the centred frame, after the motion found so far.
+    let mut pose = Isometry3::from_parts(to_centre, UnitQuaternion::identity());
+
     for _ in 0..max_iters {
-        // Find correspondences and build linear system (6x6) — parallel reduction
-        let (ata, atb, n_corr) = source
-            .par_iter()
-            .fold(
-                || {
-                    (
-                        nalgebra::Matrix6::<f64>::zeros(),
-                        nalgebra::Vector6::<f64>::zeros(),
-                        0usize,
-                    )
-                },
-                |(mut ata, mut atb, mut count), sp| {
-                    let tp = transform.transform_point(sp);
-                    if let Some((closest, idx, dist_sq)) = tree.nearest_neighbor(&tp)
-                        && dist_sq <= max_dist_sq
-                    {
-                        let n = nalgebra::Vector3::new(
-                            target_normals[idx].x as f64,
-                            target_normals[idx].y as f64,
-                            target_normals[idx].z as f64,
-                        );
-                        let p = nalgebra::Vector3::new(tp.x as f64, tp.y as f64, tp.z as f64);
-                        let q = nalgebra::Vector3::new(
-                            closest.x as f64,
-                            closest.y as f64,
-                            closest.z as f64,
-                        );
-                        let d = p - q;
-                        let cross = p.cross(&n);
-                        let row = nalgebra::Vector6::new(cross.x, cross.y, cross.z, n.x, n.y, n.z);
-                        let rhs = -n.dot(&d);
-                        ata += row * row.transpose();
-                        atb += row * rhs;
-                        count += 1;
+        // One row per pair: the lever arm and the normal, and the distance to
+        // the plane. In chunks of fixed size, so that the sums do not depend on
+        // the number of threads.
+        let partial: Vec<(Matrix6<f64>, Vector6<f64>, usize)> = source
+            .par_chunks(4096)
+            .map(|chunk| {
+                let mut sums = (Matrix6::zeros(), Vector6::zeros(), 0);
+                for sp in chunk {
+                    let p = pose * sp.cast::<f64>();
+                    let query = (p + centre).cast::<f32>();
+                    let Some((closest, idx, _)) = tree
+                        .nearest_neighbor(&query)
+                        .filter(|&(_, _, dist_sq)| dist_sq <= max_dist_sq)
+                    else {
+                        continue;
+                    };
+                    let n = target_normals[idx].cast::<f64>();
+                    if !n.iter().all(|c| c.is_finite()) {
+                        continue;
                     }
-                    (ata, atb, count)
-                },
-            )
-            .reduce(
-                || {
-                    (
-                        nalgebra::Matrix6::<f64>::zeros(),
-                        nalgebra::Vector6::<f64>::zeros(),
-                        0usize,
-                    )
-                },
-                |(a1, b1, c1), (a2, b2, c2)| (a1 + a2, b1 + b2, c1 + c2),
-            );
+                    let d = p.coords - (closest.coords.cast::<f64>() - centre);
+                    let turn = p.coords.cross(&n) / radius;
+                    let row = Vector6::new(turn.x, turn.y, turn.z, n.x, n.y, n.z);
+                    sums.0 += row * row.transpose();
+                    sums.1 -= row * n.dot(&d);
+                    sums.2 += 1;
+                }
+                sums
+            })
+            .collect();
+        let (ata, atb, n_corr) = partial
+            .into_iter()
+            .reduce(|a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
+            .unwrap_or_default();
 
         if n_corr < 6 {
             return Err(format!("Too few correspondences: {n_corr}"));
         }
 
-        // Solve 6x6 system
-        let x = ata
-            .lu()
-            .solve(&atb)
-            .ok_or("Failed to solve ICP linear system")?;
+        let x = solve_determined(&ata, &atb).ok_or("Failed to solve ICP linear system")?;
+        let turn = x.fixed_rows::<3>(0) / radius;
+        let slide = x.fixed_rows::<3>(3).into_owned();
 
-        // Build incremental transform from twist vector
-        let (a, b, g) = (x[0] as f32, x[1] as f32, x[2] as f32);
-        let (tx, ty, tz) = (x[3] as f32, x[4] as f32, x[5] as f32);
-
-        // A **proper** SE(3) exponential map, not a first-order linearisation.
+        // A **proper** rotation, not a first-order linearisation.
         //
         // The previous code built the rotation block directly from the twist as
         //
@@ -104,36 +106,60 @@ pub fn icp_point_to_plane(
         //     det(R) - 1                         = 2.878e-03
         //     |R[0][1] + R[1][0]| (should be 0)   = 2.215e-05
         //
-        // Substituting the exponential map, with everything else identical, drops
-        // the error from `1.444e-03` to `1.545e-16` — f64 round-off — so the
-        // linearisation was the whole cause. Found by the Open3D parity harness
-        // (`parity/parity_open3d.py`); this path had no test exercising it.
+        // Found by the Open3D parity harness (`parity/parity_open3d.py`); this
+        // path had no test exercising it.
         //
-        // `exponential_map_se3` is the same implementation `odometry` already uses,
-        // promoted to `pub(crate)` rather than duplicated — two SE(3) exponentials
-        // in one crate is how they drift apart.
-        //
-        // Note the ordering: `exponential_map_se3` takes `[translation, rotation]`
-        // and the solved `x` is `[a, b, g, tx, ty, tz]` = `[omega; t]`, so it is
-        // packed to match: `omega = (a, b, g)` in the same xyz order the
-        // Jacobian's `p x n` rows were built in.
-        //
-        // The first version of this fix packed `(g, b, a)` here - x and z
+        // The twist is `(a, b, g)` in the xyz order in which the Jacobian's
+        // `p x n` rows are built. A first fix packed `(g, b, a)` - x and z
         // swapped. The result was still a *valid* rotation (det 1, orthogonal),
         // so every rotation-ness property held, but the rotation was in the
         // wrong plane: `icp_point_to_plane` landed 5.234e-02 from the ground
         // truth where Open3D's `registration_icp` reached 9.378e-06 on the same
         // clouds. Only a pose assertion catches this, not a shape one.
-        let inc = exponential_map_se3(&Vector6::new(tx, ty, tz, a, b, g));
-
-        transform = inc * transform;
+        let step = Isometry3::new(slide, turn);
+        pose = step * pose;
 
         // Convergence check
-        let delta = x.norm();
-        if delta < 1e-6 {
+        if x.norm() < 1e-6 * radius {
             break;
         }
     }
 
-    Ok(transform)
+    let motion = to_centre.inverse() * pose;
+    Ok(motion.to_homogeneous().cast())
+}
+
+/// The mean of the finite points and their RMS distance from it, 1 if that is 0.
+fn centre_and_radius(points: &[Point3<f32>]) -> (Vector3<f64>, f64) {
+    let finite = || {
+        points
+            .iter()
+            .map(|p| p.coords.cast::<f64>())
+            .filter(|p| p.iter().all(|c| c.is_finite()))
+    };
+    let n = finite().count().max(1) as f64;
+    let centre = finite().sum::<Vector3<f64>>() / n;
+    let radius = (finite().map(|p| (p - centre).norm_squared()).sum::<f64>() / n).sqrt();
+    (centre, if radius > 0.0 { radius } else { 1.0 })
+}
+
+/// The smallest solution of `ata * x = atb` in the directions that `ata`
+/// determines, zero in the others. `None` if it determines none.
+///
+/// An LU decomposition only notices a singular matrix when rounding leaves it
+/// exactly singular. For a level plane that was the case and an error; for a
+/// tilted one the step was rounding noise divided by rounding noise, degrees
+/// and decimetres along the plane.
+fn solve_determined(ata: &Matrix6<f64>, atb: &Vector6<f64>) -> Option<Vector6<f64>> {
+    let eigen = ata.symmetric_eigen();
+    let largest = eigen.eigenvalues.max();
+    if largest.is_nan() || largest <= 0.0 {
+        return None;
+    }
+    let along = eigen.eigenvectors.transpose() * atb;
+    let solved = along.zip_map(&eigen.eigenvalues, |b, l| {
+        if l > RCOND * largest { b / l } else { 0.0 }
+    });
+    let x = eigen.eigenvectors * solved;
+    x.iter().all(|v| v.is_finite()).then_some(x)
 }

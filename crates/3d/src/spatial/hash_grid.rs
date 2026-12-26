@@ -86,47 +86,53 @@ impl HashGrid {
         }
     }
 
-    /// Find all points within `radius` of `query`. Returns (original_index, squared_distance).
-    pub fn radius_search(&self, query: &Point3<f32>, radius: f32) -> Vec<(usize, f32)> {
-        let radius_sq = radius * radius;
-        let mut results = Vec::new();
-        // Different stencil cells can hash to the same bucket, so the same
-        // point may be visited more than once. Track what we have emitted so
-        // every point is reported exactly once.
-        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-
-        // Determine the cell range to check. A fixed 3×3×3 stencil is only
-        // complete when radius <= cell_size, so derive the extent from the
-        // radius; otherwise larger radii would silently miss neighbours.
-        let qx = (query.x * self.inv_cell_size).floor() as i32;
-        let qy = (query.y * self.inv_cell_size).floor() as i32;
-        let qz = (query.z * self.inv_cell_size).floor() as i32;
-        let r = (radius * self.inv_cell_size).ceil() as i32;
-
+    /// Calls `f` once with the position in the sorted arrays of every point in
+    /// the cells that the box of half side `radius` around `query` touches.
+    /// Cells can share a bucket, so other points come up too.
+    fn visit(&self, query: &Point3<f32>, radius: f32, mut f: impl FnMut(usize)) {
+        // A fixed 3×3×3 stencil is only complete when radius <= cell_size, so
+        // derive the extent from the radius; otherwise larger radii would
+        // silently miss neighbours.
+        let r = (radius * self.inv_cell_size).ceil();
+        let centre = query.map(|c| (c * self.inv_cell_size).floor());
+        // With more cells than points, or cells that i32 cannot count, looking
+        // at every point is faster, and certain to end.
+        let is_countable = centre.iter().all(|c| c.abs() + r < i32::MAX as f32 * 0.5);
+        if !is_countable || (2.0 * r + 1.0).powi(3) > self.len().max(27) as f32 {
+            (0..self.len()).for_each(f);
+            return;
+        }
+        let r = r as i32;
+        let [qx, qy, qz] = [centre.x, centre.y, centre.z].map(|c| c as i32);
+        let mut buckets = Vec::with_capacity(27);
         for dz in -r..=r {
             for dy in -r..=r {
                 for dx in -r..=r {
                     let h = hash_cell(qx + dx, qy + dy, qz + dz, self.table_size);
-                    let start = self.cell_start[h];
-                    if start == u32::MAX {
-                        continue;
-                    }
-                    let count = self.cell_count[h] as usize;
-                    let start = start as usize;
-                    for i in start..start + count {
-                        let p = &self.sorted_points[i];
-                        let dx = p.x - query.x;
-                        let dy = p.y - query.y;
-                        let dz = p.z - query.z;
-                        let dist_sq = dx * dx + dy * dy + dz * dz;
-                        if dist_sq <= radius_sq && seen.insert(self.sorted_indices[i]) {
-                            results.push((self.sorted_indices[i], dist_sq));
-                        }
+                    if self.cell_start[h] != u32::MAX {
+                        buckets.push(h);
                     }
                 }
             }
         }
+        buckets.sort_unstable();
+        buckets.dedup();
+        for h in buckets {
+            let start = self.cell_start[h] as usize;
+            (start..start + self.cell_count[h] as usize).for_each(&mut f);
+        }
+    }
 
+    /// Find all points within `radius` of `query`. Returns (original_index, squared_distance).
+    pub fn radius_search(&self, query: &Point3<f32>, radius: f32) -> Vec<(usize, f32)> {
+        let radius_sq = radius * radius;
+        let mut results = Vec::new();
+        self.visit(query, radius, |i| {
+            let dist_sq = (self.sorted_points[i] - query).norm_squared();
+            if dist_sq <= radius_sq {
+                results.push((self.sorted_indices[i], dist_sq));
+            }
+        });
         results
     }
 
@@ -139,44 +145,13 @@ impl HashGrid {
     ) -> Option<(usize, Point3<f32>, f32)> {
         let max_sq = max_radius * max_radius;
         let mut best: Option<(usize, Point3<f32>, f32)> = None;
-
-        let qx = (query.x * self.inv_cell_size).floor() as i32;
-        let qy = (query.y * self.inv_cell_size).floor() as i32;
-        let qz = (query.z * self.inv_cell_size).floor() as i32;
-        // Same as radius_search: a 3×3×3 stencil is only complete for
-        // max_radius <= cell_size.
-        let r = (max_radius * self.inv_cell_size).ceil() as i32;
-
-        for dz in -r..=r {
-            for dy in -r..=r {
-                for dx in -r..=r {
-                    let h = hash_cell(qx + dx, qy + dy, qz + dz, self.table_size);
-                    let start = self.cell_start[h];
-                    if start == u32::MAX {
-                        continue;
-                    }
-                    let count = self.cell_count[h] as usize;
-                    let start = start as usize;
-                    for i in start..start + count {
-                        let p = &self.sorted_points[i];
-                        let ddx = p.x - query.x;
-                        let ddy = p.y - query.y;
-                        let ddz = p.z - query.z;
-                        let dist_sq = ddx * ddx + ddy * ddy + ddz * ddz;
-                        if dist_sq <= max_sq {
-                            let replace = match best {
-                                None => true,
-                                Some((_, _, bd)) => dist_sq < bd,
-                            };
-                            if replace {
-                                best = Some((self.sorted_indices[i], *p, dist_sq));
-                            }
-                        }
-                    }
-                }
+        self.visit(query, max_radius, |i| {
+            let p = self.sorted_points[i];
+            let dist_sq = (p - query).norm_squared();
+            if dist_sq <= max_sq && best.is_none_or(|(_, _, d)| dist_sq < d) {
+                best = Some((self.sorted_indices[i], p, dist_sq));
             }
-        }
-
+        });
         best
     }
 
@@ -294,5 +269,16 @@ mod tests {
 
         let nearest = grid.nearest(&Point3::new(0.0, 0.0, 0.0), 6.0);
         assert_eq!(nearest.map(|n| n.0), Some(0));
+    }
+
+    #[test]
+    fn a_radius_far_larger_than_the_cells_ends() {
+        let points = vec![Point3::new(0.0, 0.0, 0.0), Point3::new(300.0, 0.0, 0.0)];
+        let grid = HashGrid::build(&points, 0.01);
+        let query = Point3::new(200.0, 0.0, 0.0);
+        for radius in [250.0, 1e12, f32::INFINITY] {
+            assert_eq!(grid.nearest(&query, radius).map(|n| n.0), Some(1));
+            assert_eq!(grid.radius_search(&query, radius).len(), 2);
+        }
     }
 }

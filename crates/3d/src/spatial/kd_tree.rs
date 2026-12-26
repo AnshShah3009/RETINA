@@ -26,12 +26,17 @@ use std::collections::BinaryHeap;
 ///   indirection the math tree would introduce inside ICP correspondence
 ///   search.
 ///
+/// # Points that are not finite
+///
+/// A point with a NaN or infinite coordinate is at no distance from anything,
+/// so [`KDTree::build`] and [`KDTree::insert`] leave it out. A query at such a
+/// point finds nothing.
+///
 /// Prefer this tree for hot 3-D `f32` point-cloud work (ICP, normal
 /// estimation); prefer the math tree when arbitrary dimensionality, `f64`
 /// precision, `query_ball`/`query_pairs`, or distance metrics are needed.
 pub struct KDTree<T: Clone> {
     root: Option<Box<KDNode<T>>>,
-    dim: usize,
 }
 
 struct KDNode<T: Clone> {
@@ -76,6 +81,30 @@ fn axis_coord(p: &Point3<f32>, axis: usize) -> f32 {
     }
 }
 
+fn is_finite(p: &Point3<f32>) -> bool {
+    p.iter().all(|c| c.is_finite())
+}
+
+/// The axis along which the points are spread the widest.
+///
+/// Taking the axes in turn also splits a plane along its normal and a line
+/// across itself. The halves then lie on top of each other and a query has to
+/// search both: ten neighbours in a line of a million points took 60 times as
+/// long as in SciPy's tree, and in a plane 6 times.
+fn widest_axis<T>(items: &[(Point3<f32>, T)]) -> usize {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for (p, _) in items {
+        for axis in 0..3 {
+            lo[axis] = lo[axis].min(p[axis]);
+            hi[axis] = hi[axis].max(p[axis]);
+        }
+    }
+    let extent = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    let wider = |a: usize, b: usize| if extent[b] > extent[a] { b } else { a };
+    wider(wider(0, 1), 2)
+}
+
 fn squared_distance(a: &Point3<f32>, b: &Point3<f32>) -> f32 {
     let dx = a.x - b.x;
     let dy = a.y - b.y;
@@ -85,7 +114,7 @@ fn squared_distance(a: &Point3<f32>, b: &Point3<f32>) -> f32 {
 
 impl<T: Clone> KDTree<T> {
     pub fn new() -> Self {
-        Self { root: None, dim: 3 }
+        Self { root: None }
     }
 
     pub fn with_capacity(_capacity: usize) -> Self {
@@ -94,79 +123,80 @@ impl<T: Clone> KDTree<T> {
 
     /// Bulk-build a balanced KDTree from a slice of (point, data) pairs.
     /// O(n log n) construction, produces an optimally balanced tree.
+    ///
+    /// Changes the order of `items`.
     pub fn build(items: &mut [(Point3<f32>, T)]) -> Self {
-        let root = Self::build_recursive(items, 0, 3);
-        Self { root, dim: 3 }
+        let mut finite = 0;
+        for i in 0..items.len() {
+            if is_finite(&items[i].0) {
+                items.swap(finite, i);
+                finite += 1;
+            }
+        }
+        Self {
+            root: Self::build_recursive(&mut items[..finite]),
+        }
     }
 
-    fn build_recursive(
-        items: &mut [(Point3<f32>, T)],
-        depth: usize,
-        dim: usize,
-    ) -> Option<Box<KDNode<T>>> {
+    fn build_recursive(items: &mut [(Point3<f32>, T)]) -> Option<Box<KDNode<T>>> {
         if items.is_empty() {
             return None;
         }
-        let axis = depth % dim;
+        let axis = widest_axis(items);
         // Partition around median using select_nth_unstable_by
         let mid = items.len() / 2;
         items.select_nth_unstable_by(mid, |a, b| {
-            axis_coord(&a.0, axis)
-                .partial_cmp(&axis_coord(&b.0, axis))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            axis_coord(&a.0, axis).total_cmp(&axis_coord(&b.0, axis))
         });
         let (left_slice, rest) = items.split_at_mut(mid);
         let (median, right_slice) = rest.split_first_mut().unwrap();
         Some(Box::new(KDNode {
             point: median.0,
             data: median.1.clone(),
-            left: Self::build_recursive(left_slice, depth + 1, dim),
-            right: Self::build_recursive(right_slice, depth + 1, dim),
+            left: Self::build_recursive(left_slice),
+            right: Self::build_recursive(right_slice),
             axis,
         }))
     }
 
     /// Insert a single point. For bulk data, prefer [`KDTree::build`].
     pub fn insert(&mut self, point: Point3<f32>, data: T) {
-        self.root = Self::insert_recursive(self.root.take(), point, data, 0, self.dim);
-    }
-
-    fn insert_recursive(
-        node: Option<Box<KDNode<T>>>,
-        point: Point3<f32>,
-        data: T,
-        depth: usize,
-        dim: usize,
-    ) -> Option<Box<KDNode<T>>> {
-        match node {
-            None => Some(Box::new(KDNode {
-                point,
-                data,
-                left: None,
-                right: None,
-                axis: depth % dim,
-            })),
-            Some(mut n) => {
-                if axis_coord(&point, n.axis) < axis_coord(&n.point, n.axis) {
-                    n.left = Self::insert_recursive(n.left, point, data, depth + 1, dim);
-                } else {
-                    n.right = Self::insert_recursive(n.right, point, data, depth + 1, dim);
-                }
-                Some(n)
-            }
+        if is_finite(&point) {
+            Self::insert_below(&mut self.root, point, data);
         }
     }
 
+    fn insert_below(mut place: &mut Option<Box<KDNode<T>>>, point: Point3<f32>, data: T) {
+        while let Some(node) = place {
+            // The axis of a leaf separates nothing yet, so the first point
+            // below it can choose the one that sets it apart most.
+            if node.left.is_none() && node.right.is_none() {
+                node.axis = (point - node.point).iamax();
+            }
+            place = if axis_coord(&point, node.axis) < axis_coord(&node.point, node.axis) {
+                &mut node.left
+            } else {
+                &mut node.right
+            };
+        }
+        *place = Some(Box::new(KDNode {
+            point,
+            data,
+            left: None,
+            right: None,
+            axis: 0,
+        }));
+    }
+
     pub fn nearest_neighbor(&self, query: &Point3<f32>) -> Option<(Point3<f32>, T, f32)> {
-        self.root.as_ref().map(|root| {
-            let mut best = (
-                root.point,
-                root.data.clone(),
-                squared_distance(&root.point, query),
-            );
-            Self::nearest_recursive(root, query, &mut best);
-            best
-        })
+        let root = self.root.as_ref().filter(|_| is_finite(query))?;
+        let mut best = (
+            root.point,
+            root.data.clone(),
+            squared_distance(&root.point, query),
+        );
+        Self::nearest_recursive(root, query, &mut best);
+        Some(best)
     }
 
     /// The nearest point closer than the square root of `max_distance_sq`.
@@ -251,7 +281,7 @@ impl<T: Clone> KDTree<T> {
     /// K nearest neighbors using a max-heap for efficient pruning.
     /// Only explores branches that could contain closer points than the current k-th best.
     pub fn k_nearest_neighbors(&self, query: &Point3<f32>, k: usize) -> Vec<(Point3<f32>, T, f32)> {
-        if k == 0 {
+        if k == 0 || !is_finite(query) {
             return Vec::new();
         }
         let mut heap: BinaryHeap<KnnEntry<T>> = BinaryHeap::with_capacity(k + 1);
@@ -272,6 +302,8 @@ impl<T: Clone> KDTree<T> {
         k: usize,
         heap: &mut BinaryHeap<KnnEntry<T>>,
     ) {
+        #[cfg(test)]
+        tests::VISITED.with(|v| v.set(v.get() + 1));
         let dist = squared_distance(&node.point, query);
 
         if heap.len() < k {
@@ -323,6 +355,30 @@ impl<T: Clone> Default for KDTree<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Nodes that `knn_recursive` looked at.
+        pub(super) static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Flat clouds are not harder to search than full ones. With the axes in
+    /// turn the plane took 388 and the line 3368 nodes per query.
+    #[test]
+    fn queries_on_a_plane_or_a_line_visit_few_nodes() {
+        use rand::{RngExt, SeedableRng, rngs::StdRng};
+        for spread in [[1.0, 1.0, 0.0], [0.0, 1.0, 0.0]] {
+            let mut rng = StdRng::seed_from_u64(1);
+            let mut point = || Point3::from(spread.map(|s: f32| s * rng.random::<f32>()));
+            let mut items: Vec<_> = (0..100_000).map(|i| (point(), i)).collect();
+            let tree = KDTree::build(&mut items);
+            VISITED.set(0);
+            for _ in 0..200 {
+                tree.k_nearest_neighbors(&point(), 10);
+            }
+            let visited = VISITED.get() / 200;
+            assert!(visited < 80, "{spread:?}: {visited} nodes per query");
+        }
+    }
 
     #[test]
     fn test_k_nearest_neighbors_zero_k_returns_empty() {
