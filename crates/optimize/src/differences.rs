@@ -20,7 +20,9 @@ fn central(f: &mut impl FnMut(f64) -> DVector<f64>, step: f64) -> DVector<f64> {
 /// micrometre in metres. A value that is small beside the step gives reason to suspect
 /// that, but may as well be a zero on a scale of 1, where a tiny step would drown in the
 /// rounding of `f`. So shorter steps are tried, and used only if they agree with each
-/// other where the usual one does not.
+/// other where the usual one does not. A step that changes nothing at all, unlike the
+/// usual one, has drowned if the usual one met a straight line. It has not if that one
+/// passed a jump, such as that of an azimuth from -pi to pi.
 pub(crate) fn derivative(mut f: impl FnMut(f64) -> DVector<f64>, size: f64) -> DVector<f64> {
     let first = central(&mut f, STEP);
     if size >= 1e3 * STEP {
@@ -32,6 +34,10 @@ pub(crate) fn derivative(mut f: impl FnMut(f64) -> DVector<f64>, size: f64) -> D
     for _ in 0..TRIES {
         step *= SHORTER;
         let next = central(&mut f, step);
+        let vanished = current.amax() > 0.0 && next.iter().all(|&v| v == 0.0);
+        if vanished && is_straight(&mut f) {
+            break;
+        }
         let change = relative_change(&current, &next);
         if change < best.0 {
             best = (change, current);
@@ -43,6 +49,13 @@ pub(crate) fn derivative(mut f: impl FnMut(f64) -> DVector<f64>, size: f64) -> D
         current = next;
     }
     best.1
+}
+
+/// Whether [`STEP`] up and down change `f` by about the same amount in turn.
+fn is_straight(f: &mut impl FnMut(f64) -> DVector<f64>) -> bool {
+    let (below, here, above) = (f(-STEP), f(0.0), f(STEP));
+    let bend = &above + &below - 2.0 * here;
+    bend.iter().all(|v| v.is_finite()) && bend.amax() < 0.5 * (above - below).amax()
 }
 
 fn relative_change(a: &DVector<f64>, b: &DVector<f64>) -> f64 {
@@ -86,13 +99,23 @@ mod tests {
     }
 
     /// The shorter steps round to no change at all. Two such zeros agree, but they do not
-    /// speak against the usual step. `2.1e7` is the distance to a satellite in metres.
+    /// speak against the usual step. `2.1e7` is the distance to a satellite in metres, and
+    /// `1.7e9` a time in seconds, where the second step is lost already.
     #[test]
     fn steps_lost_in_the_rounding_are_not_used() {
-        for offset in [1e5, 1e6, 5e6, 2.1e7, 1e8] {
+        for offset in [1e5, 1e6, 5e6, 2.1e7, 1e8, 1.7e9] {
             let got = slope(|x| (offset + x) - offset, 0.0);
             let rounding = f64::EPSILON * offset / STEP;
             assert!((got - 1.0).abs() <= rounding, "offset {offset:e}: {got}");
+        }
+    }
+
+    /// The usual step changes the azimuth of a point on the x axis from 0 to pi, the
+    /// shorter ones do not change it at all. Its slope along the axis is 0.
+    #[test]
+    fn a_jump_within_the_usual_step_is_not_a_slope() {
+        for x in [2e-6, 2e-8, 2e-10] {
+            assert_eq!(slope(|x| 0f64.atan2(x), x), 0.0, "at {x:e}");
         }
     }
 

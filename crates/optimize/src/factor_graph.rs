@@ -450,16 +450,21 @@ impl FactorGraph {
 
     /// Total (squared) whitened error: sum of ||whitened_error||^2.
     ///
-    /// Factors naming a variable that has no value are skipped, exactly as
-    /// [`FactorGraph::linearize`] skips them. The two must agree: `total_error`
-    /// is the cost that the `H`/`b` built by `linearize` minimises, and the
-    /// factors that contribute to one are the factors that contribute to the
-    /// other. Evaluating an unevaluable factor panicked on the ready-made
-    /// factors' `Values::get(..).expect(..)`, so `optimize_gn` succeeded on a
-    /// graph that `optimize_lm` and `total_error` aborted on.
+    /// Factors naming a variable that has no value are skipped, exactly as the
+    /// solvers skip them. The two must agree: `total_error` is the cost that the
+    /// normal equations of a step minimise, and the factors that contribute to one
+    /// are the factors that contribute to the other. Evaluating an unevaluable
+    /// factor panicked on the ready-made factors' `Values::get(..).expect(..)`, so
+    /// `optimize_gn` succeeded on a graph that `optimize_lm` and `total_error`
+    /// aborted on.
     pub fn total_error(&self, values: &Values) -> f64 {
-        let costs: Vec<f64> = self
-            .factors
+        // Summed in the order of the factors, so the threads do not change the result.
+        self.costs(values).iter().sum()
+    }
+
+    /// The share of each factor in [`Self::total_error`].
+    fn costs(&self, values: &Values) -> Vec<f64> {
+        self.factors
             .par_iter()
             .with_min_len(MIN_FACTORS)
             .map(|f| {
@@ -469,9 +474,7 @@ impl FactorGraph {
                     0.0
                 }
             })
-            .collect();
-        // Summed in the order of the factors, so the threads do not change the result.
-        costs.iter().sum()
+            .collect()
     }
 
     /// Build variable ordering from factor keys (deterministic, sorted).
@@ -499,39 +502,21 @@ impl FactorGraph {
         }
     }
 
-    /// Linearise all factors and assemble the normal equations H*dx = -b.
-    fn linearize(&self, values: &Values, ordering: &[Key]) -> (DMatrix<f64>, DVector<f64>) {
-        let position = ordering.iter().enumerate().map(|(i, k)| (*k, i)).collect();
-        let offsets = offsets(ordering.iter().filter_map(|k| values.get(k)));
-        let total_dim = offsets[ordering.len()];
-        let mut h = DMatrix::zeros(total_dim, total_dim);
-        let mut b = DVector::zeros(total_dim);
-        self.for_each_term(values, &position, |term| {
-            let rows = term.rows(&offsets);
-            for (c, &column) in rows.iter().enumerate() {
-                b[column] += term.b[c];
-                for (r, &row) in rows.iter().enumerate() {
-                    h[(row, column)] += term.h[(r, c)];
-                }
-            }
-        });
-
-        (h, b)
-    }
-
     /// Standard deviations of a variable at the minimum `values`, one per tangent
     /// direction. `None` when the graph does not determine it.
     pub(crate) fn standard_deviations(&self, values: &Values, key: &Key) -> Option<DVector<f64>> {
-        let ordering = self.build_ordering(values);
-        let before = ordering.iter().take_while(|k| *k != key);
-        let offset: usize = before.map(|k| values.get(k).map_or(0, Variable::dim)).sum();
         let dim = values.get(key)?.dim();
-        let chol = self.linearize(values, &ordering).0.cholesky()?;
-        let mut unit = DMatrix::zeros(chol.l_dirty().nrows(), dim);
+        let ordering = self.build_ordering(values);
+        let mut system = NormalEquations::new(self, values, &ordering);
+        system.linearize(values);
+        let offset = system.offsets[*system.position.get(key)?];
+        let mut unit = DMatrix::zeros(system.b.len(), dim);
         unit.view_mut((offset, 0), (dim, dim)).fill_with_identity();
-        // With `H = L L'`, the diagonal of `H^-1` holds the squared columns of `L^-1`.
-        let half = chol.l().solve_lower_triangular(&unit)?;
-        Some(DVector::from_fn(dim, |k, _| half.column(k).norm()))
+        // Not `damping(0.0)`, which would hold directions that no factor depends on.
+        let covariance = system.solve_for(&DVector::zeros(system.b.len()), unit)?;
+        Some(DVector::from_fn(dim, |k, _| {
+            covariance[(offset + k, k)].sqrt()
+        }))
     }
 
     /// Gauss-Newton optimization.
@@ -554,7 +539,7 @@ impl FactorGraph {
             let Some(dx) = dx else {
                 return Err("Cholesky decomposition failed".into());
             };
-            let settled = system.is_negligible(&dx, 0.0, &values, config.tolerance);
+            let settled = system.is_negligible(&dx, 0.0, config.tolerance);
             values = values.retract(&dx, &ordering);
             if settled {
                 break;
@@ -572,15 +557,17 @@ impl FactorGraph {
         let ordering = self.build_ordering(initial);
         let mut values = initial.clone();
         let mut lambda = config.initial_lambda;
-        let mut current_error = self.total_error(&values);
-        if !current_error.is_finite() {
+        let mut costs = self.costs(&values);
+        if !costs.iter().sum::<f64>().is_finite() {
             return Err("the cost of the initial values is not finite".into());
         }
         let mut system = NormalEquations::new(self, initial, &ordering);
         let mut moved = true;
+        // Whether the least damping was tried since the last step worth having.
+        let mut freed = false;
 
         for _iter in 0..config.max_iters {
-            if current_error == 0.0 {
+            if costs.iter().all(|&c| c == 0.0) {
                 break;
             }
             if std::mem::take(&mut moved) {
@@ -589,25 +576,33 @@ impl FactorGraph {
             let step = system.solve(&system.damping(lambda));
             let mut settled = false;
             if let Some(dx) = &step {
-                settled = system.is_negligible(dx, lambda, &values, config.tolerance);
+                settled = system.is_negligible(dx, lambda, config.tolerance);
                 let candidate = values.retract(dx, &ordering);
-                let candidate_error = self.total_error(&candidate);
-                if candidate_error < current_error {
+                let candidate_costs = self.costs(&candidate);
+                // Factor by factor: beside the sum of all, a small decrease would drown in
+                // the rounding of a large cost that does not change.
+                let changes = candidate_costs
+                    .iter()
+                    .zip(&costs)
+                    .map(|(new, old)| new - old);
+                if changes.sum::<f64>() < 0.0 {
                     values = candidate;
-                    current_error = candidate_error;
+                    costs = candidate_costs;
                     moved = true;
                 }
             }
-            if moved {
-                // With much damping a short step does not mean that the minimum is near.
-                if settled && lambda <= 1.0 {
+            if settled {
+                // The damping may be what makes the step short: a share of the strong
+                // information in a variable can hide a direction with little of it.
+                if freed || lambda <= MIN_LAMBDA {
                     break;
                 }
+                freed = true;
+                lambda = MIN_LAMBDA;
+            } else if moved {
+                freed = false;
                 lambda /= config.lambda_factor;
             } else {
-                if settled {
-                    break;
-                }
                 if lambda > MAX_LAMBDA {
                     match step {
                         Some(_) => break,
@@ -705,8 +700,12 @@ struct NormalEquations<'a> {
     h: Hessian,
     diagonal: DVector<f64>,
     b: DVector<f64>,
-    /// `r'r` where the factors were linearised.
+    /// `r'r` where the factors were linearised, without those that no step can change,
+    /// such as the observation of a point behind the camera.
     cost: f64,
+    /// For each variable the squared length of `J x` of all its factors. The rounding of
+    /// their residuals is proportional to its root.
+    reach: Vec<f64>,
 }
 
 impl<'a> NormalEquations<'a> {
@@ -736,27 +735,30 @@ impl<'a> NormalEquations<'a> {
             diagonal: DVector::zeros(n),
             b: DVector::zeros(n),
             cost: 0.0,
+            reach: vec![0.0; ordering.len()],
         }
     }
 
     fn linearize(&mut self, values: &Values) {
-        let sparse = match &mut self.h {
-            Hessian::Dense(h) => {
-                (*h, self.b) = self.graph.linearize(values, self.ordering);
-                self.diagonal = h.diagonal();
-                self.cost = self.graph.total_error(values);
-                return;
-            }
-            Hessian::Sparse(sparse) => sparse,
-        };
-        sparse.set_zero();
+        let n = self.b.len();
+        match &mut self.h {
+            Hessian::Dense(h) => *h = DMatrix::zeros(n, n),
+            Hessian::Sparse(h) => h.set_zero(),
+        }
         self.b.fill(0.0);
         self.diagonal.fill(0.0);
         self.cost = 0.0;
+        self.reach.fill(0.0);
+        let variables = self.ordering.iter().filter_map(|k| values.get(k));
+        let sizes: Vec<f64> = variables
+            .flat_map(|v| v.sizes().data.as_vec().clone())
+            .collect();
         self.graph.for_each_term(values, &self.position, |term| {
             let rows = term.rows(&self.offsets);
+            let mut reach = 0.0;
             for (c, &column) in rows.iter().enumerate() {
                 self.b[column] += term.b[c];
+                reach += term.h[(c, c)] * sizes[column] * sizes[column];
                 for (r, &row) in rows.iter().enumerate() {
                     // A factor may name a variable twice.
                     if row == column {
@@ -764,8 +766,22 @@ impl<'a> NormalEquations<'a> {
                     }
                 }
             }
-            sparse.add(&term.variables, &term.h);
-            self.cost += term.cost;
+            for &v in &term.variables {
+                self.reach[v] += reach;
+            }
+            if term.h.diagonal().iter().any(|&d| d != 0.0) {
+                self.cost += term.cost;
+            }
+            match &mut self.h {
+                Hessian::Sparse(h) => h.add(&term.variables, &term.h),
+                Hessian::Dense(h) => {
+                    for (c, &column) in rows.iter().enumerate() {
+                        for (r, &row) in rows.iter().enumerate() {
+                            h[(row, column)] += term.h[(r, c)];
+                        }
+                    }
+                }
+            }
         });
     }
 
@@ -797,44 +813,59 @@ impl<'a> NormalEquations<'a> {
     /// The step for `H` with `damping` added to its diagonal, or `None` when that is not
     /// positive definite.
     fn solve(&mut self, damping: &DVector<f64>) -> Option<DVector<f64>> {
-        let dx = match &mut self.h {
-            Hessian::Sparse(h) => h.factor(damping).then(|| h.solve(&-&self.b))?,
+        let b = DMatrix::from_column_slice(self.b.len(), 1, (-&self.b).as_slice());
+        let dx = self.solve_for(damping, b)?.column(0).into_owned();
+        dx.iter().all(|v| v.is_finite()).then_some(dx)
+    }
+
+    /// As [`Self::solve`], for the columns of another right-hand side.
+    fn solve_for(&mut self, damping: &DVector<f64>, mut x: DMatrix<f64>) -> Option<DMatrix<f64>> {
+        match &mut self.h {
+            Hessian::Sparse(h) => {
+                if !h.factor(damping) {
+                    return None;
+                }
+                for mut column in x.column_iter_mut() {
+                    let solution = h.solve(&column.clone_owned());
+                    column.copy_from(&solution);
+                }
+            }
             Hessian::Dense(h) => {
                 let mut l = h.clone();
                 let diagonal = &self.diagonal + damping;
                 l.set_diagonal(&diagonal);
-                let mut x = DMatrix::from_column_slice(self.b.len(), 1, (-&self.b).as_slice());
-                let solved = dense_cholesky_solve(&mut l, &mut x);
+                if !dense_cholesky_solve(&mut l, &mut x) {
+                    return None;
+                }
                 let pivots = l.diagonal();
                 let mut pivots = pivots.iter().zip(&diagonal);
-                (solved && pivots.all(|(l, d)| l * l > MIN_PIVOT * d))
-                    .then(|| x.column(0).into_owned())?
+                if !pivots.all(|(l, d)| l * l > MIN_PIVOT * d) {
+                    return None;
+                }
             }
-        };
-        dx.iter().all(|v| v.is_finite()).then_some(dx)
+        }
+        Some(x)
     }
 
-    /// Whether a step from `values` is too short to matter: the decrease of the cost it
-    /// promises is at most `tolerance^2` of the cost, or its length is rounding error.
-    fn is_negligible(
-        &self,
-        dx: &DVector<f64>,
-        lambda: f64,
-        values: &Values,
-        tolerance: f64,
-    ) -> bool {
+    /// Whether a step is too short to matter: the decrease of the cost it promises is at
+    /// most `tolerance^2` of the cost, or it is the rounding error of every variable.
+    fn is_negligible(&self, dx: &DVector<f64>, lambda: f64, tolerance: f64) -> bool {
         const ROUNDING: f64 = 1e-12;
-        let sizes = self.ordering.iter().filter_map(|k| values.get(k));
-        let sizes = sizes.flat_map(|v| v.sizes().data.as_vec().clone());
-        // Both lengths in the metric of the diagonal, which has no units.
-        let (mut step, mut size) = (0.0, 0.0);
-        for ((d, dx), s) in self.diagonal.iter().zip(dx).zip(sizes) {
-            step += d * dx * dx;
-            size += d * s * s;
-        }
+        // In the metric of the diagonal, which has no units.
+        let square = |i: usize| self.diagonal[i] * dx[i] * dx[i];
+        let step: f64 = (0..dx.len()).map(square).sum();
         // r'r - |r + J dx|^2, with (H + lambda diag(H)) dx = -b put in.
         let decrease = lambda * step - self.b.dot(dx);
-        decrease <= tolerance * tolerance * self.cost || step <= ROUNDING * ROUNDING * size
+        if decrease <= tolerance * tolerance * self.cost {
+            return true;
+        }
+        // Each variable on its own: the rounding of one with much information says nothing
+        // about the others.
+        let mut variables = self.offsets.windows(2).zip(&self.reach);
+        variables.all(|(range, reach)| {
+            let step: f64 = (range[0]..range[1]).map(square).sum();
+            step <= ROUNDING * ROUNDING * reach
+        })
     }
 }
 

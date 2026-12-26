@@ -4,7 +4,9 @@
 use cv_optimize::factor_graph::{
     Factor, FactorGraph, GNConfig, Key, LMParams, NoiseModel, Values, Variable, numerical_jacobians,
 };
-use cv_optimize::factors::{BearingFactor, BetweenFactor, PriorFactor, RangeFactor};
+use cv_optimize::factors::{
+    BearingFactor, BetweenFactor, PriorFactor, ProjectionFactor, RangeFactor,
+};
 use nalgebra::{DMatrix, DVector, Isometry3, Point3, Vector2, Vector3};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -293,6 +295,33 @@ fn lm_moves_a_stiff_chain_to_its_weak_prior() {
                 );
             }
         }
+    }
+}
+
+/// The residual of a point behind the camera is a constant of 1e6 pixels that no step can
+/// change. It is no measure for the steps of everything else: with a pixel noise of 0.01 the
+/// search ended with each distance off by many standard deviations.
+#[test]
+fn a_point_behind_the_camera_does_not_end_the_search() {
+    let (mut graph, mut initial) = trilateration(1.0, |f| Box::new(f));
+    initial.insert(Key(10), Variable::Pose3(Isometry3::identity()));
+    initial.insert(Key(11), Variable::Point3(Point3::new(0.0, 0.0, -1.0)));
+    let noise = NoiseModel::Isotropic(0.01, 2);
+    let pixel = Vector2::new(320.0, 240.0);
+    graph.add(ProjectionFactor::new(
+        Key(10),
+        Key(11),
+        pixel,
+        500.0,
+        500.0,
+        320.0,
+        240.0,
+        noise,
+    ));
+    for (method, solution) in both(&graph, &initial) {
+        let p = solution.get(&Key(9)).unwrap().to_vector();
+        let off = (p[0] - 1.0).hypot(p[1] - 2.0);
+        assert!(off < 1e-6, "{method}: off by {off:e}");
     }
 }
 
