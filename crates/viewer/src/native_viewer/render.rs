@@ -2,15 +2,14 @@
 //!
 //! Point clouds are bags of independent samples, so this draws one screen-space
 //! quad per point rather than meshing anything: no adjacency, no indices, no
-//! lighting. What it does do is size each quad by depth and discard the corners
-//! of the sprite, so a dense cloud reads as a cloud instead of a solid block.
+//! lighting. The corners of each quad are discarded, so a dense cloud reads as a
+//! cloud instead of a solid block.
 //!
-//! Integration is through `egui_wgpu::Callback`, which is how egui 0.33 expects
-//! custom wgpu drawing to be done. The detail that matters is that the
-//! callback's `viewport` rect is *already* in normalised device coordinates,
-//! `[-1, +1]`, so no projection is needed here - only the view transform and
-//! the egui-provided mapping into that space.
+//! Integration is through `egui_wgpu::Callback`. The render pass viewport is the
+//! callback's rect, so clip space spans the canvas; `projection.rs` turns the
+//! camera into the matrix for a canvas of that shape.
 
+use super::projection::clip_from_world;
 use cv_core::point_cloud::PointCloud;
 use eframe::wgpu::util::DeviceExt;
 use std::sync::Arc;
@@ -26,12 +25,12 @@ struct Vertex {
     has_color: f32,
 }
 
-/// Uniforms: the view transform and the point radius in NDC.
+/// Uniforms: the camera, the canvas and the point radius in pixels.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
-    /// Row-major view matrix.
-    view: [[f32; 4]; 4],
+    /// Columns of the matrix from world to clip space.
+    clip_from_world: [[f32; 4]; 4],
     /// The drawable area in **pixels**, `(width, height)`.
     ///
     /// This is the size of the **callback's rect**, not of the window: egui sets
@@ -117,7 +116,23 @@ impl PointCloudRenderer {
     /// Takes the device egui already created rather than requesting a second
     /// one: the callback's render pass targets egui's own textures, and two
     /// devices on the same adapter cannot share them.
+    ///
+    /// This is for a window without a depth buffer: the points of the cloud drawn
+    /// last lie on top. See [`Self::with_depth_format`].
     pub fn new(state: &egui_wgpu::RenderState) -> Option<Self> {
+        Self::with_depth_format(state, None)
+    }
+
+    /// Like [`Self::new`], for a window whose depth buffer has this format, so
+    /// that near points hide the far ones.
+    ///
+    /// It has to be the format eframe chose, or wgpu stops the program at the
+    /// first frame: `egui_wgpu::depth_format_from_bits` of the `depth_buffer` and
+    /// `stencil_buffer` in `eframe::NativeOptions`.
+    pub fn with_depth_format(
+        state: &egui_wgpu::RenderState,
+        depth_format: Option<eframe::wgpu::TextureFormat>,
+    ) -> Option<Self> {
         let device = state.device.clone();
         let queue = state.queue.clone();
         let format = state.target_format;
@@ -161,11 +176,23 @@ impl PointCloudRenderer {
                 topology: eframe::wgpu::PrimitiveTopology::TriangleList,
                 ..Default::default()
             },
-            depth_stencil: None,
+            depth_stencil: depth_format.map(|format| eframe::wgpu::DepthStencilState {
+                format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(eframe::wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
             multisample: Default::default(),
             fragment: Some(eframe::wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                // A soft edge would hide what is behind it and show the
+                // background instead.
+                entry_point: Some(if depth_format.is_some() {
+                    "fs_hard_edge"
+                } else {
+                    "fs_main"
+                }),
                 compilation_options: Default::default(),
                 // Alpha blending, so a sparse cloud needs no depth sorting to
                 // look right.
@@ -199,6 +226,9 @@ impl PointCloudRenderer {
     }
 
     /// Set the camera and point radius used by the next frame.
+    ///
+    /// `view` holds rows: `clip[i] = sum_j view[i][j] * p[j]`, where `clip[3]` is
+    /// the depth in front of the camera.
     pub fn set_camera(&self, view: [[f32; 4]; 4], point_radius: f32) {
         if let Ok(mut v) = self.view.lock() {
             *v = view;
@@ -209,7 +239,10 @@ impl PointCloudRenderer {
     }
 
     /// Append `pc`'s vertices, returning the slot used to update or drop it.
+    ///
+    /// Fails if the cloud does not fit in one buffer of this device.
     pub fn upload(&mut self, pc: &PointCloud) -> Result<usize, String> {
+        check_size(pc.points.len(), self.device.limits().max_buffer_size)?;
         let (min_z, max_z) = z_range(pc);
         let verts = build_vertices(pc, min_z, max_z);
         let buffer = self
@@ -228,6 +261,7 @@ impl PointCloudRenderer {
 
     /// Replace the vertices of an existing slot.
     pub fn update(&mut self, slot: usize, pc: &PointCloud) -> Result<(), String> {
+        check_size(pc.points.len(), self.device.limits().max_buffer_size)?;
         let Some(existing) = self.clouds.get_mut(slot) else {
             return Err(format!("no cloud in slot {slot}"));
         };
@@ -264,9 +298,10 @@ impl PointCloudRenderer {
     fn draw_into(&self, pass: &mut eframe::wgpu::RenderPass<'static>, pixel_size: [f32; 2]) {
         let view = self.view.lock().map(|v| *v).unwrap_or_else(|_| identity());
         let radius = self.point_radius.lock().map(|r| *r).unwrap_or(3.0);
+        let pixel_size = pixel_size.map(|side| side.max(1.0));
         let uniforms = Uniforms {
-            view,
-            pixel_size: [pixel_size[0].max(1.0), pixel_size[1].max(1.0)],
+            clip_from_world: clip_from_world(&view, pixel_size),
+            pixel_size,
             point_radius: radius,
             _pad: 0.0,
         };
@@ -325,6 +360,18 @@ impl egui_wgpu::CallbackTrait for CloudCallback {
 fn sprite_viewport_px(info: &epaint::PaintCallbackInfo) -> [f32; 2] {
     let vp = info.viewport_in_pixels();
     [vp.width_px as f32, vp.height_px as f32]
+}
+
+/// Refuse a cloud whose vertices exceed the largest buffer of the device. wgpu
+/// reports that as an uncaptured error, which ends the program.
+fn check_size(points: usize, max_buffer_size: u64) -> Result<(), String> {
+    let most = max_buffer_size / std::mem::size_of::<Vertex>() as u64;
+    if points as u64 > most {
+        return Err(format!(
+            "the cloud has {points} points, and this device takes at most {most} in one buffer"
+        ));
+    }
+    Ok(())
 }
 
 fn build_vertices(pc: &PointCloud, min_z: f32, max_z: f32) -> Vec<Vertex> {
@@ -403,6 +450,135 @@ fn height_ramp(z: f32, min: f32, max: f32) -> [f32; 3] {
 mod tests {
     use super::*;
     use nalgebra::Point3;
+
+    /// The middle pixel of a frame with a red point and, added after it, a blue
+    /// one further away on the same ray. `None` without a GPU.
+    fn red_before_blue(depth_format: Option<eframe::wgpu::TextureFormat>) -> Option<[u8; 4]> {
+        use eframe::wgpu;
+        let config = egui_wgpu::WgpuConfiguration::default();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let state = pollster::block_on(egui_wgpu::RenderState::create(
+            &config,
+            &instance,
+            None,
+            egui_wgpu::RendererOptions {
+                depth_stencil_format: depth_format,
+                ..Default::default()
+            },
+        ))
+        .map_err(|e| eprintln!("skipping: {e}"))
+        .ok()?;
+        let mut renderer = PointCloudRenderer::with_depth_format(&state, depth_format).unwrap();
+        for (z, color) in [(2.0, [1.0, 0.0, 0.0]), (5.0, [0.0, 0.0, 1.0])] {
+            let mut pc = PointCloud::default();
+            pc.points.push(Point3::new(0.0, 0.0, z));
+            pc.colors = Some(vec![Point3::from(color)]);
+            renderer.upload(&pc).unwrap();
+        }
+        let mut view = identity();
+        view[3] = [0.0, 0.0, 1.0, 0.0];
+        renderer.set_camera(view, 6.0);
+
+        let side = 64;
+        let size = wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: 1,
+        };
+        let texture = |format, usage| {
+            state.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+                view_formats: &[],
+            })
+        };
+        let target = texture(state.target_format, wgpu::TextureUsages::COPY_SRC);
+        let target_view = target.create_view(&Default::default());
+        let depth_view = depth_format.map(|format| {
+            texture(format, wgpu::TextureUsages::empty()).create_view(&Default::default())
+        });
+        let mut encoder = state.device.create_command_encoder(&Default::default());
+        let mut pass = encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: Default::default(),
+                })],
+                // As in `egui_wgpu::winit::Painter`.
+                depth_stencil_attachment: depth_view.as_ref().map(|view| {
+                    wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }
+                }),
+                ..Default::default()
+            })
+            .forget_lifetime();
+        renderer.draw_into(&mut pass, [side as f32; 2]);
+        drop(pass);
+        let buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(side) * 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        state.queue.submit([encoder.finish()]);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        state
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let data = buffer.slice(..).get_mapped_range().unwrap();
+        let middle = (side / 2 * 256 + side / 2 * 4) as usize;
+        let mut pixel: [u8; 4] = data[middle..middle + 4].try_into().unwrap();
+        if matches!(
+            state.target_format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            pixel.swap(0, 2);
+        }
+        Some(pixel)
+    }
+
+    /// Clouds are drawn one after the other, so without a depth buffer the last
+    /// one covers a nearer one.
+    #[test]
+    fn near_points_hide_far_ones_with_a_depth_buffer() {
+        let Some([red, _, blue, _]) = red_before_blue(None) else {
+            return;
+        };
+        assert!(blue > 200 && red < 50, "the last cloud lies on top");
+        for bits in [24, 32] {
+            let format = egui_wgpu::depth_format_from_bits(bits, 0);
+            let [red, _, blue, _] = red_before_blue(format).unwrap();
+            assert!(red > 200 && blue < 50, "{format:?}: red {red}, blue {blue}");
+        }
+    }
 
     /// The attribute fetch advances once per **instance**, because that is what
     /// `CORNERS[vertex_index]` + a six-vertex draw needs.
@@ -489,6 +665,55 @@ mod tests {
         assert_eq!(verts[0].has_color, 0.0);
         assert_eq!(verts[0].color, [0.0, 0.0, 1.0], "t = 0 is the blue end");
         assert_eq!(verts[1].color, [1.0, 0.0, 0.0], "t = 1 is the red end");
+    }
+
+    /// 256 MiB is the default limit of wgpu, and a point takes 28 bytes.
+    #[test]
+    fn a_cloud_beyond_the_buffer_limit_is_refused() {
+        let limit = 256 << 20;
+        assert_eq!(check_size(9_586_980, limit), Ok(()));
+        let error = check_size(9_586_981, limit).unwrap_err();
+        assert!(
+            error.contains("9586981") && error.contains("9586980"),
+            "{error}"
+        );
+    }
+
+    /// The shader is valid WGSL and its uniforms have the layout of [`Uniforms`].
+    /// This needs no GPU, unlike the tests that read pixels back.
+    #[test]
+    fn the_shader_is_valid_and_reads_the_uniforms_as_written() {
+        use eframe::wgpu::naga;
+        let module = naga::front::wgsl::parse_str(SHADER).expect("valid WGSL");
+        naga::valid::Validator::new(Default::default(), Default::default())
+            .validate(&module)
+            .expect("a valid shader");
+        let members = module
+            .types
+            .iter()
+            .find_map(|(_, t)| match &t.inner {
+                naga::TypeInner::Struct { members, .. }
+                    if t.name.as_deref() == Some("Uniforms") =>
+                {
+                    Some(members)
+                }
+                _ => None,
+            })
+            .expect("the uniform block");
+        let layout: Vec<(&str, u32)> = members
+            .iter()
+            .map(|m| (m.name.as_deref().unwrap_or(""), m.offset))
+            .collect();
+        let want = [
+            (
+                "clip_from_world",
+                std::mem::offset_of!(Uniforms, clip_from_world),
+            ),
+            ("pixel_size", std::mem::offset_of!(Uniforms, pixel_size)),
+            ("point_radius", std::mem::offset_of!(Uniforms, point_radius)),
+            ("_pad", std::mem::offset_of!(Uniforms, _pad)),
+        ];
+        assert_eq!(layout, want.map(|(name, offset)| (name, offset as u32)));
     }
 
     /// The sprite shader must be told the size of the **callback's viewport**,

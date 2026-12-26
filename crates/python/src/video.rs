@@ -1,13 +1,13 @@
 //! `cv_native.video`: reading video (cv-videoio).
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use cv_videoio::{VideoCapture as Backend, VideoError, open_video};
 use numpy::PyArray2;
 use pyo3::prelude::*;
 
 use crate::errors::{Error, Result};
-use crate::helpers::{gray_to_py, run};
+use crate::helpers::{gray_to_py, run, run_locked};
 
 /// Reads the frames of a video as gray images.
 ///
@@ -19,16 +19,16 @@ use crate::helpers::{gray_to_py, run};
 ///     OSError: the file cannot be read.
 ///     RuntimeError: the file is not a video, or a program is missing.
 ///
-/// Iterating yields the remaining frames.
+/// Iterating yields the remaining frames. Threads that share a capture take turns, and each
+/// frame goes to one of them.
 ///
 /// Example:
 ///     >>> from cv_native import video
 ///     >>> capture = video.VideoCapture("clip.gif")  # doctest: +SKIP
 ///     >>> for frame in capture:  # doctest: +SKIP
 ///     ...     print(frame.shape)
-#[pyclass(module = "cv_native.video")]
+#[pyclass(module = "cv_native.video", frozen)]
 pub struct VideoCapture {
-    /// The lock makes the type `Sync`, so that any Python thread may use it.
     inner: Mutex<Box<dyn Backend>>,
 }
 
@@ -47,24 +47,26 @@ impl VideoCapture {
     ///
     /// Returns:
     ///     The frame, (H, W) uint8, or None at the end of the video.
-    fn read<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<u8>>>> {
-        let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
-        run(py, "VideoCapture.read", || end_of_stream(inner.read()))?
-            .map(|frame| gray_to_py(py, frame))
-            .transpose()
+    fn read<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<u8>>>> {
+        run_locked(py, "VideoCapture.read", &self.inner, |capture| {
+            end_of_stream(capture.read())
+        })?
+        .map(|frame| gray_to_py(py, frame))
+        .transpose()
     }
 
     /// Return whether the video is open.
-    fn is_opened(&mut self) -> bool {
-        let inner = self.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
-        inner.is_opened()
+    fn is_opened(&self, py: Python<'_>) -> PyResult<bool> {
+        run_locked(py, "VideoCapture.is_opened", &self.inner, |capture| {
+            Ok(capture.is_opened())
+        })
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 
-    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<u8>>>> {
+    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyArray2<u8>>>> {
         self.read(py)
     }
 }

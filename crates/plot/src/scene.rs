@@ -98,6 +98,10 @@ pub(crate) static LEGEND: TextClass = text_class("legend", 11.0, false, 0x33);
 pub(crate) static TICK_X_LABEL: TextClass = text_class("tick tick-x", 11.0, false, 0x33);
 pub(crate) static TICK_Y_LABEL: TextClass = text_class("tick tick-y", 11.0, false, 0x33);
 
+/// The part all tick labels of an axis share, written once at its end.
+pub(crate) static OFFSET_X: TextClass = text_class("offset offset-x", 11.0, false, 0x33);
+pub(crate) static OFFSET_Y: TextClass = text_class("offset offset-y", 11.0, false, 0x33);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Anchor {
     Start,
@@ -157,12 +161,17 @@ pub(crate) struct Scene {
 ///
 /// Every string that comes from the caller has to go through this: a title such
 /// as `a < b & c` otherwise makes the file unreadable, and one holding a tag
-/// adds it to the document.
+/// adds it to the document. Characters that XML 1.0 does not allow at all, such
+/// as the escape of a terminal colour, become the replacement character.
 pub(crate) fn escape_markup(text: &str) -> Cow<'_, str> {
-    if !text.contains(['&', '<', '>', '"']) {
+    let forbidden = |c: char| {
+        (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{fffe}' | '\u{ffff}')
+    };
+    if !text.contains(|c: char| matches!(c, '&' | '<' | '>' | '"') || forbidden(c)) {
         return text.into();
     }
-    text.replace('&', "&amp;")
+    text.replace(forbidden, "\u{fffd}")
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
@@ -202,8 +211,16 @@ impl Scene {
 "#,
             self.width, self.height
         );
-        // The two tick classes share their style, so `.tick` covers both.
-        for style in [&AXIS, &TITLE, &PANEL_TITLE, &LABEL, &LEGEND, &TICK_X_LABEL] {
+        // The classes of the two axes share their style, so one rule covers both.
+        for style in [
+            &AXIS,
+            &TITLE,
+            &PANEL_TITLE,
+            &LABEL,
+            &LEGEND,
+            &TICK_X_LABEL,
+            &OFFSET_X,
+        ] {
             let class = style.class.split(' ').next().unwrap_or("");
             let weight = if style.bold {
                 " font-weight: bold;"

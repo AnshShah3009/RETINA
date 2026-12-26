@@ -11,8 +11,8 @@
 //!   signs. The signs are matched before a solver sees them.
 //! - A camera mounted turned by 180 degrees, where the parameters of Tsai and Lenz
 //!   are infinite, is solved as any other.
-//! - Tsai's method uses only motions of about 17 to 116 degrees. If that leaves
-//!   fewer than two, it uses all of them.
+//! - Tsai's method uses only motions of about 17 to 116 degrees. If these do not
+//!   turn about two clearly different axes, it uses all of them.
 //!
 //! Conventions follow OpenCV:
 //! - `calibrate_hand_eye` receives `gripper2base` and `target2cam` poses and
@@ -221,18 +221,8 @@ fn relative_motions(
             });
         }
     }
-    for side in [|m: &Motion| m.qa, |m: &Motion| m.qb] {
-        let spread: Matrix3<f64> = motions
-            .iter()
-            .map(|m| side(m).imag())
-            .map(|v| v * v.transpose())
-            .sum();
-        let (mut values, _) = eigen(&spread)?;
-        values.as_mut_slice().sort_by(f64::total_cmp);
-        // Squares of sin(angle / 2). Rounding leaves about 1e-32.
-        if values[1] < 1e-20 || values[1] < 1e-12 * values[2] {
-            return None;
-        }
+    if !turn_about_two_axes(motions.iter(), 1e-12) {
+        return None;
     }
 
     // `q` and `-q` are the same rotation, but `qa * qx = qx * qb` holds only when
@@ -256,6 +246,27 @@ fn relative_motions(
         qx = horaud(&motions)?;
     }
     Some((motions, rotation_matrix(qx)))
+}
+
+/// Whether the rotations of both sides have at least two different axes. The
+/// second largest eigenvalue of the axes' scatter must exceed `least` times the
+/// largest.
+fn turn_about_two_axes<'a>(motions: impl Iterator<Item = &'a Motion> + Clone, least: f64) -> bool {
+    [|m: &Motion| m.qa, |m: &Motion| m.qb]
+        .into_iter()
+        .all(|side| {
+            let spread: Matrix3<f64> = motions
+                .clone()
+                .map(|m| side(m).imag())
+                .map(|v| v * v.transpose())
+                .sum();
+            let Some((mut values, _)) = eigen(&spread) else {
+                return false;
+            };
+            values.as_mut_slice().sort_by(f64::total_cmp);
+            // Squares of sin(angle / 2). Rounding leaves about 1e-32.
+            values[1] >= 1e-20 && values[1] >= least * values[2]
+        })
 }
 
 /// The quaternion of a rotation, with a scalar part that is not negative.
@@ -339,7 +350,8 @@ fn tsai(motions: &[Motion]) -> Option<Pose> {
         .iter()
         .filter(|m| informative(&m.qa) && informative(&m.qb))
         .collect();
-    if used.len() < 2 {
+    // The limit is above what noise of a degree adds to turns about one axis.
+    if !turn_about_two_axes(used.iter().copied(), 1e-3) {
         used = motions.iter().collect();
     }
 

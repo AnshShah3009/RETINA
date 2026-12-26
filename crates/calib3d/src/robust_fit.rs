@@ -85,6 +85,10 @@ pub(crate) trait Problem {
     type Model: Clone;
     /// Size of a minimal sample.
     const SAMPLE: usize;
+    /// How many points of a sample must be inliers for a good model.
+    const CLEAN: usize = Self::SAMPLE;
+    /// Fewer inliers than this are no result.
+    const MIN_INLIERS: usize = Self::SAMPLE;
 
     fn len(&self) -> usize;
 
@@ -93,6 +97,18 @@ pub(crate) trait Problem {
 
     /// The least-squares model of `inliers`, near `start`.
     fn refit(&self, inliers: &[usize], start: &Self::Model) -> Option<Self::Model>;
+
+    /// A last step from the least-squares model of all `inliers`, for a problem
+    /// with a better estimate than that. Its result is not compared by score.
+    fn polish(&self, _inliers: &[usize], _model: &Self::Model) -> Option<Self::Model> {
+        None
+    }
+
+    /// The least-squares model at another minimum of the error, if that is
+    /// lower than the one of `model`. Refits of `model` cannot get there.
+    fn better_minimum(&self, _inliers: &[usize], _model: &Self::Model) -> Option<Self::Model> {
+        None
+    }
 
     /// Squared errors of at most [`BLOCK`] points. `NaN` counts as an outlier.
     fn squared_errors(
@@ -315,6 +331,43 @@ impl<P: Problem> Search<'_, P> {
             }
         }
     }
+
+    /// The least-squares model of its own inliers, near `model`, and these. The
+    /// scores of MAGSAC and LMedS have their minimum elsewhere. A refit that
+    /// loses inliers is not taken.
+    fn least_squares(&self, mut model: P::Model, band: f64) -> (P::Model, Vec<usize>) {
+        let mut inliers = self.inliers(&model, band);
+        for _ in 0..10 {
+            let Some(refit) = self.problem.refit(&inliers, &model) else {
+                break;
+            };
+            let found = self.inliers(&refit, band);
+            if found.len() < inliers.len() {
+                break;
+            }
+            model = refit;
+            if found == inliers {
+                break;
+            }
+            inliers = found;
+        }
+        (model, inliers)
+    }
+
+    /// The sum of the squared errors, each at most `band`.
+    fn limited_squares(&self, model: &P::Model, band: f64) -> f64 {
+        let n = self.problem.len();
+        let mut block = [0.0; BLOCK];
+        let mut sum = 0.0;
+        for start in (0..n).step_by(BLOCK) {
+            let end = n.min(start + BLOCK);
+            let errors = &mut block[..end - start];
+            self.problem.squared_errors(model, start..end, errors);
+            // `min` returns the other operand for a NaN.
+            sum += errors.iter().map(|e| e.min(band)).sum::<f64>();
+        }
+        sum
+    }
 }
 
 /// Samples after which a search is known to be a long one, with few inliers.
@@ -359,6 +412,7 @@ pub(crate) fn samples_needed(share: f64, sample: usize, confidence: f64) -> f64 
     if clean >= 1.0 {
         return 1.0;
     }
+    // `ln_1p` keeps a tiny share apart from none, which needs endless samples.
     ((1.0 - confidence.clamp(0.0, 1.0 - 1e-12)).ln() / (-clean).ln_1p()).max(1.0)
 }
 
@@ -419,7 +473,7 @@ pub(crate) fn search<P: Problem>(
         // The share of inliers is unknown: every model has half of the points
         // within its median error, the first and worst one included. Expect as
         // many outliers as the median tolerates.
-        needed = needed.min(draws * samples_needed(0.5, P::SAMPLE, options.confidence));
+        needed = needed.min(draws * samples_needed(0.5, P::CLEAN, options.confidence));
     }
     // The cost of the last sampled model that led to a better one, without the
     // refits.
@@ -486,7 +540,7 @@ pub(crate) fn search<P: Problem>(
             continue;
         }
         let share = search.inliers(&best.0, search.limit).len() as f64 / n as f64;
-        needed = needed.min(draws * samples_needed(share, P::SAMPLE, options.confidence));
+        needed = needed.min(draws * samples_needed(share, P::CLEAN, options.confidence));
     }
     let Some(mut best) = best else {
         return Err(Error::AlgorithmError(
@@ -506,27 +560,20 @@ pub(crate) fn search<P: Problem>(
             }
         }
     }
-    // The scores of MAGSAC and LMedS have their minimum elsewhere. End with the
-    // least-squares model of the inliers for them too, unless it loses some.
-    let (mut model, mut score) = best;
-    let band = search.band(score);
-    let mut inliers = search.inliers(&model, band);
-    for _ in 0..10 {
-        let Some(refit) = problem.refit(&inliers, &model) else {
-            break;
-        };
-        let found = search.inliers(&refit, band);
-        if found.len() < inliers.len() {
-            break;
+    let band = search.band(best.1);
+    let (mut model, mut inliers) = search.least_squares(best.0, band);
+    if let Some(other) = problem.better_minimum(&inliers, &model) {
+        let (other, others) = search.least_squares(other, band);
+        if search.limited_squares(&other, band) < search.limited_squares(&model, band) {
+            (model, inliers) = (other, others);
         }
-        score = search.cost(&refit, f64::INFINITY);
-        model = refit;
-        if found == inliers {
-            break;
-        }
-        inliers = found;
     }
-    if inliers.len() < P::SAMPLE {
+    if let Some(polished) = problem.polish(&inliers, &model) {
+        inliers = search.inliers(&polished, band);
+        model = polished;
+    }
+    let score = search.cost(&model, f64::INFINITY);
+    if inliers.len() < P::MIN_INLIERS {
         return Err(Error::AlgorithmError("no model has enough inliers".into()));
     }
     let mut mask = vec![false; n];
@@ -540,4 +587,20 @@ pub(crate) fn search<P: Problem>(
         mask,
         iterations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::samples_needed;
+
+    #[test]
+    fn a_tiny_share_of_inliers_needs_many_samples() {
+        // ln(0.001) / ln(1 - 0.5^4).
+        assert!((samples_needed(0.5, 4, 0.999) - 107.033).abs() < 1e-3);
+        // 1 - 1e-24 rounds to 1, whose logarithm once made one sample enough.
+        let needed = samples_needed(1e-4, 6, 0.999);
+        assert!((needed / 6.907_755e24 - 1.0).abs() < 1e-6, "{needed}");
+        assert_eq!(samples_needed(0.0, 4, 0.999), f64::INFINITY);
+        assert_eq!(samples_needed(1.0, 4, 0.999), 1.0);
+    }
 }

@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cv_hal::BackendType;
 use cv_hal::compute::ComputeDevice;
@@ -19,6 +19,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::errors::{Error, Result};
+use crate::fork::forked;
 use crate::helpers::{choice, run};
 
 // ── Device choice, used by every binding that can run on a GPU ───────────────
@@ -45,6 +46,30 @@ thread_local! {
     static OVERRIDE: Cell<Option<Device>> = const { Cell::new(None) };
 }
 
+/// The choice of a `use_device` block, to take it along to another thread.
+#[derive(Clone, Copy)]
+pub struct DeviceChoice(Option<Device>);
+
+impl DeviceChoice {
+    /// The choice on this thread.
+    pub fn here() -> Self {
+        Self(OVERRIDE.get())
+    }
+
+    /// Run `f` as if this thread were inside the block.
+    pub fn apply<T>(self, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Device>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OVERRIDE.set(self.0);
+            }
+        }
+        // Also after a panic: this thread may be in the middle of another call.
+        let _restore = Restore(OVERRIDE.replace(self.0));
+        f()
+    }
+}
+
 fn device() -> Device {
     OVERRIDE.get().unwrap_or_else(|| {
         let index = usize::from(DEVICE.load(Ordering::Relaxed));
@@ -67,8 +92,8 @@ pub fn cpu_only() -> bool {
 /// take a while.
 pub fn runner() -> Result<RuntimeRunner> {
     Ok(match device() {
-        Device::Auto => best_runner()?.0,
-        Device::Cpu => default_runner()?,
+        Device::Auto if !forked() => best_runner()?.0,
+        Device::Auto | Device::Cpu => default_runner()?,
         Device::Gpu => RuntimeRunner::Group(gpu_group()?),
     })
 }
@@ -86,8 +111,8 @@ pub fn runner_if(gpu_supported: bool) -> Result<RuntimeRunner> {
 /// Like [`runner`], for functions that take a [`ResourceGroup`].
 pub fn group() -> Result<Arc<ResourceGroup>> {
     Ok(match device() {
-        Device::Auto => scheduler()?.best_gpu_or_cpu()?,
-        Device::Cpu => cpu_group()?,
+        Device::Auto if !forked() => scheduler()?.best_gpu_or_cpu()?,
+        Device::Auto | Device::Cpu => cpu_group()?,
         Device::Gpu => gpu_group()?,
     })
 }
@@ -107,6 +132,14 @@ pub fn compute_device() -> Result<ComputeDevice<'static>> {
 /// what `"auto"` picks for the rest of the process.
 fn gpu_group() -> Result<Arc<ResourceGroup>> {
     static GROUP: OnceLock<Arc<ResourceGroup>> = OnceLock::new();
+    if forked() {
+        // The parent may have opened it, and its driver has no threads here.
+        return Err(Error::Runtime(
+            "a process made with fork() cannot use the GPU after its parent has used \
+             cv_native; use the 'spawn' start method of multiprocessing"
+                .into(),
+        ));
+    }
     if let Some(group) = GROUP.get() {
         return Ok(group.clone());
     }
@@ -260,6 +293,9 @@ fn devices(py: Python<'_>) -> PyResult<Vec<PyDevice>> {
 
 /// Return whether `set_device("gpu")` would work.
 ///
+/// It does not in a process made with `fork()` whose parent has used this package. Start
+/// such a process with the 'spawn' method of `multiprocessing` instead.
+///
 /// The first call looks for GPUs and starts the default one if there is one.
 ///
 /// Example:
@@ -269,9 +305,10 @@ fn devices(py: Python<'_>) -> PyResult<Vec<PyDevice>> {
 #[pyfunction]
 fn gpu_available(py: Python<'_>) -> PyResult<bool> {
     run(py, "gpu_available", || {
-        Ok(registry()?
-            .default_gpu()
-            .is_some_and(|gpu| gpu.backend() != BackendType::Cpu))
+        Ok(!forked()
+            && registry()?
+                .default_gpu()
+                .is_some_and(|gpu| gpu.backend() != BackendType::Cpu))
     })
 }
 
@@ -284,8 +321,10 @@ fn gpu_available(py: Python<'_>) -> PyResult<bool> {
 ///     >>> runtime.num_threads() >= 1
 ///     True
 #[pyfunction]
-fn num_threads() -> usize {
-    rayon::current_num_threads()
+fn num_threads(py: Python<'_>) -> PyResult<usize> {
+    // Counting starts the threads, so this is a use like any other: a child made
+    // with `fork()` has to know that they are not its own.
+    run(py, "num_threads", || Ok(rayon::current_num_threads()))
 }
 
 // ── Scheduling hints ─────────────────────────────────────────────────────────
@@ -562,7 +601,8 @@ fn leave_affinity_group(py: Python<'_>) -> PyResult<()> {
     })
 }
 
-/// Wait until a device has memory free. Other Python threads keep running.
+/// Wait until a device has memory free. Other Python threads keep running, and Ctrl-C
+/// ends the wait.
 ///
 /// Args:
 ///     device: index of the device in the coordinator.
@@ -584,10 +624,35 @@ fn wait_for_gpu(
     needed_mb: u32,
     timeout_ms: Option<u64>,
 ) -> PyResult<()> {
-    let timeout = timeout_ms.map(Duration::from_millis);
-    run(py, "wait_for_gpu", || {
-        Ok(scheduler()?.wait_for_gpu_with_timeout(device, needed_mb, timeout)?)
-    })
+    /// Python learns of Ctrl-C between two slices of the wait.
+    const SLICE: Duration = Duration::from_millis(100);
+    let start = Instant::now();
+    let limit = match timeout_ms {
+        Some(timeout) => Duration::from_millis(timeout),
+        None => run(py, "wait_for_gpu", || Ok(scheduler()?.gpu_wait_timeout()))?,
+    };
+    loop {
+        let slice = limit.saturating_sub(start.elapsed()).min(SLICE);
+        let begin = Instant::now();
+        let outcome = run(py, "wait_for_gpu", || {
+            Ok(scheduler()?.wait_for_gpu_with_timeout(device, needed_mb, Some(slice))?)
+        });
+        py.check_signals()?;
+        // An error that comes before the slice is over is not about the time.
+        let Err(cause) = outcome else { return Ok(()) };
+        if begin.elapsed() < slice {
+            return Err(cause);
+        }
+        if start.elapsed() >= limit {
+            return Err(Error::Runtime(format!(
+                "wait_for_gpu: device {device} did not have {needed_mb} MB free within {} s; \
+                 the last attempt: {}",
+                limit.as_secs_f64(),
+                cause.value(py)
+            ))
+            .into());
+        }
+    }
 }
 
 /// Set how long this process waits for GPU memory before it falls back to the CPU.

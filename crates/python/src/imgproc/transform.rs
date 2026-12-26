@@ -7,7 +7,8 @@ use pyo3::prelude::*;
 use super::{INTERPOLATIONS, border_mode};
 use crate::errors::Result;
 use crate::helpers::{
-    Gray, choice, image_size, positive, read, read_rgb, rgb_to_py, rows, run, size, value_error,
+    Gray, choice, fits_in_memory, image_size, positive, read, read_rgb, rgb_to_py, rows, run, size,
+    value_error,
 };
 use crate::runtime::{group, runner, runner_if};
 
@@ -45,13 +46,17 @@ fn resize<'py>(
 ) -> PyResult<Image<'py>> {
     let interpolation = choice("interpolation", interpolation, INTERPOLATIONS)?;
     let (w, h) = crate::helpers::size("size", size)?;
+    let pixels = w as usize * h as usize;
     if has_three_channels(image) {
+        fits_in_memory("size", pixels, 3)?;
         let rgb = read_rgb("image", image)?;
         let out = run(py, "resize", || {
             Ok(cv_imgproc::resize_rgb(&rgb, w, h, interpolation))
         })?;
         return rgb_to_py(py, out);
     }
+    // "linear" computes in float32.
+    fits_in_memory("size", pixels, 1 + size_of::<f32>())?;
     Gray::read("image", image)?.filter(py, "resize", |src| {
         Ok(cv_imgproc::resize_ctx(src, w, h, interpolation, &*group()?))
     })
@@ -114,6 +119,7 @@ fn warp_affine<'py>(
             .map_with_location(|r, c, v| if (r, c) == (2, 2) { 1.0 } else { v }),
     )?;
     let (w, h) = crate::helpers::size("size", size)?;
+    fits_in_memory("size", w as usize * h as usize, 1)?;
     let interpolation = choice("interpolation", interpolation, INTERPOLATIONS)?;
     let border = border_mode(border, border_value)?;
     let m = [0, 1].map(|r| [m[(r, 0)], m[(r, 1)], m[(r, 2)]]);
@@ -164,6 +170,7 @@ fn warp_perspective<'py>(
     let image = Gray::read("image", image)?;
     let m = invertible(&crate::helpers::matrix::<3, 3>("matrix", matrix)?)?;
     let (w, h) = crate::helpers::size("size", size)?;
+    fits_in_memory("size", w as usize * h as usize, 1)?;
     let interpolation = choice("interpolation", interpolation, INTERPOLATIONS)?;
     let border = border_mode(border, border_value)?;
     image.filter(py, "warp_perspective", |src| {

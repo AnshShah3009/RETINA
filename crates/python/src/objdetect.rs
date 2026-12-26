@@ -18,8 +18,9 @@ use crate::calib::{lens, read_camera};
 use crate::errors::Error;
 use crate::functions;
 use crate::helpers::{
-    array_nd, array1, choice, gray_to_py, has_dtype, index_array, poses_to_py, positive, read,
-    read_tensor, require, rows, run, size as checked_size, tensor_to_py, value_error,
+    array_nd, array1, choice, fits_in_memory, gray_to_py, has_dtype, index_array, poses_to_py,
+    positive, read, read_tensor, require, rows, run, size as checked_size, tensor_to_py,
+    value_error,
 };
 
 /// Four corners for each of N objects.
@@ -136,6 +137,8 @@ fn draw_marker<'py>(
     let least = cells + 2 * u64::from(margin);
     let expected = format!("at least {least}, a pixel per cell and the margins");
     require("size", size, u64::from(size) >= least, &expected)?;
+    // The marker, and the image with its margin.
+    fits_in_memory("size", size as usize * size as usize, 2)?;
     let image = run(py, "draw_marker", || {
         let side = size - 2 * margin;
         let marker = cv_objdetect::aruco::draw_marker(dictionary, id, side as usize)?;
@@ -416,6 +419,7 @@ impl CharucoBoard {
         margin: u32,
     ) -> PyResult<Bound<'py, PyArray2<u8>>> {
         let (width, height) = checked_size("size", size)?;
+        fits_in_memory("size", width as usize * height as usize, 1)?;
         let image = run(py, "CharucoBoard.draw", || {
             let image = markers::generate_charuco_board_image(&self.drawing, width, height, margin);
             // With a valid board the only error is an image that is too small.

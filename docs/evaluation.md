@@ -6,7 +6,8 @@ them together. This exists so results can be produced, checked and re-run instea
 of quoted.
 
 - `cv-eval` — trajectory, reconstruction and retrieval metrics.
-- `cv-io::datasets` — loaders for EuRoC/ASL, TUM RGB-D, KITTI odometry and COLMAP text models.
+- `cv-io::datasets` — loaders for EuRoC/ASL, TUM RGB-D and KITTI odometry with their IMU and
+  calibration files, Kalibr files, and COLMAP text and binary models.
 - `cv-bench` — CLI over both.
 
 ## Honesty policy

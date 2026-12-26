@@ -341,7 +341,7 @@ fn seed_hole(channels: &mut [Vec<f64>], hole: &[bool], height: usize, width: usi
 /// # Arguments
 /// * `image`      - Input image tensor (CHW layout).
 /// * `mask`       - Single-channel mask (1, H, W). Non-zero = inpaint region.
-/// * `radius`     - Not used for iteration but controls initial smoothing extent.
+/// * `radius`     - Not used; it is there for the same arguments as `cv2.inpaint`.
 /// * `iterations` - Number of diffusion iterations.
 ///
 /// # Returns

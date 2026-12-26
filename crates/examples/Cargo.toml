@@ -68,5 +68,10 @@ nalgebra = { workspace = true }
 rand = { workspace = true }
 image = { workspace = true }
 
+[dev-dependencies]
+cv-imgproc = { workspace = true }
+cv-sfm = { workspace = true }
+cv-video = { workspace = true }
+
 [features]
 default = []

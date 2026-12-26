@@ -538,24 +538,35 @@ impl Remaining {
     }
 }
 
+/// Normal and offset of the plane with the least sum of squared distances to
+/// `points`; `None` for fewer than three, or if all are on a line.
+pub(crate) fn fit_plane(points: &[Vector3<f64>]) -> Option<(Vector3<f64>, f64)> {
+    if points.len() < 3 {
+        return None;
+    }
+    let mean = points.iter().sum::<Vector3<f64>>() / points.len() as f64;
+    let spread = points.iter().fold(Matrix3::zeros(), |s, p| {
+        let e = p - mean;
+        s + e * e.transpose()
+    });
+    // The sum of the products of two eigenvalues: of points on a line, only one is
+    // not zero. The limit is a width of 1e-6 of the length, as for the samples.
+    let trace = spread.trace();
+    let products = 0.5 * (trace * trace - spread.norm_squared());
+    if products <= 1e-12 * trace * trace {
+        return None;
+    }
+    let n = cv_math::linalg::min_eigenvector_3x3(&spread);
+    Some((n, -n.dot(&mean)))
+}
+
 /// The surface of the same kind with the least sum of squared distances to
 /// `points`, starting from `model`.
 fn least_squares(model: &Model, points: &[Vector3<f64>]) -> Option<Model> {
     match *model {
         Model::Plane { .. } => {
-            if points.len() < 3 {
-                return None;
-            }
-            let mean = points.iter().sum::<Vector3<f64>>() / points.len() as f64;
-            let spread = points.iter().fold(Matrix3::zeros(), |s, p| {
-                let e = p - mean;
-                s + e * e.transpose()
-            });
-            let n = cv_math::linalg::min_eigenvector_3x3(&spread);
-            Some(Model::Plane {
-                n,
-                d: -n.dot(&mean),
-            })
+            let (n, d) = fit_plane(points)?;
+            Some(Model::Plane { n, d })
         }
         Model::Sphere { mut c, mut r } => {
             // Distance |p - c| - r; its derivative in c is minus the direction.

@@ -8,6 +8,7 @@ mod calib;
 mod dnn;
 pub mod errors;
 mod features;
+mod fork;
 mod geometry;
 pub mod helpers;
 mod imgproc;

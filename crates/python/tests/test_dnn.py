@@ -1,5 +1,8 @@
 """cv_native.dnn on small models that the tests write themselves, and against cv2."""
 
+import os
+import subprocess
+import sys
 import threading
 
 import numpy as np
@@ -144,6 +147,43 @@ def test_files_and_threads(tmp_path):
     for w in workers:
         w.join()
     assert all(np.array_equal(r, A + i * B) for i, r in enumerate(results))
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="there is no fork here")
+def test_a_network_with_its_own_threads_runs_in_a_forked_child(tmp_path):
+    # A data loader forks with the network in memory. The threads of the network stay behind.
+    path = tmp_path / "product.onnx"
+    square = [256, 256]
+    product = model(
+        [("MatMul", ["a", "b"], ["ab"], {})],
+        [("a", FLOAT, square), ("b", FLOAT, square)],
+        [("ab", FLOAT, square)],
+    )
+    path.write_bytes(product)
+    script = """
+import os, signal, sys
+import numpy as np
+from cv_native import dnn
+
+a = np.random.default_rng(0).random((256, 256), np.float32)
+net = dnn.Net(sys.argv[1], threads=2)
+expected = net.run({"a": a, "b": a})["ab"]
+np.testing.assert_allclose(expected, a @ a, rtol=1e-4)
+child = os.fork()
+if child == 0:
+    code = 1
+    try:
+        signal.alarm(60)
+        assert np.array_equal(net.run({"a": a, "b": a})["ab"], expected)
+        code = 0
+    finally:
+        os._exit(code)
+assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", script, path], capture_output=True, text=True, timeout=300
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
 
 
 def test_errors(tmp_path):

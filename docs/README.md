@@ -16,7 +16,7 @@
 | [PARITY.md](PARITY.md) | Agreement with OpenCV, Open3D, SciPy and Matplotlib: what matches, how it was measured, known differences |
 | [bug-log.md](bug-log.md) | Every defect fixed, how it was found, and the evidence for the fix |
 | [wgsl_int_div_audit.md](wgsl_int_div_audit.md) | Proof that every integer division in the WGSL shaders has a nonzero divisor |
-| [../GAPS.md](../GAPS.md) | Review findings and their status |
+| [../GAPS.md](../GAPS.md) | What is missing or weaker than the reference libraries today |
 
 ## Performance and evaluation
 
@@ -33,7 +33,7 @@
 | --- | --- |
 | [PYTHON.md](PYTHON.md) | The Python package `cv_native`: installing, conventions, modules |
 | [localization.md](localization.md) | The visual localization pipeline and its proven bounds |
-| [VIEWER.md](VIEWER.md) | The 3-D viewer: what works, what does not |
+| [VIEWER.md](VIEWER.md) | The 3-D viewer: use it, embed it, look at its frames |
 | [MIGRATION_FLOAT_GENERICS.md](MIGRATION_FLOAT_GENERICS.md) | Migrating to the float-generic APIs and `half-precision` |
 
 ## Design history

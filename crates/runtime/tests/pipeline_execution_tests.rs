@@ -4,13 +4,6 @@ use cv_runtime::pipeline::Pipeline;
 use std::sync::Arc;
 
 #[test]
-fn test_pipeline_creation() {
-    let _pipeline = Pipeline::new();
-    // Pipeline should be creatable
-    assert!(true, "Pipeline created");
-}
-
-#[test]
 fn test_pipeline_build_empty() {
     let pipeline = Pipeline::new();
 
@@ -27,13 +20,6 @@ fn test_pipeline_execute() {
     let runner = cv_runtime::orchestrator::RuntimeRunner::Sync(cv_hal::DeviceId(0));
     let result = pipeline.execute(&runner);
     assert!(result.is_ok());
-}
-
-#[test]
-fn test_pipeline_node_types() {
-    // Test that PipelineNode enum exists
-    let _node = cv_runtime::pipeline::PipelineNode::Barrier;
-    assert!(true, "PipelineNode enum exists");
 }
 
 #[test]
