@@ -5,6 +5,8 @@
 //!
 //! - **ArUco** markers: dictionaries, detection (OpenCV's `detectMarkers`
 //!   pipeline), drawing and pose estimation
+//! - **Marker boards and maps** (`boards`): poses from one or several cameras,
+//!   and the places of all markers measured from many images
 //! - **ChArUco** boards: interpolated chessboard corners and board pose
 //! - **AprilTag** and image-based board helpers (`markers`)
 //! - **QR codes** (`qr`) and one-dimensional **barcodes** (`barcode`)
@@ -19,6 +21,8 @@ pub mod aruco;
 pub mod aruco_tables;
 /// One-dimensional barcodes: EAN, UPC-A, Code 128, Code 39
 pub mod barcode;
+/// Poses of markers and boards for one or several cameras, and marker maps
+pub mod boards;
 /// ChArUco board detection — fiducial marker board with chessboard corners
 pub mod charuco;
 /// Haar cascade classifier for object detection (Viola-Jones)

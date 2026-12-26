@@ -212,6 +212,20 @@ pub struct TensorSpec {
 }
 
 impl TensorSpec {
+    /// Describe an input or output. Engines outside this crate need it to
+    /// implement [`crate::features::Network`].
+    pub fn new(
+        name: impl Into<String>,
+        element_type: ElementType,
+        shape: impl Into<Vec<Option<usize>>>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            element_type,
+            shape: shape.into(),
+        }
+    }
+
     /// The shape, when every axis has a fixed size.
     pub fn fixed_shape(&self) -> Option<Vec<usize>> {
         self.shape.iter().copied().collect()

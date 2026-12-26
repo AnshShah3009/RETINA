@@ -1,5 +1,5 @@
 use crate::calibration::*;
-use crate::calibration_solver::{self, Eye, Fixed, Pair, Views};
+use crate::calibration_solver::{self, Eye, Fixed, Loss, Rig, Sight};
 use crate::essential_fundamental::*;
 use crate::new_camera::{Bounds, fisheye_new_camera_matrix, ideal, require_camera, turned};
 use crate::new_camera::{undistorted_border, valid_part};
@@ -97,7 +97,7 @@ pub fn stereo_calibrate_planar_with_options(
         object_points,
         [left_image_points, right_image_points],
         [left, right],
-        [&fixed, &fixed],
+        [fixed, fixed],
     )
 }
 
@@ -137,17 +137,7 @@ pub fn stereo_calibrate_lens<L: LensModel>(
             rms_reprojection_error: 0.0,
         });
     }
-    let fixed = [left.1, right.1].map(|lens| {
-        let mut fixed = Fixed {
-            focal: !refine_cameras,
-            center: !refine_cameras,
-            ..Fixed::default()
-        };
-        for (fixed, c) in fixed.lens.iter_mut().zip(lens.coefficients().as_ref()) {
-            *fixed = !refine_cameras || *c == 0.0;
-        }
-        fixed
-    });
+    let fixed = [left.1, right.1].map(|lens| Fixed::known(lens, refine_cameras));
     let (Some(right), Some(left)) = (cameras.pop(), cameras.pop()) else {
         unreachable!("two cameras went in");
     };
@@ -155,7 +145,7 @@ pub fn stereo_calibrate_lens<L: LensModel>(
         object_points,
         [left_image_points, right_image_points],
         [left, right],
-        [&fixed[0], &fixed[1]],
+        fixed,
     )
 }
 
@@ -213,12 +203,11 @@ pub fn stereo_calibrate_extended(
     };
     let left = calibrate(left_image_points, 0)?;
     let right = calibrate(right_image_points, 1)?;
-    let fixed = options.map(ExtendedCalibrationOptions::fixed);
     calibrate_pair(
         object_points,
         [left_image_points, right_image_points],
         [left, right],
-        [&fixed[0], &fixed[1]],
+        options.map(ExtendedCalibrationOptions::fixed),
     )
 }
 
@@ -228,7 +217,7 @@ fn calibrate_pair<L: LensModel>(
     object: &[Vec<Point3<f64>>],
     images: [&[Vec<Point2<f64>>]; 2],
     [left, right]: [CameraCalibrationResult<L>; 2],
-    fixed: [&Fixed; 2],
+    fixed: [Fixed; 2],
 ) -> Result<StereoCalibrationResult<L>> {
     // Every view has an opinion on the pose between the cameras. The median
     // ignores a board whose own pose came out wrong.
@@ -254,33 +243,33 @@ fn calibrate_pair<L: LensModel>(
         Vector3::from_fn(|i, _| median(&|pose| pose.translation[i])),
     );
 
-    let start = Pair {
-        left: Eye {
-            intrinsics: left.intrinsics,
-            lens: left.distortion,
-        },
-        right: Eye {
-            intrinsics: right.intrinsics,
-            lens: right.distortion,
-        },
-        right_from_left,
-        poses: left.extrinsics,
+    let start = Rig {
+        cameras: [&left, &right]
+            .map(|camera| Eye {
+                intrinsics: camera.intrinsics,
+                lens: camera.distortion,
+            })
+            .to_vec(),
+        poses: vec![Pose::identity(), right_from_left],
+        boards: left.extrinsics,
     };
-    let seen = images.map(|image| Views { object, image });
-    let pair = calibration_solver::minimize_pair(start, seen, fixed, MAX_ITERATIONS);
+    let sights: Vec<Vec<Sight>> = (object.iter().enumerate())
+        .map(|(view, object)| {
+            let sight = |camera: usize| Sight {
+                camera,
+                object,
+                image: &images[camera][view],
+            };
+            vec![sight(0), sight(1)]
+        })
+        .collect();
+    let rig = calibration_solver::minimize(start, &sights, &fixed, Loss::Squares, MAX_ITERATIONS);
+    let right_from_left = rig.poses[1];
 
-    let extrinsics = [
-        pair.poses.clone(),
-        (pair.poses.iter())
-            .map(|pose| pair.right_from_left.compose(pose))
-            .collect(),
-    ];
+    let in_right = rig.boards.iter().map(|pose| right_from_left.compose(pose));
+    let extrinsics = [rig.boards.clone(), in_right.collect()];
     let mut cameras = Vec::with_capacity(2);
-    for ((eye, extrinsics), image) in [pair.left, pair.right]
-        .into_iter()
-        .zip(extrinsics)
-        .zip(images)
-    {
+    for ((eye, extrinsics), image) in rig.cameras.iter().zip(extrinsics).zip(images) {
         let rms = compute_rms_reprojection(&eye.intrinsics, &extrinsics, &eye.lens, object, image)?;
         cameras.push(CameraCalibrationResult {
             intrinsics: eye.intrinsics,
@@ -300,13 +289,13 @@ fn calibrate_pair<L: LensModel>(
             "stereo calibration found no pose between the cameras".into(),
         ));
     }
-    let essential_matrix = essential_from_extrinsics(&pair.right_from_left);
+    let essential_matrix = essential_from_extrinsics(&right_from_left);
     let fundamental_matrix =
         fundamental_from_essential(&essential_matrix, &left.intrinsics, &right.intrinsics);
     Ok(StereoCalibrationResult {
         left,
         right,
-        relative_extrinsics: pair.right_from_left,
+        relative_extrinsics: right_from_left,
         essential_matrix,
         fundamental_matrix,
         rms_reprojection_error: rms,

@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::registration::{
-        GNCOptimizer, RobustLoss, registration_icp_point_to_plane,
+        GNCOptimizer, RobustLoss, fitness_and_rmse, registration_icp_point_to_plane,
         registration_icp_point_to_plane_ctx,
     };
     use cv_core::point_cloud::PointCloud;
@@ -408,5 +408,14 @@ mod tests {
             "Expected recovered translation.x ~0.05, got {}",
             recovered_tx
         );
+    }
+
+    /// Summed in f32, equal distances of 0.3 gave 0.3 to 0.4 % less or more.
+    #[test]
+    fn the_rmse_of_many_pairs_is_exact() {
+        let pairs = vec![(0, 0, 0.09f32); 3_000_000];
+        let (fitness, rmse) = fitness_and_rmse(&pairs, 6_000_000);
+        assert_eq!(fitness, 0.5);
+        assert!((rmse - 0.3).abs() < 1e-6, "{rmse}");
     }
 }

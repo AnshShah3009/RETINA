@@ -494,12 +494,7 @@ fn correct_drift(
     let depth = links.depth(view);
     let mut located: Vec<Located> = near.par_iter().filter_map(|&v| locate(v)).collect();
     let found = located.len();
-    located.retain(|l| {
-        let off = (drift * node(l.view)).inverse() * l.pose;
-        off.isometry.rotation.angle().to_degrees() <= SAME_DRIFT.0
-            && off.isometry.translation.vector.norm() <= SAME_DRIFT.1 * depth
-            && off.scaling().ln().abs() <= SAME_DRIFT.2
-    });
+    located.retain(|l| same_drift(&drift, &node(l.view), &l.pose, depth));
     // Most of the neighbours that find a drift have to find this one.
     if located.is_empty() || 2 * located.len() <= found {
         return;
@@ -550,6 +545,20 @@ fn correct_drift(
     if !(adjusted && keeps_observations(&before, est) && is_closed(est, &located, &far)) {
         *est = before;
     }
+}
+
+/// Whether a view that was at `now` and is `found` elsewhere has drifted like `drift` says.
+/// `depth` is that of the scene, in the unit of `now`.
+fn same_drift(
+    drift: &Similarity3<f64>,
+    now: &Similarity3<f64>,
+    found: &Similarity3<f64>,
+    depth: f64,
+) -> bool {
+    let off = (drift * now).inverse() * found;
+    off.isometry.rotation.angle().to_degrees() <= SAME_DRIFT.0
+        && off.isometry.translation.vector.norm() <= SAME_DRIFT.1 * depth
+        && off.scaling().ln().abs() <= SAME_DRIFT.2
 }
 
 /// Whether the map `now` explains as much as the one `before`: nearly all observations
@@ -1255,5 +1264,130 @@ mod tests {
         ));
         assert_eq!(est.points, before.points);
         assert_eq!(est.point_obs, before.point_obs);
+    }
+
+    #[test]
+    fn neighbours_have_to_find_nearly_the_same_drift() {
+        let at = |x, y, z, turn: f64, scale| {
+            let turn = UnitQuaternion::from_euler_angles(turn, 0.4, -0.2);
+            Similarity3::from_parts(Translation3::new(x, y, z), turn, scale)
+        };
+        let (drift, now) = (at(3.0, -1.0, 2.0, 0.1, 1.5), at(1.0, 2.0, 3.0, -0.7, 1.0));
+        let depth = 5.0;
+        // Off by so many degrees, so many depths, and this logarithm of the scale.
+        let accepts = |degrees: f64, share: f64, log: f64| {
+            let turn = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), degrees.to_radians());
+            let shift = Translation3::new(0.0, share * depth, 0.0);
+            let off = Similarity3::from_parts(shift, turn, log.exp());
+            same_drift(&drift, &now, &(drift * now * off), depth)
+        };
+        assert!(accepts(0.0, 0.0, 0.0));
+        assert!(accepts(3.9, 0.099, 0.149) && accepts(-3.9, -0.099, -0.149));
+        assert!(!accepts(4.1, 0.0, 0.0) && !accepts(-4.1, 0.0, 0.0));
+        assert!(!accepts(0.0, 0.101, 0.0) && !accepts(0.0, -0.101, 0.0));
+        assert!(!accepts(0.0, 0.0, 0.151) && !accepts(0.0, 0.0, -0.151));
+    }
+
+    /// The last view and `astray` of the neighbours that are linked as well are where the
+    /// others do not expect them. Most of those have to find the drift of the last view.
+    #[test]
+    fn a_drift_that_most_neighbours_do_not_find_is_left() {
+        let config = MapperConfig::default();
+        let last = VIEWS - 1;
+        let close = |astray: &[usize]| {
+            let (mut est, views, k, sees) = walk();
+            let_drift(&mut est);
+            for &view in astray {
+                est.poses[view].translation.x += 1.0;
+            }
+            let mut loops = LoopPairs::new();
+            for a in 0..VIEWS {
+                for b in a + config.loop_closure_min_gap + 1..VIEWS {
+                    let linked = b >= last - 3;
+                    loops.insert((a, b), matches(&sees, a, b, 0).filter(|_| linked));
+                }
+            }
+            let before = est.clone();
+            let closed = close_loops(&mut est, last, &[], &mut loops, &views, &k, &config);
+            (closed, est, before)
+        };
+        let (closed, est, _) = close(&[last - 3]);
+        assert!(closed > 0);
+        assert!(drift(&est) < 0.002, "{}", drift(&est));
+        let (closed, est, before) = close(&[last - 3, last - 2]);
+        assert_eq!(closed, 0);
+        assert_unchanged(&est, &before);
+    }
+
+    #[test]
+    fn two_views_of_the_other_side_have_to_locate_a_view() {
+        let (est, views, k, sees) = walk();
+        let config = MapperConfig::default();
+        let last = VIEWS - 1;
+        let first = matches(&sees, 0, last, 0).unwrap();
+        // The second one with so many landmarks that the first one sees too.
+        let by_two = |n: usize| {
+            let mut second = matches(&sees, 1, last, 0).unwrap();
+            second.inliers.retain(|m| first.inliers.contains(m));
+            assert!(second.inliers.len() > n);
+            second.inliers.truncate(n);
+            locate(&est, last, &[&first, &second], &views, &k, &config)
+        };
+        assert!(locate(&est, last, &[&first], &views, &k, &config).is_none());
+        assert!(by_two(MIN_WITNESSES.1 - 1).is_none());
+        let located = by_two(MIN_WITNESSES.1).unwrap();
+        let known = landmarks_of(&est, 0);
+        let expected = first.inliers.iter().filter(|m| known.contains_key(&m.0));
+        assert_eq!(located.placed.len(), expected.count());
+        // The map is as in truth, so the view is where it was, and in the same unit.
+        let off = to_node(&est.pose_of(last).unwrap()).inverse() * located.pose;
+        assert!(off.isometry.translation.vector.norm() < 1e-6);
+        assert!((off.scaling() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_correction_may_cost_few_observations() {
+        let (before, _, _) = exact_map(5);
+        let all = before.point_obs.iter().map(Vec::len).sum::<usize>();
+        assert_eq!(all, 300);
+        let without = |lost: usize| {
+            let mut now = before.clone();
+            for seen in &mut now.point_obs[..lost] {
+                seen.pop();
+            }
+            keeps_observations(&before, &now)
+        };
+        assert!(without(0) && without(3));
+        assert!(!without(4));
+        // Two in 242 are few, but not if they are all that a view has.
+        let mut before = before;
+        for seen in &mut before.point_obs[2..] {
+            seen.retain(|o| o.0 != 4);
+        }
+        let mut now = before.clone();
+        now.point_obs[0].pop();
+        assert!(keeps_observations(&before, &now));
+        now.point_obs[1].pop();
+        assert!(!keeps_observations(&before, &now));
+    }
+
+    #[test]
+    fn a_loop_is_closed_once_half_of_its_landmarks_are_shared() {
+        let (mut est, views, k) = split_map();
+        let located = [Located {
+            view: 4,
+            pose: Similarity3::identity(),
+            placed: (0..60).map(|p| (p, p)).collect(),
+        }];
+        let far = BTreeSet::from([0, 1]);
+        let mut owner = track_owners(&est);
+        for p in 0..30 {
+            assert!(!is_closed(&est, &located, &far), "{p}");
+            let (left, right) = ((1, p), (4, p));
+            assert!(fuse_observation(
+                &mut est, &mut owner, left, right, &views, &k, 4.0
+            ));
+        }
+        assert!(is_closed(&est, &located, &far));
     }
 }

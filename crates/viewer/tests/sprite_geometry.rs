@@ -20,6 +20,10 @@
 use eframe::wgpu;
 use wgpu::util::DeviceExt;
 
+/// The matrix the renderer hands to the shader, from the same source.
+#[path = "../src/native_viewer/projection.rs"]
+mod projection;
+
 /// The shader the renderer ships, compiled here as-is.
 const SHADER: &str = include_str!("../src/native_viewer/point_cloud.wgsl");
 
@@ -27,8 +31,10 @@ const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
 /// `NativeViewer::FOV_SCALE`, the tangent of the camera's half-angle.
 const FOV_SCALE: f32 = 0.5;
-/// Distance from the camera to the origin.
+/// Distance from the camera to the origin, unless a test says otherwise.
 const CAMERA_DISTANCE: f32 = 5.0;
+
+type Matrix = [[f32; 4]; 4];
 
 /// Held for the whole of each test.
 ///
@@ -64,31 +70,35 @@ fn device_and_queue() -> Option<(wgpu::Device, wgpu::Queue)> {
     .ok()
 }
 
-/// A camera `CAMERA_DISTANCE` along +z looking at the origin, in the row-major
-/// convention `look_at` documents: `eye[i] = sum_j m[i][j] * world[j]`, with
-/// `eye[3]` the depth in front of the camera.
-fn camera() -> [[f32; 4]; 4] {
+/// A camera on the line `yaw`, `pitch` (degrees) through the origin, looking at
+/// it from `distance`, in the row-major convention `look_at` documents:
+/// `eye[i] = sum_j m[i][j] * world[j]`, with `eye[3]` the depth in front of the
+/// camera. Yaw 90 is on +z.
+fn orbit(yaw: f32, pitch: f32, distance: f32) -> Matrix {
     let k = 1.0 / FOV_SCALE;
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let (sp, cp) = pitch.to_radians().sin_cos();
     [
-        [k, 0.0, 0.0, 0.0],
-        [0.0, k, 0.0, 0.0],
-        [0.0, 0.0, k, -CAMERA_DISTANCE * k],
-        [0.0, 0.0, -1.0, CAMERA_DISTANCE],
+        [sy * k, 0.0, -cy * k, 0.0],
+        [-sp * cy * k, cp * k, -sp * sy * k, 0.0],
+        [cp * cy * k, sp * k, cp * sy * k, -distance * k],
+        [-cp * cy, -sp, -cp * sy, distance],
     ]
 }
 
-/// Where a world point lands in the frame, in pixels, for [`camera`].
-fn project(point: [f32; 3]) -> (f32, f32) {
-    let m = camera();
+fn camera() -> Matrix {
+    orbit(90.0, 0.0, CAMERA_DISTANCE)
+}
+
+/// Where a world point lands in the frame, in pixels: a pinhole camera whose
+/// shorter side, the height, covers the half-angle `FOV_SCALE`.
+fn project(m: &Matrix, point: [f32; 3]) -> (f32, f32) {
     let p = [point[0], point[1], point[2], 1.0];
-    let mut eye = [0.0f32; 4];
-    for (r, e) in eye.iter_mut().enumerate() {
-        *e = (0..4).map(|c| m[r][c] * p[c]).sum();
-    }
-    let ndc = [eye[0] / eye[3], eye[1] / eye[3]];
+    let eye: [f32; 4] = std::array::from_fn(|r| (0..4).map(|c| m[r][c] * p[c]).sum());
+    let half = HEIGHT as f32 / 2.0;
     (
-        (ndc[0] + 1.0) * 0.5 * WIDTH as f32,
-        (1.0 - ndc[1]) * 0.5 * HEIGHT as f32,
+        WIDTH as f32 / 2.0 + eye[0] / eye[3] * half,
+        HEIGHT as f32 / 2.0 - eye[1] / eye[3] * half,
     )
 }
 
@@ -102,7 +112,7 @@ struct Measured {
 
 /// Render `points` as point sprites of radius `radius_px` and read the frame
 /// back.
-fn measure_sprite(points: &[[f32; 3]], radius_px: f32) -> Measured {
+fn measure_sprite(camera: &Matrix, points: &[[f32; 3]], radius_px: f32) -> Measured {
     let (device, queue) = device_and_queue().expect("checked by the caller");
     let format = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -142,8 +152,9 @@ fn measure_sprite(points: &[[f32; 3]], radius_px: f32) -> Measured {
     });
 
     let mut uniform = [0.0f32; 20];
-    for (r, row) in camera().iter().enumerate() {
-        uniform[r * 4..r * 4 + 4].copy_from_slice(row);
+    let clip = projection::clip_from_world(camera, [WIDTH as f32, HEIGHT as f32]);
+    for (column, values) in clip.iter().enumerate() {
+        uniform[column * 4..column * 4 + 4].copy_from_slice(values);
     }
     uniform[16] = WIDTH as f32;
     uniform[17] = HEIGHT as f32;
@@ -305,7 +316,7 @@ fn measure_sprite(points: &[[f32; 3]], radius_px: f32) -> Measured {
     let mut lit = 0u32;
     let mut centres_lit = Vec::with_capacity(points.len());
     for point in points {
-        let (cx, cy) = project(*point);
+        let (cx, cy) = project(camera, *point);
         let (cx, cy) = (cx.round() as i64, cy.round() as i64);
         let mut found = false;
         for (dy, dx) in [(0i64, 0i64), (0, 1), (1, 0), (0, -1), (-1, 0)] {
@@ -358,7 +369,7 @@ fn a_point_radius_is_a_radius_in_pixels() {
     let centre = [[0.0f32, 0.0, 0.0]];
     let mut extents = Vec::new();
     for radius_px in [4.0f32, 8.0] {
-        let m = measure_sprite(&centre, radius_px);
+        let m = measure_sprite(&camera(), &centre, radius_px);
         eprintln!(
             "radius {radius_px} px -> sprite {} x {} px, {} lit pixels",
             m.x_extent, m.y_extent, m.lit
@@ -408,10 +419,10 @@ fn every_point_gets_a_sprite_at_its_own_position() {
         return;
     }
 
-    // Eight points in a row, 0.4 world units apart: 51.2 px apart on screen,
+    // Eight points in a row, 0.4 world units apart: 38.4 px apart on screen,
     // which is far enough that their 8 px sprites cannot touch.
     let points: Vec<[f32; 3]> = (0..8).map(|i| [-1.4 + 0.4 * i as f32, 0.0, 0.0]).collect();
-    let m = measure_sprite(&points, 4.0);
+    let m = measure_sprite(&camera(), &points, 4.0);
     eprintln!(
         "8 points -> {} x {} px, {} lit pixels, centres lit {:?}",
         m.x_extent, m.y_extent, m.lit, m.centres_lit
@@ -433,10 +444,10 @@ fn every_point_gets_a_sprite_at_its_own_position() {
         m.lit,
         WIDTH * HEIGHT
     );
-    // Seven gaps of 51.2 px plus two 8 px sprites, and 8 px across vertically.
+    // Seven gaps of 38.4 px plus one 8 px sprite, and 8 px across vertically.
     assert!(
-        (350..=380).contains(&m.x_extent),
-        "the eight sprites span the projected row: measured {} px, expected about 366",
+        (272..=282).contains(&m.x_extent),
+        "the eight sprites span the projected row: measured {} px, expected about 277",
         m.x_extent
     );
     assert!(
@@ -447,11 +458,63 @@ fn every_point_gets_a_sprite_at_its_own_position() {
 
     // A single point is the degenerate case that needs the buffer stepped per
     // instance to be drawable at all.
-    let one = measure_sprite(&[[0.0, 0.0, 0.0]], 4.0);
+    let one = measure_sprite(&camera(), &[[0.0, 0.0, 0.0]], 4.0);
     assert_eq!(one.centres_lit, vec![true]);
     assert!(
         (6..=10).contains(&one.y_extent),
         "a one-point cloud must draw one 8 px sprite, measured {} px",
         one.y_extent
     );
+}
+
+/// Points off the target's plane, seen by a camera that is not aligned with an
+/// axis, are drawn where a pinhole camera sees them.
+///
+/// The shader multiplied by the transposed matrix, which gives the same result
+/// for the points of the other tests: 72% of the demo scene was not drawn.
+#[test]
+fn points_at_any_depth_are_drawn_where_a_pinhole_camera_sees_them() {
+    let _gpu = gpu_test_lock();
+    if device_and_queue().is_none() {
+        eprintln!("skipping: no wgpu adapter");
+        return;
+    }
+    let points = [
+        [0.0, 0.0, 1.0],
+        [0.5, 0.5, 1.0],
+        [0.5, 0.0, -1.0],
+        [-0.6, 0.7, 0.2],
+        [0.0, -0.8, 0.5],
+    ];
+    for (yaw, pitch) in [(90.0, 0.0), (45.0, 25.0), (200.0, -60.0)] {
+        let camera = orbit(yaw, pitch, CAMERA_DISTANCE);
+        for point in points {
+            let m = measure_sprite(&camera, &[point], 4.0);
+            assert_eq!(m.centres_lit, [true], "{point:?} from {yaw}, {pitch}");
+            assert!(m.x_extent <= 10 && m.y_extent <= 10, "more than one sprite");
+        }
+    }
+}
+
+/// A cloud is visible from every distance. The depth was not multiplied by `w`,
+/// so everything nearer than 0.975 units was clipped.
+#[test]
+fn near_and_far_points_are_drawn() {
+    let _gpu = gpu_test_lock();
+    if device_and_queue().is_none() {
+        eprintln!("skipping: no wgpu adapter");
+        return;
+    }
+    for distance in [1e-3, 0.03, 0.5, 0.97, 300.0, 1e5] {
+        let m = measure_sprite(&orbit(90.0, 0.0, distance), &[[0.0; 3]], 4.0);
+        assert_eq!(
+            m.centres_lit,
+            [true],
+            "nothing drawn at distance {distance}"
+        );
+        // And nothing that is behind the camera.
+        let behind = [0.0, 0.0, 1.5 * distance];
+        let m = measure_sprite(&orbit(90.0, 0.0, distance), &[behind], 4.0);
+        assert_eq!(m.lit, 0, "a point behind the camera at distance {distance}");
+    }
 }

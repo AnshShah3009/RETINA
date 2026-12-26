@@ -13,6 +13,9 @@ pub use distortion::{
     undistort_features, undistort_image, undistort_points,
 };
 
+mod lens;
+pub use lens::Lens;
+
 /// Camera matrices for undistorted images.
 pub mod new_camera;
 pub use new_camera::{
@@ -63,11 +66,16 @@ pub use affine::{
     fit_similarity_3d,
 };
 
+mod p3p;
 pub mod pnp;
 pub use pnp::{
     solve_pnp_dlt, solve_pnp_lens, solve_pnp_ransac, solve_pnp_ransac_lens, solve_pnp_refine,
     solve_pnp_refine_lens,
 };
+
+/// Both poses of a flat target.
+pub mod ippe;
+pub use ippe::{PlanarPose, solve_pnp_ippe};
 
 pub mod essential_fundamental;
 pub use essential_fundamental::{
@@ -87,6 +95,17 @@ pub use two_view::{
     estimate_two_view_geometry, visible_homography_motions,
 };
 
+/// Whether a pair of images has a calibrated, uncalibrated, planar or no geometry.
+pub mod image_pair;
+pub use image_pair::{ImagePair, ImagePairClass, classify_image_pair};
+
+pub mod rig;
+pub use rig::{
+    MountedCamera, PosePrior, PoseRefineOptions, RefinedPose, estimate_rig_motion_usac,
+    refine_rig_pose, solve_pnp_refine_prior, solve_rig_p3p, solve_rig_p4p_scale,
+    solve_rig_pnp_scale_usac, solve_rig_pnp_usac,
+};
+
 pub mod triangulation;
 pub use triangulation::{recover_pose_from_essential, triangulate_points};
 
@@ -104,6 +123,12 @@ pub use calibration::{
     calibrate_camera_from_chessboard_images_with_options, calibrate_camera_planar,
     calibrate_camera_planar_with_options, generate_chessboard_object_points,
     refine_camera_calibration_iterative,
+};
+
+/// Calibration of several cameras that are fixed to each other.
+pub mod multi_camera;
+pub use multi_camera::{
+    CalibratedCamera, CameraUncertainty, RigCalibration, RigCamera, calibrate_cameras,
 };
 
 pub mod essential;

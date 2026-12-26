@@ -83,7 +83,12 @@ fn farthest(points: &[Vector3<f64>], center: &Vector3<f64>) -> (Vector3<f64>, f6
 /// it, and the points that hold it.
 fn smallest_through(points: &[Vector3<f64>]) -> (Vector3<f64>, f64, Vec<Vector3<f64>>) {
     let (last, others) = points.split_last().expect("at least the new point");
-    let mut best = (*last, f64::INFINITY, Vec::new());
+    // By how much a sphere must grow to hold all points, up to rounding.
+    let growth = |center: &Vector3<f64>, radius: f64| {
+        let reach = farthest(points, center).1;
+        (reach / radius - 1.0 - 1e-12).max(0.0)
+    };
+    let mut best = (f64::INFINITY, *last, 0.0, vec![*last]);
     for choice in 1u32..1 << others.len() {
         if choice.count_ones() > 3 {
             continue;
@@ -96,35 +101,55 @@ fn smallest_through(points: &[Vector3<f64>]) -> (Vector3<f64>, f64, Vec<Vector3<
         let Some((center, radius)) = circumsphere(&held_by) else {
             continue;
         };
-        let inside = |p: &Vector3<f64>| (p - center).norm() <= radius * (1.0 + 1e-12);
-        if radius < best.1 && points.iter().all(inside) {
-            best = (center, radius, held_by);
+        // One sphere holds all points; if rounding hides it, the nearest to that.
+        let growth = growth(&center, radius);
+        if (growth, radius) < (best.0, best.2) {
+            best = (growth, center, radius, held_by);
         }
     }
-    best
+    let (growth, center, radius, held_by) = best;
+    let radius = if growth > 0.0 {
+        farthest(points, &center).1
+    } else {
+        radius
+    };
+    (center, radius, held_by)
 }
 
 /// The smallest sphere with all of the two to four points on its surface;
 /// `None` if they are not in general position.
 fn circumsphere(points: &[Vector3<f64>]) -> Option<(Vector3<f64>, f64)> {
-    let (origin, rest) = points.split_first()?;
-    let mut edges = [Vector3::zeros(); 3];
-    for (e, p) in edges.iter_mut().zip(rest) {
-        *e = p - origin;
-    }
-    // The centre is origin + sum of s_i e_i with e_j . centre = |e_j|^2 / 2.
-    let mut gram = Matrix3::identity();
-    let mut half = Vector3::zeros();
-    for i in 0..rest.len() {
-        for j in 0..rest.len() {
-            gram[(i, j)] = edges[i].dot(&edges[j]);
-        }
-        half[i] = 0.5 * gram[(i, i)];
-    }
-    let scale: f64 = (0..3).map(|i| gram[(i, i)]).product();
-    if gram.determinant() <= 1e-14 * scale {
+    // Edges from a point are nearly parallel if the others lie close together far
+    // away from it. They are not from one of those, so take the best origin.
+    let (origin, edges, gram, spread) = (0..points.len())
+        .map(|k| {
+            let mut edges = [Vector3::zeros(); 3];
+            let others = (0..points.len()).filter(|&i| i != k);
+            for (e, i) in edges.iter_mut().zip(others) {
+                *e = points[i] - points[k];
+            }
+            let mut gram = Matrix3::identity();
+            for i in 0..points.len() - 1 {
+                for j in 0..points.len() - 1 {
+                    gram[(i, j)] = edges[i].dot(&edges[j]);
+                }
+            }
+            let scale: f64 = (0..3).map(|i| gram[(i, i)]).product();
+            (points[k], edges, gram, gram.determinant() / scale)
+        })
+        .max_by(|a, b| a.3.total_cmp(&b.3))?;
+    // Two points that coincide give NaN.
+    if spread.is_nan() || spread <= 1e-14 {
         return None;
     }
+    // The centre is origin + sum of s_i e_i with e_j . centre = |e_j|^2 / 2.
+    let half = Vector3::from_fn(|i, _| {
+        if i < points.len() - 1 {
+            0.5 * gram[(i, i)]
+        } else {
+            0.0
+        }
+    });
     let s = gram.cholesky()?.solve(&half);
     let offset = edges[0] * s.x + edges[1] * s.y + edges[2] * s.z;
     Some((origin + offset, offset.norm()))
