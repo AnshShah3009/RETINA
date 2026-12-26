@@ -42,9 +42,11 @@ impl Counts {
 ///         undistorted then. Stereo pairs are rectified and have none.
 ///     fisheye: `dist_coeffs` are the four of OpenCV's `fisheye` model.
 ///
-/// Without depth the map has no known scale: its unit is arbitrary. With depth, a tracker made
-/// while `runtime.set_device` selects a GPU also aligns each depth image with the last one there,
-/// which refines the returned pose; everything else runs on the CPU.
+/// Without depth the map has no known scale: its unit is arbitrary. The first depth image that
+/// fits makes it metric, with all that `trajectory` returns; poses returned before that stay in
+/// the old unit. With depth, a tracker made while `runtime.set_device` selects a GPU also aligns
+/// each depth image with the last one there, which refines the returned pose; everything else
+/// runs on the CPU.
 ///
 /// Several threads may use one tracker. Their calls take turns, except for `num_map_points`,
 /// `num_keyframes` and `num_loops`, which give the state after the last frame at once. A process

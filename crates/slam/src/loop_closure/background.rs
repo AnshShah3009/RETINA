@@ -7,7 +7,9 @@
 //! images always give the same map, on a fast machine and a slow one. A job that is late
 //! holds up the frame that needs it.
 
-use super::{Before, Correction, LoopCloser, LoopClosure, Search, Settings, refine_map};
+use super::{
+    Before, Correction, LoopCloser, LoopClosure, Search, Settings, mostly_without_depth, refine_map,
+};
 use crate::tracking::Tracker;
 use crate::types::WorldMap;
 use nalgebra::Similarity3;
@@ -49,6 +51,12 @@ pub(super) struct Job {
     keyframes: usize,
     /// Frames until the next message is waited for.
     frames_left: usize,
+    /// [`WorldMap::unit_changes`] of the copy.
+    unit_changes: u64,
+    /// How far the search was when the job began: the keyframes it had looked at, and the
+    /// loops that were closed.
+    seen: usize,
+    links: usize,
 }
 
 impl Job {
@@ -88,7 +96,8 @@ fn close(mut search: Search, settings: Settings, mut map: WorldMap, tell: &Sende
                 return;
             }
             correction = search.close(&settings, &mut map, &found, false);
-            refine = (correction.is_some() && found.monocular).then_some(query);
+            let without_depth = mostly_without_depth(&map, query);
+            refine = (correction.is_some() && without_depth).then_some(query);
             break;
         }
     }
@@ -103,9 +112,9 @@ fn close(mut search: Search, settings: Settings, mut map: WorldMap, tell: &Sende
 fn refine(search: Search, settings: Settings, map: WorldMap, keyframe: usize) -> Outcome {
     let before = Before::new(&map);
     let refined = refine_map(&settings.k, &map, keyframe, settings.refine_iterations);
-    let correction = refined.then(|| {
+    let correction = refined.map(|unit| {
         let mut motions = vec![Similarity3::identity(); map.keyframes.len()];
-        before.refined(&map, &mut motions);
+        before.refined(&map, &mut motions, &unit);
         Correction::new(before, &map, motions, None)
     });
     Outcome {
@@ -129,7 +138,7 @@ impl LoopCloser {
         };
         let searched = chosen(search.seen, n).len();
         let frames = SEARCH_FRAMES + SEARCH_FRAMES_PER_KEYFRAME * searched;
-        self.run(map, frames, move |copy, tell| {
+        self.run(map, frames, search, move |search, copy, tell| {
             close(search, settings, copy, tell);
         });
     }
@@ -139,7 +148,8 @@ impl LoopCloser {
         &mut self,
         map: &WorldMap,
         frames: usize,
-        work: impl FnOnce(WorldMap, &Sender<Message>) + Send + 'static,
+        search: Search,
+        work: impl FnOnce(Search, WorldMap, &Sender<Message>) + Send + 'static,
     ) {
         // Not the threads that track the camera: it would wait behind this work.
         let workers = self.workers.get_or_insert_with(|| {
@@ -149,12 +159,16 @@ impl LoopCloser {
         });
         let (workers, copy) = (Arc::clone(workers), map.copy());
         let (tell, messages) = channel();
-        let thread = std::thread::spawn(move || workers.install(|| work(copy, &tell)));
+        let (seen, links) = (search.seen, search.links.len());
+        let thread = std::thread::spawn(move || workers.install(|| work(search, copy, &tell)));
         self.job = Some(Job {
             messages: messages.into(),
             thread,
             keyframes: map.keyframes.len(),
             frames_left: frames,
+            unit_changes: map.unit_changes,
+            seen,
+            links,
         });
     }
 
@@ -178,7 +192,7 @@ impl LoopCloser {
                 self.job = Some(job);
                 None
             }
-            Message::Done(outcome) => self.take_over(*outcome, tracker, map),
+            Message::Done(outcome) => self.take_over(&job, *outcome, tracker, map),
         }
     }
 
@@ -195,7 +209,7 @@ impl LoopCloser {
                 Message::Found => self.job = Some(job),
                 // This may start another one.
                 Message::Done(outcome) => {
-                    closure = self.take_over(*outcome, tracker, map).or(closure);
+                    closure = self.take_over(&job, *outcome, tracker, map).or(closure);
                 }
             }
         }
@@ -215,11 +229,18 @@ impl LoopCloser {
 
     fn take_over(
         &mut self,
-        outcome: Outcome,
+        job: &Job,
+        mut outcome: Outcome,
         tracker: &mut Tracker,
         map: &mut WorldMap,
     ) -> Option<LoopClosure> {
         let same_map = outcome.search.knows(map);
+        if job.unit_changes != map.unit_changes {
+            // The correction is in the unit that the map had before. Look again.
+            outcome.correction = None;
+            outcome.search.seen = job.seen;
+            outcome.search.links.truncate(job.links);
+        }
         self.search = Some(outcome.search);
         let fits = |c: &Correction| same_map && c.known_keyframes() <= map.keyframes.len();
         let correction = outcome.correction.filter(fits)?;
@@ -228,7 +249,7 @@ impl LoopCloser {
             let settings = self.settings(tracker.intrinsics);
             let search = self.search.take()?;
             let frames = REFINING_FRAMES + map.keyframes.len() / KEYFRAMES_REFINED_PER_FRAME;
-            self.run(map, frames, move |copy, tell| {
+            self.run(map, frames, search, move |search, copy, tell| {
                 let outcome = refine(search, settings, copy, keyframe);
                 let _ = tell.send(Message::Done(Box::new(outcome)));
             });
