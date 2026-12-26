@@ -162,8 +162,11 @@ fn decompose_normalized(h: &Matrix3<f64>) -> Option<Vec<HomographyMotion>> {
     if !h.iter().all(|v| v.is_finite()) {
         return None;
     }
-    // `H` is known up to scale: the middle singular value of `R + t n'` is 1,
-    // and its determinant is positive when both cameras see the same side.
+    // `H` is known up to scale. That of its entries keeps the determinant from
+    // overflowing to infinity or NaN.
+    let h = &(h / h.amax().max(f64::MIN_POSITIVE));
+    // The middle singular value of `R + t n'` is 1, and its determinant is
+    // positive when both cameras see the same side.
     let mut svd = h.svd(false, true);
     svd.sort_by_singular_values();
     let scale = svd.singular_values[1];
@@ -218,6 +221,8 @@ fn decompose_normalized(h: &Matrix3<f64>) -> Option<Vec<HomographyMotion>> {
 /// For a planar pair the poses that the homography allows compete with the one
 /// from the essential matrix on all correspondences, so that a few points off
 /// the plane are enough to decide.
+///
+/// Points so far off the image that no camera could see them are never inliers.
 ///
 /// The result is deterministic. `Ok(None)` means that no model reaches
 /// [`TwoViewConfig::min_inliers`].
@@ -280,6 +285,29 @@ pub fn estimate_two_view_geometry(
     }
     let k1_inv = inverse_intrinsics(intrinsics1)?;
     let k2_inv = inverse_intrinsics(intrinsics2)?;
+    let visible = |(a, b): (&Point2<f64>, &Point2<f64>)| {
+        [(k1_inv, a), (k2_inv, b)].iter().all(|(k_inv, p)| {
+            let v = k_inv * Vector3::new(p.x, p.y, 1.0);
+            v.x.abs().max(v.y.abs()) <= MAX_TANGENT * v.z.abs()
+        })
+    };
+    let is_visible: Vec<bool> = points1.iter().zip(points2).map(visible).collect();
+    if is_visible.contains(&false) {
+        let only = |points: &[Point2<f64>]| -> Vec<Point2<f64>> {
+            let kept = points.iter().zip(&is_visible).filter(|&(_, &kept)| kept);
+            kept.map(|(p, _)| *p).collect()
+        };
+        let (first, second) = (only(points1), only(points2));
+        let found = estimate_two_view_geometry(&first, &second, intrinsics1, intrinsics2, config)?;
+        return Ok(found.map(|mut geometry| {
+            let mut inliers = geometry.inliers.into_iter();
+            geometry.inliers = is_visible
+                .iter()
+                .map(|&kept| kept && inliers.next() == Some(true))
+                .collect();
+            geometry
+        }));
+    }
     let normalize = |k_inv: &Matrix3<f64>, p: &Point2<f64>| {
         let v = k_inv * Vector3::new(p.x, p.y, 1.0);
         Vector2::new(v.x / v.z, v.y / v.z)
@@ -364,6 +392,10 @@ pub fn estimate_two_view_geometry(
     Ok(Some(geometry))
 }
 
+/// Tangent of the largest angle between the optical axis and what a pinhole camera
+/// can see: one millionth of a radian short of a right angle.
+const MAX_TANGENT: f64 = 1e6;
+
 /// A correspondence in normalised image coordinates.
 pub(crate) type Pair = (Vector2<f64>, Vector2<f64>);
 
@@ -381,6 +413,9 @@ fn inverse_intrinsics(intrinsics: &CameraIntrinsics) -> Result<Matrix3<f64>> {
 
 /// The rotation closest to `m` in the Frobenius norm.
 fn nearest_rotation(m: &Matrix3<f64>) -> Option<Matrix3<f64>> {
+    if !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let svd = m.svd(true, true);
     let (u, v_t) = (svd.u?, svd.v_t?);
     let sign = (u * v_t).determinant().signum();
