@@ -94,14 +94,16 @@ pub fn triangulate_points(
 /// positive depth in both camera frames.
 ///
 /// # Arguments
-/// * `essential` - Essential matrix (3x3)
+/// * `essential` - Essential matrix (3x3), of any scale and sign
 /// * `pts1` - Corresponding 2D points in first view
 /// * `pts2` - Corresponding 2D points in second view
 /// * `intrinsics` - Camera intrinsics for normalization
 ///
 /// # Returns
-/// Camera extrinsics (rotation and translation) of the second camera relative to the first,
-/// or error if fewer than 5 points are provided or all candidates fail
+/// Camera extrinsics (rotation and translation) of the second camera relative to the first.
+/// The translation has length 1, since an essential matrix does not tell the baseline.
+/// An error if there are fewer than 5 points, the matrix is zero or not finite, or all
+/// candidates fail
 pub fn recover_pose_from_essential(
     essential: &Matrix3<f64>,
     pts1: &[Point2<f64>],

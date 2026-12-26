@@ -237,6 +237,14 @@ impl Images {
             scaling,
         })
     }
+
+    /// Match `i` in the coordinates of another `scaling`.
+    fn transformed(&self, i: usize, scaling: &[Matrix3<f64>; 2]) -> [Vector3<f64>; 2] {
+        [0, 1].map(|image| {
+            let (p, m) = (self.pixels[image][i], &scaling[image]);
+            Vector3::new(m.m11 * p.x + m.m13, m.m22 * p.y + m.m23, 1.0)
+        })
+    }
 }
 
 /// The transform that gives most points coordinates near one.
@@ -257,11 +265,29 @@ fn scaling(points: &[Point2<f64>]) -> Matrix3<f64> {
     let mean = distances.iter().sum::<f64>() / distances.len() as f64;
     // The mean when half of the points are in one place.
     let spread = Some(median(distances)).filter(|d| *d > 0.0).unwrap_or(mean);
+    scaled_by(Vector2::new(x, y), spread)
+}
+
+/// The transform that gives the `chosen` points zero mean and a mean distance of
+/// the square root of two (Hartley 1997).
+///
+/// [`scaling`] is not good enough for a least-squares fit: when half of the points
+/// are in one spot, it makes the others very large.
+fn scaling_of(points: &[Point2<f64>], chosen: &[usize]) -> Matrix3<f64> {
+    let per = 1.0 / chosen.len() as f64;
+    let mean: Vector2<f64> = chosen.iter().map(|&i| points[i].coords * per).sum();
+    let distance = |&i: &usize| (points[i].coords - mean).norm() * per;
+    scaled_by(mean, chosen.iter().map(distance).sum())
+}
+
+/// Moves `center` to the origin and scales `spread` to the square root of two.
+/// The identity when that is not possible.
+fn scaled_by(center: Vector2<f64>, spread: f64) -> Matrix3<f64> {
     let s = std::f64::consts::SQRT_2 / spread;
     if !(s > 0.0 && s.is_finite()) {
         return Matrix3::identity();
     }
-    Matrix3::new(s, 0.0, -s * x, 0.0, s, -s * y, 0.0, 0.0, 1.0)
+    Matrix3::new(s, 0.0, -s * center.x, 0.0, s, -s * center.y, 0.0, 0.0, 1.0)
 }
 
 struct HomographyProblem<'a>(&'a Images);
@@ -315,8 +341,9 @@ impl Problem for HomographyProblem<'_> {
 
     /// Gauss-Newton on the distances in the second image.
     fn refit(&self, inliers: &[usize], start: &Self::Model) -> Option<Self::Model> {
-        let back = self.0.scaling[1].try_inverse()?;
-        let mut h = self.0.scaling[1] * start * self.0.scaling[0].try_inverse()?;
+        let scaling = [0, 1].map(|image| scaling_of(&self.0.pixels[image], inliers));
+        let back = scaling[1].try_inverse()?;
+        let mut h = scaling[1] * start * scaling[0].try_inverse()?;
         for _ in 0..3 {
             h /= h.norm();
             // The normal matrix consists of sums of weights times `a a'`: the
@@ -324,7 +351,7 @@ impl Problem for HomographyProblem<'_> {
             let mut sums = [Matrix3::<f64>::zeros(); 4];
             let mut right = Matrix3::<f64>::zeros();
             for &i in inliers {
-                let (a, b) = (&self.0.scaled[0][i], &self.0.scaled[1][i]);
+                let [a, b] = self.0.transformed(i, &scaling);
                 let p = h * a;
                 let w = 1.0 / p.z;
                 if !w.is_finite() {
@@ -364,7 +391,7 @@ impl Problem for HomographyProblem<'_> {
                 break;
             }
         }
-        Some(back * h * self.0.scaling[0])
+        Some(back * h * scaling[0])
     }
 
     fn squared_errors(
@@ -431,9 +458,15 @@ impl FundamentalProblem {
 
     /// From scaled coordinates to pixels.
     fn to_pixels(&self, f: &Matrix3<f64>) -> Matrix3<f64> {
-        let f = self.0.scaling[1].transpose() * f * self.0.scaling[0];
-        f / f.norm()
+        in_pixels(f, &self.0.scaling)
     }
+}
+
+/// The fundamental matrix between pixels, of norm 1, for one between points that
+/// `scaling` made of them.
+fn in_pixels(f: &Matrix3<f64>, scaling: &[Matrix3<f64>; 2]) -> Matrix3<f64> {
+    let f = scaling[1].transpose() * f * scaling[0];
+    f / f.norm()
 }
 
 /// The two matrices that span the solutions of `x2' F x1 = 0` for seven
@@ -576,18 +609,19 @@ impl Problem for FundamentalProblem {
         if inliers.len() < 8 {
             return None;
         }
-        let first = self.0.scaling[0].try_inverse()?;
-        let second = self.0.scaling[1].try_inverse()?;
+        let scaling = [0, 1].map(|image| scaling_of(&self.0.pixels[image], inliers));
+        let first = scaling[0].try_inverse()?;
+        let second = scaling[1].try_inverse()?;
         let mut f = second.transpose() * start * first;
         f /= f.norm();
         // Distances are in pixels of either image.
-        let units = [self.0.scaling[0][(0, 0)], self.0.scaling[1][(0, 0)]].map(|s| s * s);
+        let units = scaling.map(|m| m[(0, 0)] * m[(0, 0)]);
         for _ in 0..5 {
             let mut jtj = SMatrix::<f64, 9, 9>::zeros();
             let mut jtr = SVector::<f64, 9>::zeros();
             for &i in inliers {
-                let (a, b) = (&self.0.scaled[0][i], &self.0.scaled[1][i]);
-                let (l2, l1) = (f * a, f.tr_mul(b));
+                let [a, b] = self.0.transformed(i, &scaling);
+                let (l2, l1) = (f * a, f.tr_mul(&b));
                 let norm = units[1] * l2.xy().norm_squared() + units[0] * l1.xy().norm_squared();
                 if !(norm > 0.0) {
                     continue;
@@ -633,7 +667,7 @@ impl Problem for FundamentalProblem {
                 break;
             }
         }
-        Some(self.to_pixels(&crate::dlt::enforce_rank2(&f)?))
+        Some(in_pixels(&crate::dlt::enforce_rank2(&f)?, &scaling))
     }
 
     fn squared_errors(

@@ -202,6 +202,57 @@ fn one_outlier_may_be_as_far_away_as_it_likes() {
     }
 }
 
+/// More than half of the matches in one spot, such as a mark that was seen over
+/// and over again, must not cost the others their precision.
+/// `cv2.findHomography(a, b, cv2.RANSAC, 3.)` is right within 1 px in the
+/// corners of the image for scenes of this kind.
+#[test]
+fn most_matches_may_be_in_one_spot() {
+    let truth = homography();
+    let options = UsacOptions::new(3.0);
+    for size in [1.0, 1e-2, 1e-4, 1e-6, 0.0] {
+        for seed in 0..10 {
+            let mut random = Random::new(seed);
+            let (mut a, mut b) = (Points::new(), Points::new());
+            for i in 0..200 {
+                let spot = i < 110;
+                let p = if spot {
+                    Point2::new(300.0 + size * random.unit(), 200.0 + size * random.unit())
+                } else {
+                    random.pixel()
+                };
+                a.push(p);
+                let sigma = if spot { 0.2 * size } else { 0.2 };
+                b.push(random.noise(mapped(&truth, &p), sigma));
+            }
+            let fit = find_homography_usac(&a, &b, &options).unwrap();
+            for corner in [[0.0, 0.0], [640.0, 0.0], [0.0, 480.0], [640.0, 480.0]] {
+                let corner = Point2::from(corner);
+                let off = (mapped(&fit.model, &corner) - mapped(&truth, &corner)).norm();
+                assert!(off < 1.0, "homography, {size:e}, seed {seed}: {off:.2} px");
+            }
+
+            // The same with the epipolar geometry of exact matches.
+            let view = View::random(&mut random);
+            let mark = scattered(&mut random);
+            let (mut a, mut b) = (Points::new(), Points::new());
+            for i in 0..200 {
+                let p = if i < 110 {
+                    mark + random.normals() * (0.01 * size)
+                } else {
+                    scattered(&mut random)
+                };
+                let [first, second] = view.pixels(&p);
+                a.push(first);
+                b.push(second);
+            }
+            let fit = find_fundamental_mat_usac(&a, &b, &UsacOptions::new(1.0)).unwrap();
+            let off = epipolar_error(&fit.model, &view, &mut random);
+            assert!(off < 1e-6, "fundamental, {size:e}, seed {seed}: {off:e} px");
+        }
+    }
+}
+
 /// The products of coordinates of 1e155 and more are infinite, and the
 /// decompositions behind the solvers do not return then.
 #[test]

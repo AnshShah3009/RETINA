@@ -26,9 +26,9 @@ pub enum UsacSampling {
 pub enum LocalOptimMethod {
     /// No local optimization
     Null,
-    /// Inner-LO: optimize on best inliers
+    /// Refits a promising model to its inliers
     InnerLo,
-    /// Inner + iterative LO
+    /// The same, and in a long search samples from those inliers first
     InnerAndIterLo,
 }
 
