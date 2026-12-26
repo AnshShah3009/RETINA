@@ -52,6 +52,10 @@ impl PcdHeader {
 ///
 /// Points are `f32`. For map coordinates stored as `TYPE F SIZE 8` or as text,
 /// use [`read_pcd_with_offset`].
+///
+/// Points whose three coordinates are all NaN are left out, with their normals
+/// and colours: PCL marks pixels without a depth measurement that way. Any other
+/// coordinate that is not finite is an error.
 pub fn read_pcd<R: BufRead>(reader: R) -> Result<PointCloud> {
     read_pcd_in_frame(reader, &mut Frame::World)
 }
@@ -62,7 +66,7 @@ pub fn read_pcd<R: BufRead>(reader: R) -> Result<PointCloud> {
 /// computed in `f64`, is the coordinate in the file. The offset is the first
 /// point rounded to whole units, or zero for an empty cloud. A file that stores
 /// `SIZE 4` coordinates has already lost the detail, and no reader can restore
-/// it.
+/// it. As in [`read_pcd`], points without a measurement are left out.
 ///
 /// ```
 /// let pcd = "VERSION 0.7\nFIELDS x y z\nSIZE 8 8 8\nTYPE F F F\nCOUNT 1 1 1\n\
@@ -261,6 +265,14 @@ fn clamp_point_count(count: usize) -> usize {
     count.min(MAX_REASONABLE_PCD_POINTS)
 }
 
+/// Is this the record of a point that was not measured?
+///
+/// PCL writes NaN for all three coordinates, so the organised clouds of depth
+/// cameras are full of such records.
+fn is_missing(x: f64, y: f64, z: f64) -> bool {
+    x.is_nan() && y.is_nan() && z.is_nan()
+}
+
 /// Reject a non-finite coordinate decoded from a PCD record.
 fn check_finite(p: Point3<f32>, point_index: usize) -> Result<()> {
     let (x, y, z) = (p.x, p.y, p.z);
@@ -364,6 +376,8 @@ where
     let g_field = col(&|f| f == "g");
     let b_field = col(&|f| f == "b");
 
+    // `POINTS` counts the rows of the file, not the points that are kept.
+    let mut rows = 0usize;
     for line in lines {
         let line = line?;
         let line = line.trim();
@@ -402,7 +416,7 @@ where
             return Err(Error::ParseError(format!(
                 "PCD ascii: row {} has {} column(s) but the header declares {} FIELDS \
                  ({:?}, COUNT {:?}): {line:?}",
-                points.len(),
+                rows,
                 values.len(),
                 expected,
                 fields,
@@ -423,11 +437,19 @@ where
             coordinate(y_idx.expect("y checked by parse_header")),
             coordinate(z_idx.expect("z checked by parse_header")),
         );
+        rows += 1;
+        // Before `frame.point`, which takes the first point as its offset.
+        if is_missing(x, y, z) {
+            if rows >= count {
+                break;
+            }
+            continue;
+        }
         let point = frame.point(x, y, z);
         // `f32::from_str` accepts "NaN", "inf", "infinity" and "1e40" (which
         // overflows to infinity), so a single bad coordinate used to reach the
         // cloud as a point at infinity and poison every bound computed from it.
-        check_finite(point, points.len())?;
+        check_finite(point, rows - 1)?;
         points.push(point);
 
         // Read normals
@@ -495,7 +517,7 @@ where
             }
         }
 
-        if points.len() >= count {
+        if rows >= count {
             break;
         }
     }
@@ -517,6 +539,17 @@ where
     }
 
     Ok(cloud)
+}
+
+/// Read exactly `count` bytes into a buffer that grows with what is there, since
+/// the count is only a claim of the header.
+fn read_bytes<R: Read>(reader: &mut R, count: usize) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    reader.take(count as u64).read_to_end(&mut data)?;
+    if data.len() < count {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(data)
 }
 
 /// Parse binary PCD data after the header has been read.
@@ -580,8 +613,7 @@ fn parse_pcd_binary<R: Read>(
     let has_colors = has_rgb || has_separate_rgb;
 
     // Read all binary data at once
-    let mut data = vec![0u8; total_bytes];
-    reader.read_exact(&mut data).map_err(|e| {
+    let data = read_bytes(&mut reader, total_bytes).map_err(|e| {
         Error::ParseError(format!(
             "PCD binary: failed to read {} bytes of point data: {}",
             total_bytes, e
@@ -623,7 +655,11 @@ fn parse_pcd_binary<R: Read>(
         let x = read(x_field.expect("x/y/z checked by parse_header"))?;
         let y = read(y_field.expect("x/y/z checked by parse_header"))?;
         let z = read(z_field.expect("x/y/z checked by parse_header"))?;
-        // A PCD body is raw bytes, so a NaN or infinity is not a parse error -
+        // Before `frame.point`, which takes the first point as its offset.
+        if is_missing(x, y, z) {
+            continue;
+        }
+        // A PCD body is raw bytes, so an infinity is not a parse error -
         // `read_field` decodes the bit pattern and hands back a
         // perfectly ordinary `f32`. Nothing downstream can tell it apart from
         // real data once it is inside a `PointCloud`, and every bound,
@@ -757,8 +793,7 @@ fn parse_pcd_binary_compressed<R: Read>(
     }
 
     // Read the compressed data
-    let mut compressed = vec![0u8; compressed_size];
-    reader.read_exact(&mut compressed).map_err(|e| {
+    let compressed = read_bytes(&mut reader, compressed_size).map_err(|e| {
         Error::ParseError(format!(
             "PCD binary_compressed: failed to read {} compressed bytes: {}",
             compressed_size, e
@@ -837,7 +872,9 @@ fn deinterleave_field_major(data: &[u8], header: &PcdHeader) -> Result<Vec<u8>> 
 /// - Control byte < 32: literal run of (ctrl + 1) bytes
 /// - Control byte >= 32: back-reference with length and offset
 fn lzf_decompress(input: &[u8], expected_size: usize) -> std::result::Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(expected_size);
+    // Three bytes of input produce at most 264, so a short input cannot make a
+    // large claim come true.
+    let mut out = Vec::with_capacity(expected_size.min(input.len().saturating_mul(88)));
     let mut i = 0;
 
     while i < input.len() {

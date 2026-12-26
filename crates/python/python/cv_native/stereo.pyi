@@ -1,10 +1,11 @@
 from collections.abc import Sequence
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 import numpy as np
 from numpy.typing import NDArray
 
 __all__ = [
+    "calibrate_cameras",
     "calibrate_stereo",
     "disparity_sgm",
     "disparity_to_points",
@@ -17,7 +18,25 @@ _F32: TypeAlias = NDArray[np.float32]
 _F64: TypeAlias = NDArray[np.float64]
 _Points: TypeAlias = _F32 | _F64
 _Rectangle: TypeAlias = tuple[int, int, int, int]
+_Coefficient: TypeAlias = Literal[
+    "k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6", "s1", "s2", "s3", "s4", "tau_x", "tau_y"
+]
 
+def calibrate_cameras(
+    object_points: _Points | Sequence[_Points],
+    image_points: Sequence[Sequence[_Points | None]],
+    sizes: Sequence[tuple[int, int]] | None = None,
+    cameras: Sequence[tuple[_F64, _F64 | None]] | None = None,
+    fisheye: bool | Sequence[bool] | None = None,
+    refine_cameras: bool = False,
+    rational: bool = False,
+    thin_prism: bool = False,
+    tilted: bool = False,
+    fix_coefficients: Sequence[_Coefficient] = (),
+    outlier_scale: float | None = None,
+) -> tuple[
+    _F64, float, list[tuple[_F64, _F64]], _F64, _F64, list[tuple[_F64, _F64, _F64]]
+]: ...
 def calibrate_stereo(
     object_points: _Points | Sequence[_Points],
     left_points: Sequence[_Points] | NDArray[Any],
@@ -28,6 +47,10 @@ def calibrate_stereo(
     right_dist_coeffs: _F64 | None,
     fisheye: bool = False,
     refine_cameras: bool = False,
+    rational: bool = False,
+    thin_prism: bool = False,
+    tilted: bool = False,
+    fix_coefficients: Sequence[_Coefficient] = (),
 ) -> tuple[_F64, float, tuple[_F64, _F64], tuple[_F64, _F64]]: ...
 def rectify_stereo(
     left_camera_matrix: _F64,

@@ -270,6 +270,45 @@ fn rotation_and_translation_error_are_zero_on_identical_poses() {
     );
 }
 
+/// An image that repeats one feature 200 times is not the place of a query that
+/// shows this feature twice. By the inner product of the word counts, which has no
+/// bound for such an image, it used to come first and be the only candidate.
+#[test]
+fn a_repeated_feature_does_not_hide_the_right_image() {
+    let (scene_db, mut keypoints, mut descriptors) = tiny_scene(20);
+    let pool: Vec<Vec<u8>> = descriptors.iter().map(|d| d.data.clone()).collect();
+    let mut db = Database::new(Some(Vocabulary::train(&pool, 20, 8, 7)));
+    for landmark in scene_db.landmarks() {
+        db.add_landmark(landmark.clone());
+    }
+    let right = scene_db.images()[0].id;
+    db.add_image(scene_db.images()[0].clone());
+    let repeated = descriptors.descriptors[0].clone();
+    db.add_image(DatabaseImage {
+        id: right + 1,
+        pose: Some(Pose::identity()),
+        keypoints: vec![repeated.keypoint; 200],
+        descriptors: Descriptors {
+            descriptors: vec![repeated.clone(); 200],
+        },
+        landmarks: vec![None; 200],
+    });
+    db.build();
+
+    keypoints.push(KeyPoint::new(5.0, 5.0));
+    descriptors.push(repeated);
+    let config = LocalizerConfig {
+        candidates: 1,
+        // The repeated feature is ambiguous and drops out.
+        min_matches: 12,
+        ..LocalizerConfig::default()
+    };
+    let result = Localizer::new(&db, config)
+        .localize(&keypoints, &descriptors, &intrinsics())
+        .expect("the right image is the first candidate");
+    assert_eq!(result.candidates, [right]);
+}
+
 /// `add_image`/`add_landmark` must really invalidate the built state: the
 /// accessors that document themselves as "empty until build" / "present only
 /// after a build" must not keep serving a stale index.

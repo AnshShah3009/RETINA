@@ -139,7 +139,7 @@ pub fn hanning_window(width: usize, height: usize) -> Result<Vec<f32>> {
 
 /// The least size from `n` on without prime factors above 5
 /// (`getOptimalDFTSize`).
-fn optimal_size(n: usize) -> usize {
+pub(crate) fn optimal_size(n: usize) -> usize {
     (n..)
         .find(|&size| {
             let mut rest = size;

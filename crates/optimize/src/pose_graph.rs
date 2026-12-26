@@ -280,8 +280,22 @@ impl Motion<7> for Similarity3<f64> {
     }
 }
 
-fn skew(v: &Vector3<f64>) -> Matrix3<f64> {
+pub(crate) fn skew(v: &Vector3<f64>) -> Matrix3<f64> {
     Matrix3::new(0.0, -v.z, v.y, v.z, 0.0, -v.x, -v.y, v.x, 0.0)
+}
+
+/// Inverse right Jacobian of SO(3): the change of the rotation vector `phi` when its
+/// rotation is followed by a small one.
+pub(crate) fn inverse_right_jacobian(phi: &Vector3<f64>) -> Matrix3<f64> {
+    // The factor of the square term is written with a cotangent, which is regular at pi.
+    let theta = phi.norm();
+    let c = if theta < 1e-4 {
+        1.0 / 12.0 + theta * theta / 720.0
+    } else {
+        (1.0 - 0.5 * theta / (0.5 * theta).tan()) / (theta * theta)
+    };
+    let k = skew(phi);
+    Matrix3::identity() + 0.5 * k + c * k * k
 }
 
 /// Residual of an edge.
@@ -311,17 +325,7 @@ fn between_jacobians<const N: usize, T: Motion<N>>(
     let rij = (ri.inverse() * rj).to_rotation_matrix().into_inner();
     let m = rz.inverse().to_rotation_matrix().into_inner() / sz;
 
-    // Inverse right Jacobian of SO(3) at the rotation residual. The factor of
-    // the square term is written with a cotangent, which is regular at pi.
-    let phi = Vector3::new(residual[3], residual[4], residual[5]);
-    let theta = phi.norm();
-    let c = if theta < 1e-4 {
-        1.0 / 12.0 + theta * theta / 720.0
-    } else {
-        (1.0 - 0.5 * theta / (0.5 * theta).tan()) / (theta * theta)
-    };
-    let k = skew(&phi);
-    let jr = Matrix3::identity() + 0.5 * k + c * k * k;
+    let jr = inverse_right_jacobian(&Vector3::new(residual[3], residual[4], residual[5]));
 
     let mut ji = SMatrix::<f64, N, N>::zeros();
     let mut jj = SMatrix::<f64, N, N>::zeros();

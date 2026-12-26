@@ -115,3 +115,39 @@ fn robot_world_is_exact_with_large_rotations() {
         assert!(err < 1e-6, "case {case}: error {err}");
     }
 }
+
+/// Tsai's method leaves out motions of more than 116 degrees. Here only turns
+/// about one axis remain, which leave the camera open, and it returned `None`
+/// where the other methods solve the problem.
+#[test]
+fn tsai_uses_all_motions_when_the_medium_ones_turn_about_one_axis() {
+    let degrees = |x: f64, y: f64, z: f64| {
+        Rotation3::new(Vector3::new(x, y, z).map(f64::to_radians)).into_inner()
+    };
+    let (x_r, x_t) = (degrees(20.0, -30.0, 10.0), Vector3::new(0.05, -0.02, 0.1));
+    let (b_r, b_t) = (degrees(5.0, 10.0, 40.0), Vector3::new(0.5, 0.1, 0.8));
+    let turns = [
+        degrees(0.0, 0.0, 0.0),
+        degrees(0.0, 0.0, 40.0),
+        degrees(0.0, 0.0, 80.0),
+        degrees(170.0, 0.0, 0.0),
+    ];
+    // With noise, the turns about one axis no longer have rank two exactly.
+    for (noise, limit) in [(0.0, 1e-9), (0.1_f64.to_radians(), 0.01)] {
+        let mut rng = Lcg(3);
+        let (mut r_g, mut t_g, mut r_c, mut t_c) = (vec![], vec![], vec![], vec![]);
+        for (i, g_r) in turns.iter().enumerate() {
+            let i = i as f64;
+            let g_t = Vector3::new(0.1 * i, 0.05 * i * i, 0.2 - 0.03 * i);
+            let gx_inv = (g_r * x_r).transpose();
+            r_g.push(rng.rotation(noise) * g_r);
+            t_g.push(g_t);
+            r_c.push(rng.rotation(noise) * gx_inv * b_r);
+            t_c.push(gx_inv * (b_t - (g_r * x_t + g_t)));
+        }
+        let (r, t) = calibrate_hand_eye(&r_g, &t_g, &r_c, &t_c, HandEyeMethod::Tsai)
+            .unwrap_or_else(|| panic!("no answer with noise {noise}"));
+        let error = (r - x_r).norm().max((t - x_t).norm());
+        assert!(error < limit, "noise {noise}: error {error}");
+    }
+}
