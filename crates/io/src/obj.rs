@@ -54,9 +54,9 @@ fn unspaced_keyword(line: &str) -> Option<&'static str> {
 ///
 /// Colours come from `v x y z r g b` lines and are kept as they are if every
 /// vertex has one. Normals are assigned through the faces (`f 1//3 ...`) if
-/// that gives every vertex exactly one; in a file without faces the normals
-/// belong to the vertices in order, and so does the normal of a vertex that no
-/// face uses if the others are numbered like their vertices. Colours and normals that cannot be read are
+/// that gives every vertex exactly one. In a file without faces they belong to
+/// the vertices in order. A vertex that no face uses takes the normal with its own
+/// number if all the others do so too. Colours and normals that cannot be read are
 /// left out; damaged coordinates are an error.
 ///
 /// Points are `f32`. For map coordinates, use [`ObjMesh::read_with_offset`].
