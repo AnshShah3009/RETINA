@@ -12,6 +12,7 @@ description = "Video processing and optical flow algorithms"
 [dependencies]
 cv-core = { workspace = true }
 cv-hal = { workspace = true }
+cv-math = { workspace = true }
 nalgebra = { workspace = true }
 image = { workspace = true }
 rayon = { workspace = true }
