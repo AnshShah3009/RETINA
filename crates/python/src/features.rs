@@ -838,10 +838,11 @@ fn knn_match<'py>(
     Ok((array2(py, indices, k)?, array2(py, distances, k)?))
 }
 
-/// Find a close train descriptor for every query descriptor with random k-d trees.
+/// Find a close train descriptor for every query descriptor with random clustering trees.
 ///
-/// Faster than `match_descriptors` for thousands of descriptors, but it often returns another
-/// one than the closest: about half the time for ORB descriptors of two photos.
+/// Faster than `match_descriptors` for thousands of descriptors, but it may return another one
+/// than the closest: about 1 time in 20 for ORB descriptors of two photos, and mostly for those
+/// without a good match.
 ///
 /// Args:
 ///     query: (N, B) uint8, binary descriptors.

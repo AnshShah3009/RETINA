@@ -107,6 +107,16 @@ def test_harris_and_shi_tomasi_find_the_corners_of_a_box():
     assert (harris.response >= 1e7).all()
 
 
+def test_corners_of_a_checkerboard(cv2):
+    # They lie between pixels, so four pixels have the same response.
+    row, column = np.indices((64, 64)) // 16
+    image = np.uint8((row + column) % 2 * 255)
+    want = cv2.goodFeaturesToTrack(image, 100, 0.01, 5).reshape(-1, 2)
+    assert len(want) == 9
+    assert np.array_equal(features.gftt_detect(image, 100, 0.01, 5).xy, want)
+    assert len(features.harris_detect(image, 1.0)) == 9
+
+
 def test_gftt_mostly_agrees_with_opencv(cv2):
     # The window of the gradient matrix is a Gaussian here and a box in OpenCV.
     got = features.gftt_detect(SCENE, 100, 0.02, 8)
@@ -236,6 +246,14 @@ def test_orb_spreads_keypoints_when_asked():
     assert outside(even_spread=7) > 0.6
 
 
+def test_orb_shares_keypoints_between_levels_like_opencv(cv2):
+    blocks = np.random.default_rng(0).integers(0, 256, (240, 320), np.uint8)
+    image = cv2.GaussianBlur(cv2.resize(blocks, (960, 720)), (0, 0), 1.5)
+    octaves = features.orb_detect_and_compute(image, 1000)[0].octave
+    want = [k.octave for k in cv2.ORB_create(1000).detect(image)]
+    assert np.array_equal(np.bincount(octaves), np.bincount(want))
+
+
 def test_orb_keeps_at_most_n_features():
     keypoints, _ = features.orb_detect_and_compute(SCENE, 60)
     assert 0 < len(keypoints) <= 60
@@ -306,6 +324,12 @@ def test_flann_finds_slightly_changed_descriptors():
     assert np.median(distances) == 2
 
 
+def test_flann_finds_every_exact_copy():
+    train = random_descriptors(2000, 0)
+    pairs, distances = features.flann_match(train, train)
+    assert np.array_equal(pairs[:, 0], pairs[:, 1]) and distances.max() == 0
+
+
 def test_empty_descriptor_sets():
     none = np.zeros((0, 32), np.uint8)
     for match in (features.match_descriptors, features.flann_match):
@@ -322,6 +346,13 @@ def test_linear_assignment_is_optimal(shape):
     pairs = features.linear_assignment(cost)
     rows, columns = optimize.linear_sum_assignment(cost)
     assert np.array_equal(pairs, np.column_stack([rows, columns]))
+
+
+@pytest.mark.parametrize("scale", [1e-200, 1e-10, 1e12])
+def test_linear_assignment_does_not_depend_on_the_scale(scale):
+    cost = np.random.default_rng(5).random((7, 9))
+    want = features.linear_assignment(cost)
+    assert np.array_equal(features.linear_assignment(cost * scale), want)
 
 
 # Layouts and bad input
