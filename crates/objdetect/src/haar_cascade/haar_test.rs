@@ -209,6 +209,9 @@ fn window_flush_with_the_bottom_right_edge_is_detected() {
 /// original does to the original window, so the detections are the same. The
 /// scaled rectangle sums were compared with the thresholds of the unscaled
 /// window: four times too large at scale 2, so weaker edges passed there.
+///
+/// The doubled window is also placed between the positions of the original one
+/// (see [`the_scan_is_opencvs`]); those are left out.
 #[test]
 fn detections_do_not_depend_on_the_size_of_the_object() {
     let mut state = 7u32;
@@ -228,6 +231,7 @@ fn detections_do_not_depend_on_the_size_of_the_object() {
             .iter()
             .filter(|r| r.w == side)
             .map(|r| (r.x / k, r.y / k))
+            .filter(|(x, y)| x % 2.0 == 0.0 && y % 2.0 == 0.0)
             .collect()
     };
     let expected = at(&small, 20.0);
@@ -236,9 +240,9 @@ fn detections_do_not_depend_on_the_size_of_the_object() {
     assert_eq!(at(&big, 40.0), expected);
 }
 
-/// At a scale of 1.35 the 10-pixel half is cut to 13 pixels and the 20-pixel
-/// window to 27, so the two rectangles no longer cancel and a flat image had a
-/// response.
+/// At a scale of 1.35 the right half of the window is 13 pixels wide and the
+/// window 27, so the two rectangles no longer cancel by themselves and a flat
+/// image had a response.
 #[test]
 fn a_flat_image_has_no_response_at_any_scale() {
     let img = GrayImage::from_pixel(64, 64, Luma([200]));
@@ -301,4 +305,83 @@ fn an_image_of_the_window_size_is_evaluated() {
     let img = GrayImage::from_fn(20, 20, |x, _| Luma([if x < 10 { 0 } else { 255 }]));
     let found = edge_cascade(300.0 / 324.0).detect(&img, 1.1, 0).unwrap();
     assert_eq!(boxes(&found), [[0.0, 0.0, 20.0, 20.0]]);
+}
+
+/// Every window with contrast passes this cascade, so its hits are the scan
+/// itself. The window sizes and columns are those that
+/// `cv2.CascadeClassifier.detectMultiScale(image, 1.3, 0)` (5.1) returns for
+/// this image and a feature that always passes, apart from those it clips at
+/// the border. The step used to be twice as large from scale 2 on, which left
+/// a large object a quarter of the hits that `min_neighbors` counts.
+#[test]
+fn the_scan_is_opencvs() {
+    let img = GrayImage::from_fn(100, 100, |x, y| {
+        Luma([if (x / 5 + y / 7) % 2 == 1 { 255 } else { 0 }])
+    });
+    let rect = Rect::new(0.0, 0.0, 24.0, 24.0);
+    let hits = cascade(24, vec![(rect, 1.0)], -1000.0)
+        .detect(&img, 1.3, 0)
+        .unwrap();
+    let opencv: [(f32, Vec<u32>); 6] = [
+        (24.0, (0..=38).map(|k| 2 * k).collect()),
+        (
+            31.0,
+            vec![
+                0, 3, 5, 8, 10, 13, 16, 18, 21, 23, 26, 29, 31, 34, 36, 39, 42, 44, 47, 49, 52, 55,
+                57, 60, 62, 65, 68,
+            ],
+        ),
+        (
+            41.0,
+            vec![
+                0, 3, 7, 10, 14, 17, 20, 24, 27, 30, 34, 37, 41, 44, 47, 51, 54, 57,
+            ],
+        ),
+        (
+            53.0,
+            vec![
+                0, 2, 4, 7, 9, 11, 13, 15, 18, 20, 22, 24, 26, 29, 31, 33, 35, 37, 40, 42, 44, 46,
+            ],
+        ),
+        (69.0, vec![0, 3, 6, 9, 11, 14, 17, 20, 23, 26, 29, 31]),
+        (89.0, vec![0, 4, 7, 11]),
+    ];
+    for (side, columns) in &opencv {
+        let of = |edge: fn(&Rect) -> f32| -> Vec<u32> {
+            let mut found: Vec<u32> = hits
+                .iter()
+                .filter(|r| r.w == *side && r.h == *side)
+                .map(|r| edge(r) as u32)
+                .collect();
+            found.sort_unstable();
+            found.dedup();
+            found
+        };
+        assert_eq!(&of(|r| r.x), columns, "side {side}");
+        assert_eq!(&of(|r| r.y), columns, "side {side}");
+    }
+    let windows: usize = opencv.iter().map(|(_, c)| c.len() * c.len()).sum();
+    assert_eq!(hits.len(), windows);
+}
+
+/// Positions half way between two pixels go to the even one, as `cvRound` does:
+/// the columns of the 30-pixel windows of cv2 5.1 for a scale factor of 1.25.
+#[test]
+fn half_positions_are_rounded_as_opencv_does() {
+    let columns = [
+        0, 2, 5, 8, 10, 12, 15, 18, 20, 22, 25, 28, 30, 32, 35, 38, 40, 42, 45, 48, 50, 52, 55, 58,
+        60, 62, 65, 68, 70,
+    ];
+    assert_eq!(window_positions(100, 30, 1.25), columns);
+    assert_eq!(ScaledWindow::new(&edge_cascade(0.0), 1.125).size, (22, 22));
+}
+
+/// `GrayImage::from_raw` takes a buffer that is longer than the image.
+#[test]
+fn a_buffer_longer_than_the_image_is_accepted() {
+    let edge = GrayImage::from_fn(20, 20, |x, _| Luma([if x < 10 { 0 } else { 255 }]));
+    let mut raw = edge.into_raw();
+    raw.extend([7; 45]);
+    let img = GrayImage::from_raw(20, 20, raw).unwrap();
+    assert_eq!(edge_cascade(0.9).detect(&img, 1.1, 0).unwrap().len(), 1);
 }

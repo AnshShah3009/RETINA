@@ -138,28 +138,21 @@ impl HaarCascade {
         let (img_w, img_h) = image.dimensions();
 
         let mut scale = 1.0f32;
-        while (scale * self.size.0 as f32) <= img_w as f32
-            && (scale * self.size.1 as f32) <= img_h as f32
-        {
+        loop {
             let window = ScaledWindow::new(self, scale);
-            let step = (scale * 2.0) as u32;
-
-            // The last valid position is `img - win`, where the window's
-            // right/bottom edge is flush with the image edge. An exclusive
-            // `0..img - win` never evaluates it, so an object ending exactly
-            // at the frame border is invisible. The loop condition above
-            // guarantees `win <= img`, so the inclusive bound is non-negative.
             let (win_w, win_h) = window.size;
-            let rows = (img_h - win_h) / step + 1;
-            let found: Vec<Rect> = (0..rows)
+            if win_w > img_w || win_h > img_h {
+                break;
+            }
+            let columns = window_positions(img_w, win_w, scale);
+            let found: Vec<Rect> = window_positions(img_h, win_h, scale)
                 .into_par_iter()
-                .flat_map_iter(|row| {
+                .flat_map_iter(|y| {
                     let (window, sums, squares) = (&window, &sums, &squares);
-                    let y = row * step;
-                    (0..=img_w - win_w)
-                        .step_by(step as usize)
-                        .filter(move |&x| self.accepts(window, sums, squares, x, y))
-                        .map(move |x| Rect::new(x as f32, y as f32, win_w as f32, win_h as f32))
+                    columns
+                        .iter()
+                        .filter(move |&&x| self.accepts(window, sums, squares, x, y))
+                        .map(move |&x| Rect::new(x as f32, y as f32, win_w as f32, win_h as f32))
                 })
                 .collect();
             hits.extend(found);
@@ -232,6 +225,17 @@ impl HaarCascade {
     }
 }
 
+/// Where a window of `side` pixels is placed along an axis of `length` pixels:
+/// as OpenCV, every second pixel of the image shrunk by `scale`, and every
+/// pixel from scale 2 on. The last window may end flush with the image.
+fn window_positions(length: u32, side: u32, scale: f32) -> Vec<u32> {
+    let step = if scale >= 2.0 { scale } else { 2.0 * scale };
+    (0u32..)
+        .map(|k| (k as f32 * step).round_ties_even() as u32)
+        .take_while(|&start| start <= length - side)
+        .collect()
+}
+
 /// The weighted sum of a feature's rectangles in the window at `(x, y)`.
 fn feature_sum(rects: &[(PixelRect, f64)], sums: &IntegralImage, x: u32, y: u32) -> f64 {
     rects
@@ -250,31 +254,23 @@ struct ScaledWindow {
     ///
     /// The thresholds were trained at scale 1, where a rectangle covers
     /// `r.w * r.h` pixels. A scaled rectangle covers `scale^2` times as many,
-    /// and not exactly, because its sides are cut to whole pixels. Each weight
-    /// therefore brings the sum back to the trained area. That is OpenCV's
-    /// `weight / area` scaling, and it keeps a feature whose weights cancel at
-    /// zero on a flat patch at every scale.
+    /// and not exactly, because its edges are rounded to whole pixels. Each
+    /// weight therefore brings the sum back to the trained area. That is
+    /// OpenCV's `weight / area` scaling, and it keeps a feature whose weights
+    /// cancel at zero on a flat patch at every scale.
     rects: Vec<(PixelRect, f64)>,
 }
 
 impl ScaledWindow {
     fn new(cascade: &HaarCascade, scale: f32) -> Self {
-        let size = (
-            (cascade.size.0 as f32 * scale) as u32,
-            (cascade.size.1 as f32 * scale) as u32,
-        );
-        // Rounding must not push a rectangle out of the window.
-        let cut = |x: f32, y: f32, w: f32, h: f32| {
-            let (x, y) = (
-                ((x * scale) as u32).min(size.0),
-                ((y * scale) as u32).min(size.1),
-            );
-            PixelRect {
-                x,
-                y,
-                w: ((w * scale) as u32).min(size.0 - x),
-                h: ((h * scale) as u32).min(size.1 - y),
-            }
+        let round = |v: f32| (v * scale).round_ties_even() as u32;
+        // Edges are rounded, not sides, so rectangles that touch still do and
+        // none leaves the window.
+        let cut = |x: f32, y: f32, w: f32, h: f32| PixelRect {
+            x: round(x),
+            y: round(y),
+            w: round(x + w) - round(x),
+            h: round(y + h) - round(y),
         };
         let rects = cascade
             .stages
@@ -295,7 +291,11 @@ impl ScaledWindow {
             (cascade.size.0 - 2) as f32,
             (cascade.size.1 - 2) as f32,
         );
-        Self { size, inner, rects }
+        Self {
+            size: (round(cascade.size.0 as f32), round(cascade.size.1 as f32)),
+            inner,
+            rects,
+        }
     }
 }
 
@@ -327,7 +327,7 @@ impl IntegralImage {
         let (w, h) = (src.width() as usize, src.height() as usize);
         let width = w + 1;
         let mut data = vec![0u64; width * (h + 1)];
-        for (y, row) in src.as_raw().chunks_exact(w.max(1)).enumerate() {
+        for (y, row) in src.as_raw().chunks_exact(w.max(1)).take(h).enumerate() {
             let (above, below) = data.split_at_mut((y + 1) * width);
             let above = &above[y * width..];
             let mut row_sum = 0;
