@@ -5,7 +5,7 @@
 //! - `fit_ellipse`: Standard ellipse fitting
 
 use cv_core::geometry::RotatedRect;
-use nalgebra::{DMatrix, DVector, Matrix3, Matrix6, Point2};
+use nalgebra::{DMatrix, DVector, Matrix3, Matrix6, Point2, Vector2};
 
 /// Result of ellipse fitting — returns RotatedRect bounding the ellipse
 #[derive(Debug, Clone, Copy)]
@@ -27,75 +27,81 @@ impl EllipseResult {
     }
 }
 
-/// Conic vector <-> symmetric quad-form matrix (packed halves: xy, xz, yz
-/// entries carry factor 2 in the polynomial).
-fn conic_to_mat(conic: &[f64; 6]) -> Matrix3<f64> {
-    Matrix3::new(
-        conic[0],
-        conic[1] / 2.0,
-        conic[3] / 2.0,
-        conic[1] / 2.0,
-        conic[2],
-        conic[4] / 2.0,
-        conic[3] / 2.0,
-        conic[4] / 2.0,
-        conic[5],
-    )
-}
-
-fn mat_to_conic(m: &Matrix3<f64>) -> [f64; 6] {
-    [
-        m[(0, 0)],
-        2.0 * m[(0, 1)],
-        m[(1, 1)],
-        2.0 * m[(0, 2)],
-        2.0 * m[(1, 2)],
-        m[(2, 2)],
-    ]
-}
-
-/// Denormalize a conic fitted on Hartley-normalized points back to the
-/// original coordinate system.
-fn denormalize_conic(t_norm: &Matrix3<f64>, conic_norm: &[f64; 6]) -> [f64; 6] {
-    let mn = conic_to_mat(conic_norm);
-    let mo = t_norm.transpose() * mn * t_norm;
-    mat_to_conic(&mo)
-}
-
-/// Hartley point normalization: returns (T, normalized_points) with
-/// centroid at origin and mean radius sqrt(2). T maps ORIGINAL -> normalized.
-fn hartley_normalize(points: &[Point2<f64>]) -> (Matrix3<f64>, Vec<Point2<f64>>) {
-    let n = points.len() as f64;
-    let mx = points.iter().map(|p| p.x).sum::<f64>() / n;
-    let my = points.iter().map(|p| p.y).sum::<f64>() / n;
-    let rms = (points
-        .iter()
-        .map(|p| {
-            let dx = p.x - mx;
-            let dy = p.y - my;
-            (dx * dx + dy * dy).sqrt()
-        })
-        .sum::<f64>()
-        / n)
-        .max(1e-12);
-    let sc = std::f64::consts::SQRT_2 / rms;
-
-    let t = Matrix3::new(sc, 0.0, -sc * mx, 0.0, sc, -sc * my, 0.0, 0.0, 1.0);
-    let out = points
-        .iter()
-        .map(|p| Point2::new((p.x - mx) * sc, (p.y - my) * sc))
-        .collect();
-    (t, out)
-}
-
 /// Points that determine a conic. With fewer, every fit is `None`.
 const MIN_POINTS: usize = 5;
+/// Width over length below which points count as lying on a line. Coordinates
+/// rounded to single precision stay below it unless the line is short and far
+/// from the origin.
+const FLAT: f64 = 1e-6;
+
+/// Points moved to their centroid, scaled to a mean radius of `sqrt(2)` and
+/// turned so that the farthest one lies on the x axis. The fits work on these,
+/// whatever the position and unit of the originals.
+struct Normalized {
+    points: Vec<Point2<f64>>,
+    centroid: Point2<f64>,
+    scale: f64,
+    /// Direction of the x axis among the originals.
+    axis: Vector2<f64>,
+    /// Largest `|y|` over largest `|x|`.
+    flatness: f64,
+}
+
+impl Normalized {
+    /// `None` for points that determine no ellipse: fewer than [`MIN_POINTS`]
+    /// different ones, points on a line, or coordinates that are not finite.
+    fn new(points: &[Point2<f64>]) -> Option<Self> {
+        let mut distinct: Vec<&Point2<f64>> = Vec::with_capacity(MIN_POINTS);
+        for p in points {
+            if distinct.len() < MIN_POINTS && !distinct.contains(&p) {
+                distinct.push(p);
+            }
+        }
+        if distinct.len() < MIN_POINTS {
+            return None;
+        }
+        let n = points.len() as f64;
+        let centroid = Point2::from(points.iter().map(|p| p.coords / n).sum::<Vector2<f64>>());
+        let radius = points.iter().map(|p| (p - centroid).norm()).sum::<f64>() / n;
+        let scale = std::f64::consts::SQRT_2 / radius;
+        if !(radius.is_finite() && scale.is_finite()) {
+            return None;
+        }
+        let offsets = || points.iter().map(|p| (p - centroid) * scale);
+        let farthest = offsets().max_by(|a, b| a.norm_squared().total_cmp(&b.norm_squared()))?;
+        let length = farthest.norm();
+        let axis = farthest / length;
+        let points: Vec<_> = offsets()
+            .map(|p| Point2::new(axis.dot(&p), axis.perp(&p)))
+            .collect();
+        let flatness = points.iter().fold(0.0, |y: f64, p| y.max(p.y.abs())) / length;
+        (flatness > FLAT).then_some(Normalized {
+            points,
+            centroid,
+            scale,
+            axis,
+            flatness,
+        })
+    }
+
+    /// The ellipse of a conic of the normalized points, among the originals.
+    fn ellipse(&self, conic: &[f64; 6]) -> Option<EllipseResult> {
+        let e = conic_to_ellipse_result(conic)?;
+        let [x, y] = [e.center.x / self.scale, e.center.y / self.scale];
+        let across = Vector2::new(-self.axis.y, self.axis.x);
+        Some(EllipseResult {
+            center: self.centroid + self.axis * x + across * y,
+            size: (e.size.0 / self.scale, e.size.1 / self.scale),
+            angle: e.angle + self.axis.y.atan2(self.axis.x).to_degrees(),
+        })
+    }
+}
 
 /// Standard ellipse fitting — tries Direct first, falls back to AMS
 ///
 /// Five points on an ellipse give exactly that ellipse. The result is `None`
-/// for fewer points, and where no ellipse fits, for example to points on a
-/// line.
+/// for fewer than five different points, for points on a line and for
+/// coordinates that are not finite.
 ///
 /// # Example
 ///
@@ -118,20 +124,16 @@ pub fn fit_ellipse(points: &[Point2<f64>]) -> Option<EllipseResult> {
 
 /// AMS (Approximate Mean Square) ellipse fitting — Taubin 1991
 ///
-/// Uses a generalized eigenvalue problem to find the best-fitting ellipse.
-/// Rejects parabolic/hyperbolic fits by checking ellipse condition (4ac - b² > 0).
+/// Uses a generalized eigenvalue problem to find the best-fitting conic. If
+/// that is a parabola or hyperbola, the result is the one of
+/// [`fit_ellipse_direct`], as in `cv2.fitEllipseAMS`.
 pub fn fit_ellipse_ams(points: &[Point2<f64>]) -> Option<EllipseResult> {
-    if points.len() < MIN_POINTS {
-        return None;
-    }
-
-    let (t_norm, pts_norm) = hartley_normalize(points);
-    let points = &pts_norm;
+    let normalized = Normalized::new(points)?;
 
     let mut dtd = DMatrix::zeros(6, 6);
     let mut dxtdx_plus_dytdy = DMatrix::zeros(6, 6);
 
-    for p in points {
+    for p in &normalized.points {
         let x = p.x;
         let y = p.y;
         let d = DVector::from_vec(vec![x * x, x * y, y * y, x, y, 1.0]);
@@ -142,31 +144,29 @@ pub fn fit_ellipse_ams(points: &[Point2<f64>]) -> Option<EllipseResult> {
         dxtdx_plus_dytdy += &dx * dx.transpose() + &dy * dy.transpose();
     }
 
-    let conic_norm = solve_ams_eigen(&dtd, &dxtdx_plus_dytdy)?;
-    let conic = denormalize_conic(&t_norm, &conic_norm);
-    conic_to_ellipse_result(&conic)
+    solve_ams_eigen(&dtd, &dxtdx_plus_dytdy)
+        .and_then(|conic| normalized.ellipse(&conic))
+        .or_else(|| fit_ellipse_direct(points))
 }
 
 /// Direct Least Squares ellipse fitting — Fitzgibbon 1999
 ///
 /// Enforces 4*Axx*Ayy - Axy² = 1 constraint via generalized eigenvalue problem.
 pub fn fit_ellipse_direct(points: &[Point2<f64>]) -> Option<EllipseResult> {
-    let n = points.len();
-    if n < MIN_POINTS {
-        return None;
-    }
-
-    // Hartley normalization: centroid at origin, RMS distance sqrt(2).
+    // Hartley normalization: centroid at origin, mean distance sqrt(2).
     // Pixel-scale coordinates make S entries ~1e8+ and destroy the small
     // positive eigenvalue the method depends on.
-    let (t_norm, pts_norm) = hartley_normalize(points);
-    let points = &pts_norm;
+    let normalized = Normalized::new(points)?;
+    let points = &normalized.points;
+    // The fit does not depend on the unit of y, so flat ellipses are widened:
+    // the fourth power of a small y would drown in rounding.
+    let widen = 1.0 / normalized.flatness;
 
     // Build design matrix D (n x 6)
-    let mut d = DMatrix::zeros(n, 6);
+    let mut d = DMatrix::zeros(points.len(), 6);
     for (i, p) in points.iter().enumerate() {
         let x = p.x;
-        let y = p.y;
+        let y = p.y * widen;
         d[(i, 0)] = x * x;
         d[(i, 1)] = x * y;
         d[(i, 2)] = y * y;
@@ -186,9 +186,8 @@ pub fn fit_ellipse_direct(points: &[Point2<f64>]) -> Option<EllipseResult> {
     c[(1, 1)] = -1.0;
 
     // Solve for conic via eigenvalue decomposition
-    let conic_norm = solve_direct_eigen(&s, &c)?;
-    let conic = denormalize_conic(&t_norm, &conic_norm);
-    conic_to_ellipse_result(&conic)
+    let [xx, xy, yy, x, y, one] = solve_direct_eigen(&s, &c)?;
+    normalized.ellipse(&[xx, xy * widen, yy * widen * widen, x, y * widen, one])
 }
 
 /// Solve the AMS (Taubin) problem: minimise `u'Au / u'Bu`.
@@ -200,7 +199,7 @@ pub fn fit_ellipse_direct(points: &[Point2<f64>]) -> Option<EllipseResult> {
 /// eliminated: for fixed `v = (a..e)` the optimal `f = -A[5,0..5] v / A[5,5]`,
 /// which leaves `S v = lambda B5 v` with `S` the Schur complement of `A[5,5]`
 /// and `B5` the (positive definite) top-left 5x5 block of `B`. The fit is the
-/// eigenvector of the *smallest* eigenvalue that is an ellipse.
+/// eigenvector of the smallest eigenvalue; it can be any conic.
 fn solve_ams_eigen(a: &DMatrix<f64>, b: &DMatrix<f64>) -> Option<[f64; 6]> {
     let a55 = a[(5, 5)];
     if !(a55 > 0.0) {
@@ -227,18 +226,9 @@ fn solve_ams_eigen(a: &DMatrix<f64>, b: &DMatrix<f64>) -> Option<[f64; 6]> {
     let c = (&c + c.transpose()) * 0.5;
 
     let eig = c.symmetric_eigen();
-    let mut order: Vec<usize> = (0..5).collect();
-    order.sort_by(|&i, &j| eig.eigenvalues[i].total_cmp(&eig.eigenvalues[j]));
-
-    for &idx in &order {
-        let v = &linv_t * eig.eigenvectors.column(idx);
-        let f = -(a12.transpose() * &v)[(0, 0)] / a55;
-        let conic = [v[0], v[1], v[2], v[3], v[4], f];
-        if 4.0 * conic[0] * conic[2] - conic[1] * conic[1] > 0.0 {
-            return Some(conic);
-        }
-    }
-    None
+    let v = &linv_t * eig.eigenvectors.column(eig.eigenvalues.imin());
+    let f = -(a12.transpose() * &v)[(0, 0)] / a55;
+    Some([v[0], v[1], v[2], v[3], v[4], f])
 }
 
 /// Solve the Direct least squares constrained eigenvalue problem
@@ -528,33 +518,82 @@ mod tests {
         }
     }
 
-    /// The conic through these five points is a hyperbola; the direct fit has
-    /// to return an ellipse all the same, as cv2.fitEllipseDirect does.
+    /// The conic through these five points is a hyperbola. cv2 5.1 gives this
+    /// ellipse with fitEllipse, fitEllipseAMS and fitEllipseDirect alike.
     #[test]
     fn five_points_of_a_hyperbola_still_give_an_ellipse() {
-        let points: Vec<_> = [
-            (-2.0f64, 1.0f64),
-            (-0.7, 1.0),
-            (0.4, 1.0),
-            (1.5, 1.0),
-            (0.3, -1.0),
-        ]
-        .iter()
-        .map(|&(t, side)| Point2::new(50.0 + 10.0 * t, 50.0 + side * 8.0 * (1.0 + t * t).sqrt()))
-        .collect();
-        let e = summary(fit_ellipse_direct(&points).unwrap());
-        assert!(e.iter().all(|v| v.is_finite()) && e[3] > 0.0, "{e:?}");
+        let points = [(0, 0), (9, 1), (1, 8), (10, 12), (4, 3)]
+            .map(|(x, y)| Point2::new(f64::from(x), f64::from(y)));
+        let want = [6.078320, 5.784701, 14.538114, 10.047008, 42.855057];
+        for fit in FITS {
+            assert_close(summary(fit(&points).unwrap()), want, 2e-5);
+        }
     }
 
     #[test]
     fn four_points_determine_no_ellipse() {
         let points = ellipse_points(0.0, 0.0, 4.0, 2.0, 0.0, 4);
+        // The same points again tell nothing new.
+        let repeated = points.repeat(3);
         for fit in FITS {
             for n in 0..=4 {
                 assert!(fit(&points[..n]).is_none(), "{n} points");
             }
-            let line: Vec<_> = (0..5).map(|i| Point2::new(f64::from(i), 1.0)).collect();
-            assert!(fit(&line).is_none());
+            assert!(fit(&repeated).is_none());
+        }
+    }
+
+    /// Rounding moves the points off the line, in both precisions.
+    #[test]
+    fn points_on_a_line_determine_no_ellipse() {
+        for i in 0..500 {
+            let f = |step: f64| (f64::from(i) * step).fract();
+            let (sin, cos) = (PI * f(0.732)).sin_cos();
+            let (x, y) = (1000.0 * f(0.618), 1000.0 * f(0.414));
+            for n in [5, 6, 20] {
+                let points: Vec<_> = (0..n)
+                    .map(|k| 200.0 * (f(0.236) + f64::from(k) * 0.618).fract())
+                    .map(|t| Point2::new(x + t * cos, y + t * sin))
+                    .collect();
+                let single: Vec<_> = points.iter().map(|p| p.cast::<f32>().cast()).collect();
+                for fit in FITS {
+                    assert!(fit(&points).is_none(), "{points:?}");
+                    assert!(fit(&single).is_none(), "{single:?}");
+                }
+            }
+        }
+        let undefined = [
+            (0.0, 0.0),
+            (1.0, f64::NAN),
+            (2.0, 0.0),
+            (3.0, 4.0),
+            (0.0, 5.0),
+        ]
+        .map(|(x, y)| Point2::new(x, y));
+        assert!(FITS.iter().all(|fit| fit(&undefined).is_none()));
+    }
+
+    /// Ellipses far from the origin, tiny, wider than 10^4 pixels, and flat.
+    #[test]
+    fn any_size_place_and_flatness() {
+        for (a, b, offset) in [
+            (4e-6, 3e-6, 0.0),
+            (4e3, 3e3, 0.0),
+            (4e4, 3e4, -7e4),
+            (4e8, 3e8, 0.0),
+            (4.0, 3.0, 1e6),
+            (50.0, 0.05, 300.0),
+        ] {
+            for n in [5, 40] {
+                let points = ellipse_points(offset, 2.0 * offset, a, b, 0.7, n);
+                let want = [offset, 2.0 * offset, 2.0 * a, 2.0 * b, 0.7f64.to_degrees()];
+                for fit in FITS {
+                    let mut got = summary(fit(&points).unwrap());
+                    assert!((got[4] - want[4]).abs() < 1e-6, "{got:?} is not {want:?}");
+                    got[4] = want[4];
+                    assert_close(got, want, 1e-8 * a);
+                }
+            }
         }
     }
 
