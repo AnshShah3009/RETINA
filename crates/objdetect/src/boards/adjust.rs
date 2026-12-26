@@ -207,7 +207,7 @@ impl<L: LensModel> Adjustment<'_, L> {
         // With a kernel the steps shrink slowly, and the result is a start or a
         // cost to compare: least squares without one gives the final poses.
         let enough = match self.kernel {
-            RobustKernel::None => 1e-10,
+            RobustKernel::None => 1e-13,
             _ => 1e-5,
         };
         let mut cost = self.cost();
