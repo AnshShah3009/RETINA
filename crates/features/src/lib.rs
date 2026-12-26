@@ -63,7 +63,8 @@ pub mod orb;
 /// Row-parallel Triangle resize for the ORB pyramid (byte-identical to `image`)
 mod resize;
 /// Visual-localization retrieval: bag-of-words vocabulary and inverted-file
-/// database, plus an LSH index over binary descriptors
+/// database, VLAD and other global descriptors with an index over them, plus an
+/// LSH index over binary descriptors
 pub mod retrieval;
 /// SIFT (Scale-Invariant Feature Transform) detector and descriptor
 pub mod sift;
