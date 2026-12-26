@@ -106,11 +106,22 @@ fn ambiguous_or_missing_normals_are_left_out() {
     );
 }
 
+/// MSVC programs print the normal of a face without area as `-nan(ind)`. The
+/// geometry must stay readable, as it is in Open3D, and the normals after the
+/// damaged line must keep their numbers.
 #[test]
-fn a_damaged_normal_line_is_an_error() {
-    for bad in ["vn 0 0\n", "vn 0 zero 1\n"] {
-        assert!(read_obj(bad.as_bytes()).is_err(), "{bad:?}");
-        assert!(ObjMesh::read(bad.as_bytes()).is_err(), "{bad:?}");
+fn a_damaged_normal_line_costs_only_the_normals() {
+    for bad in [
+        "vn 0 0",
+        "vn 0 zero 1",
+        "vn -nan(ind) -nan(ind) -nan(ind)",
+        "vn",
+    ] {
+        let used = format!("{TRIANGLE}{bad}\nvn 0 0 1\nf 1//1 2//2 3//2\n");
+        assert_eq!(normals(&used), None, "{bad:?}");
+        assert_eq!(normals(&format!("v 0 0 0\n{bad}\n")), None, "{bad:?}");
+        let unused = format!("{TRIANGLE}{bad}\nvn 0 0 1\nf 1//2 2//2 3//2\n");
+        assert_eq!(normals(&unused), Some(vec![Vector3::z(); 3]), "{bad:?}");
     }
 }
 

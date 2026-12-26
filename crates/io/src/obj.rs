@@ -55,7 +55,8 @@ fn unspaced_keyword(line: &str) -> Option<&'static str> {
 /// Colours come from `v x y z r g b` lines and are kept as they are if every
 /// vertex has one. Normals are assigned through the faces (`f 1//3 ...`) if
 /// that gives every vertex exactly one; in a file without faces the normals
-/// belong to the vertices in order.
+/// belong to the vertices in order. Colours and normals that cannot be read are
+/// left out; damaged coordinates are an error.
 ///
 /// Points are `f32`. For map coordinates, use [`ObjMesh::read_with_offset`].
 ///
@@ -97,8 +98,8 @@ fn parse_obj_coordinate(token: &str, axis: &str, line: &str, frame: &Frame) -> R
 struct Attributes {
     /// In step with the vertices as long as every one had a colour.
     colors: Vec<Point3<f32>>,
-    /// The `vn` lines.
-    normals: Vec<Vector3<f32>>,
+    /// The `vn` lines, `None` for a damaged one.
+    normals: Vec<Option<Vector3<f32>>>,
     /// For each vertex the index of its normal, or `NO_NORMAL`.
     normal_of: Vec<usize>,
     /// Some vertex has several normals, or one that cannot be found.
@@ -122,17 +123,15 @@ impl Attributes {
         }
     }
 
-    fn add_normal(&mut self, line: &str) -> Result<()> {
-        let mut values = line.split_whitespace().skip(1).map(|t| t.parse::<f32>());
-        match (values.next(), values.next(), values.next()) {
-            (Some(Ok(x)), Some(Ok(y)), Some(Ok(z))) => {
-                self.normals.push(Vector3::new(x, y, z));
-                Ok(())
-            }
-            _ => Err(Error::ParseError(format!(
-                "OBJ normal line needs 3 numbers: {line:?}"
-            ))),
-        }
+    /// Note a `vn` line, or `None` for one without three numbers. MSVC programs
+    /// print `-nan(ind)` for a face without area.
+    fn add_normal(&mut self, line: &str) {
+        let mut values = line.split_whitespace().skip(1).map(|t| t.parse().ok());
+        let mut value = || values.next().flatten();
+        self.normals.push(match (value(), value(), value()) {
+            (Some(x), Some(y), Some(z)) => Some(Vector3::new(x, y, z)),
+            _ => None,
+        });
     }
 
     /// Note the normal of a face corner `v/vt/vn`, if it names one.
@@ -172,12 +171,13 @@ impl Attributes {
         }
         mesh.colors = Some(self.colors).filter(|c| c.len() == n);
         mesh.normals = if !self.has_faces {
-            Some(self.normals).filter(|v| v.len() == n)
+            let normals: Option<Vec<_>> = self.normals.into_iter().collect();
+            normals.filter(|v| v.len() == n)
         } else if self.ambiguous || self.normal_of.len() != n {
             None
         } else {
             // `NO_NORMAL` is out of range as well.
-            let normal = |&i: &usize| self.normals.get(i).copied();
+            let normal = |&i: &usize| self.normals.get(i).copied().flatten();
             self.normal_of.iter().map(normal).collect()
         };
     }
@@ -387,7 +387,7 @@ impl ObjMesh {
                 attributes.add_color(&parts[4..], mesh.vertices.len());
                 mesh.vertices.push(vertex);
             } else if starts_with_keyword(line, "vn") {
-                attributes.add_normal(line)?;
+                attributes.add_normal(line);
             } else if starts_with_keyword(line, "f") {
                 attributes.has_faces = true;
                 if !keep_faces {
