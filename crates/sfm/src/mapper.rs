@@ -4326,21 +4326,7 @@ mod tests {
     #[test]
     fn two_maps_without_the_same_few_views_are_enough() {
         let scene = test_scene::Scene::new(6);
-        let of = |views: &[usize], settled| Hypothesis {
-            est: scene.map(views),
-            outcomes: Vec::new(),
-            ba_runs: 0,
-            local_ba_runs: 0,
-            loop_closures: 0,
-            seed: SeedChoice {
-                a: 0,
-                b: 1,
-                pose_b: Pose::identity(),
-                score: 0.0,
-            },
-            explained: 0,
-            settled,
-        };
+        let of = |views: &[usize], settled| test_scene::hypothesis(scene.map(views), settled);
         let without_5 = |settled| of(&[0, 1, 2, 3, 4], settled);
         let without_0 = of(&[1, 2, 3, 4, 5], true);
         assert!(!same_views_twice(&[without_5(true)]));
@@ -4368,32 +4354,10 @@ mod tests {
             Point3::new(x * depth + 0.5, y * depth, depth)
         });
         let mut scene = test_scene::Scene::of(points.collect(), test_scene::Scene::new(6).poses);
-        let turn = 3.0_f64.to_radians();
-        for (keypoint, point) in scene.views[5].keypoints.iter_mut().zip(&scene.points) {
-            let row = keypoint.y / 480.0 - 0.5;
-            let at = nalgebra::Rotation3::from_axis_angle(&Vector3::y_axis(), turn * row);
-            let pixel = scene
-                .k
-                .project(&(at * scene.poses[5].transform_point(point)));
-            (keypoint.x, keypoint.y) = (pixel.x, pixel.y);
-        }
+        take_while_turning(&mut scene, 5, 3.0);
         let verified = [scene.pair(3, 5), scene.pair(4, 5)];
         let config = MapperConfig::default();
-        let map = |views: &[usize]| Hypothesis {
-            est: scene.map(views),
-            outcomes: vec![None; 6],
-            ba_runs: 0,
-            local_ba_runs: 0,
-            loop_closures: 0,
-            seed: SeedChoice {
-                a: 0,
-                b: 1,
-                pose_b: Pose::identity(),
-                score: 0.0,
-            },
-            explained: 0,
-            settled: true,
-        };
+        let map = |views: &[usize]| test_scene::hypothesis(scene.map(views), true);
         let mut part = map(&[0, 1, 2, 3, 4]);
         let entries = track_correspondences(&part.est).swap_remove(5);
         let usual = place_view(
@@ -4432,6 +4396,53 @@ mod tests {
         assert_eq!(half.est.poses.len(), 3);
     }
 
+    /// Turn a camera by `degrees` about its vertical axis while its shutter reads the image.
+    fn take_while_turning(scene: &mut test_scene::Scene, view: usize, degrees: f64) {
+        let turn = degrees.to_radians();
+        for (keypoint, point) in scene.views[view].keypoints.iter_mut().zip(&scene.points) {
+            let row = keypoint.y / 480.0 - 0.5;
+            let at = nalgebra::Rotation3::from_axis_angle(&Vector3::y_axis(), turn * row);
+            let pixel = scene
+                .k
+                .project(&(at * scene.poses[view].transform_point(point)));
+            (keypoint.x, keypoint.y) = (pixel.x, pixel.y);
+        }
+    }
+
+    /// The whole way through [`map_views`]. Two seeds lead to maps without the last view, so
+    /// no third one is tried, and the view is placed at the end.
+    #[test]
+    fn a_view_that_no_seed_reaches_is_placed_at_the_end() {
+        let mut scene = test_scene::Scene::new(6);
+        scene.views[5].keypoints.truncate(32);
+        scene.views[5].descriptors.descriptors.truncate(32);
+        take_while_turning(&mut scene, 5, 25.0);
+        let mapping = map_views(&scene.views, &scene.k, &MapperConfig::default());
+        assert_eq!(mapping.report.seed_hypotheses_tried, 2);
+        assert_eq!(mapping.reconstruction.cameras.len(), 6);
+        assert!(mapping.report.outcomes[5].registered);
+    }
+
+    /// The neighbours of the last view lack the landmarks that did not fit them well.
+    #[test]
+    fn landmarks_for_the_last_view_may_be_rough() {
+        let scene = test_scene::Scene::new(6);
+        let config = MapperConfig::default();
+        let mut part = test_scene::hypothesis(scene.map(&[0, 1, 2, 3, 4]), true);
+        for observations in &mut part.est.point_obs[5..] {
+            observations.clear();
+        }
+        retire_landmarks(&mut part.est);
+        // The motion of this pair is unknown, so only landmarks can place the view.
+        let mut pair = scene.pair(4, 5);
+        pair.pose_b = None;
+        part.place_stragglers(&[pair], &scene.views, &scene.k, &config);
+        assert!(scene.error(&part.est, 5) < 1e-3);
+        // They do not stay.
+        assert_eq!(part.est.points.len(), 5);
+        assert!(part.est.point_obs.iter().all(|seen| seen.len() == 6));
+    }
+
     /// Whether the first or the last views are missing makes no difference.
     #[test]
     fn a_missing_view_may_be_linked_by_the_other_missing_one() {
@@ -4441,21 +4452,7 @@ mod tests {
             ([2, 3, 4, 5], [(0, 1), (1, 2)]),
             ([0, 1, 2, 3], [(3, 4), (4, 5)]),
         ] {
-            let mut part = Hypothesis {
-                est: scene.map(&known),
-                outcomes: vec![None; 6],
-                ba_runs: 0,
-                local_ba_runs: 0,
-                loop_closures: 0,
-                seed: SeedChoice {
-                    a: 0,
-                    b: 1,
-                    pose_b: Pose::identity(),
-                    score: 0.0,
-                },
-                explained: 0,
-                settled: true,
-            };
+            let mut part = test_scene::hypothesis(scene.map(&known), true);
             let verified = pairs.map(|(a, b)| scene.pair(a, b));
             part.place_stragglers(&verified, &scene.views, &scene.k, &config);
             for view in 0..6 {

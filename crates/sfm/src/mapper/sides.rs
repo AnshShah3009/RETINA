@@ -167,7 +167,7 @@ pub(super) fn is_refuted(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_scene::Scene;
+    use super::super::test_scene::{Scene, hypothesis};
     use super::*;
 
     const VIEWS: usize = 9;
@@ -249,6 +249,28 @@ mod tests {
         assert!(!refuted(&est, &verified));
     }
 
+    /// Among all matches of a map, the few over a turn do not count.
+    #[test]
+    fn a_folded_map_is_not_settled_though_most_matches_agree() {
+        let scene = Scene::new(VIEWS);
+        let mut verified = pairs(&scene);
+        for pair in verified.iter_mut().filter(|p| (p.a < 4) != (p.b < 4)) {
+            pair.inliers.truncate(20);
+        }
+        let config = MapperConfig::default();
+        for (first, settled) in [(VIEWS, true), (4, false)] {
+            let est = folded(&scene, first);
+            let (agree, matches) = explained(&est, &verified, &scene.views, &scene.k, &config);
+            assert!(
+                agree as f64 >= SETTLED * matches as f64,
+                "{agree} of {matches}"
+            );
+            let mut map = hypothesis(est, false);
+            map.judge(&verified, &scene.views, &scene.k, &config);
+            assert_eq!(map.settled, settled);
+        }
+    }
+
     #[test]
     fn the_larger_side_is_left_as_a_map() {
         let scene = Scene::new(VIEWS);
@@ -263,19 +285,8 @@ mod tests {
             })
         };
         let mut map = Hypothesis {
-            est: folded(&scene, 4),
             outcomes: (0..VIEWS).map(registered).collect(),
-            ba_runs: 0,
-            local_ba_runs: 0,
-            loop_closures: 0,
-            seed: SeedChoice {
-                a: 0,
-                b: 1,
-                pose_b: Pose::identity(),
-                score: 0.0,
-            },
-            explained: 0,
-            settled: false,
+            ..hypothesis(folded(&scene, 4), false)
         };
         let config = MapperConfig::default();
         map.judge(&verified, &scene.views, &scene.k, &config);
