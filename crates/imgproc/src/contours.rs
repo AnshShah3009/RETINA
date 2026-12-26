@@ -641,9 +641,6 @@ where
     }
     let (h, w) = (binary.shape.height, binary.shape.width);
     let src = binary.as_slice()?;
-    if w == 0 || h == 0 {
-        return Ok((Vec::new(), Vec::new()));
-    }
     let (contours, hierarchy) = match (binary as &dyn std::any::Any).downcast_ref() {
         // Bytes need no conversion, which would take as long as the search.
         Some(bytes) => {
@@ -1147,6 +1144,9 @@ mod suzuki {
         fg: impl Fn(T) -> bool,
         lengths: RangeInclusive<usize>,
     ) -> (Contours, Vec<ContourHierarchy>) {
+        if w == 0 || h == 0 {
+            return (Vec::new(), Vec::new());
+        }
         let step = w + 2;
         // Eight more, so that a word can be read at any pixel.
         let mut img = vec![0i8; step * (h + 2) + 8];
