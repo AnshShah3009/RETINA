@@ -560,6 +560,34 @@ fn a_thin_strip_that_only_one_image_shows_is_not_black() {
 }
 
 #[test]
+fn a_wide_feather_leaves_no_gap_between_two_images() {
+    // Of the row between the first two images only the third one shows a part.
+    let (large, small) = ((500, 200), (20, 10));
+    let color = Rgb([120, 60, 200]);
+    let images = [large, large, small].map(|(w, h)| RgbImage::from_pixel(w, h, color));
+    let alignment = StitchAlignment {
+        motion: StitchMotion::Similarity,
+        cameras: vec![
+            scan_at(0, large, 0.0, 0.0),
+            scan_at(1, large, 0.0, 201.0),
+            scan_at(2, small, 240.0, 195.0),
+        ],
+        rms_error: 0.0,
+    };
+    let stitcher = Stitcher {
+        blender: Blender::Feather { radius: 2000 },
+        ..Stitcher::scans()
+    };
+    let mosaic = stitcher.compose(&images, &alignment).unwrap();
+    assert_eq!(mosaic.image.dimensions(), (500, 401));
+    for (x, y, pixel) in mosaic.image.enumerate_pixels() {
+        let covered = y != 200 || (240..260).contains(&x);
+        let want = if covered { color } else { Rgb([0; 3]) };
+        assert_eq!(*pixel, want, "at {x}, {y}");
+    }
+}
+
+#[test]
 fn a_window_limits_the_pairs() {
     let images = photos(&[
         view(0.0, 0.0, 0.0),
