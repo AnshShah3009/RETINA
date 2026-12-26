@@ -475,7 +475,25 @@ impl Grid {
                 step /= 2.0;
             }
         }
-        (best.0 > 0.6 * contrast).then(|| at(best.1, best.2))
+        if best.0 <= 0.6 * contrast {
+            return None;
+        }
+
+        // In a sharp image the score is as high over most of a module, and the
+        // search above ends anywhere in there. The middle of that range is
+        // where the light ring stands out from the dark centre. Both stay in
+        // the pattern for a shift of one module, so its surroundings do not
+        // move the result.
+        let ring = |u: f64, v: f64| {
+            let p = at(u, v);
+            mean(p, &light) - f64::from(gray.at(p))
+        };
+        let (_, mut u, mut v) = best;
+        for _ in 0..2 {
+            u += middle(|d| ring(u + d, v));
+            v += middle(|d| ring(u, v + d));
+        }
+        Some(at(u, v))
     }
 
     /// The outer corners of the symbol.
@@ -601,6 +619,26 @@ fn extremes(values: &[f32], n: usize, pick: fn(f32, f32) -> f32) -> Vec<f32> {
         out
     };
     pass(&pass(values))
+}
+
+/// The middle of the range around 0 in which `height` is more than half of its
+/// value at 0, looking up to 1 away in both directions.
+fn middle(height: impl Fn(f64) -> f64) -> f64 {
+    const STEP: f64 = 0.1;
+    let half = height(0.0) / 2.0;
+    let end = |direction: f64| {
+        let mut before = 2.0 * half;
+        for i in 1..=10 {
+            let d = STEP * f64::from(i);
+            let here = height(direction * d);
+            if here < half {
+                return direction * (d - STEP * (half - here) / (before - here));
+            }
+            before = here;
+        }
+        direction
+    };
+    (end(-1.0) + end(1.0)) / 2.0
 }
 
 /// The outer corners of the three finder patterns: module coordinates in a

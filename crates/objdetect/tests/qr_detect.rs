@@ -210,6 +210,24 @@ fn reads_every_version_at_any_angle() {
     }
 }
 
+/// Sharp images, where many places fit an alignment pattern equally well: the
+/// corners are where the symbol was drawn. The far one was 1.5 px off.
+#[test]
+fn corners_of_sharp_codes_are_exact() {
+    for version in [1, 2, 3, 7, 14, 25] {
+        for module in [3, 4, 5, 8] {
+            let symbol = encoder(version).encode(b"sharp").unwrap();
+            let image = symbol.draw(module, 4).unwrap();
+            let found = QrDetector::new().detect_and_decode(&image).unwrap();
+            let low = (4 * module) as f64 - 0.5;
+            let high = low + (symbol.side() * module) as f64;
+            let truth = [(low, low), (high, low), (high, high), (low, high)];
+            let error = corner_error(&found[0].corners, &truth);
+            assert!(error < 0.1, "version {version}, {module} px: {error}");
+        }
+    }
+}
+
 /// Codes tilted by 70 degrees.
 #[test]
 fn reads_steep_views() {
