@@ -27,6 +27,8 @@ pub mod charuco;
 pub mod haar_cascade;
 /// Histogram of Oriented Gradients (HOG) feature extraction
 pub mod hog;
+/// The pose of a square marker through any lens
+pub mod marker_pose;
 /// Marker detection and tracking
 pub mod markers;
 /// QR codes (ISO/IEC 18004)

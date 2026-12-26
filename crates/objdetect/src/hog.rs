@@ -2,6 +2,10 @@ use image::GrayImage;
 use rayon::prelude::*;
 use std::f32::consts::PI;
 
+/// Largest value of a block histogram before the second normalisation
+/// (`HOGDescriptor::L2HysThreshold`).
+const L2_HYS_THRESHOLD: f32 = 0.2;
+
 /// Parameters for HOG (Histogram of Oriented Gradients) descriptor computation.
 pub struct HogParams {
     /// Width/height in pixels of each HOG cell.
@@ -10,155 +14,197 @@ pub struct HogParams {
     pub block_size: usize,
     /// Number of orientation bins per cell histogram (unsigned gradients, 0–180°).
     pub n_bins: usize,
+    /// Take gradients of the square root of the grey values (OpenCV's
+    /// `gammaCorrection`).
+    pub gamma_correction: bool,
 }
 
 impl Default for HogParams {
+    /// The parameters of a default `cv::HOGDescriptor`.
     fn default() -> Self {
         Self {
             cell_size: 8,
             block_size: 2, // 2x2 cells
             n_bins: 9,
+            gamma_correction: true,
         }
     }
 }
 
-/// Compute the HOG descriptor for a grayscale image.
+/// Compute the HOG descriptor for a grayscale image, as OpenCV's
+/// `HOGDescriptor::compute` for one window over all complete cells.
 ///
-/// Divides the image into cells, accumulates gradient orientation histograms per cell,
-/// L2-normalizes over overlapping blocks, and concatenates the result into a flat vector.
+/// That is a `HOGDescriptor` whose `winSize` is the image size rounded down to
+/// whole cells and whose `blockStride` is one cell, with OpenCV's other
+/// defaults. The gradient of a pixel votes with its magnitude for the two
+/// nearest orientation bins of the (up to four) nearest cells of each block
+/// that covers it, weighted by a Gaussian around the block's centre. Each block
+/// is normalised by L2-Hys: to unit length, cut at 0.2, to unit length again.
+///
+/// The order is OpenCV's too: blocks column by column, the cells of a block
+/// column by column, then the bins. A linear SVM trained for `HOGDescriptor`
+/// (its default people detector takes a 64x128 window and the default
+/// parameters) can be applied to the result.
+///
+/// Empty when the image holds no complete block, or a size in `params` is 0.
+///
+/// ```
+/// use cv_objdetect::hog::{HogParams, compute_hog};
+///
+/// let window = image::GrayImage::from_fn(64, 128, |x, y| image::Luma([(2 * x + y / 2) as u8]));
+/// let descriptor = compute_hog(&window, &HogParams::default());
+/// // 7 x 15 blocks of 2 x 2 cells with 9 bins.
+/// assert_eq!(descriptor.len(), 3780);
+/// ```
 pub fn compute_hog(image: &GrayImage, params: &HogParams) -> Vec<f32> {
-    let width = image.width() as usize;
-    let height = image.height() as usize;
-
-    // No complete cell (image narrower or shorter than `cell_size`, or empty).
-    // `par_chunks_mut(n_cells_x * n_bins)` panics when `n_cells_x` is 0.
-    let n_cells_x = width / params.cell_size.max(1);
-    let n_cells_y = height / params.cell_size.max(1);
-    if params.cell_size == 0 || n_cells_x == 0 || n_cells_y == 0 {
+    let &HogParams {
+        cell_size,
+        block_size,
+        n_bins,
+        gamma_correction,
+    } = params;
+    if cell_size == 0 || block_size == 0 || n_bins == 0 {
         return Vec::new();
     }
-
-    // 1. Compute gradients in parallel
-    let mut grad_mag = vec![0.0f32; width * height];
-    let mut grad_ori = vec![0.0f32; width * height];
-
-    grad_mag
-        .par_chunks_mut(width)
-        .zip(grad_ori.par_chunks_mut(width))
-        .enumerate()
-        .for_each(|(y, (row_mag, row_ori))| {
-            if y == 0 || y == height - 1 {
-                return;
-            }
-            for x in 1..width - 1 {
-                let gx = image.get_pixel((x + 1) as u32, y as u32)[0] as f32
-                    - image.get_pixel((x - 1) as u32, y as u32)[0] as f32;
-                let gy = image.get_pixel(x as u32, (y + 1) as u32)[0] as f32
-                    - image.get_pixel(x as u32, (y - 1) as u32)[0] as f32;
-
-                row_mag[x] = (gx * gx + gy * gy).sqrt();
-                // Unsigned gradients live in [0, 180): a vector and its
-                // negation are the same orientation. Fold into the right
-                // half-plane *before* atan2, so a leftward edge is angle 0 by
-                // construction. Wrapping afterwards relied on
-                // `atan2(0, -1) * 180 / PI` rounding to exactly 180.0 - true
-                // with Linux's libm, but macOS's lands just below 180 and the
-                // edge went to the last bin.
-                let (fx, fy) = if gx < 0.0 || (gx == 0.0 && gy < 0.0) {
-                    (-gx, -gy)
-                } else {
-                    (gx, gy)
-                };
-                let mut ori = fy.atan2(fx) * 180.0 / PI; // (-90, 90]
-                if ori < 0.0 {
-                    ori += 180.0;
-                }
-                // `-tiny + 180` can round up to 180.0 in f32.
-                if ori >= 180.0 {
-                    ori = 0.0;
-                }
-                row_ori[x] = ori;
-            }
-        });
-
-    // 2. Cell Histogramming
-    let mut cell_hists = vec![0.0f32; n_cells_x * n_cells_y * params.n_bins];
-
-    cell_hists
-        .par_chunks_mut(n_cells_x * params.n_bins)
-        .enumerate()
-        .for_each(|(cy, row_hists)| {
-            for dy in 0..params.cell_size {
-                let y = cy * params.cell_size + dy;
-                if y >= height {
-                    continue;
-                }
-
-                for x in 0..width {
-                    let cx = x / params.cell_size;
-                    if cx >= n_cells_x {
-                        continue;
-                    }
-
-                    let mag = grad_mag[y * width + x];
-                    let ori = grad_ori[y * width + x];
-
-                    let mut bin = (ori / (180.0 / params.n_bins as f32)).floor() as usize;
-                    // 180° maps into the 0° bin; a float that still lands on
-                    // `n_bins` must not clamp into the last bin.
-                    if bin >= params.n_bins {
-                        bin = 0;
-                    }
-
-                    // Note: This part has multiple threads writing to the same cx-bin.
-                    // However, each cy is processed by a single chunk here, so rows are independent.
-                    // dy loop ensures we process all pixels in this cell row.
-                    row_hists[cx * params.n_bins + bin] += mag;
-                }
-            }
-        });
-
-    // 3. Block Normalization. Saturating math: when the block exceeds the
-    // cell grid the subtraction previously wrapped (panic in debug, huge
-    // allocation in release).
-    let b_w = params.block_size;
-    if b_w > n_cells_x || b_w > n_cells_y {
-        return vec![];
+    let width = image.width() as usize;
+    let cells_x = width / cell_size;
+    let cells_y = image.height() as usize / cell_size;
+    if block_size > cells_x || block_size > cells_y {
+        return Vec::new();
     }
-    let n_blocks_x = n_cells_x - b_w + 1;
-    let n_blocks_y = n_cells_y - b_w + 1;
-    let block_dim = b_w * b_w * params.n_bins;
-    let mut descriptor = vec![0.0f32; n_blocks_x * n_blocks_y * block_dim];
+    let blocks_x = cells_x - block_size + 1;
+    let blocks_y = cells_y - block_size + 1;
+    let block_len = block_size * block_size * n_bins;
 
+    let votes = gradient_votes(image, n_bins, gamma_correction);
+    let shares = block_shares(cell_size, block_size, n_bins, width);
+    let mut descriptor = vec![0.0f32; blocks_x * blocks_y * block_len];
     descriptor
-        .par_chunks_mut(n_blocks_x * block_dim)
+        .par_chunks_mut(blocks_y * block_len)
         .enumerate()
-        .for_each(|(by, row_desc)| {
-            for bx in 0..n_blocks_x {
-                let mut block_vec = Vec::with_capacity(block_dim);
-                for dy in 0..b_w {
-                    for dx in 0..b_w {
-                        let c_idx = (by + dy) * n_cells_x + (bx + dx);
-                        for b in 0..params.n_bins {
-                            block_vec.push(cell_hists[c_idx * params.n_bins + b]);
-                        }
+        .for_each(|(bx, column)| {
+            for (by, block) in column.chunks_mut(block_len).enumerate() {
+                let votes = &votes[(by * width + bx) * cell_size..];
+                for share in &shares {
+                    let vote = &votes[share.pixel];
+                    for (bin, magnitude) in vote.bins.into_iter().zip(vote.magnitudes) {
+                        block[share.cell + bin as usize] += share.weight * magnitude;
                     }
                 }
-
-                // L2 normalization
-                let norm = block_vec.iter().map(|&v| v * v).sum::<f32>().sqrt();
-                if norm > 1e-6 {
-                    for v in &mut block_vec {
-                        *v /= norm;
-                    }
-                }
-
-                let start = bx * block_dim;
-                row_desc[start..start + block_dim].copy_from_slice(&block_vec);
+                normalize_l2_hys(block);
             }
         });
-
     descriptor
+}
+
+/// The gradient of one pixel, split between the two nearest orientation bins.
+#[derive(Clone, Default)]
+struct Vote {
+    bins: [u32; 2],
+    magnitudes: [f32; 2],
+}
+
+/// `HOGDescriptor::computeGradient`: central differences with a border that
+/// mirrors the image without repeating its edge (`BORDER_REFLECT_101`). Bin
+/// `b` is centred on `(b + 0.5) * 180 / n_bins` degrees.
+fn gradient_votes(image: &GrayImage, n_bins: usize, gamma_correction: bool) -> Vec<Vote> {
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let level: Vec<f32> = (0..=255u8)
+        .map(|v| {
+            let v = f32::from(v);
+            if gamma_correction { v.sqrt() } else { v }
+        })
+        .collect();
+    let level = |v: u8| level[usize::from(v)];
+    let row = |y: usize| &image.as_raw()[y * width..(y + 1) * width];
+    let mut votes = vec![Vote::default(); width * height];
+    votes
+        .par_chunks_mut(width)
+        .enumerate()
+        .for_each(|(y, votes)| {
+            let (above, below) = mirrored_neighbours(y, height);
+            let (above, here, below) = (row(above), row(y), row(below));
+            for (x, vote) in votes.iter_mut().enumerate() {
+                let (left, right) = mirrored_neighbours(x, width);
+                let gx = level(here[right]) - level(here[left]);
+                let gy = level(below[x]) - level(above[x]);
+                let magnitude = (gx * gx + gy * gy).sqrt();
+                // Opposite gradients differ by `n_bins` here, so they share
+                // their bins.
+                let position = gy.atan2(gx) * (n_bins as f32 / PI) - 0.5;
+                let bin = position.floor();
+                let share = position - bin;
+                let bin = (bin as i64).rem_euclid(n_bins as i64) as usize;
+                vote.bins = [bin as u32, ((bin + 1) % n_bins) as u32];
+                vote.magnitudes = [magnitude * (1.0 - share), magnitude * share];
+            }
+        });
+    votes
+}
+
+/// The indices before and after `i`, mirrored at the ends of `0..len`.
+fn mirrored_neighbours(i: usize, len: usize) -> (usize, usize) {
+    let last = len - 1;
+    let before = if i == 0 { 1.min(last) } else { i - 1 };
+    let after = if i == last {
+        last.saturating_sub(1)
+    } else {
+        i + 1
+    };
+    (before, after)
+}
+
+/// What a pixel of a block gives to one cell of it.
+struct Share {
+    /// Offset in the image from the block's first pixel.
+    pixel: usize,
+    /// Offset of the cell's histogram in the block.
+    cell: usize,
+    weight: f32,
+}
+
+/// The shares of all pixels of a block, the same for every block: the Gaussian
+/// weight times the bilinear weights of the nearest cells inside the block.
+fn block_shares(cell_size: usize, block_size: usize, n_bins: usize, width: usize) -> Vec<Share> {
+    let side = cell_size * block_size;
+    let sigma = side as f32 / 4.0;
+    // Along one axis: pixel, cell and weight.
+    let axis: Vec<(usize, usize, f32)> = (0..side)
+        .flat_map(|i| {
+            let from_centre = i as f32 - side as f32 / 2.0;
+            let gauss = (-from_centre * from_centre / (2.0 * sigma * sigma)).exp();
+            let position = (i as f32 + 0.5) / cell_size as f32 - 0.5;
+            let first = position.floor();
+            let share = position - first;
+            [(first, 1.0 - share), (first + 1.0, share)]
+                .into_iter()
+                .filter(|&(cell, _)| cell >= 0.0 && cell < block_size as f32)
+                .map(move |(cell, weight)| (i, cell as usize, gauss * weight))
+        })
+        .collect();
+    axis.iter()
+        .flat_map(|&(y, cell_y, weight_y)| {
+            axis.iter().map(move |&(x, cell_x, weight_x)| Share {
+                pixel: y * width + x,
+                cell: (cell_x * block_size + cell_y) * n_bins,
+                weight: weight_x * weight_y,
+            })
+        })
+        .collect()
+}
+
+/// `HOGCache::normalizeBlockHistogram`, with OpenCV's regularisation: a block
+/// without gradients stays 0.
+fn normalize_l2_hys(block: &mut [f32]) {
+    let norm = |block: &[f32]| block.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let scale = 1.0 / (norm(block) + 0.1 * block.len() as f32);
+    for v in block.iter_mut() {
+        *v = (*v * scale).min(L2_HYS_THRESHOLD);
+    }
+    let scale = 1.0 / (norm(block) + 1e-3);
+    for v in block.iter_mut() {
+        *v *= scale;
+    }
 }
 
 #[cfg(test)]
@@ -232,10 +278,12 @@ mod tests {
             cell_size: 16,
             block_size: 3,
             n_bins: 12,
+            ..Default::default()
         };
         let descriptor = compute_hog(&img, &params);
 
-        assert!(!descriptor.is_empty());
+        // 2 x 6 blocks of 3 x 3 cells.
+        assert_eq!(descriptor.len(), 2 * 6 * 9 * 12);
     }
 
     fn vertical_edge(left: u8, right: u8) -> GrayImage {
@@ -250,61 +298,33 @@ mod tests {
         img
     }
 
-    fn peak_bin(desc: &[f32]) -> usize {
-        desc.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .map(|(i, _)| i)
-            .unwrap()
-    }
-
-    /// `atan2(0, -1)` is 180°, the same unsigned orientation as 0°. A
-    /// leftward edge must peak in bin 0, with a rightward edge.
+    /// `atan2(0, -1)` is 180°, the same unsigned orientation as 0°: an edge and
+    /// its negative have the same descriptor. 0° lies halfway between the
+    /// centres of the first bin (10°) and the last one (170°).
     #[test]
-    fn unsigned_orientation_maps_180_into_the_zero_bin() {
+    fn opposite_gradients_have_the_same_descriptor() {
         let params = HogParams {
-            cell_size: 8,
             block_size: 1,
-            n_bins: 9,
+            gamma_correction: false,
+            ..Default::default()
         };
         let right = compute_hog(&vertical_edge(0, 255), &params);
         let left = compute_hog(&vertical_edge(255, 0), &params);
-        assert_eq!(peak_bin(&right), 0, "rightward: {right:?}");
-        assert!(
-            right[0] > 0.5,
-            "rightward edge produced no gradient: {right:?}"
-        );
-        assert_eq!(
-            peak_bin(&left),
-            0,
-            "leftward edge peaked in bin {} ({left:?})",
-            peak_bin(&left)
-        );
+        for (r, l) in right.iter().zip(&left) {
+            assert!((r - l).abs() < 1e-5, "{right:?} against {left:?}");
+        }
+        // Two equal bins, both cut at 0.2 and scaled to unit length again.
+        for bin in [0, 8] {
+            assert!((right[bin] - 0.5f32.sqrt()).abs() < 3e-3, "{right:?}");
+        }
+        assert!(right[1..8].iter().all(|&v| v < 1e-5), "{right:?}");
     }
 
-    /// `par_chunks_mut(n_cells_x * n_bins)` panics when the image is narrower
-    /// than a cell. A 4×16 image with cell size 8 has no cell column.
+    /// A 4×16 image with cell size 8 has no cell column.
     #[test]
     fn image_narrower_than_a_cell_returns_empty_descriptor() {
         let img = GrayImage::new(4, 16);
         let descriptor = compute_hog(&img, &HogParams::default());
         assert!(descriptor.is_empty());
-    }
-
-    #[test]
-    fn test_compute_hog_normalized() {
-        let img = create_test_image();
-        let params = HogParams::default();
-        let descriptor = compute_hog(&img, &params);
-
-        let block_dim = 2 * 2 * 9;
-        for block_start in (0..descriptor.len()).step_by(block_dim) {
-            let block_end = (block_start + block_dim).min(descriptor.len());
-            let block = &descriptor[block_start..block_end];
-            let norm: f32 = block.iter().map(|&v| v * v).sum::<f32>().sqrt();
-            if norm > 1e-6 {
-                assert!((norm - 1.0).abs() < 1e-5 || norm < 1e-6);
-            }
-        }
     }
 }

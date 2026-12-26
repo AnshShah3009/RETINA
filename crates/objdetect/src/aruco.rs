@@ -27,10 +27,8 @@
 //! assert_eq!(detections[0].id, 7);
 //! ```
 
-use crate::charuco::{Camera, estimate_planar_pose};
-use cv_calib3d::{
-    corner_subpix, project_points_with_distortion, solve_dlt_homography, undistort_points,
-};
+use crate::marker_pose::fit_square;
+use cv_calib3d::{corner_subpix, solve_dlt_homography};
 use cv_core::{CameraIntrinsics, CpuTensor, Distortion, Error, Float, Result, TensorShape};
 use cv_imgproc::{Contour, approx_poly_dp, find_contours_of_length};
 use nalgebra::{Point2, Point3};
@@ -363,6 +361,13 @@ pub struct DetectorParameters {
     /// ([`ArucoDictionary::max_correction_bits`]) used when identifying markers
     /// (`errorCorrectionRate`, 0.6).
     pub error_correction_rate: f64,
+    /// Also read inverted markers, white where the dictionary has black and
+    /// the other way round, on a dark background (`detectInvertedMarker`,
+    /// false). As in OpenCV, the smallest of near-duplicate candidates is then
+    /// kept instead of the largest, which moves the corners of a normal marker
+    /// too when the white square around it is close; turn it on only when
+    /// inverted markers are expected.
+    pub detect_inverted_marker: bool,
     /// Corner refinement after identification (`cornerRefinementMethod`,
     /// none).
     pub corner_refinement_method: CornerRefineMethod,
@@ -400,6 +405,7 @@ impl Default for DetectorParameters {
             min_otsu_std_dev: 5.0,
             valid_bit_id_threshold: 0.49,
             error_correction_rate: 0.6,
+            detect_inverted_marker: false,
             corner_refinement_method: CornerRefineMethod::None,
             corner_refinement_win_size: 5,
             relative_corner_refinement_win_size: 0.3,
@@ -454,13 +460,25 @@ impl DetectorParameters {
         if !(0.0..0.5).contains(&self.perspective_remove_ignored_margin_per_cell) {
             return bad("perspective_remove_ignored_margin_per_cell must be in [0, 0.5)");
         }
-        if self.corner_refinement_method == CornerRefineMethod::Subpix
-            && (self.corner_refinement_win_size == 0
-                || self.corner_refinement_max_iterations == 0
-                || self.corner_refinement_min_accuracy.is_nan()
-                || self.corner_refinement_min_accuracy <= 0.0)
+        if self.corner_refinement_method == CornerRefineMethod::Subpix {
+            self.validate_corner_refinement()?;
+        }
+        Ok(())
+    }
+
+    /// The `cornerSubPix` settings, which the ChArUco detector uses even when
+    /// `corner_refinement_method` is `None`.
+    pub(crate) fn validate_corner_refinement(&self) -> Result<()> {
+        if self.corner_refinement_win_size == 0
+            || self.corner_refinement_max_iterations == 0
+            || self.corner_refinement_min_accuracy.is_nan()
+            || self.corner_refinement_min_accuracy <= 0.0
         {
-            return bad("sub-pixel refinement needs a window, iterations and accuracy > 0");
+            return Err(Error::InvalidInput(
+                "aruco parameters: sub-pixel refinement needs a window, iterations and \
+                 accuracy > 0"
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -526,7 +544,8 @@ impl ArucoDetector {
     ///    largest of each group is kept if it is clear of the image border,
     ///    with the other distinct members as fallbacks.
     /// 4. Each candidate is perspective-removed onto a grid of cells and
-    ///    Otsu-thresholded; candidates with too many white border cells are
+    ///    Otsu-thresholded; candidates with too many white border cells (too
+    ///    many of the wrong colour with `detect_inverted_marker`) are
     ///    rejected.
     /// 5. The payload is matched against the dictionary in all four
     ///    rotations, within `max_correction_bits * error_correction_rate`
@@ -766,7 +785,9 @@ impl ArucoDetector {
 
         // 6. Corner refinement.
         if p.corner_refinement_method == CornerRefineMethod::Subpix && !markers.is_empty() {
-            self.refine_subpix(gray, w, h, &mut markers)?;
+            let image = image::GrayImage::from_raw(w as u32, h as u32, gray.to_vec())
+                .ok_or_else(|| Error::InvalidInput("aruco detect: image buffer size".into()))?;
+            self.refine_subpix(&image, &mut markers)?;
         }
         Ok((markers, identities, rejected))
     }
@@ -775,7 +796,8 @@ impl ArucoDetector {
     /// largest first, are grouped with every later candidate whose average
     /// corner distance is below `min_marker_distance_rate` of the later one's
     /// perimeter. Each group (a lone candidate is a group of one) is
-    /// represented by its largest member, unless that member lies within
+    /// represented by its largest member (the smallest with
+    /// `detect_inverted_marker`), unless that member lies within
     /// `min_distance_to_border` of the image border, in which case the whole
     /// group is dropped; members further than `min_group_distance` cells from
     /// the previously kept one are kept as fallbacks. Then each candidate's
@@ -841,6 +863,9 @@ impl ArucoDetector {
         let group_distance = p.min_group_distance as f32;
         for group in &mut groups {
             group.sort_unstable();
+            if p.detect_inverted_marker {
+                group.reverse();
+            }
             let first = group[0];
             let near_border = all[first].corners.iter().any(|&(x, y)| {
                 let (x, y) = (x as f32, y as f32);
@@ -893,18 +918,25 @@ impl ArucoDetector {
     ) -> std::result::Result<Identity, PayloadCells> {
         let p = &self.params;
         let side = self.dictionary.marker_size();
-        let cells = self.extract_cells(gray, w, h, corners);
+        let mut cells = self.extract_cells(gray, w, h, corners);
+        // The payload of a rejected candidate is the one read, not inverted.
+        let read = self.payload(&cells);
         let max_border_errors =
             ((side * side) as f64 * p.max_erroneous_bits_in_border_rate) as usize;
         let threshold = p.valid_bit_id_threshold as f32;
-        if border_errors(&cells, side, p.marker_border_bits, threshold) > max_border_errors {
-            return Err(self.payload(&cells));
+        let (mut errors, inverted_errors) =
+            border_errors(&cells, side, p.marker_border_bits, threshold);
+        if p.detect_inverted_marker && inverted_errors < errors {
+            errors = inverted_errors;
+            cells.iter_mut().for_each(|ratio| *ratio = 1.0 - *ratio);
+        }
+        if errors > max_border_errors {
+            return Err(read);
         }
         let max_correction =
             (self.dictionary.max_correction_bits() as f64 * p.error_correction_rate) as u32;
-        let payload = self.payload(&cells);
         let (id, rotation, errors) =
-            identify_payload(payload, codes, side, max_correction).ok_or(payload)?;
+            identify_payload(self.payload(&cells), codes, side, max_correction).ok_or(read)?;
         // The code as the image shows it: `rotate_90` turns clockwise, the
         // marker appears turned counter-clockwise.
         let seen = rotate_variants(codes[id], side)[(4 - rotation) % 4];
@@ -1013,17 +1045,12 @@ impl ArucoDetector {
     /// side over its cell count (in `f32`, as OpenCV's
     /// `getAverageModuleSize`). Like OpenCV, a corner that moves further
     /// than the window keeps its unrefined position.
-    fn refine_subpix(
+    pub(crate) fn refine_subpix(
         &self,
-        gray: &[u8],
-        w: usize,
-        h: usize,
+        image: &image::GrayImage,
         markers: &mut [DetectedMarker],
     ) -> Result<()> {
         let p = &self.params;
-        let Some(img) = image::GrayImage::from_raw(w as u32, h as u32, gray.to_vec()) else {
-            return Ok(());
-        };
         let cells = (self.dictionary.marker_size() + 2 * p.marker_border_bits) as f32;
         for m in markers {
             let module = perimeter(&m.corners) / (4.0 * cells);
@@ -1033,7 +1060,7 @@ impl ArucoDetector {
                 .min(p.corner_refinement_win_size as i64) as usize;
             let mut pts = m.corners.map(|(x, y)| Point2::new(x, y));
             corner_subpix(
-                &img,
+                image,
                 &mut pts,
                 win,
                 p.corner_refinement_max_iterations,
@@ -1049,27 +1076,43 @@ impl ArucoDetector {
 // Pose estimation
 // ---------------------------------------------------------------------------
 
-/// Largest corner reprojection error [`estimate_marker_pose`] accepts, as a
-/// fraction of the marker's longest side in the image. Detection noise is a
-/// pixel or less; an error this large means the corners are not a square seen
-/// by this camera.
-const MAX_POSE_ERROR: f64 = 0.25;
-
 /// Estimate the pose of a detected marker, as OpenCV's
-/// `estimatePoseSingleMarkers` (`solvePnP` with `SOLVEPNP_ITERATIVE`).
+/// `solvePnP` with `SOLVEPNP_IPPE_SQUARE` and `solvePnPRefineLM`.
+/// [`fit_marker_pose`](crate::marker_pose::fit_marker_pose) takes any lens.
+///
+/// The marker's own axes are OpenCV's: the origin is its centre, X points to
+/// its right, Y to its top and Z out of its face, towards the camera. Corner 0
+/// is `(-l/2, l/2, 0)`, then clockwise. A marker held upright in front of the
+/// camera is therefore turned by half a turn about X.
 ///
 /// The marker-to-image homography gives a first pose, which
 /// Levenberg-Marquardt then refines on the pixel reprojection error, so corners
-/// that carry detection noise get the best-fitting pose.
+/// that carry detection noise get the best-fitting pose. The second pose that
+/// may fit a square, tilted the other way, is tried too.
 ///
 /// # Arguments
 /// * `marker` - detected marker with image-space corners
-/// * `marker_length` - physical side length of the marker in world units (e.g. metres)
+/// * `marker_length` - physical side length of the marker in world units (e.g. metres),
+///   a positive number
 /// * `camera_matrix` - 3x3 camera intrinsic matrix (row-major)
 /// * `dist_coeffs` - 5-element distortion coefficients `[k1, k2, p1, p2, k3]`
 ///
 /// # Returns
-/// `(rotation_vec, translation_vec)` in Rodrigues form.
+/// `(rotation_vec, translation_vec)` in Rodrigues form, from marker to camera
+/// coordinates.
+///
+/// # Example
+/// ```
+/// use cv_objdetect::aruco::{DetectedMarker, estimate_marker_pose};
+///
+/// // A 5 cm marker, 25 pixels wide in the centre of the image.
+/// let corners = [(627.5, 467.5), (652.5, 467.5), (652.5, 492.5), (627.5, 492.5)];
+/// let marker = DetectedMarker { id: 0, corners };
+/// let k = [[200.0, 0.0, 640.0], [0.0, 200.0, 480.0], [0.0, 0.0, 1.0]];
+/// let (r, t) = estimate_marker_pose(&marker, 0.05, &k, &[0.0; 5]).unwrap();
+/// assert!((r.x.abs() - std::f64::consts::PI).abs() < 1e-6);
+/// assert!((t.z - 0.4).abs() < 1e-6);
+/// ```
 ///
 /// # Errors
 /// When no pose explains the corners: they are not finite, do not form a
@@ -1084,71 +1127,29 @@ pub fn estimate_marker_pose(
     let half = marker_length * 0.5;
     // 3D object points (marker centred at origin, Z=0 plane).
     let obj_pts = [
-        [-half, -half, 0.0],
-        [half, -half, 0.0],
-        [half, half, 0.0],
         [-half, half, 0.0],
+        [half, half, 0.0],
+        [half, -half, 0.0],
+        [-half, -half, 0.0],
     ]
     .map(Point3::from);
     let corners = marker.corners.map(|(x, y)| Point2::new(x, y));
 
     let [k1, k2, p1, p2, k3] = *dist_coeffs;
-    let camera = Camera {
-        intrinsics: CameraIntrinsics::new(
-            camera_matrix[0][0],
-            camera_matrix[1][1],
-            camera_matrix[0][2],
-            camera_matrix[1][2],
-            0,
-            0,
-        ),
-        distortion: Distortion::new(k1, k2, p1, p2, k3),
-    };
-
-    let undistorted = undistort_points(&corners, &camera.intrinsics, &camera.distortion)?;
-    if !is_strictly_convex(&undistorted) {
-        return Err(Error::AlgorithmError(
-            "marker pose: the corners are not a convex quadrilateral, so they are not a \
-             square seen in perspective"
-                .into(),
-        ));
-    }
-    let pose = estimate_planar_pose(&obj_pts, &corners, &camera).ok_or_else(|| {
-        Error::AlgorithmError("marker pose: the marker-to-image homography is undefined".into())
-    })?;
-
-    let projected =
-        project_points_with_distortion(&obj_pts, &camera.intrinsics, &pose, &camera.distortion)?;
-    let error = (0..4)
-        .map(|i| (projected[i] - corners[i]).norm())
-        .fold(0.0, f64::max);
-    let side = (0..4)
-        .map(|i| (corners[(i + 1) % 4] - corners[i]).norm())
-        .fold(0.0, f64::max);
-    if !(error <= MAX_POSE_ERROR * side) {
-        return Err(Error::AlgorithmError(format!(
-            "marker pose: the best pose misses a corner by {error:.1} px on a marker {side:.1} px \
-             wide, so the corners are not a square seen by this camera"
-        )));
-    }
+    let camera = CameraIntrinsics::new(
+        camera_matrix[0][0],
+        camera_matrix[1][1],
+        camera_matrix[0][2],
+        camera_matrix[1][2],
+        0,
+        0,
+    );
+    let lens = Distortion::new(k1, k2, p1, p2, k3);
+    let (pose, _) = fit_square(&obj_pts, &corners, &camera, &lens)?;
 
     // The quaternion keeps the axis of a half turn, which the
     // `(R - R^T) / (2 sin(angle))` formula loses.
     Ok((pose.rotation.scaled_axis(), pose.translation))
-}
-
-/// Whether the four points turn the same way, and by a real angle, at every
-/// corner. `false` when any coordinate is not finite.
-fn is_strictly_convex(quad: &[Point2<f64>]) -> bool {
-    let turns: Vec<f64> = (0..4)
-        .map(|i| {
-            let a = quad[(i + 1) % 4] - quad[i];
-            let b = quad[(i + 2) % 4] - quad[(i + 1) % 4];
-            a.perp(&b) / (a.norm() * b.norm())
-        })
-        .collect();
-    // About 0.06 degrees: below that the quadrilateral is a triangle.
-    turns.iter().all(|&t| t > 1e-3) || turns.iter().all(|&t| t < -1e-3)
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,15 +1162,19 @@ fn is_strictly_convex(quad: &[Point2<f64>]) -> bool {
 /// with a 1-cell black border around the payload bits, identical to OpenCV's
 /// `generateImageMarker(dictionary, id, size, img, 1)`. The tensor has shape
 /// (1, size, size). The marker has no white margin; detection needs one.
+///
+/// As in OpenCV, `size` must give every cell at least one pixel, so it is at
+/// least `dictionary.marker_size() + 2`.
 pub fn draw_marker(dictionary: ArucoDictionary, id: usize, size: usize) -> Result<CpuTensor<u8>> {
-    if size < 6 {
-        return Err(Error::InvalidInput(
-            "marker size must be at least 6 pixels".into(),
-        ));
-    }
     let payload_bits = dictionary.marker_size();
     let border_bits = 1usize;
     let grid = payload_bits + 2 * border_bits;
+    if size < grid {
+        return Err(Error::InvalidInput(format!(
+            "a marker of this dictionary has {grid} cells a side and needs as many pixels, got \
+             {size}"
+        )));
+    }
     let codes = dictionary_codes(dictionary);
     let code = codes
         .get(id)
@@ -1472,15 +1477,17 @@ fn quad_inside_quad(inner: &[(f64, f64); 4], outer: &[(f64, f64); 4]) -> bool {
 }
 
 /// OpenCV's `_getBorderErrors`: cells of the border ring too white to be
-/// black.
-fn border_errors(ratios: &[f32], side: usize, border: usize, threshold: f32) -> usize {
+/// black, and too black to be white (the errors of an inverted marker).
+fn border_errors(ratios: &[f32], side: usize, border: usize, threshold: f32) -> (usize, usize) {
     let cells = side + 2 * border;
-    let mut errors = 0;
+    let mut errors = (0, 0);
     for y in 0..cells {
         for x in 0..cells {
             let in_border = y < border || x < border || y >= cells - border || x >= cells - border;
-            if in_border && ratios[y * cells + x] > threshold {
-                errors += 1;
+            if in_border {
+                let ratio = ratios[y * cells + x];
+                errors.0 += usize::from(ratio > threshold);
+                errors.1 += usize::from(ratio < 1.0 - threshold);
             }
         }
     }
@@ -1896,6 +1903,20 @@ mod tests {
         // With synthetic data, just check it produced finite values.
         assert!(rvec.iter().all(|v| v.is_finite()), "rvec not finite");
         assert!(tvec.iter().all(|v| v.is_finite()), "tvec not finite");
+    }
+
+    /// `cv2.aruco.generateImageMarker` asserts `sidePixels >= markerSize + 2`.
+    /// A 7x7 marker of 6 pixels used to come out without some of its cells.
+    #[test]
+    fn a_marker_needs_a_pixel_per_cell() {
+        for (dictionary, cells) in [
+            (ArucoDictionary::Dict4x4_50, 6),
+            (ArucoDictionary::Dict7x7_50, 9),
+            (ArucoDictionary::AprilTag36h11, 8),
+        ] {
+            assert!(draw_marker(dictionary, 0, cells - 1).is_err());
+            assert!(draw_marker(dictionary, 0, cells).is_ok());
+        }
     }
 
     #[test]

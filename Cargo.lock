@@ -1775,6 +1775,7 @@ dependencies = [
  "rand 0.10.5",
  "rand_distr",
  "rayon",
+ "robust",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1967,6 +1968,7 @@ dependencies = [
  "gltf",
  "las",
  "nalgebra",
+ "rayon",
 ]
 
 [[package]]
@@ -2069,11 +2071,14 @@ dependencies = [
  "cv-geometry2d",
  "cv-hal",
  "cv-imgproc",
+ "cv-io",
  "cv-math",
+ "cv-objdetect",
  "cv-optimize",
  "cv-photo",
  "cv-pointcloud",
  "cv-registration",
+ "cv-rendering",
  "cv-runtime",
  "cv-sfm",
  "cv-signal",

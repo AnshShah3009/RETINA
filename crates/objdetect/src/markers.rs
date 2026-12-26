@@ -89,11 +89,11 @@ pub struct AprilTagDetection {
 
 /// A ChArUco calibration board composed of a chessboard pattern with embedded ArUco markers.
 ///
-/// The layout is OpenCV's `cv::aruco::CharucoBoard` (non-legacy pattern):
-/// square `(x, y)` is black when `x + y` is even, and the markers sit on the
-/// white squares in row-major order. With the default `marker_ids`
-/// (`0, 1, 2, ...`) it is the board of [`crate::charuco::CharucoBoard`] with
-/// the same dimensions.
+/// The layout is OpenCV's `cv::aruco::CharucoBoard`: square `(x, y)` is black
+/// when `x + y` is even (see [`with_legacy_pattern`](Self::with_legacy_pattern)
+/// for older boards), and the markers sit on the white squares in row-major
+/// order. [`crate::charuco::CharucoBoard`] is made from it with `From`, for
+/// [`crate::charuco::CharucoDetector`].
 #[derive(Debug, Clone)]
 pub struct CharucoBoard {
     /// Number of chessboard squares along the X axis.
@@ -109,6 +109,58 @@ pub struct CharucoBoard {
     /// IDs of the ArUco markers placed on the board, in order.
     pub marker_ids: Vec<u16>,
     marker_cells: Vec<(u32, u32)>,
+    legacy_pattern: bool,
+}
+
+impl CharucoBoard {
+    /// The same board in the layout of OpenCV before 4.6
+    /// (`CharucoBoard::setLegacyPattern`), or back in the present one: with an
+    /// even number of rows the legacy top-left square is white and holds the
+    /// first marker. With an odd number of rows nothing changes.
+    ///
+    /// ```
+    /// use cv_objdetect::markers::{ArucoDictionary, create_charuco_board, draw_charuco_board};
+    ///
+    /// let board = create_charuco_board(5, 4, 0.04, 0.03, ArucoDictionary::Dict4x4_50)?;
+    /// assert_eq!(draw_charuco_board(&board, 40)?.get_pixel(0, 0)[0], 0);
+    /// let legacy = board.with_legacy_pattern(true);
+    /// assert_eq!(draw_charuco_board(&legacy, 40)?.get_pixel(0, 0)[0], 255);
+    /// # Ok::<(), cv_core::Error>(())
+    /// ```
+    pub fn with_legacy_pattern(mut self, legacy_pattern: bool) -> Self {
+        self.legacy_pattern = legacy_pattern;
+        self.marker_cells = marker_cells(self.squares_x, self.squares_y, legacy_pattern);
+        self
+    }
+
+    /// Whether the board has the layout of OpenCV before 4.6.
+    pub fn legacy_pattern(&self) -> bool {
+        self.legacy_pattern
+    }
+}
+
+/// The board as [`crate::charuco::CharucoDetector`] takes it: same layout,
+/// pattern and marker ids.
+impl From<&CharucoBoard> for crate::charuco::CharucoBoard {
+    fn from(board: &CharucoBoard) -> Self {
+        Self {
+            squares_x: board.squares_x as usize,
+            squares_y: board.squares_y as usize,
+            square_length: f64::from(board.square_length),
+            marker_length: f64::from(board.marker_length),
+            dictionary: board.dictionary,
+            legacy_pattern: board.legacy_pattern,
+            marker_ids: Some(board.marker_ids.iter().map(|&id| usize::from(id)).collect()),
+        }
+    }
+}
+
+/// [`crate::charuco::marker_cells`] in this module's integers.
+fn marker_cells(squares_x: u32, squares_y: u32, legacy_pattern: bool) -> Vec<(u32, u32)> {
+    crate::charuco::marker_cells(squares_x as usize, squares_y as usize, legacy_pattern)
+        .into_iter()
+        .map(|(x, y)| (x as u32, y as u32))
+        .collect()
 }
 
 /// A detected interior corner of a ChArUco board.
@@ -147,15 +199,7 @@ pub fn create_charuco_board(
         ));
     }
 
-    let mut marker_cells = Vec::new();
-    for y in 0..squares_y {
-        for x in 0..squares_x {
-            // OpenCV: black squares where x + y is even, markers on the others.
-            if (x + y) % 2 == 1 {
-                marker_cells.push((x, y));
-            }
-        }
-    }
+    let marker_cells = marker_cells(squares_x, squares_y, false);
     let dict_size = dictionary.dict_size();
     if marker_cells.len() > dict_size {
         return Err(Error::AlgorithmError(format!(
@@ -174,6 +218,7 @@ pub fn create_charuco_board(
         dictionary,
         marker_ids,
         marker_cells,
+        legacy_pattern: false,
     })
 }
 
@@ -247,10 +292,14 @@ pub fn generate_charuco_board_image(
     let markers = Rect::new(zone.x + start, zone.y + start, end_x - start, end_y - start);
     draw_board_markers(board, &mut img, markers)?;
 
-    // Black squares where x + y is even.
+    // Black squares where no marker sits.
+    let mut white = vec![false; (sx * sy) as usize];
+    for &(x, y) in &board.marker_cells {
+        white[(y * board.squares_x + x) as usize] = true;
+    }
     for y in 0..sy {
         for x in 0..sx {
-            if (x + y) % 2 != 0 {
+            if white[(y * sx + x) as usize] {
                 continue;
             }
             let (x0, y0) = (square_px * x as f32, square_px * y as f32);
@@ -537,7 +586,7 @@ fn marker_cell_for_id(board: &CharucoBoard, id: u16) -> Option<(u32, u32)> {
         .marker_ids
         .iter()
         .position(|&v| v == id)
-        .map(|i| board.marker_cells[i])
+        .and_then(|i| board.marker_cells.get(i).copied())
 }
 
 fn marker_object_corners(board: &CharucoBoard, cell_x: u32, cell_y: u32) -> [Point2<f32>; 4] {

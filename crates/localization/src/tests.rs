@@ -494,7 +494,11 @@ fn translation_error_is_a_pose_parameter_difference() {
         -(Rotation3::identity() * centre),
     );
 
-    for (deg, expected) in [(0.0_f64, 0.0_f64), (30.0, 0.517_638_1), (90.0, 1.414_213_6)] {
+    for (deg, expected) in [
+        (0.0_f64, 0.0_f64),
+        (30.0, 0.517_638_1),
+        (90.0, std::f64::consts::SQRT_2),
+    ] {
         let r = Rotation3::from_axis_angle(&Vector3::y_axis(), deg.to_radians());
         let pose = Pose::new(r.into_inner(), -(r * centre));
         // Same camera centre by construction.
