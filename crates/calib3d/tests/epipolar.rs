@@ -119,6 +119,13 @@ fn corrections_near_the_epipole_are_the_smallest() {
         ([1.0, 0.2], [3.0, 1.0]),
         ([0.5, -0.4], [4.0, 0.1]),
         ([-0.3, 0.6], [-2.0, 1.5]),
+        // At right angles every line through the epipole is as good, and beside
+        // that the best one turns quickly.
+        ([1.0, 0.0], [0.0, 1.0]),
+        ([1.0, 0.0], [1e-3, 1.0]),
+        ([1.0, 0.0], [-1e-6, 1.0]),
+        ([0.0, 1.0], [1.0, 1e-9]),
+        ([0.0, 1.0], [1.0, 1e-13]),
     ] {
         let (a, b) = (Vector2::from(a), Vector2::from(b));
         // Both points move onto one line through the epipole. The best line is
@@ -133,6 +140,56 @@ fn corrections_near_the_epipole_are_the_smallest() {
             "{cost} instead of {best}"
         );
         assert!(residual(&f, &ca[0], &cb[0]).abs() < 1e-10);
+    }
+}
+
+/// The least sum of squared distances of a match from two epipolar lines that
+/// belong together, by a search over all of them.
+fn least_cost(f: &Matrix3<f64>, a: &Point2<f64>, b: &Point2<f64>) -> f64 {
+    let epipole = f.row(0).cross(&f.row(1)).transpose();
+    let cost = |angle: f64| {
+        let direction = Vector3::new(angle.cos(), angle.sin(), 0.0);
+        let first = epipole.cross(&direction);
+        // The direction is a point of the line, and `F` maps it to the other line.
+        let second = f * direction;
+        (first.dot(&a.to_homogeneous()) / first.xy().norm()).powi(2)
+            + (second.dot(&b.to_homogeneous()) / second.xy().norm()).powi(2)
+    };
+    let (mut middle, mut width) = (0.0, std::f64::consts::FRAC_PI_2);
+    for _ in 0..8 {
+        let angles = (-1000..=1000).map(|i| middle + width * f64::from(i) / 1000.0);
+        middle = angles.min_by(|x, y| cost(*x).total_cmp(&cost(*y))).unwrap();
+        width /= 100.0;
+    }
+    cost(middle)
+}
+
+/// Wrong matches around the epipoles of a camera that moves forward and turns.
+/// Iterating to a stationary point, as Lindstrom does, needs hundreds of steps
+/// for some of them.
+#[test]
+fn corrections_of_wrong_matches_are_the_smallest() {
+    let k = Matrix3::new(600.0, 0.0, 330.0, 0.0, 590.0, 235.0, 0.0, 0.0, 1.0);
+    let back = k.try_inverse().unwrap();
+    let r = Rotation3::new(Vector3::new(0.05, -0.2, 0.1)).into_inner();
+    let t = Vector3::new(0.3, 0.2, 1.0);
+    let f = back.transpose() * t.cross_matrix() * r * back;
+    let project = |x: Vector3<f64>| Point2::new(x.x / x.z, x.y / x.z);
+    let (epipole1, epipole2) = (project(k * r.transpose() * t), project(k * t));
+    let offset = |i: f64| 40.0 * Vector2::new((12.9 * i).sin(), (78.2 * i).sin());
+    let first: Vec<_> = (1..401).map(|i| epipole1 + offset(f64::from(i))).collect();
+    let second: Vec<_> = (1..401)
+        .map(|i| epipole2 + offset(f64::from(i) + 0.5))
+        .collect();
+    let (a, b) = correct_matches(&f, &first, &second).unwrap();
+    for i in 0..400 {
+        let cost = (a[i] - first[i]).norm_squared() + (b[i] - second[i]).norm_squared();
+        let least = least_cost(&f, &first[i], &second[i]);
+        assert!(
+            (cost - least).abs() < 1e-7 * least,
+            "{i}: {cost} instead of {least}"
+        );
+        assert!(sampson_distances(&f, &a[i..=i], &b[i..=i]).unwrap()[0] < 1e-9);
     }
 }
 
@@ -162,7 +219,7 @@ fn a_projection_matrix_falls_apart_into_its_factors() {
         p.set_column(3, &(k * t));
         // For a factor of -2.5 the K of cv2.decomposeProjectionMatrix has -2.5
         // as its last entry.
-        for scale in [1.0, -2.5, 1e-9] {
+        for scale in [1.0, -2.5, 1e-150, 1e150] {
             let (camera, pose) = decompose_projection(&(p * scale)).unwrap();
             assert!((camera - k).amax() < 1e-9, "{camera}");
             assert!((pose.rotation_matrix() - r).amax() < 1e-12);

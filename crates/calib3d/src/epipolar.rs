@@ -68,11 +68,10 @@ pub fn sampson_distances(
 /// satisfy `x2' F x1 = 0`, as `cv2.correctMatches`.
 ///
 /// The rays of a corrected match meet, so any triangulation gives the point
-/// that is optimal for noise in both images. The iteration is that of
-/// P. Lindstrom, "Triangulation Made Easy", CVPR 2010, which reaches the optimum
-/// in two or three steps where OpenCV finds the roots of a polynomial of degree
-/// six. A match that no finite step corrects, which takes both points at the
-/// epipoles, becomes NaN.
+/// that is optimal for noise in both images. The result is the smallest
+/// correction also for matches at the epipoles and for wrong ones. A match that
+/// no finite step corrects becomes NaN; that takes a matrix that is not a
+/// fundamental matrix.
 ///
 /// # Errors
 /// Lists of different lengths, or values that are not finite.
@@ -100,43 +99,128 @@ pub fn correct_matches(
             "correct_matches: the points and the matrix must be finite".into(),
         ));
     }
+    let correction = Correction::new(fundamental);
     Ok(points1
         .par_iter()
         .zip(points2)
         .with_min_len(CHUNK)
-        .map(|(a, b)| correct_match(fundamental, a, b))
+        .map(|(a, b)| correction.apply(a, b))
         .unzip())
 }
 
-fn correct_match(f: &Matrix3<f64>, a: &Point2<f64>, b: &Point2<f64>) -> (Point2<f64>, Point2<f64>) {
-    let (line2, line1) = (f * a.to_homogeneous(), f.tr_mul(&b.to_homogeneous()));
-    let error = line2.dot(&b.to_homogeneous());
-    if error == 0.0 {
-        return (*a, *b);
+/// The smallest correction of a match, up to one number in closed form.
+///
+/// With `e = x2' F x1`, its gradient `g` with respect to the four coordinates and
+/// its constant second derivative `Q`, a correction `d` has to satisfy
+/// `e - g.d + d'Q d / 2 = 0`. The shortest is `d = (l + Q)^-1 g`, where `l` is the
+/// inverse of the Lagrange multiplier. For `e > 0` there is one `l` that makes
+/// `l + Q` positive definite, and it belongs to the global minimum.
+struct Correction {
+    f: Matrix3<f64>,
+    /// Singular vectors and values of the upper left block of `F`. `Q` has the
+    /// eigenvectors `(v, u)` and `(v, -u)` with the eigenvalues `s` and `-s`.
+    u: Matrix2<f64>,
+    v: Matrix2<f64>,
+    s: Vector2<f64>,
+}
+
+impl Correction {
+    fn new(f: &Matrix3<f64>) -> Self {
+        let f = f / f.amax().max(f64::MIN_POSITIVE);
+        let svd = f
+            .fixed_view::<2, 2>(0, 0)
+            .into_owned()
+            .svd_unordered(true, true);
+        Self {
+            f,
+            u: svd.u.unwrap_or_default(),
+            v: svd.v_t.unwrap_or_default().transpose(),
+            s: svd.singular_values,
+        }
     }
-    let inner: Matrix2<f64> = f.fixed_view::<2, 2>(0, 0).into();
-    // The gradients of `x2' F x1` with respect to the two points, here and at
-    // the corrected match. The correction is a multiple of the latter.
-    let (base1, base2): (Vector2<f64>, Vector2<f64>) = (line1.xy(), line2.xy());
-    let (mut g1, mut g2) = (base1, base2);
-    let mut last = f64::INFINITY;
-    let mut step = (Vector2::zeros(), Vector2::zeros());
-    for _ in 0..10 {
-        // The smaller root `s` of (b - s g2)' F (a - s g1) = 0.
-        let square = g2.dot(&(inner * g1));
-        let half = 0.5 * (g1.dot(&base1) + g2.dot(&base2));
-        let root = (half * half - square * error).max(0.0).sqrt();
-        let s = error / (half + root.copysign(half));
-        step = (g1 * s, g2 * s);
-        let size = step.0.norm_squared() + step.1.norm_squared();
-        if (size - last).abs() <= 1e-14 * size {
+
+    fn apply(&self, a: &Point2<f64>, b: &Point2<f64>) -> (Point2<f64>, Point2<f64>) {
+        let (line2, line1) = (
+            self.f * a.to_homogeneous(),
+            self.f.tr_mul(&b.to_homogeneous()),
+        );
+        let error = line2.dot(&b.to_homogeneous());
+        if error == 0.0 {
+            return (*a, *b);
+        }
+        // The gradient and the eigenvalues along `(v, u)` and `(v, -u)`, times
+        // the sign of the error, which makes the error positive.
+        let (p, q) = (self.v.tr_mul(&line1.xy()), self.u.tr_mul(&line2.xy()));
+        let sign = error.signum();
+        let g = [p.x + q.x, p.x - q.x, p.y + q.y, p.y - q.y].map(|g| g * sign);
+        let q = [self.s.x, -self.s.x, self.s.y, -self.s.y].map(|s| s * sign);
+        let d = least_step(error.abs(), &g, &q);
+        let sum = Vector2::new(d[0] + d[1], d[2] + d[3]);
+        let difference = Vector2::new(d[0] - d[1], d[2] - d[3]);
+        (a - self.v * sum * 0.5, b - self.u * difference * 0.5)
+    }
+}
+
+/// The shortest `d` with `e - sum(g d) / 2 + sum(q d²) / 4 = 0`, for `e > 0`.
+fn least_step(e: f64, g: &[f64; 4], q: &[f64; 4]) -> [f64; 4] {
+    // `d = g / (l + q)` with `l > pole`. The unknown is `m = l - pole`, because
+    // `l` itself would lose its digits close to the pole.
+    let pole = q.iter().fold(0.0, |pole: f64, q| pole.max(-q));
+    let gap = q.map(|q| q + pole);
+    let half = g.map(|g| 0.5 * g * g);
+    let total: f64 = half.iter().sum();
+    let worst: f64 = (0..4).filter(|&i| gap[i] == 0.0).map(|i| half[i]).sum();
+    // The error that is left, and its derivative. It rises and is concave.
+    let rest = |m: f64| {
+        let (mut value, mut slope) = (e, 0.0);
+        for i in (0..4).filter(|&i| half[i] > 0.0) {
+            let per = 1.0 / (m + gap[i]);
+            value -= half[i] * per * (1.0 - 0.5 * q[i] * per);
+            slope += half[i] * per * per * (1.0 - q[i] * per);
+        }
+        (value, slope)
+    };
+    if worst == 0.0 {
+        let left = rest(0.0).0;
+        if left >= 0.0 {
+            // No gradient along the worst axis, as for two points at right angles
+            // around the epipole. A step to either side of it is as good.
+            if pole == 0.0 {
+                return [f64::NAN; 4];
+            }
+            let mut d: [f64; 4] =
+                std::array::from_fn(|i| if gap[i] == 0.0 { 0.0 } else { g[i] / gap[i] });
+            if let Some(i) = gap.iter().position(|&gap| gap == 0.0) {
+                d[i] = 2.0 * (left / pole).sqrt();
+            }
+            return d;
+        }
+    }
+    // The root if only the gradient `half` along the worst axis counted. With
+    // that part of the gradient it is below the true root, with all of it above.
+    let bound = |half: f64| (half + (half * (half + 2.0 * e * pole)).sqrt()) / (2.0 * e);
+    // Newton's method on a concave function comes from below, also after a start
+    // from above.
+    let newton = |m: f64| {
+        let (value, slope) = rest(m);
+        m - value / slope
+    };
+    let mut m = newton(bound(total)).max(bound(worst));
+    for _ in 0..200 {
+        let next = newton(m);
+        let done = next <= m * (1.0 + 4.0 * f64::EPSILON);
+        m = next;
+        if done {
             break;
         }
-        last = size;
-        g1 = base1 - inner.tr_mul(&step.1);
-        g2 = base2 - inner * step.0;
     }
-    (a - step.0, b - step.1)
+    std::array::from_fn(|i| {
+        if g[i] == 0.0 {
+            0.0
+        } else {
+            g[i] / (m + gap[i])
+        }
+    })
 }
 
 fn same_length(points1: &[Point2<f64>], points2: &[Point2<f64>]) -> Result<()> {
@@ -178,12 +262,13 @@ pub fn decompose_projection(projection: &Matrix3x4<f64>) -> Result<(Matrix3<f64>
             "decompose_projection: the first three columns must be finite and invertible".into(),
         )
     };
-    let left: Matrix3<f64> = projection.fixed_columns::<3>(0).into();
-    let singular_values = if projection.iter().all(|v| v.is_finite()) {
-        left.singular_values()
-    } else {
+    if !projection.iter().all(|v| v.is_finite()) {
         return Err(singular());
-    };
+    }
+    // The scale is free. A determinant of large or small numbers is not.
+    let projection = projection / projection.amax().max(f64::MIN_POSITIVE);
+    let left: Matrix3<f64> = projection.fixed_columns::<3>(0).into();
+    let singular_values = left.singular_values();
     if singular_values.min() <= 1e-14 * singular_values.max() {
         return Err(singular());
     }
