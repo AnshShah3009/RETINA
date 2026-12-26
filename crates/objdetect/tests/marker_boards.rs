@@ -9,6 +9,7 @@ use cv_objdetect::aruco::{
 };
 use cv_objdetect::boards::{MarkerBoard, RigCamera, marker_pose};
 use cv_objdetect::charuco::CharucoBoard;
+use cv_objdetect::marker_pose::fit_marker_pose;
 use nalgebra::{Point2, Point3, UnitQuaternion, Vector3};
 
 mod marker_scene;
@@ -345,11 +346,25 @@ fn a_picture_of_a_board_gives_its_pose() {
     );
 }
 
+/// `boards::marker_pose` and `marker_pose::fit_marker_pose` have the same frame
+/// and the same best pose.
+#[test]
+fn both_functions_for_one_marker_agree() {
+    let (k, lens) = (camera(), lens());
+    for marker in board_view() {
+        let corners = marker.corners.map(|(x, y)| Point2::new(x, y));
+        let found = marker_pose(&corners, 0.05, &k, &lens).unwrap();
+        let (pose, error) = fit_marker_pose(&corners, 0.05, &k, &lens).unwrap();
+        assert_near(&found.pose, &pose, 1e-6, 1e-6);
+        assert!((found.rms_error - error).abs() < 1e-9);
+    }
+}
+
 /// The markers of a ChArUco board are where `cv2.aruco.CharucoBoard` has them.
 #[test]
 fn a_charuco_board_is_a_marker_board() {
-    let charuco = CharucoBoard::new(5, 4, 0.04, 0.03, ArucoDictionary::Dict4x4_50);
-    let board = MarkerBoard::from(&charuco);
+    let mut charuco = CharucoBoard::new(5, 4, 0.04, 0.03, ArucoDictionary::Dict4x4_50);
+    let board = MarkerBoard::try_from(&charuco).unwrap();
     assert_eq!(board.len(), 10);
     // cv2.aruco.CharucoBoard((5, 4), 0.04, 0.03, dictionary).getObjPoints()[2]
     let corners = [
@@ -361,6 +376,16 @@ fn a_charuco_board_is_a_marker_board() {
     for (found, [x, y]) in board.corners(2).unwrap().iter().zip(corners) {
         assert!((found - Point3::new(x, y, 0.0)).norm() < 1e-12);
     }
+
+    // The same places with the ids that the board was printed with.
+    charuco.marker_ids = Some((20..30).collect());
+    let renumbered = MarkerBoard::try_from(&charuco).unwrap();
+    assert!(renumbered.ids().eq(20..30));
+    assert_eq!(renumbered.corners(22), board.corners(2));
+    charuco.marker_ids = Some((20..29).collect());
+    assert!(MarkerBoard::try_from(&charuco).is_err());
+    charuco.marker_ids = Some(vec![7; 10]);
+    assert!(MarkerBoard::try_from(&charuco).is_err());
 }
 
 #[test]

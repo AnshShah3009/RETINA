@@ -1,9 +1,9 @@
 //! Marker maps of synthetic rooms with known truth.
 
-use cv_core::{CameraIntrinsics, Distortion, Pose};
+use cv_core::{CameraIntrinsics, Distortion, LensModel, Pose};
 use cv_objdetect::aruco::DetectedMarker;
 use cv_objdetect::boards::{MarkerBoard, MarkerMap, MarkerMapOptions, RigCamera, build_marker_map};
-use nalgebra::{Matrix3, UnitQuaternion, Vector3};
+use nalgebra::{Matrix3, Point3, UnitQuaternion, Vector3};
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -377,6 +377,111 @@ fn known_markers_sizes_and_islands() {
     }
     let kept = map.markers[&9].pose.translation - truth[&9].translation;
     assert!(kept.norm() < 1e-12);
+}
+
+/// The map has the least sum of squared pixel distances: along each direction
+/// of every pose, the minimum of the parabola through three sums computed here
+/// is where the map is, or nearer to it than a hundredth of its uncertainty.
+#[test]
+fn a_map_has_the_least_squares_poses() {
+    let mut rig = [camera(); 2];
+    rig[1].cam_from_rig = Pose {
+        rotation: turned(0.3, Vector3::y()),
+        translation: Vector3::new(-0.2, 0.01, 0.05),
+    };
+    let scene = board(&room(4), LENGTH);
+    let frames = see(&scene, &rig, &walk(24), &mut Noise::new(9));
+    let map = build_marker_map(&frames, &rig, &MarkerMapOptions::new(LENGTH)).unwrap();
+    let h = LENGTH / 2.0;
+    let square = [[-h, h], [h, h], [h, -h], [-h, -h]].map(|[x, y]| Point3::new(x, y, 0.0));
+
+    let sum = |markers: &BTreeMap<usize, Pose>, poses: &[Pose]| -> f64 {
+        let mut sum = 0.0;
+        for (t, frame) in map.frames.iter().enumerate() {
+            for &(c, id) in frame.iter().flat_map(|f| &f.used) {
+                let camera = &rig[c];
+                let to_camera = (camera.cam_from_rig)
+                    .compose(&poses[t])
+                    .compose(&markers[&id]);
+                let seen = frames[t][c].iter().find(|m| m.id == id).unwrap();
+                let object = square.map(|p| to_camera.transform_point(&p));
+                let k = &camera.intrinsics;
+                for (p, seen) in object.iter().zip(seen.corners) {
+                    let (x, y) = camera.lens.distort(p.x / p.z, p.y / p.z);
+                    let (dx, dy) = (k.fx * x + k.cx - seen.0, k.fy * y + k.cy - seen.1);
+                    sum += dx * dx + dy * dy;
+                }
+            }
+        }
+        sum
+    };
+    let markers: BTreeMap<usize, Pose> = map.markers.iter().map(|(&id, m)| (id, m.pose)).collect();
+    let poses: Vec<Pose> = (map.frames.iter())
+        .map(|f| f.as_ref().map_or(Pose::identity(), |f| f.pose))
+        .collect();
+    let least = sum(&markers, &poses);
+    let count = map.markers.values().map(|m| m.sightings).sum::<usize>();
+    assert!((map.rms_error - (least / (4 * count) as f64).sqrt()).abs() < 1e-9);
+
+    let step = 1e-5;
+    let moved = |pose: &Pose, axis: usize, by: f64| {
+        let mut pose = *pose;
+        let along = Vector3::ith(axis % 3, by);
+        if axis < 3 {
+            pose.rotation = UnitQuaternion::from_scaled_axis(along) * pose.rotation;
+        } else {
+            pose.translation += along;
+        }
+        pose
+    };
+    let check = |what: &str, sum_at: &dyn Fn(f64) -> f64| {
+        let (before, after) = (sum_at(-step), sum_at(step));
+        let slope = (after - before) / (2.0 * step);
+        let curvature = (after + before - 2.0 * least) / (step * step);
+        // In standard deviations, for corners with a noise of 0.3 pixels.
+        let off = slope / curvature.sqrt() / 0.3;
+        assert!(off.abs() < 0.01, "{what} is off by {off}");
+    };
+    let origin = origin(&map);
+    for axis in 0..6 {
+        for &id in markers.keys().filter(|&&id| id != origin) {
+            check(&format!("marker {id}, axis {axis}"), &|by| {
+                let mut markers = markers.clone();
+                markers.insert(id, moved(&markers[&id], axis, by));
+                sum(&markers, &poses)
+            });
+        }
+        for t in (0..poses.len()).filter(|&t| map.frames[t].is_some()) {
+            check(&format!("frame {t}, axis {axis}"), &|by| {
+                let mut poses = poses.clone();
+                poses[t] = moved(&poses[t], axis, by);
+                sum(&markers, &poses)
+            });
+        }
+    }
+}
+
+/// The unit of length does not matter: the map only grows with it.
+#[test]
+fn the_unit_of_length_does_not_matter() {
+    let (scene, cameras) = (board(&room(4), LENGTH), [camera()]);
+    let frames = see(&scene, &cameras, &walk(24), &mut Noise::new(8));
+    let build = |unit: f64| {
+        build_marker_map(&frames, &cameras, &MarkerMapOptions::new(unit * LENGTH)).unwrap()
+    };
+    let expected = build(1.0);
+    for unit in [1e-6, 1e9] {
+        let map = build(unit);
+        assert_eq!(map.markers.len(), expected.markers.len());
+        for (a, b) in map.markers.values().zip(expected.markers.values()) {
+            let shift = (a.pose.translation / unit - b.pose.translation).norm();
+            let angle = a.pose.rotation.angle_to(&b.pose.rotation);
+            assert!(
+                shift < 1e-5 && angle < 1e-5,
+                "{unit:e}: {shift:e}, {angle:e}"
+            );
+        }
+    }
 }
 
 #[test]

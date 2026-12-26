@@ -33,7 +33,7 @@ use fit::{Seen, fit_pose};
 use nalgebra::{Point2, Point3, Vector3};
 use std::collections::BTreeMap;
 
-/// Largest error of the pose of a single marker, as a fraction of the longest
+/// Largest root mean square error of the pose of a single marker, as a fraction of the longest
 /// side of the marker in the image.
 const MAX_MARKER_ERROR: f64 = 0.25;
 
@@ -118,10 +118,13 @@ impl BoardPose {
 /// form ([`cv_calib3d::solve_pnp_ippe`]) and refined on the pixel distances, so
 /// they fit no worse than those of OpenCV's `solvePnPGeneric` with
 /// `SOLVEPNP_IPPE_SQUARE` followed by `solvePnPRefineLM`.
+/// [`fit_marker_pose`](crate::marker_pose::fit_marker_pose) returns the better
+/// one only.
 ///
 /// # Errors
 /// A length that is not positive, or corners that are not a square seen by this
-/// camera: the best pose misses one by more than a quarter of the marker.
+/// camera: the root mean square of their distances from the best pose is more
+/// than a quarter of the longest side in the image.
 ///
 /// ```
 /// use cv_core::{CameraIntrinsics, Distortion};
@@ -397,17 +400,28 @@ impl MarkerBoard {
     }
 }
 
-impl From<&CharucoBoard> for MarkerBoard {
+impl TryFrom<&CharucoBoard> for MarkerBoard {
+    type Error = Error;
+
     /// The markers of a ChArUco board, in the frame of its
     /// [`chessboard_corners`](CharucoBoard::chessboard_corners).
-    fn from(board: &CharucoBoard) -> Self {
-        Self {
-            corners: board
-                .marker_object_points()
-                .into_iter()
-                .enumerate()
-                .collect(),
+    ///
+    /// # Errors
+    /// [`marker_ids`](CharucoBoard::marker_ids) with an id that comes twice, or
+    /// with another number of them than the board has markers.
+    fn try_from(board: &CharucoBoard) -> Result<Self> {
+        let corners = board.marker_object_points();
+        let Some(ids) = &board.marker_ids else {
+            return Self::from_corners(corners.into_iter().enumerate());
+        };
+        if ids.len() != corners.len() {
+            return Err(Error::InvalidInput(format!(
+                "marker board: {} ids for the {} markers of a ChArUco board",
+                ids.len(),
+                corners.len()
+            )));
         }
+        Self::from_corners(ids.iter().copied().zip(corners))
     }
 }
 

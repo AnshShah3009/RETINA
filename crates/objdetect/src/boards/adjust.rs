@@ -279,8 +279,9 @@ impl<L: LensModel> Adjustment<'_, L> {
             }
         }
         for (node, diagonal) in diagonal.iter().enumerate() {
-            // The floor keeps a pose that nothing measures where it is.
-            let damping = diagonal.map(|d| lambda * d + 1e-9);
+            // A pose that nothing measures stays where it is. A constant for all
+            // would hold back maps in small units, whose numbers are large.
+            let damping = diagonal.map(|d| if d > 0.0 { lambda * d } else { 1.0 });
             matrix.add(node, node, &Matrix6::from_diagonal(&damping));
         }
         if !cholesky.factor(matrix) {

@@ -83,7 +83,8 @@ pub struct MapFrame {
 /// The result of [`build_marker_map`].
 #[derive(Debug, Clone)]
 pub struct MarkerMap {
-    /// The markers, by id.
+    /// The markers that were measured, by id: a known one that no frame shows is
+    /// not among them.
     pub markers: BTreeMap<usize, MappedMarker>,
     /// The frames in their order; `None` for one that shows no marker of the
     /// map.
