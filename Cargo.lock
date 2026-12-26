@@ -1791,6 +1791,7 @@ dependencies = [
  "cv-core",
  "cv-hal",
  "cv-imgproc",
+ "cv-math",
  "cv-runtime",
  "image",
  "nalgebra",

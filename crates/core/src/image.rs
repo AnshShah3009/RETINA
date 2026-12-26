@@ -149,13 +149,17 @@ pub fn convert_gray_to_rgb(gray: &GrayImage) -> RgbImage {
     rgb
 }
 
+/// The luma `0.299 R + 0.587 G + 0.114 B`, rounded as `cv2.cvtColor` does.
 pub fn convert_rgb_to_gray(rgb: &RgbImage) -> GrayImage {
     let (w, h) = rgb.dimensions();
     let mut gray = GrayImage::new(w, h);
     for y in 0..h {
         for x in 0..w {
             let p = rgb.get_pixel(x, y);
-            let gray_val = (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) as u8;
+            let [r, g, b] = p.0.map(u32::from);
+            // The weights 0.299, 0.587 and 0.114 in units of 2^-15, rounded: the
+            // arithmetic of `cv2.cvtColor`, equal to it for every colour.
+            let gray_val = ((9798 * r + 19235 * g + 3735 * b + (1 << 14)) >> 15) as u8;
             gray.put_pixel(x, y, Luma([gray_val]));
         }
     }

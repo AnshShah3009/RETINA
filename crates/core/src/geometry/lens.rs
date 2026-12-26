@@ -1,6 +1,6 @@
 //! The lens models behind one interface, and the 14-coefficient model.
 
-use super::distortion::{Distortion, FisheyeDistortion, invert_distortion};
+use super::distortion::{Distortion, FisheyeDistortion, RadialMap, invert_distortion};
 
 /// A lens distortion model on normalised image coordinates.
 ///
@@ -324,6 +324,14 @@ impl ExtendedDistortion {
         Ok(Self::from_coefficients(c))
     }
 
+    fn radial(&self) -> RadialMap {
+        let [k1, k2, _, _, k3, k4, k5, k6, ..] = self.c;
+        RadialMap {
+            above: [1.0, k1, k2, k3],
+            below: [1.0, k4, k5, k6],
+        }
+    }
+
     /// The part before the tilt.
     #[inline]
     fn flat(&self, x: f64, y: f64) -> (f64, f64) {
@@ -464,38 +472,19 @@ impl LensModel for ExtendedDistortion {
         if self.c[..12].iter().all(|&v| v == 0.0) {
             return (x.is_finite() && y.is_finite()).then_some((x, y));
         }
-        let [k1, k2, _, _, k3, k4, k5, k6, ..] = self.c;
         invert_distortion(
             x,
             y,
-            |r| {
-                let r2 = r * r;
-                let below = 1.0 + r2 * (k4 + r2 * (k5 + r2 * k6));
-                // Beyond a pole of the rational function there is no lens.
-                if below <= 0.0 {
-                    return f64::NAN;
-                }
-                r * (1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))) / below
-            },
+            &self.radial(),
             |x, y| self.flat(x, y),
             |x, y| self.flat_jacobian(x, y),
         )
     }
 
     fn rises_within(&self, radius: f64, slope: f64) -> bool {
-        let [k1, k2, _, _, k3, k4, k5, k6, ..] = self.c;
-        let above = [1.0, k1, k2, k3];
-        let below = [1.0, k4, k5, k6];
-        // What the slope of r above / below exceeds `slope` by, times below^2,
-        // by the powers of r^2.
-        let mut rise = [0.0; 7];
-        for (i, a) in above.iter().enumerate() {
-            for (j, b) in below.iter().enumerate() {
-                rise[i + j] += ((1.0 + 2.0 * (i as f64 - j as f64)) * a - slope * below[i]) * b;
-            }
-        }
+        let radial = self.radial();
         let end = radius * radius;
-        is_positive(below, end) && is_positive(rise, end)
+        is_positive(radial.below, end) && is_positive(radial.slope_above(slope), end)
     }
 
     fn as_brown_conrady(&self) -> Option<Distortion> {
@@ -531,7 +520,7 @@ fn is_positive<const N: usize>(mut c: [f64; N], end: f64) -> bool {
 }
 
 /// The Bernstein coefficients on `[0, 1]` of `c[0] + c[1] s + ...`.
-fn bernstein<const N: usize>(c: [f64; N]) -> [f64; N] {
+pub(super) fn bernstein<const N: usize>(c: [f64; N]) -> [f64; N] {
     // Entry j is the sum over i <= j of binomial(j, i) / binomial(N - 1, i) c[i].
     std::array::from_fn(|j| {
         let mut weight = 1.0;
@@ -545,7 +534,7 @@ fn bernstein<const N: usize>(c: [f64; N]) -> [f64; N] {
 }
 
 /// The coefficients on both parts of an interval cut at this fraction of it.
-fn split<const N: usize>(mut b: [f64; N], at: f64) -> ([f64; N], [f64; N]) {
+pub(super) fn split<const N: usize>(mut b: [f64; N], at: f64) -> ([f64; N], [f64; N]) {
     let mut left = b;
     for (i, left) in left.iter_mut().enumerate().skip(1) {
         for j in 0..N - i {
