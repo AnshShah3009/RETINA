@@ -293,7 +293,7 @@ mod tests {
         ] {
             assert_eq!(codeword_count(version), codewords, "version {version}");
         }
-        assert_eq!(alignment_positions(1), []);
+        assert!(alignment_positions(1).is_empty());
         assert_eq!(alignment_positions(2), [6, 18]);
         assert_eq!(alignment_positions(7), [6, 22, 38]);
         // OpenCV 5.1's table (qrcode_encoder_table.inl.hpp) ends in 92 here.
