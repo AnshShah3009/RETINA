@@ -31,9 +31,9 @@ pub struct LasData {
     pub intensities: Option<Vec<f32>>,
     /// Classification codes (e.g., ground=2, vegetation=3). None if not available.
     ///
-    /// 12 is an overlap point without another class. Point formats 6 and up
-    /// have a flag for it: "unclassified" (1) with that flag set is read as 12,
-    /// and 12 is written that way.
+    /// These are the codes as the file records them. 12 marks overlap points in
+    /// point formats 0 to 5. Formats 6 and up have a flag for overlap instead,
+    /// which is not read.
     pub classifications: Option<Vec<u8>>,
     /// Return numbers (1-based). None if not available.
     pub return_numbers: Option<Vec<u8>>,
@@ -84,17 +84,6 @@ pub fn read_las_with_offset<P: AsRef<Path>>(path: P) -> cv_core::Result<(LasData
     let mut frame = Frame::Local(None);
     let data = read_las_in_frame(path.as_ref(), &mut frame)?;
     Ok((data, frame.offset()))
-}
-
-/// The class code of a point as in [`LasData::classifications`], from the code in
-/// its record. `las::Point` has no class 12: it turns the code into
-/// "unclassified", in formats 6 and up without a trace.
-fn class_code(recorded: u8, is_overlap: bool) -> u8 {
-    if recorded == 1 && is_overlap {
-        12
-    } else {
-        recorded
-    }
 }
 
 /// The largest number of points worth reserving memory for.
@@ -206,6 +195,7 @@ fn read_las_in_frame(path: &Path, frame: &mut Frame) -> cv_core::Result<LasData>
         if n == 0 {
             break;
         }
+        // `las::Point` has no class 12, so the class comes from the record itself.
         for (point_result, class) in batch.points().zip(batch.classification()) {
             let point = point_result
                 .map_err(|e| cv_core::Error::IoError(format!("Failed to read LAS point: {}", e)))?;
@@ -249,7 +239,7 @@ fn read_las_in_frame(path: &Path, frame: &mut Frame) -> cv_core::Result<LasData>
             }
 
             if has_classification {
-                classifications_vec.push(class_code(class, point.is_overlap));
+                classifications_vec.push(class);
             }
 
             if has_returns {
@@ -547,7 +537,7 @@ pub fn write_las_with_offset<P: AsRef<Path>>(
 
         if let Some(ref classifications) = data.classifications {
             if i < classifications.len() {
-                // The only code without a class is 12, see `class_code`.
+                // The only code without a class is 12.
                 match las::point::Classification::new(classifications[i]) {
                     Ok(class) => point.classification = class,
                     Err(_) => {
@@ -576,8 +566,12 @@ pub fn write_las_with_offset<P: AsRef<Path>>(
             }
         }
 
-        writer
-            .write_point(point)
+        let written = if extended && point.is_overlap {
+            overlap_record(point, writer.header()).and_then(|record| writer.write_points(&record))
+        } else {
+            writer.write_point(point)
+        };
+        written
             .map_err(|e| cv_core::Error::IoError(format!("Failed to write LAS point: {}", e)))?;
     }
 
@@ -586,6 +580,21 @@ pub fn write_las_with_offset<P: AsRef<Path>>(
         .map_err(|e| cv_core::Error::IoError(format!("Failed to close LAS writer: {}", e)))?;
 
     Ok(())
+}
+
+/// The record of a class 12 point in point formats 6 and up, where the `las`
+/// crate would write class 1 with the overlap flag. This has the flag and the
+/// class.
+fn overlap_record(point: las::Point, header: &las::Header) -> las::Result<las::PointData> {
+    let mut raw = point.into_raw(header.transforms())?;
+    if let las::raw::point::Flags::ThreeByte(_, _, class) = &mut raw.flags {
+        *class = 12;
+    }
+    let mut bytes = Vec::new();
+    raw.write_to(&mut bytes, header.point_format())?;
+    las::PointDataBuilder::new()
+        .for_header(header)
+        .build_from_bytes(bytes)
 }
 
 /// A 0-1 value as a 16-bit integer, rounded to nearest rather than truncated.

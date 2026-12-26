@@ -97,10 +97,11 @@ fn the_overlap_class_is_read() {
 }
 
 /// Point format 6 has an overlap flag and calls class 12 reserved, but writers
-/// converted from the old formats still store it. It must stay 12 without the
-/// flag as well; every other class keeps its code whether the flag is set or not.
+/// converted from the old formats still store it. Every class is read as it is
+/// recorded, whether the flag is set or not, as laspy and PDAL do: airborne
+/// surveys set the flag on many points of class 1, which must stay 1.
 #[test]
-fn the_reserved_class_12_of_the_extended_formats_is_read() {
+fn the_extended_formats_give_the_recorded_class() {
     let classes = [12, 12, 1, 1, 2, 28, 64];
     let overlap = [false, true, true, false, true, true, true];
     let mut data = cloud(&classes);
@@ -116,7 +117,35 @@ fn the_reserved_class_12_of_the_extended_formats_is_read() {
     }
     std::fs::write(&file.0, bytes).unwrap();
     let back = read_las(&file.0).unwrap();
-    assert_eq!(back.classifications, Some(vec![12, 12, 12, 1, 2, 28, 64]));
+    assert_eq!(back.classifications, Some(classes.to_vec()));
+}
+
+/// `las::Point` cannot hold class 12, so its record is checked byte by byte: the
+/// flag in bit 3 of byte 15, and the class in byte 16.
+#[test]
+fn class_12_is_recorded_beside_an_extended_class() {
+    let mut data = cloud(&[12, 64, 1]);
+    data.intensities = Some(vec![1.0; 3]);
+    data.return_numbers = Some(vec![2; 3]);
+    data.number_of_returns = Some(vec![9; 3]);
+    data.gps_times = Some(vec![0.5, 1.5, 2.5]);
+    let file = TempFile::new("beside.las");
+    write_las(&file.0, &data).unwrap();
+    let bytes = std::fs::read(&file.0).unwrap();
+    // LAS 1.4: number of points at 247, points by return from 255 on.
+    let count = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    assert_eq!([count(247), count(255), count(263)], [3, 0, 3]);
+    let points = u32::from_le_bytes(bytes[96..100].try_into().unwrap()) as usize;
+    let flags = [0, 1, 2].map(|i| [bytes[points + 30 * i + 15], bytes[points + 30 * i + 16]]);
+    assert_eq!(flags, [[8, 12], [0, 64], [0, 1]]);
+
+    let back = read_las(&file.0).unwrap();
+    assert_eq!(back.points, data.points);
+    assert_eq!(back.classifications, data.classifications);
+    assert_eq!(back.intensities, data.intensities);
+    assert_eq!(back.return_numbers, data.return_numbers);
+    assert_eq!(back.number_of_returns, data.number_of_returns);
+    assert_eq!(back.gps_times, data.gps_times);
 }
 
 #[test]
