@@ -79,7 +79,7 @@ pub struct KeyFrame {
     /// a second camera.
     pub depths: Arc<Vec<Option<FeatureDepth>>>,
     /// How much longer everything around the keyframe has become since it was made: loops
-    /// in a monocular map correct its scale too.
+    /// in a monocular map correct its scale too, and the first depth image its unit.
     pub(crate) scale: f64,
 }
 
@@ -112,6 +112,10 @@ impl KeyFrame {
 /// and for a monocular map how their units compare, is not known, so positions can
 /// only be compared within one. [`crate::LoopCloser`] joins two parts when it
 /// recognises a place of one in the other.
+///
+/// The unit of length of a part is the metre as soon as one of its frames came with depth
+/// (see [`crate::tracking::Tracker::process_frame_with_depth`]). Until then it is the
+/// distance between the first two keyframes of the part.
 #[derive(Debug, Default)]
 pub struct WorldMap {
     pub points: Vec<Arc<RwLock<MapPoint>>>,
@@ -130,6 +134,9 @@ pub struct WorldMap {
     pub(crate) descriptor_cache_len: usize,
     /// Monotonic birth counter. Not reduced when points are culled.
     pub(crate) next_point_id: u64,
+    /// How many times a part was given another unit of length. What was found out about a
+    /// copy of the map before that is in the wrong unit.
+    pub(crate) unit_changes: u64,
 }
 
 impl WorldMap {
@@ -154,6 +161,7 @@ impl WorldMap {
             descriptor_cache: None,
             descriptor_cache_len: 0,
             next_point_id: self.next_point_id,
+            unit_changes: self.unit_changes,
         }
     }
 
@@ -169,11 +177,32 @@ impl WorldMap {
         kf.unwrap_or_else(|e| e.into_inner()).part
     }
 
+    /// The part the newest keyframe belongs to, 0 without any.
+    pub(crate) fn part_of_newest(&self) -> usize {
+        let newest = self.keyframes.len().checked_sub(1);
+        newest.map_or(0, |i| self.part_of(i))
+    }
+
     /// The part a point belongs to: that of the keyframe it was made in.
     pub(crate) fn part_of_point(&self, point: usize) -> usize {
         let p = self.points[point].read();
         let born = p.unwrap_or_else(|e| e.into_inner()).born_kf as usize;
         self.keyframes.get(born).map_or(0, |_| self.part_of(born))
+    }
+
+    /// Whether the unit of length of a part is the metre: some depth in it was measured.
+    pub(crate) fn is_metric(&self, part: usize) -> bool {
+        let by_keyframe = |kf: &Arc<RwLock<KeyFrame>>| {
+            let kf = kf.read().unwrap_or_else(|e| e.into_inner());
+            kf.part == part && kf.depths.iter().any(Option::is_some)
+        };
+        let by_point = |i: usize| {
+            let p = self.points[i].read().unwrap_or_else(|e| e.into_inner());
+            let measured = p.depth_m.is_some();
+            drop(p);
+            measured && self.part_of_point(i) == part
+        };
+        self.keyframes.iter().any(by_keyframe) || (0..self.points.len()).any(by_point)
     }
 
     /// The keyframes of a part, oldest first.

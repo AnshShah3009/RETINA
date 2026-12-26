@@ -73,7 +73,7 @@ use cv_optimize::pose_graph::{PoseGraph, SimilarityGraph};
 use cv_optimize::robust_kernel::RobustKernel;
 use nalgebra::{
     Matrix2, Matrix2x3, Matrix2x6, Matrix6, Point2, Point3, SMatrix, Similarity3, Translation3,
-    Vector2, Vector3,
+    UnitQuaternion, Vector2, Vector3,
 };
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -237,8 +237,18 @@ struct Index {
 struct Link {
     from: usize,
     to: usize,
-    /// Order: translation, rotation, logarithm of the scale.
+    /// Order: translation, rotation, logarithm of the scale. In the unit that the map had
+    /// around `from` when [`KeyFrame::scale`] was `unit`.
     information: SMatrix<f64, 7, 7>,
+    unit: f64,
+}
+
+impl Link {
+    /// The information in the unit that the map has now.
+    fn information_in(&self, map: &WorldMap) -> SMatrix<f64, 7, 7> {
+        let now = read(&map.keyframes[self.from]).scale;
+        in_units_of(self.unit / now, self.information)
+    }
 }
 
 /// An edge of the pose graph with what was measured: `nodes[from]^-1 * nodes[to]`.
@@ -254,7 +264,7 @@ struct Edge {
 #[derive(Clone, Copy)]
 struct Demands {
     min_inliers: usize,
-    /// A monocular map: the scale has to be found too.
+    /// The unit of one of the two places is not the metre: the scale has to be found too.
     monocular: bool,
     /// The place is the one where tracking was lost a moment ago. It is worth more
     /// effort, its points may be bad, and a guess will do if they do not tell the scale.
@@ -280,6 +290,7 @@ struct Located {
 /// A loop that has not been closed yet.
 struct Found {
     covisible: Covisibility,
+    /// Neither place is metric.
     monocular: bool,
     place: Verified,
 }
@@ -434,10 +445,15 @@ impl Search {
             return None;
         }
         let covisible = Covisibility::new(map);
-        let monocular = !map.points.iter().any(|p| read(p).depth_m.is_some());
+        let here = map.part_of(query);
+        let here_is_metric = map.is_metric(here);
+        let is_metric = |keyframe: usize| match map.part_of(keyframe) {
+            part if part == here => here_is_metric,
+            part => map.is_metric(part),
+        };
         let demands = Demands {
             min_inliers: settings.min_inliers,
-            monocular,
+            monocular: !here_is_metric,
             at_a_gap: false,
         };
         let at_a_gap = Demands {
@@ -445,7 +461,10 @@ impl Search {
             at_a_gap: true,
             ..demands
         };
-        let verify = |c, demands| verify(&settings.k, map, &covisible, query, c, demands);
+        let verify = |c, mut demands: Demands| {
+            demands.monocular |= !is_metric(c);
+            verify(&settings.k, map, &covisible, query, c, demands)
+        };
         // The first of them that is right, whichever is done first.
         let place = before_the_gap(map, query)
             .into_par_iter()
@@ -456,14 +475,14 @@ impl Search {
                     .find_map_first(|c| verify(c, demands))
             })?;
         Some(Found {
+            monocular: !here_is_metric && !is_metric(place.matched),
             covisible,
-            monocular,
             place,
         })
     }
 
-    /// Correct `map` by a loop found in it, and adjust all of it if `refine` and it has
-    /// no depth. What changed is returned, for the map that this one is a copy of.
+    /// Correct `map` by a loop found in it, and adjust all of it if `refine` and most of it
+    /// has no depth. What changed is returned, for the map that this one is a copy of.
     fn close(
         &mut self,
         settings: &Settings,
@@ -477,6 +496,7 @@ impl Search {
         let before = Before::new(map);
         let joined = map.part_of(query) != map.part_of(place.matched);
         let closing = closing_edge(k, map, &place.found);
+        let unit = read(&map.keyframes[closing.from]).scale;
         let mut motions = if joined {
             join_parts(map, place)
         } else {
@@ -486,11 +506,15 @@ impl Search {
             from: closing.from,
             to: closing.to,
             information: closing.information,
+            unit,
         });
         let around = found.covisible.points_around(map, place.matched);
         let links = merge_sides(k, map, &found.covisible, place);
-        if refine && found.monocular && refine_map(k, map, query, settings.refine_iterations) {
-            before.refined(map, &mut motions);
+        if refine
+            && mostly_without_depth(map, query)
+            && let Some(unit) = refine_map(k, map, query, settings.refine_iterations)
+        {
+            before.refined(map, &mut motions, &unit);
         }
         let closed = Closed::new(&before, links, around, place, joined);
         Some(Correction::new(before, map, motions, Some(closed)))
@@ -886,23 +910,32 @@ fn measure_scale(
     pairs: &[(usize, usize)],
 ) -> Option<(f64, f64)> {
     let own = keyframe_world_to_camera(&keyframe.pose);
-    let logs: Vec<f64> = pairs
+    let ratios: Vec<f64> = pairs
         .iter()
         .filter_map(|&(there, feature)| {
             let here = keyframe.map_points.get(feature).copied().flatten()? as usize;
-            let ratio = depth_from(map, pose, there) / depth_from(map, &own, here);
-            (ratio.is_finite() && ratio > 0.0).then(|| ratio.ln())
+            Some(depth_from(map, pose, there) / depth_from(map, &own, here))
         })
         .collect();
-    if logs.len() < MIN_SCALE_PAIRS {
+    let (scale, sigma, n) = common_ratio(ratios, MIN_SCALE_PAIRS)?;
+    let information = n as f64 / sigma.max(LOG_DEPTH_SIGMA).powi(2);
+    (information >= MIN_SCALE_INFORMATION).then_some((scale, information))
+}
+
+/// What most of at least `least` ratios of two lengths agree on, the standard deviation of
+/// their logarithms if half of them may be anything, and how many ratios there are.
+pub(crate) fn common_ratio(
+    ratios: impl IntoIterator<Item = f64>,
+    least: usize,
+) -> Option<(f64, f64, usize)> {
+    let possible = |ratio: &f64| ratio.is_finite() && *ratio > 0.0;
+    let logs: Vec<f64> = (ratios.into_iter().filter(possible)).map(f64::ln).collect();
+    if logs.len() < least {
         return None;
     }
-    let n = logs.len() as f64;
     let middle = median(logs.clone())?;
-    // The standard deviation, if half of the pairs may be anything.
     let sigma = 1.4826 * median(logs.iter().map(|l| (l - middle).abs()).collect())?;
-    let information = n / sigma.max(LOG_DEPTH_SIGMA).powi(2);
-    (information >= MIN_SCALE_INFORMATION).then(|| (middle.exp(), information))
+    Some((middle.exp(), sigma, logs.len()))
 }
 
 /// The same, if the two parts of the map have hardly a corner in common: what a camera
@@ -919,7 +952,7 @@ fn guess_scale(
     (scale.is_finite() && scale > 0.0).then_some((scale, GUESSED_SCALE_INFORMATION))
 }
 
-fn depth_from(map: &WorldMap, pose: &Pose, point: usize) -> f64 {
+pub(crate) fn depth_from(map: &WorldMap, pose: &Pose, point: usize) -> f64 {
     pose.transform_point(&read(&map.points[point]).world_pos.cast())
         .z
 }
@@ -1044,7 +1077,8 @@ fn closing_edge(k: &CameraIntrinsics, map: &WorldMap, found: &Located) -> Edge {
 }
 
 /// Move the later of two parts of the map to where `found` says it is, and make
-/// them one. Returns the motion of each keyframe.
+/// them one. If only the later one is metric, the other gets its unit. Returns the
+/// motion of each keyframe.
 fn join_parts(map: &WorldMap, found: &Verified) -> Vec<Similarity3<f64>> {
     let onto = found.onto_old(map);
     let (here, there) = (map.part_of(found.query), map.part_of(found.matched));
@@ -1054,11 +1088,43 @@ fn join_parts(map: &WorldMap, found: &Verified) -> Vec<Similarity3<f64>> {
         (here, there, onto.inverse())
     };
     let mut motions = vec![Similarity3::identity(); map.keyframes.len()];
-    for i in map.keyframes_of(moves) {
-        motions[i] = motion;
+    let mut carry_out = |part: usize, motion: &Similarity3<f64>| {
+        for i in map.keyframes_of(part) {
+            motions[i] = *motion;
+        }
+        move_part(map, part, stays, motion);
+    };
+    if map.is_metric(moves) && !map.is_metric(stays) {
+        let unit = scaling_of(map, stays, 1.0 / motion.scaling());
+        carry_out(stays, &unit);
+        carry_out(moves, &(unit * motion));
+    } else {
+        carry_out(moves, &motion);
     }
-    move_part(map, moves, stays, &motion);
     motions
+}
+
+/// The motion that makes everything in one part of the map `scale` times as long and
+/// leaves its first keyframe where it is.
+fn scaling_of(map: &WorldMap, part: usize, scale: f64) -> Similarity3<f64> {
+    let first = (0..map.keyframes.len()).find(|&i| map.part_of(i) == part);
+    let at = first.map_or(Vector3::zeros(), |i| {
+        read(&map.keyframes[i]).pose.position.coords.cast()
+    });
+    let onto_itself = Translation3::from(at * (1.0 - scale));
+    Similarity3::from_parts(onto_itself, UnitQuaternion::identity(), scale)
+}
+
+/// Give a part of the map another unit of length, of which the present one has `scale`.
+/// Returns how its keyframes and points have moved.
+pub(crate) fn change_unit(map: &mut WorldMap, part: usize, scale: f64) -> Similarity3<f64> {
+    let motion = scaling_of(map, part, scale);
+    move_part(map, part, part, &motion);
+    for i in map.keyframes_of(part) {
+        write(&map.keyframes[i]).scale *= scale;
+    }
+    map.unit_changes += 1;
+    motion
 }
 
 /// Move everything in one part of the map, and make it belong to another.
@@ -1128,9 +1194,10 @@ fn correct_map(
             }
         }
         let mut add = |j: usize, (sum, n): &(Matrix6<f64>, usize)| {
-            edges.push(Link {
+            edges.push(Edge {
                 from: j,
                 to: i,
+                measured: between(j, i),
                 information: edge_information(k, sum, *n, depth),
             });
         };
@@ -1144,17 +1211,16 @@ fn correct_map(
             add(j, edge);
         }
     }
-    edges.extend_from_slice(earlier);
+    edges.extend(earlier.iter().map(|link| Edge {
+        from: link.from,
+        to: link.to,
+        measured: between(link.from, link.to),
+        information: link.information_in(map),
+    }));
     let trust = if monocular { CHAIN_TRUST } else { 1.0 };
-    let mut edges: Vec<Edge> = edges
-        .into_iter()
-        .map(|e| Edge {
-            information: e.information * trust,
-            measured: between(e.from, e.to),
-            from: e.from,
-            to: e.to,
-        })
-        .collect();
+    for edge in &mut edges {
+        edge.information *= trust;
+    }
     edges.push(Edge {
         information: in_units_of(closing.measured.scaling(), closing.information),
         ..*closing
@@ -1285,17 +1351,24 @@ fn link(map: &mut WorldMap, keyframe: usize, pairs: &[(usize, usize)]) {
 }
 
 /// Adjust all keyframes and points in the part of the map around `query` to all
-/// observations, with the first keyframe held in place. Returns whether anything changed.
+/// observations, with the first keyframe held in place. Returns by how much the scale of
+/// each keyframe was corrected on top, or `None` if nothing changed.
 ///
 /// The pose graph has only one measurement of the loop, from the first overlap;
 /// here every corner that the two sides share now counts.
 ///
-/// For monocular maps only. The points of an RGB-D map have their place from the
-/// depth image already, and adjusting them as well (with the depths as
-/// measurements) made five of six test sequences worse and one better.
-fn refine_map(k: &CameraIntrinsics, map: &WorldMap, query: usize, iterations: usize) -> bool {
+/// For maps [without depth](mostly_without_depth) only. The points of an RGB-D map have
+/// their place from the depth image already, and adjusting them as well (with the depths as
+/// measurements) made five of six test sequences worse and one better. If a few of the
+/// points have a depth, they tell in the end how long the metre is now.
+fn refine_map(
+    k: &CameraIntrinsics,
+    map: &WorldMap,
+    query: usize,
+    iterations: usize,
+) -> Option<Vec<f64>> {
     if iterations == 0 {
-        return false;
+        return None;
     }
     let mut problem = BundleProblem::new(*k);
     let before: Vec<Pose> = (0..map.keyframes.len())
@@ -1337,7 +1410,7 @@ fn refine_map(k: &CameraIntrinsics, map: &WorldMap, query: usize, iterations: us
     };
     match problem.solve(&options) {
         Ok(report) if report.final_cost < report.initial_cost => {}
-        _ => return false,
+        _ => return None,
     }
 
     for ((kf, camera), held) in map.keyframes.iter().zip(&problem.cameras).zip(&held) {
@@ -1356,13 +1429,38 @@ fn refine_map(k: &CameraIntrinsics, map: &WorldMap, query: usize, iterations: us
             p.world_pos = new.pose.inverse().transform_point(&in_camera).cast();
         }
     }
-    true
+
+    let measured = |&i: &usize| {
+        let p = read(&map.points[i]);
+        let (metres, from) = (p.depth_m?, problem.cameras.get(p.born_kf as usize)?);
+        drop(p);
+        Some(f64::from(metres) / depth_from(map, &from.pose, i))
+    };
+    let metres = common_ratio(adjusted.iter().filter_map(measured), MIN_SCALE_PAIRS);
+    let mut unit = vec![1.0; map.keyframes.len()];
+    if let Some((metres, ..)) = metres {
+        let part = map.part_of(query);
+        for i in map.keyframes_of(part) {
+            unit[i] = metres;
+        }
+        move_part(map, part, part, &scaling_of(map, part, metres));
+    }
+    Some(unit)
+}
+
+/// Whether most points in the part of the map around `query` were triangulated, and not
+/// measured by a depth image.
+fn mostly_without_depth(map: &WorldMap, query: usize) -> bool {
+    let part = map.points_of(map.part_of(query));
+    let points = part.unwrap_or_else(|| (0..map.points.len()).collect());
+    let without = |i: &&usize| read(&map.points[**i]).depth_m.is_none();
+    2 * points.iter().filter(without).count() > points.len()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::{Isometry3, SVector, UnitQuaternion, Vector6};
+    use nalgebra::{Isometry3, Matrix3, SVector, Vector6};
 
     #[test]
     fn information_of_an_observation_matches_finite_differences() {
@@ -1410,5 +1508,44 @@ mod tests {
         let cost = present.dot(&(information * present));
         let got = own.dot(&(in_units_of(scale, information) * own));
         assert!((got / cost - 1.0).abs() < 1e-12, "{got} {cost}");
+    }
+
+    /// A loop that was closed counts as much after the map has got another unit as if it
+    /// had been closed in that unit.
+    #[test]
+    fn a_link_follows_the_unit_of_the_map() {
+        let k = CameraIntrinsics::new(300.0, 280.0, 160.0, 120.0, 320, 240);
+        let information = |unit: f64| {
+            let seen = Vector3::new(0.7, -0.4, 2.5) * unit;
+            let depth = 2.5 * unit;
+            edge_information(&k, &observation_information(&k, &seen, depth), 1, depth)
+        };
+        let pose = Pose::new(Matrix3::identity(), Vector3::new(1.0, 2.0, 3.0));
+        let mut map = WorldMap::new();
+        for id in 0..2 {
+            let mut kf = KeyFrame::new(
+                id,
+                crate::tracking::keyframe_pose(&pose),
+                cv_core::KeyPoints::default(),
+                cv_features::Descriptors::new(),
+            );
+            kf.scale = 3.0;
+            map.keyframes.push(Arc::new(RwLock::new(kf)));
+        }
+        let link = Link {
+            from: 0,
+            to: 1,
+            information: information(1.0),
+            unit: 3.0,
+        };
+        let scale = 0.04;
+        let motion = change_unit(&mut map, 0, scale);
+        assert_eq!(motion.scaling(), scale);
+        assert_eq!(map.unit_changes, 1);
+        // The first keyframe, at which this one is too, has stayed.
+        let off = world_to_camera(&map, 1).translation - pose.translation;
+        assert!(off.norm() < 1e-6, "{off}");
+        let (got, expected) = (link.information_in(&map), information(scale));
+        assert!((got - expected).norm() < 1e-9 * expected.norm());
     }
 }

@@ -780,13 +780,20 @@ pub(crate) fn unmapped_rays(
         .collect()
 }
 
-/// The sightings behind `(map index, descriptor index)` pairs, in order.
+/// The sightings behind `(map index, descriptor index)` pairs, in order. `depths` count
+/// only if the points, which are in one part of the map, have their place in metres.
 pub(crate) fn sightings(
     map: &WorldMap,
     descriptors: &Descriptors,
     depths: &[Option<FeatureDepth>],
     pairs: &[(usize, usize)],
 ) -> Vec<Sighting> {
+    let metric = |&(point, _): &(usize, usize)| map.is_metric(map.part_of_point(point));
+    let depths = if !depths.is_empty() && pairs.first().is_some_and(metric) {
+        depths
+    } else {
+        &[]
+    };
     pairs
         .iter()
         .map(|&(point, feature)| {

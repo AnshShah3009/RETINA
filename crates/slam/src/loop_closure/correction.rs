@@ -33,11 +33,13 @@ impl Before {
         }
     }
 
-    /// Bring `motions` up to date after the keyframes of `map` have been adjusted.
-    pub fn refined(&self, map: &WorldMap, motions: &mut [Similarity3<f64>]) {
+    /// Bring `motions` up to date after the keyframes of `map` have been adjusted, and its
+    /// scale by `unit` on top.
+    pub fn refined(&self, map: &WorldMap, motions: &mut [Similarity3<f64>], unit: &[f64]) {
         for (i, (motion, before)) in motions.iter_mut().zip(&self.nodes).enumerate() {
             let refined = to_node(&world_to_camera(map, i)).isometry;
-            *motion = Similarity3::from_isometry(refined, motion.scaling()) * before.inverse();
+            let scale = motion.scaling() * unit[i];
+            *motion = Similarity3::from_isometry(refined, scale) * before.inverse();
         }
     }
 }

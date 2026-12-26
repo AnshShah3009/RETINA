@@ -131,6 +131,11 @@ const LOCAL_BA_WINDOW: usize = 10;
 const MONO_LOCAL_BA_FACTOR: usize = 2;
 /// Levenberg-Marquardt iterations per local bundle adjustment.
 const LOCAL_BA_ITERATIONS: usize = 15;
+/// The first depth image of a map tells its unit of length if so many of the tracked
+/// points have a depth...
+const MIN_UNIT_POINTS: usize = 10;
+/// ...and most of them agree on the unit about so well (standard deviation of its logarithm).
+const MAX_UNIT_SPREAD: f64 = 0.25;
 /// Reprojection error (pixels) of a tracked map point in the final pose.
 const TRACK_INLIER_PX: f64 = 2.0;
 
@@ -286,7 +291,7 @@ impl Tracker {
     fn track<S: Storage<u8> + cv_core::StorageFactory<u8> + 'static>(
         &mut self,
         image: &Tensor<u8, S>,
-        depth: Option<Depth>,
+        mut depth: Option<Depth>,
         map: &mut WorldMap,
     ) -> Result<(Pose, Vec<usize>), String> {
         self.depth_refinement = DepthRefinement::NotRun;
@@ -329,7 +334,16 @@ impl Tracker {
             return self.start_map(&device, frame, depth.is_some(), map);
         }
 
-        let tracked = match self.track_against_map(&device, &frame, map) {
+        // The part of the map the camera was in.
+        let part = map.part_of_newest();
+        // Metres mean nothing in a map that was begun without depth.
+        let unusable = depth.is_some() && !map.is_metric(part);
+        let set_aside = unusable.then(|| std::mem::take(&mut frame.depths));
+        let tracked = self.track_against_map(&device, &frame, map);
+        if let Some(depths) = set_aside {
+            frame.depths = depths;
+        }
+        let mut tracked = match tracked {
             Ok(t) => t,
             Err(reason) => {
                 // Tracking loss is reported, not papered over. This used to
@@ -355,6 +369,22 @@ impl Tracker {
         };
         self.lost_frames = 0;
         self.init_reference = None;
+        if tracked.part != part {
+            // Its pose cannot be compared with that of this frame.
+            self.current_frame = None;
+        }
+        let mut unit_is_new = false;
+        if depth.is_some() && !map.is_metric(tracked.part) {
+            if let Some(metres) = metres_per_unit(&frame, &tracked, map) {
+                let motion = loop_closure::change_unit(map, tracked.part, metres);
+                tracked.pose = loop_closure::moved(&tracked.pose, &motion);
+                self.move_frames(&motion);
+                unit_is_new = true;
+            } else {
+                frame.depths.clear();
+                depth = None;
+            }
+        }
         frame.pose = tracked.pose;
         let was_tracking = self.state == TrackingState::Tracking;
         self.state = TrackingState::Tracking;
@@ -363,7 +393,8 @@ impl Tracker {
             _ => None,
         };
 
-        if needs_keyframe(&tracked, map, depth.is_none()) {
+        // The keyframe keeps the depth, which is how the map remembers its unit.
+        if unit_is_new || needs_keyframe(&tracked, map, depth.is_none()) {
             match depth {
                 Some(_) => {
                     let fresh = depth_points(&self.intrinsics, &frame, &tracked.query_indices);
@@ -512,14 +543,7 @@ impl Tracker {
     /// Follow the newest keyframe, which is the current frame, after a loop
     /// has moved it.
     pub(crate) fn apply_correction(&mut self, motion: &Similarity3<f64>, map: &WorldMap) {
-        for frame in [&mut self.current_frame, &mut self.last_frame] {
-            if let Some(f) = frame {
-                f.pose = loop_closure::moved(&f.pose, motion);
-            }
-        }
-        if let Some(v) = &mut self.velocity {
-            v.translation *= motion.scaling();
-        }
+        self.move_frames(motion);
         if let Some(kf) = map.keyframes.last() {
             let kf = kf.read().unwrap_or_else(|e| e.into_inner());
             let seen: Vec<usize> = kf
@@ -529,6 +553,18 @@ impl Tracker {
                 .map(|i| *i as usize)
                 .collect();
             self.remember_points(map, &seen);
+        }
+    }
+
+    /// Take the last frames along when the map around them moves.
+    fn move_frames(&mut self, motion: &Similarity3<f64>) {
+        for frame in [&mut self.current_frame, &mut self.last_frame] {
+            if let Some(f) = frame {
+                f.pose = loop_closure::moved(&f.pose, motion);
+            }
+        }
+        if let Some(v) = &mut self.velocity {
+            v.translation *= motion.scaling();
         }
     }
 
@@ -564,11 +600,7 @@ impl Tracker {
         if frame.descriptors.is_empty() {
             return Err("no features detected in the frame".to_string());
         }
-        let mut part = map
-            .keyframes
-            .len()
-            .checked_sub(1)
-            .map_or(0, |i| map.part_of(i));
+        let mut part = map.part_of_newest();
         let local = self.local_points(map).or_else(|| map.points_of(part));
         let near = self
             .predicted_pose()
@@ -871,6 +903,8 @@ impl Tracker {
         let created = add_keyframe(&frame, &empty, candidates, map);
         self.state = TrackingState::Tracking;
         self.init_reference = None;
+        // The last one is in another part of the map, if there is one.
+        self.current_frame = None;
         let pose = frame.pose;
         self.remember_points(map, &created);
         self.push_frame(frame);
@@ -993,6 +1027,11 @@ impl Tracker {
     ///   bundle adjustment as the monocular path then runs, with each new
     ///   point's depth as an extra residual so the keyframe cannot slide off
     ///   the measurement that placed it.
+    /// * Map begun without depth: the points this frame tracks tell how many
+    ///   metres its unit of length is. This part of the map becomes metric, with
+    ///   its first keyframe where it was, and the frame a keyframe. If fewer than
+    ///   ten points have a depth, or they do not agree, the depth is left out and
+    ///   the next frame with depth is asked.
     ///
     /// If the resource group is on a GPU, one dense ICP step then aligns the depth
     /// with that of the previous frame and refines the returned pose relative to
@@ -1064,9 +1103,11 @@ impl Tracker {
                 }
             };
 
-        // A failed refinement leaves the pose of the sparse tracking.
-        if let (Some(last_depth), Some(last_frame), None) =
-            (&last_depth, &self.last_frame, &self.lens)
+        // A failed refinement leaves the pose of the sparse tracking. The depths of the
+        // frame are gone if they are not in the unit of the map.
+        let depth_used = (self.current_frame.as_ref()).is_some_and(|f| !f.depths.is_empty());
+        if let (true, Some(last_depth), Some(last_frame), None) =
+            (depth_used, &last_depth, &self.last_frame, &self.lens)
         {
             self.depth_refinement =
                 match self.refine_pose_with_icp(&pose, &last_frame.pose, last_depth, &depth_cpu) {
@@ -1287,6 +1328,22 @@ fn fine_pose(
     let pose = &refined.pose;
     let rays = local_map::unmapped_rays(k, map, &frame.descriptors, &mapped, pose, part);
     local_map::refine_pose_with_rays(k, pose, expected, &seen, &rays, TRACK_INLIER_PX)
+}
+
+/// How many metres long the unit of the map around a tracked frame is, by the depths of
+/// the frame.
+fn metres_per_unit(
+    frame: &TrackingFrame<CpuStorage<u8>>,
+    tracked: &MapTrack,
+    map: &WorldMap,
+) -> Option<f64> {
+    let pairs = tracked.map_indices.iter().zip(&tracked.query_indices);
+    let ratio = |(&point, &feature): (&usize, &usize)| {
+        let metres = f64::from(frame.depths.get(feature).copied().flatten()?.z);
+        Some(metres / loop_closure::depth_from(map, &tracked.pose, point))
+    };
+    let (metres, spread, _) = loop_closure::common_ratio(pairs.filter_map(ratio), MIN_UNIT_POINTS)?;
+    (spread <= MAX_UNIT_SPREAD).then_some(metres)
 }
 
 /// Whether a tracked frame should become a keyframe.
