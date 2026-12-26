@@ -99,3 +99,23 @@ fn points_near_the_border_are_tracked_as_well_as_the_others() {
         assert!(edge.0 + edge.1 < 0.1, "{flow:?}: edge {edge:?}");
     }
 }
+
+#[test]
+fn windows_of_every_size_at_every_place() {
+    let frame = GrayImage::from_fn(40, 30, |x, y| Luma([(x * x * 7 + y * y * 5 + x * y) as u8]));
+    let places = [-1.0f32, 0.0, 0.5, 1.0, 14.25, 28.5, 29.0, 38.75, 39.0, 40.0];
+    let points: Vec<_> = places
+        .iter()
+        .flat_map(|&x| places.map(|y| (x, y)))
+        .collect();
+    for size in [1, 2, 3, 5, 7, 9, 15, 17, 31, 63] {
+        let method = LucasKanade::new().with_window_size(size);
+        let tracked = method.track_points(&frame, &frame, &points);
+        for (from, to) in points.iter().zip(tracked) {
+            if let Some(to) = to {
+                let moved = (to.0 - from.0).hypot(to.1 - from.1);
+                assert!(moved < 1e-3, "window {size}: {from:?} to {to:?}");
+            }
+        }
+    }
+}

@@ -10,6 +10,7 @@ pub use farneback::Farneback;
 
 use crate::{MotionField, Result};
 use cv_core::KeyPoint;
+use fearless_simd::{Level, Simd, dispatch, f32x8, prelude::*};
 use image::GrayImage;
 use nalgebra::{Matrix2, Vector2};
 use rayon::prelude::*;
@@ -75,9 +76,7 @@ impl LucasKanade {
         if !frames_match(prev_frame, next_frame) {
             return None;
         }
-        let prev_pyr = build_lk_pyramid(prev_frame, self.pyramid_levels, true);
-        let next_pyr = build_lk_pyramid(next_frame, self.pyramid_levels, false);
-        self.track_in_pyramids(&prev_pyr, &next_pyr, point)
+        self.track_points(prev_frame, next_frame, &[point])[0]
     }
 
     /// Bouguet's pyramidal LK for one feature on prebuilt pyramids.
@@ -98,11 +97,14 @@ impl LucasKanade {
     /// next frame was sampled at the fractional `p + flow + d`, so the
     /// fractional part of the point was lost: tracking against an identical
     /// frame moved (60.5, 60.5) and (60.75, 60.25) to (60, 60).
-    fn track_in_pyramids(
+    #[inline(always)]
+    fn track_in_pyramids<S: Simd>(
         &self,
+        simd: S,
         prev_pyr: &[LkLevel],
         next_pyr: &[LkLevel],
         point: (f32, f32),
+        patches: &mut Patches,
     ) -> Option<(f32, f32)> {
         let (px, py) = (f64::from(point.0), f64::from(point.1));
         let (w, h) = (prev_pyr[0].w as f64, prev_pyr[0].h as f64);
@@ -112,12 +114,11 @@ impl LucasKanade {
             return None;
         }
 
-        let mut patches = Patches::default();
         let mut g = Vector2::<f64>::zeros();
         for level in (0..prev_pyr.len()).rev() {
             let scale = 1.0 / (1u64 << level) as f64;
             let at = Vector2::new(px, py) * scale;
-            match self.track_level(&prev_pyr[level], &next_pyr[level], at, g, &mut patches) {
+            match self.track_level(simd, &prev_pyr[level], &next_pyr[level], at, g, patches) {
                 Some(found) => g = found,
                 None if level == 0 => return None,
                 None => {}
@@ -133,8 +134,11 @@ impl LucasKanade {
 
     /// The motion of the feature at `at` on one level, starting from the motion `g`.
     /// `None` if the two images share too little texture around it.
-    fn track_level(
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn track_level<S: Simd>(
         &self,
+        simd: S,
         prev: &LkLevel,
         next: &LkLevel,
         at: Vector2<f64>,
@@ -142,24 +146,16 @@ impl LucasKanade {
         patches: &mut Patches,
     ) -> Option<Vector2<f64>> {
         let r = (self.window_size / 2) as i64;
-        let least = (2 * r + 1).pow(2) as usize / LEAST_SHARE;
+        let least = ((2 * r + 1).pow(2) as usize / LEAST_SHARE).max(1);
         // The outermost pixels have no central difference.
         let window = Window::around(at, r, (prev.w, prev.h), 1);
         if window.area() < least {
             return None;
         }
-        let Patches {
-            image,
-            gx,
-            gy,
-            next: moved,
-        } = patches;
-        sample(&prev.img, prev.w, at, &window, image);
-        sample(&prev.gx, prev.w, at, &window, gx);
-        sample(&prev.gy, prev.w, at, &window, gy);
+        patches.sample(simd, prev, at, &window);
 
         let mut used = window;
-        let mut inverse = structure_inverse(gx, gy, &window, &used)?;
+        let mut inverse = patches.structure_inverse(simd, &window, &used)?;
         let mut motion = g;
         let mut last = Vector2::<f64>::zeros();
         for iteration in 0..self.max_iterations {
@@ -169,11 +165,10 @@ impl LucasKanade {
                 return None;
             }
             if seen != used {
-                inverse = structure_inverse(gx, gy, &window, &seen)?;
+                inverse = patches.structure_inverse(simd, &window, &seen)?;
                 used = seen;
             }
-            sample(&next.img, next.w, there, &used, moved);
-            let delta = inverse * mismatch(image, gx, gy, &window, moved, &used);
+            let delta = inverse * patches.mismatch(simd, &window, next, there, &used);
             motion += delta;
             if delta.norm_squared() < f64::from(self.epsilon).powi(2) {
                 break;
@@ -254,8 +249,7 @@ impl LucasKanade {
 
     /// Track multiple points.
     ///
-    /// Both pyramids (and the previous frame's gradients) are built once for the
-    /// whole batch, not once per point.
+    /// Both pyramids are built once for the whole batch, not once per point.
     pub fn track_points(
         &self,
         prev_frame: &GrayImage,
@@ -271,11 +265,16 @@ impl LucasKanade {
         if !frames_match(prev_frame, next_frame) {
             return vec![None; points.len()];
         }
-        let prev_pyr = build_lk_pyramid(prev_frame, self.pyramid_levels, true);
-        let next_pyr = build_lk_pyramid(next_frame, self.pyramid_levels, false);
+        let prev_pyr = build_lk_pyramid(prev_frame, self.pyramid_levels);
+        let next_pyr = build_lk_pyramid(next_frame, self.pyramid_levels);
+        let level = Level::new();
         points
             .par_iter()
-            .map(|&p| self.track_in_pyramids(&prev_pyr, &next_pyr, p))
+            .map_init(Patches::default, |patches, &p| {
+                dispatch!(level, simd => {
+                 self.track_in_pyramids(simd, &prev_pyr, &next_pyr, p, patches)
+                })
+            })
             .collect()
     }
 
@@ -327,38 +326,11 @@ fn compute_temporal_gradient(prev: &GrayImage, next: &GrayImage, x: u32, y: u32)
     next.get_pixel(x, y)[0] as f32 - prev.get_pixel(x, y)[0] as f32
 }
 
-/// One pyramid level in f32: intensities plus (for the previous frame) the
-/// central-difference gradients, computed once per call and sampled bilinearly.
+/// One pyramid level in f32.
 struct LkLevel {
     w: usize,
     h: usize,
     img: Vec<f32>,
-    gx: Vec<f32>,
-    gy: Vec<f32>,
-}
-
-impl LkLevel {
-    fn new(w: usize, h: usize, img: Vec<f32>, with_gradients: bool) -> Self {
-        let (mut gx, mut gy) = (Vec::new(), Vec::new());
-        if with_gradients {
-            gx = vec![0.0; w * h];
-            gy = vec![0.0; w * h];
-            for y in 0..h {
-                let (ym, yp) = (y.saturating_sub(1), (y + 1).min(h - 1));
-                for x in 0..w {
-                    let (xm, xp) = (x.saturating_sub(1), (x + 1).min(w - 1));
-                    // Scharr's filter, as in OpenCV: a central difference, smoothed
-                    // across.
-                    let at = |x: usize, y: usize| img[y * w + x];
-                    gx[y * w + x] = (at(xp, y) - at(xm, y)) * (10.0 / 32.0)
-                        + (at(xp, ym) - at(xm, ym) + at(xp, yp) - at(xm, yp)) * (3.0 / 32.0);
-                    gy[y * w + x] = (at(x, yp) - at(x, ym)) * (10.0 / 32.0)
-                        + (at(xm, yp) - at(xm, ym) + at(xp, yp) - at(xp, ym)) * (3.0 / 32.0);
-                }
-            }
-        }
-        Self { w, h, img, gx, gy }
-    }
 }
 
 /// A point is tracked by at least one in this many pixels of its window. In a corner
@@ -404,106 +376,230 @@ impl Window {
         self.columns() * (self.y.1 - self.y.0 + 1).max(0) as usize
     }
 
-    /// The rows of `part` in a patch that was sampled for this window.
-    fn rows<'a>(&self, patch: &'a [f32], part: &Self) -> impl Iterator<Item = &'a [f32]> {
-        let (left, columns) = ((part.x.0 - self.x.0) as usize, part.columns());
-        patch
-            .chunks_exact(self.columns())
-            .skip((part.y.0 - self.y.0) as usize)
-            .take((part.y.1 - part.y.0 + 1) as usize)
-            .map(move |row| &row[left..left + columns])
+    /// Where the rows of `part` start in a patch that was sampled for this window.
+    #[inline(always)]
+    fn starts(&self, part: &Self) -> std::iter::StepBy<std::ops::Range<usize>> {
+        let (stride, left) = (self.columns(), (part.x.0 - self.x.0) as usize);
+        let top = (part.y.0 - self.y.0) as usize;
+        let rows = (part.y.1 - part.y.0 + 1) as usize;
+        (top * stride + left..(top + rows) * stride).step_by(stride)
     }
 }
 
-/// Samples of the windows of a point, kept to reuse their memory.
+const LANES: usize = 8;
+
+/// The blocks of [`LANES`] columns that cover a row: where each starts, and how many of
+/// its columns the block before it had already. A row of less than one block is one
+/// block that reaches beyond it.
+#[inline(always)]
+fn blocks(columns: usize) -> impl Iterator<Item = (usize, usize)> {
+    let last = columns.saturating_sub(LANES);
+    (0..columns).step_by(LANES).map(
+        #[inline(always)]
+        move |start| (start.min(last), start.saturating_sub(last)),
+    )
+}
+
+/// A block of a row, with zeros beyond its end.
+#[inline(always)]
+fn load<S: Simd>(simd: S, row: &[f32], start: usize) -> f32x8<S> {
+    if let Some(block) = row.get(start..start + LANES) {
+        return f32x8::from_slice(simd, block);
+    }
+    let mut block = [0.0; LANES];
+    block[..row.len()].copy_from_slice(row);
+    f32x8::from_slice(simd, &block)
+}
+
+#[inline(always)]
+fn store<S: Simd>(block: f32x8<S>, row: &mut [f32], start: usize) {
+    if let Some(row) = row.get_mut(start..start + LANES) {
+        return block.store_slice(row);
+    }
+    let mut values = [0.0; LANES];
+    block.store_slice(&mut values);
+    let columns = row.len();
+    row.copy_from_slice(&values[..columns]);
+}
+
+/// 0 for the first `seen` lanes of a block, 1 for the others.
+#[inline(always)]
+fn unseen<S: Simd>(simd: S, seen: usize) -> f32x8<S> {
+    const STEP: [f32; 2 * LANES] = {
+        let mut step = [0.0; 2 * LANES];
+        let mut lane = LANES;
+        while lane < 2 * LANES {
+            step[lane] = 1.0;
+            lane += 1;
+        }
+        step
+    };
+    f32x8::from_slice(simd, &STEP[LANES - seen..2 * LANES - seen])
+}
+
+/// Bilinear samples around a point at whole pixel offsets, which therefore all have
+/// the same four weights.
+struct Bilinear<'a> {
+    level: &'a LkLevel,
+    x: i64,
+    y: i64,
+    weights: [f32; 4],
+}
+
+impl<'a> Bilinear<'a> {
+    #[inline(always)]
+    fn new(level: &'a LkLevel, at: Vector2<f64>) -> Self {
+        let (x, y) = (at.x.floor(), at.y.floor());
+        let (ax, ay) = ((at.x - x) as f32, (at.y - y) as f32);
+        Self {
+            level,
+            x: x as i64,
+            y: y as i64,
+            weights: [
+                (1.0 - ax) * (1.0 - ay),
+                ax * (1.0 - ay),
+                (1.0 - ax) * ay,
+                ax * ay,
+            ],
+        }
+    }
+
+    /// The four pixels that belong to each weight, for the row `dy` of a window.
+    #[inline(always)]
+    fn row(&self, dy: i64, window: &Window) -> [&'a [f32]; 4] {
+        let (w, columns) = (self.level.w, window.columns());
+        let first = (self.y + dy) as usize * w + (self.x + window.x.0) as usize;
+        let above = &self.level.img[first..=first + columns];
+        let below = &self.level.img[first + w..=first + w + columns];
+        [
+            &above[..columns],
+            &above[1..],
+            &below[..columns],
+            &below[1..],
+        ]
+    }
+
+    #[inline(always)]
+    fn block<S: Simd>(&self, simd: S, [a, b, c, d]: [&[f32]; 4], start: usize) -> f32x8<S> {
+        load(simd, a, start) * self.weights[0]
+            + load(simd, b, start) * self.weights[1]
+            + load(simd, c, start) * self.weights[2]
+            + load(simd, d, start) * self.weights[3]
+    }
+}
+
+/// Samples of the window of a point in the previous frame. Kept to reuse the memory.
 #[derive(Default)]
 struct Patches {
+    /// The window with one more pixel on every side.
+    wide: Vec<f32>,
     image: Vec<f32>,
     gx: Vec<f32>,
     gy: Vec<f32>,
-    next: Vec<f32>,
 }
 
-/// Bilinear samples of `map` at `at` plus each offset of `window`. The offsets are
-/// whole pixels, so all samples have the same four weights.
-fn sample(map: &[f32], w: usize, at: Vector2<f64>, window: &Window, out: &mut Vec<f32>) {
-    let (x, y) = (at.x.floor(), at.y.floor());
-    let (ax, ay) = ((at.x - x) as f32, (at.y - y) as f32);
-    let weights = [
-        (1.0 - ax) * (1.0 - ay),
-        ax * (1.0 - ay),
-        (1.0 - ax) * ay,
-        ax * ay,
-    ];
-    let (left, columns) = ((x as i64 + window.x.0) as usize, window.columns());
-    out.clear();
-    for dy in window.y.0..=window.y.1 {
-        let row = (y as i64 + dy) as usize * w + left;
-        let above = &map[row..=row + columns];
-        let below = &map[row + w..=row + w + columns];
-        let pairs = above.windows(2).zip(below.windows(2));
-        out.extend(pairs.map(|(a, b)| {
-            a[0] * weights[0] + a[1] * weights[1] + b[0] * weights[2] + b[1] * weights[3]
-        }));
-    }
-}
+impl Patches {
+    /// Sample the image, and its gradients with Scharr's filter as in OpenCV: a
+    /// central difference, smoothed across.
+    #[inline(always)]
+    fn sample<S: Simd>(&mut self, simd: S, level: &LkLevel, at: Vector2<f64>, window: &Window) {
+        let wide = Window {
+            x: (window.x.0 - 1, window.x.1 + 1),
+            y: (window.y.0 - 1, window.y.1 + 1),
+        };
+        let bilinear = Bilinear::new(level, at);
+        let stride = wide.columns();
+        self.wide.resize(wide.area(), 0.0);
+        for (dy, out) in (wide.y.0..).zip(self.wide.chunks_exact_mut(stride)) {
+            let row = bilinear.row(dy, &wide);
+            for (start, _) in blocks(stride) {
+                store(bilinear.block(simd, row, start), out, start);
+            }
+        }
 
-/// The inverse of the structure tensor over the pixels `part` of a window, `None`
-/// where the gradients have no two directions.
-fn structure_inverse(
-    gx: &[f32],
-    gy: &[f32],
-    window: &Window,
-    part: &Window,
-) -> Option<Matrix2<f64>> {
-    let mut sums = [0.0f64; 3];
-    for (gx, gy) in window.rows(gx, part).zip(window.rows(gy, part)) {
-        let row = row_sums(gx.iter().zip(gy).map(|(&x, &y)| [x * x, x * y, y * y]));
-        for (sum, row) in sums.iter_mut().zip(row) {
-            *sum += f64::from(row);
+        let columns = window.columns();
+        for patch in [&mut self.image, &mut self.gx, &mut self.gy] {
+            patch.resize(window.area(), 0.0);
+        }
+        let gradients = self.gx.chunks_exact_mut(columns);
+        let gradients = gradients.zip(self.gy.chunks_exact_mut(columns));
+        let rows = self.image.chunks_exact_mut(columns).zip(gradients);
+        for ((image, (gx, gy)), wide) in rows.zip(self.wide.windows(3 * stride).step_by(stride)) {
+            let (up, rest) = wide.split_at(stride);
+            let (middle, down) = rest.split_at(stride);
+            image.copy_from_slice(&middle[1..][..columns]);
+            for (start, _) in blocks(columns) {
+                let falling = load(simd, &down[2..], start) - load(simd, &up[..columns], start);
+                let rising = load(simd, &up[2..], start) - load(simd, &down[..columns], start);
+                let across =
+                    load(simd, &middle[2..], start) - load(simd, &middle[..columns], start);
+                let along = load(simd, &down[1..][..columns], start)
+                    - load(simd, &up[1..][..columns], start);
+                let (near, far) = (10.0 / 32.0, 3.0 / 32.0);
+                store(across * near + (falling + rising) * far, gx, start);
+                store(along * near + (falling - rising) * far, gy, start);
+            }
         }
     }
-    let [xx, xy, yy] = sums;
-    // The smaller eigenvalue.
-    let least = (xx + yy - ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt()) / 2.0;
-    if least.is_nan() || least < 1e-4 {
-        return None;
-    }
-    Matrix2::new(xx, xy, xy, yy).try_inverse()
-}
 
-/// The gradients times what the previous frame has more than the next, summed over
-/// the pixels `part` of a window. `next` is sampled for `part` only.
-fn mismatch(
-    image: &[f32],
-    gx: &[f32],
-    gy: &[f32],
-    window: &Window,
-    next: &[f32],
-    part: &Window,
-) -> Vector2<f64> {
-    let mut sum = Vector2::<f64>::zeros();
-    let gradients = window.rows(gx, part).zip(window.rows(gy, part));
-    let images = window.rows(image, part).zip(part.rows(next, part));
-    for ((gx, gy), (image, next)) in gradients.zip(images) {
-        let row = row_sums(gx.iter().zip(gy).zip(image.iter().zip(next)).map(
-            |((&x, &y), (&image, &next))| {
-                let less = image - next;
-                [x * less, y * less]
-            },
-        ));
-        sum += Vector2::new(f64::from(row[0]), f64::from(row[1]));
-    }
-    sum
-}
-
-fn row_sums<const N: usize>(terms: impl Iterator<Item = [f32; N]>) -> [f32; N] {
-    terms.fold([0.0; N], |mut sums, terms| {
-        for (sum, term) in sums.iter_mut().zip(terms) {
-            *sum += term;
+    /// The inverse of the structure tensor over the pixels `part` of the window, `None`
+    /// where the gradients have no two directions.
+    #[inline(always)]
+    fn structure_inverse<S: Simd>(
+        &self,
+        simd: S,
+        window: &Window,
+        part: &Window,
+    ) -> Option<Matrix2<f64>> {
+        let columns = part.columns();
+        let [mut xx, mut xy, mut yy] = [f32x8::splat(simd, 0.0); 3];
+        for row in window.starts(part) {
+            let (gx, gy) = (&self.gx[row..][..columns], &self.gy[row..][..columns]);
+            for (start, seen) in blocks(columns) {
+                let (x, y) = (load(simd, gx, start), load(simd, gy, start));
+                let new = unseen(simd, seen);
+                xx += x * x * new;
+                xy += x * y * new;
+                yy += y * y * new;
+            }
         }
-        sums
-    })
+        let (xx, xy, yy) = (xx.reduce_sum(), xy.reduce_sum(), yy.reduce_sum());
+        let (xx, xy, yy) = (f64::from(xx), f64::from(xy), f64::from(yy));
+        // The smaller eigenvalue.
+        let least = (xx + yy - ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt()) / 2.0;
+        if least.is_nan() || least < 1e-4 {
+            return None;
+        }
+        Matrix2::new(xx, xy, xy, yy).try_inverse()
+    }
+
+    /// The gradients times what the previous frame has more than the next, summed over
+    /// the pixels `part` of the window. The point is `at` in the next frame.
+    #[inline(always)]
+    fn mismatch<S: Simd>(
+        &self,
+        simd: S,
+        window: &Window,
+        next: &LkLevel,
+        at: Vector2<f64>,
+        part: &Window,
+    ) -> Vector2<f64> {
+        let bilinear = Bilinear::new(next, at);
+        let columns = part.columns();
+        let [mut sum_x, mut sum_y] = [f32x8::splat(simd, 0.0); 2];
+        for (dy, row) in (part.y.0..).zip(window.starts(part)) {
+            let moved = bilinear.row(dy, part);
+            let (gx, gy) = (&self.gx[row..][..columns], &self.gy[row..][..columns]);
+            let image = &self.image[row..][..columns];
+            for (start, seen) in blocks(columns) {
+                let less = load(simd, image, start) - bilinear.block(simd, moved, start);
+                let less = less * unseen(simd, seen);
+                sum_x += load(simd, gx, start) * less;
+                sum_y += load(simd, gy, start) * less;
+            }
+        }
+        Vector2::new(sum_x.reduce_sum().into(), sum_y.reduce_sum().into())
+    }
 }
 
 /// OpenCV-style `pyrDown`: 5-tap binomial `[1 4 6 4 1] / 16` blur with
@@ -569,14 +665,14 @@ fn frames_match(prev_frame: &GrayImage, next_frame: &GrayImage) -> bool {
 }
 
 /// Build an f32 Gaussian pyramid, level 0 = finest.
-fn build_lk_pyramid(img: &GrayImage, levels: usize, with_gradients: bool) -> Vec<LkLevel> {
+fn build_lk_pyramid(img: &GrayImage, levels: usize) -> Vec<LkLevel> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let base: Vec<f32> = img.as_raw().iter().map(|&v| v as f32).collect();
-    let mut pyr = vec![LkLevel::new(w, h, base, with_gradients)];
+    let mut pyr = vec![LkLevel { w, h, img: base }];
     for _ in 1..levels.max(1) {
         let last = pyr.last().unwrap();
         let (img, nw, nh) = pyr_down(&last.img, last.w, last.h);
-        pyr.push(LkLevel::new(nw, nh, img, with_gradients));
+        pyr.push(LkLevel { w: nw, h: nh, img });
     }
     pyr
 }
