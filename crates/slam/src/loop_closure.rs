@@ -154,7 +154,7 @@ pub struct LoopClosure {
     /// Map points that agree with the pose of `keyframe` seen from `matched`.
     pub inliers: usize,
     /// How far the newest keyframe of the map moved: old world coordinates to new ones.
-    /// Its scale differs from one only in a monocular map.
+    /// Its scale differs from one only if some of the map was made without depth.
     pub correction: Similarity3<f64>,
     /// Points of the newer part of the map that were merged into the older.
     pub merged_points: usize,
@@ -402,7 +402,7 @@ impl LoopCloser {
         map: &mut WorldMap,
     ) -> Option<LoopClosure> {
         let k = tracker.intrinsics;
-        let (motion, closure) = correction.apply(&k, map);
+        let (motion, closure) = correction.apply(&k, map, tracker.keyframe);
         tracker.apply_correction(&motion, map);
         self.closures.extend(closure.clone());
         closure

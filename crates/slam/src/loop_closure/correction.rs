@@ -123,8 +123,8 @@ impl Correction {
         self.keyframes.len()
     }
 
-    /// Correct `map`, from which the copy was made. Returns the motion of its newest
-    /// keyframe, and the loop.
+    /// Correct `map`, from which the copy was made. Returns the motion of the keyframe
+    /// `current`, and the loop.
     ///
     /// What has been adjusted since keeps that on top of the correction. A keyframe that
     /// has been added follows the last one of its part that the copy had, and a new point
@@ -133,6 +133,7 @@ impl Correction {
         self,
         k: &CameraIntrinsics,
         map: &mut WorldMap,
+        current: usize,
     ) -> (Similarity3<f64>, Option<LoopClosure>) {
         let known = self.keyframes.len();
         let mut motions = Vec::with_capacity(map.keyframes.len());
@@ -171,11 +172,12 @@ impl Correction {
             };
         }
 
-        let motion = motions.last().copied().unwrap_or(Similarity3::identity());
+        let of = |motion: Option<&Similarity3<f64>>| motion.copied().unwrap_or_default();
+        let newest = of(motions.last());
         let closure = self
             .closed
-            .map(|closed| closed.link_in(k, map, &now_at, known, motion));
-        (motion, closure)
+            .map(|closed| closed.link_in(k, map, &now_at, known, newest));
+        (of(motions.get(current)), closure)
     }
 }
 
@@ -254,7 +256,7 @@ mod tests {
     fn correct(map: &mut WorldMap, motion: Similarity3<f64>) {
         let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
         let before = Before::new(map);
-        Correction::new(before, map, vec![motion], None).apply(&k, map);
+        Correction::new(before, map, vec![motion], None).apply(&k, map, 0);
     }
 
     /// A frame next to a keyframe goes where the similarity takes it, to the last digits

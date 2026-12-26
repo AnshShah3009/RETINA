@@ -63,7 +63,7 @@ pub struct Place {
     pub part: usize,
 }
 
-/// Where a frame was, seen from the newest keyframe of its time. The keyframe
+/// Where a frame was, seen from a keyframe of the same place. The keyframe
 /// moves when the map is adjusted, and takes the frame along.
 struct FramePlace {
     keyframe: Weak<RwLock<KeyFrame>>,
@@ -160,7 +160,7 @@ impl Slam {
     ) -> Result<(Pose, Vec<usize>), String> {
         let tracked = tracked.map(|tracked| self.close_loop(tracked));
         let place = tracked.as_ref().ok().and_then(|(pose, _)| {
-            let keyframe = self.map.keyframes.last()?;
+            let keyframe = self.map.keyframes.get(self.tracker.keyframe)?;
             Some(FramePlace::new(keyframe, pose))
         });
         self.frames.push(place);

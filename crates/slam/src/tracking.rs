@@ -85,6 +85,9 @@ const KEYFRAME_TRACKED_RATIO: f64 = 0.6;
 const KEYFRAME_BASELINE_RATIO: f64 = 0.1;
 /// ...or has turned more than this many degrees away from it.
 const KEYFRAME_ROTATION_DEG: f64 = 10.0;
+/// So many of the keyframes that share the most points with a frame are asked, besides the
+/// last one, whether they show the same already.
+const KEYFRAMES_ASKED: usize = 5;
 /// A monocular keyframe is inserted when the camera has moved more than this
 /// fraction of the median depth...
 const MONO_KEYFRAME_BASELINE_RATIO: f64 = 0.08;
@@ -198,6 +201,9 @@ pub struct Tracker {
     /// refinement on a GPU ([`Tracker::depth_refinement`]) does not know lenses and is
     /// left out.
     pub lens: Option<Lens>,
+    /// A keyframe of the place where the camera is, by its index in the map: the newest one,
+    /// unless the camera has come back to where it needs no new one.
+    pub(crate) keyframe: usize,
     /// Frames without a pose since the last one with.
     lost_frames: usize,
     /// The map points of the last tracked frame.
@@ -254,6 +260,7 @@ impl Tracker {
             depth_noise: 0.025,
             restart_after: None,
             lens: None,
+            keyframe: 0,
             lost_frames: 0,
             tracked_points: Vec::new(),
         }
@@ -394,7 +401,9 @@ impl Tracker {
         };
 
         // The keyframe keeps the depth, which is how the map remembers its unit.
-        if unit_is_new || needs_keyframe(&tracked, map, depth.is_none()) {
+        let known = same_view(&tracked, map, depth.is_none()).filter(|_| !unit_is_new);
+        self.keyframe = known.unwrap_or(map.keyframes.len());
+        if known.is_none() {
             match depth {
                 Some(_) => {
                     let fresh = depth_points(&self.intrinsics, &frame, &tracked.query_indices);
@@ -480,6 +489,7 @@ impl Tracker {
         };
         if started.is_ok() {
             self.lost_frames = 0;
+            self.keyframe = map.keyframes.len() - 1;
         }
         started
     }
@@ -540,11 +550,10 @@ impl Tracker {
             .extend(indices.iter().filter_map(|&i| map.points.get(i).cloned()));
     }
 
-    /// Follow the newest keyframe, which is the current frame, after a loop
-    /// has moved it.
+    /// Follow [`Self::keyframe`] after a loop has moved it.
     pub(crate) fn apply_correction(&mut self, motion: &Similarity3<f64>, map: &WorldMap) {
         self.move_frames(motion);
-        if let Some(kf) = map.keyframes.last() {
+        if let Some(kf) = map.keyframes.get(self.keyframe) {
             let kf = kf.read().unwrap_or_else(|e| e.into_inner());
             let seen: Vec<usize> = kf
                 .map_points
@@ -1346,10 +1355,30 @@ fn metres_per_unit(
     (spread <= MAX_UNIT_SPREAD).then_some(metres)
 }
 
-/// Whether a tracked frame should become a keyframe.
+/// The keyframe that shows the same as a tracked frame: the last one, or else one of the
+/// [`KEYFRAMES_ASKED`] that share the most points with it. Without one, the frame should
+/// become a keyframe.
+///
+/// This used to ask the last one only, so that a camera moving to and fro before a
+/// mapped scene left keyframes for ever, and every frame took longer than the one before.
+fn same_view(tracked: &MapTrack, map: &WorldMap, monocular: bool) -> Option<usize> {
+    let last = map.keyframes.len().checked_sub(1)?;
+    // The camera was found in another part of the map than it was in.
+    if map.part_of(last) != tracked.part {
+        return None;
+    }
+    let shows_it = |kf: &usize| !is_far_from(*kf, tracked, map, monocular);
+    Some(last).filter(shows_it).or_else(|| {
+        local_map::keyframes_that_see(map, &tracked.map_indices, KEYFRAMES_ASKED)
+            .into_iter()
+            .find(shows_it)
+    })
+}
+
+/// Whether a tracked frame shows too much that keyframe `keyframe` does not.
 ///
 /// RGB-D: when it keeps fewer than [`KEYFRAME_TRACKED_RATIO`] of the
-/// established map points the last keyframe observes, or has moved [`KEYFRAME_BASELINE_RATIO`] of the
+/// established map points the keyframe observes, or has moved [`KEYFRAME_BASELINE_RATIO`] of the
 /// scene depth or turned [`KEYFRAME_ROTATION_DEG`] away from it. This used to
 /// be the tracked-ratio test alone, against a tracked set that a global
 /// descriptor match kept small (~20-25% of a keyframe's points), so every
@@ -1358,16 +1387,10 @@ fn metres_per_unit(
 /// Monocular: the same idea with a stricter ratio and baseline (a keyframe is
 /// also where the map grows, so it must come before the tracked set thins
 /// out). Closer than [`MONO_KEYFRAME_MIN_BASELINE_RATIO`] only if most points are
-/// gone: without parallax nothing can be triangulated against the last keyframe.
-///
-/// Always when the camera was found in another part of the map than the last
-/// keyframe is in.
-fn needs_keyframe(tracked: &MapTrack, map: &WorldMap, monocular: bool) -> bool {
+/// gone: without parallax nothing can be triangulated against the keyframe.
+fn is_far_from(keyframe: usize, tracked: &MapTrack, map: &WorldMap, monocular: bool) -> bool {
     let (pose, n_tracked) = (&tracked.pose, tracked.map_indices.len());
-    if (map.keyframes.len().checked_sub(1)).is_some_and(|last| map.part_of(last) != tracked.part) {
-        return true;
-    }
-    let Some(d) = local_map::distance_to_last_keyframe(map, pose) else {
+    let Some(d) = local_map::distance_to_keyframe(map, keyframe, pose) else {
         return !monocular;
     };
     let tracked = n_tracked as f64;

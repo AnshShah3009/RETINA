@@ -860,10 +860,28 @@ pub(crate) fn keyframe_median_depth(map: &WorldMap, kf_index: usize) -> Option<f
     Some(depths[depths.len() / 2])
 }
 
-/// How far a tracked frame has moved from the last keyframe, and how much of
-/// that keyframe's map it still tracks.
+/// The `most` keyframes that see the largest number of `points`, best first.
+pub(crate) fn keyframes_that_see(map: &WorldMap, points: &[usize], most: usize) -> Vec<usize> {
+    let mut votes = vec![0usize; map.keyframes.len()];
+    for &i in points {
+        for &(kf, _) in &read_point(map, i).observations {
+            if let Some(v) = votes.get_mut(kf as usize) {
+                *v += 1;
+            }
+        }
+    }
+    let mut seeing: Vec<usize> = (0..votes.len())
+        .filter(|&i| votes[i] >= MIN_LOCAL_VOTES)
+        .collect();
+    seeing.sort_by_key(|&i| std::cmp::Reverse((votes[i], i)));
+    seeing.truncate(most);
+    seeing
+}
+
+/// How far a tracked frame has moved from a keyframe, and how much of that
+/// keyframe's map there is to track.
 pub(crate) struct KeyframeDistance {
-    /// Established map points the last keyframe observes: those seen by at
+    /// Established map points the keyframe observes: those seen by at
     /// least one other keyframe too (ORB-SLAM's reference count). A point a
     /// keyframe has just back-projected from depth has not yet been matched
     /// in any other view, and many never will be (weak corners, the same
@@ -871,17 +889,21 @@ pub(crate) struct KeyframeDistance {
     /// tracked frame look like it lost most of the map. If the keyframe has
     /// none (the first one), every point it observes counts.
     pub reference: usize,
-    /// Camera-centre distance to the last keyframe over its median scene
+    /// Camera-centre distance to the keyframe over its median scene
     /// depth: scale-free, so the same policy works for monocular maps.
     pub baseline_ratio: f64,
-    /// Rotation from the last keyframe, degrees.
+    /// Rotation from the keyframe, degrees.
     pub rotation_deg: f64,
 }
 
-pub(crate) fn distance_to_last_keyframe(map: &WorldMap, pose: &Pose) -> Option<KeyframeDistance> {
-    let last = map.keyframes.len().checked_sub(1)?;
-    let median = keyframe_median_depth(map, last)?;
-    let kf = map.keyframes[last]
+/// `None` if the keyframe has no map points.
+pub(crate) fn distance_to_keyframe(
+    map: &WorldMap,
+    keyframe: usize,
+    pose: &Pose,
+) -> Option<KeyframeDistance> {
+    let median = keyframe_median_depth(map, keyframe)?;
+    let kf = map.keyframes[keyframe]
         .read()
         .unwrap_or_else(|e| e.into_inner());
     let ids: Vec<u64> = kf.map_points.iter().flatten().copied().collect();

@@ -652,6 +652,55 @@ fn the_last_frame_is_forgotten_when_the_part_of_the_map_changes() {
     assert_eq!(part(2..3), (Some(0), true));
 }
 
+/// A camera that goes to and fro before the same wall. Once it has seen all of it, no more
+/// keyframes are needed, and what it returns stays as good.
+fn no_more_keyframes_of_a_known_place(with_depth: bool, align: Alignment, tolerance: f64) {
+    const PASSES: usize = 10;
+    let there = short_walk();
+    let n = there.frames.len();
+    let mut seq = Sequence {
+        frames: Vec::new(),
+        truth: Vec::new(),
+    };
+    for pass in 0..PASSES {
+        for i in 0..n {
+            let i = if pass % 2 == 0 { i } else { n - 1 - i };
+            seq.frames.push(there.frames[i].clone());
+            seq.truth.push(there.truth[i]);
+        }
+    }
+    let run = with_some_depth(&seq, false, |_| with_depth);
+    // Without depth, the map begins as soon as there is some parallax.
+    let begun = run.poses.iter().position(Option::is_some).expect("no map");
+    assert!(begun < 10, "{begun}");
+    let lost: Vec<usize> = (begun..run.poses.len())
+        .filter(|&i| run.poses[i].is_none())
+        .collect();
+    assert!(lost.is_empty(), "{lost:?}");
+    let after = |passes: usize| {
+        let made = |&&i: &&usize| i < passes * n;
+        run.keyframe_of.iter().filter(made).count()
+    };
+    let counts: Vec<usize> = (1..=PASSES).map(after).collect();
+    let (found, truth): (Vec<Pose>, Vec<Pose>) = (run.slam.trajectory().iter().zip(&seq.truth))
+        .filter_map(|(p, truth)| Some((p.as_ref()?.world_to_camera.inverse(), *truth)))
+        .unzip();
+    let off = error(&found, &truth, align);
+    println!("keyframes after each pass: {counts:?}, {off} m");
+    assert!(4 * counts[PASSES - 1] <= 5 * counts[1], "{counts:?}");
+    assert!(off < tolerance, "{off} m");
+}
+
+#[test]
+fn an_rgbd_camera_makes_no_more_keyframes_of_a_known_place() {
+    no_more_keyframes_of_a_known_place(true, Alignment::None, 0.01);
+}
+
+#[test]
+fn a_monocular_camera_makes_no_more_keyframes_of_a_known_place() {
+    no_more_keyframes_of_a_known_place(false, Alignment::Sim3, 0.02);
+}
+
 /// A tracker that has to find its way back into the map can be had too.
 #[test]
 fn no_new_map_is_made_if_that_is_turned_off() {
