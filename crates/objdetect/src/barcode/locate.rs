@@ -15,8 +15,10 @@ pub(super) struct Level<'a> {
     scale: f64,
 }
 
-/// Smallest side of a pyramid level in pixels.
-const SMALLEST_LEVEL: usize = 48;
+/// Least width and height of a pyramid level in pixels, whichever is which:
+/// hardly more than the smallest region, so that a low strip with wide bars
+/// is halved as often as they need it.
+const SMALLEST_LEVEL: (usize, usize) = (48, 8);
 
 impl<'a> Level<'a> {
     /// The image and its halvings, the largest first.
@@ -35,7 +37,8 @@ impl<'a> Level<'a> {
 
     fn halved(&self) -> Option<Self> {
         let (width, height) = (self.width / 2, self.height / 2);
-        if width.min(height) < SMALLEST_LEVEL {
+        let (long, short) = SMALLEST_LEVEL;
+        if width.max(height) < long || width.min(height) < short {
             return None;
         }
         let mut data = vec![0u8; width * height];

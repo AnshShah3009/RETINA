@@ -219,10 +219,20 @@ const BLOCK: usize = 16;
 /// Least step of an edge in grey levels.
 const LEAST_STEP: f32 = 5.0;
 
+/// Where in a change from light to dark, or back, its edge is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Place {
+    /// Half way between both extremes: right when blur has merged bars.
+    Middle,
+    /// At the step next to the dark extreme: right when the ground around a
+    /// label is lighter than its quiet zone.
+    Dark,
+}
+
 /// Places where a profile changes between light and dark, the first one from
 /// light to dark, then in turn. A change counts when it is at least `share`
 /// of the contrast around it.
-pub(super) fn edges(profile: &[f32], share: f32) -> Vec<f32> {
+pub(super) fn edges(profile: &[f32], share: f32, place: Place) -> Vec<f32> {
     let blocks: Vec<(f32, f32)> = profile
         .chunks(BLOCK)
         .map(|b| {
@@ -258,22 +268,45 @@ pub(super) fn edges(profile: &[f32], share: f32) -> Vec<f32> {
     turns.push(top);
     turns
         .windows(2)
-        .map(|t| crossing(&profile[t[0]..=t[1]]) + t[0] as f32)
+        .map(|t| {
+            let run = &profile[t[0]..=t[1]];
+            let at = match place {
+                Place::Middle => middle(run) as usize,
+                Place::Dark => {
+                    let dark = t[usize::from(profile[t[1]] < profile[t[0]])];
+                    step_at_dark(run, steps[dark / BLOCK])
+                }
+            };
+            // An extreme may be far off where the light changes slowly, so
+            // the middle is taken again between what is near the edge.
+            let from = at.saturating_sub(AROUND);
+            middle(&run[from..run.len().min(at + AROUND + 2)]) + (t[0] + from) as f32
+        })
         .collect()
 }
 
 /// Samples around an edge that show the light and the dark level next to it.
 const AROUND: usize = 10;
 
-/// Where a run from one extreme to the other passes the middle. An extreme
-/// may be far off where the light changes slowly, so the middle is taken
-/// again between what is near the edge.
-fn crossing(run: &[f32]) -> f32 {
-    let at = middle(run) as usize;
-    let from = at.saturating_sub(AROUND);
-    from as f32 + middle(&run[from..run.len().min(at + AROUND + 2)])
+/// Index in a run from one extreme to the other of the last sample before its
+/// step next to the dark one, a change of more than `least`.
+fn step_at_dark(run: &[f32], least: f32) -> usize {
+    let last = run.len() - 1;
+    let falling = run[0] > run[last];
+    let from_dark = |i: usize| if falling { last - i } else { i };
+    let rise = |i: usize| run[from_dark(i)] - run[from_dark(0)];
+    let begin = (0..last).find(|&i| rise(i) > least).unwrap_or(last);
+    let end = (begin + AROUND).min(last);
+    let half = (begin..=end).map(rise).fold(0.0, f32::max) / 2.0;
+    let passed = (0..end).find(|&i| rise(i) > half).unwrap_or(end);
+    if falling {
+        last - passed
+    } else {
+        passed.saturating_sub(1)
+    }
 }
 
+/// Where a run passes the middle between its ends.
 fn middle(run: &[f32]) -> f32 {
     let level = (run[0] + run[run.len() - 1]) / 2.0;
     let falling = run[0] > level;
@@ -303,15 +336,32 @@ mod tests {
                 (100.0 + x) * (1.0 - 0.8 * dark)
             })
             .collect();
-        let found = edges(&profile, 0.25);
+        let found = edges(&profile, 0.25, Place::Dark);
         assert_eq!(found.len(), 4, "{found:?}");
         for (a, b) in found.iter().zip([10.0, 14.0, 18.0, 26.0]) {
             assert!((a - b).abs() < 0.1, "{found:?}");
         }
     }
 
+    /// Dark ground, a label, a bar, the label and lighter ground.
+    #[test]
+    fn edges_ignore_the_ground_around_a_label() {
+        let profile: Vec<f32> = [(30, 40.0), (25, 130.0), (6, 90.0), (25, 130.0), (30, 170.0)]
+            .into_iter()
+            .flat_map(|(n, v)| std::iter::repeat_n(v, n))
+            .collect();
+        for share in [0.15, 0.3] {
+            let found = edges(&profile, share, Place::Dark);
+            assert_eq!(found, [54.5, 60.5], "{share}");
+            // Here the last edge is that of the dark ground.
+            let backwards: Vec<f32> = profile.iter().rev().copied().collect();
+            let found = edges(&backwards, share, Place::Dark);
+            assert_eq!(found, [54.5, 60.5, 85.5], "{share}");
+        }
+    }
+
     #[test]
     fn a_flat_profile_has_no_edges() {
-        assert!(edges(&[100.0; 50], 0.2).is_empty());
+        assert!(edges(&[100.0; 50], 0.2, Place::Dark).is_empty());
     }
 }

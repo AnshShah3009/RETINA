@@ -30,8 +30,9 @@ mod template;
 pub use detect::{BarcodeDetection, BarcodeDetector};
 pub use encode::{BarcodeEncoder, BarcodeSymbol};
 
-/// Kind of a barcode.
+/// Kind of a barcode. More may follow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Symbology {
     /// 13 digits, the last one a check digit: retail goods and books.
     Ean13,
@@ -49,7 +50,7 @@ pub enum Symbology {
 
 impl Symbology {
     /// Every kind this module reads.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: &[Self] = &[
         Self::Ean13,
         Self::Ean8,
         Self::UpcA,
@@ -120,5 +121,43 @@ impl Barcode {
             }));
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pairs and single characters of "full ASCII" are made to write each
+    /// of the 128 characters.
+    #[test]
+    fn code39_pairs_reach_all_of_ascii() {
+        let read = |text: String| {
+            let code = Barcode {
+                symbology: Symbology::Code39,
+                text,
+                gs1: false,
+            };
+            code.code39_full_ascii()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for next in "ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars() {
+            for shift in "$%/+".chars() {
+                seen.extend(read(format!("{shift}{next}")).unwrap_or_default().bytes());
+            }
+            seen.extend(read(next.into()).unwrap().bytes());
+        }
+        seen.extend(read("0123456789-. ".into()).unwrap().bytes());
+        assert!(seen.into_iter().eq(0..128));
+        for (pairs, text) in [
+            ("%A%F%K%P", "\u{1b};[{"),
+            ("/A/Z%V", "!:@"),
+            ("$M+Z", "\rz"),
+        ] {
+            assert_eq!(read(pairs.into()).unwrap(), text);
+        }
+        // A pair without meaning, and half of one.
+        assert_eq!(read("/P".into()), None);
+        assert_eq!(read("A+".into()), None);
     }
 }

@@ -2,8 +2,9 @@
 
 use super::decode::Read;
 use super::locate::{Level, Point, Region, cross, regions, sub};
-use super::profile::{Frame, edges};
-use super::{Barcode, Symbology, runs, template};
+use super::profile::{Frame, Place, edges};
+use super::template::{self, Answer};
+use super::{Barcode, Symbology, runs};
 use cv_core::{CpuTensor, Error, Result};
 use rayon::prelude::*;
 use std::ops::Range;
@@ -101,18 +102,29 @@ impl BarcodeDetector {
                 }
             }
         }
-        // The slow way for the rest, level by level.
+        // The slow way for the rest, level by level. What the runs said is
+        // taken if it finds nothing better and nothing against it.
+        let mut doubtful: Vec<BarcodeDetection> = Vec::new();
+        let mut invalid: Vec<Point> = Vec::new();
         for (at, level) in levels.iter().enumerate().rev() {
             let rest: Vec<&Candidate> = unread
                 .iter()
                 .filter(|c| c.level == at && !is_inside(&found, level, c.frame.center()))
                 .collect();
-            let reads: Vec<Option<BarcodeDetection>> = rest
+            let answers: Vec<Blurred> = rest
                 .par_iter()
                 .map(|c| self.read_blurred(level, c))
                 .collect();
-            add(&mut found, reads.into_iter().flatten().collect());
+            for answer in answers {
+                match answer {
+                    Blurred::Read(new) => add(&mut found, vec![new]),
+                    Blurred::Invalid(center) => invalid.push(center),
+                    Blurred::Doubtful(new) => doubtful.extend(new),
+                }
+            }
         }
+        doubtful.retain(|d| !invalid.iter().any(|&p| contains(d, p)));
+        add(&mut found, doubtful);
         let first = |f: &BarcodeDetection| f.corners[0];
         found.sort_by(|a, b| {
             let (a, b) = (first(a), first(b));
@@ -137,7 +149,7 @@ impl BarcodeDetector {
         let mut votes: Vec<Vote> = Vec::new();
         for (band, profile) in profiles.iter().enumerate() {
             for share in SHARES {
-                let edges = edges(profile, share);
+                let edges = edges(profile, share, Place::Dark);
                 let reads = runs::read(&edges, frame.samples, &self.symbologies);
                 let clear = reads.iter().any(|r| r.margin >= FULL_SCORE);
                 for read in reads {
@@ -148,11 +160,18 @@ impl BarcodeDetector {
                 }
             }
         }
-        let good = accepted(votes);
+        let (mut doubtful, mut good): (Vec<Vote>, Vec<Vote>) = accepted(votes)
+            .into_iter()
+            .partition(|v| v.is_blurred() && v.has_pictures());
+        doubtful.retain(|v| v.barcode.symbology != Symbology::Ean8);
+        good.retain(|v| !v.is_blurred() || v.count >= LEAST_BLURRED);
         if good.is_empty() {
             return Outcome::Unread(Candidate {
                 level: finer.len(),
                 frame,
+                doubtful: (doubtful.into_iter())
+                    .map(|vote| vote.detection(&frame, level, &profiles))
+                    .collect(),
                 profiles,
             });
         }
@@ -168,7 +187,7 @@ impl BarcodeDetector {
     }
 
     /// The EAN or UPC in the mean of all profiles.
-    fn read_blurred(&self, level: &Level, candidate: &Candidate) -> Option<BarcodeDetection> {
+    fn read_blurred(&self, level: &Level, candidate: &Candidate) -> Blurred {
         let Candidate {
             frame, profiles, ..
         } = candidate;
@@ -177,26 +196,34 @@ impl BarcodeDetector {
             .map(|u| profiles.iter().map(|p| p[u]).sum::<f32>() / n)
             .collect();
         let own = profiles.iter().map(|p| variance(p)).sum::<f32>() / n;
+        let doubtful = || Blurred::Doubtful(candidate.doubtful.clone());
         if variance(&mean) < LEAST_AGREEMENT * own {
-            return None;
+            return doubtful();
         }
-        let read = template::read(&mean, &self.symbologies)?;
+        let read = match template::read(&mean, &self.symbologies) {
+            Answer::Text(read) => read,
+            Answer::Invalid => return Blurred::Invalid(level.to_image(frame.center())),
+            Answer::Unknown => return doubtful(),
+        };
         let least = match read.barcode.symbology {
             Symbology::Ean8 => LEAST_MARGIN_SHORT,
             _ => LEAST_MARGIN,
         };
-        (read.margin > least).then(|| {
-            let vote = Vote {
-                barcode: read.barcode,
-                ends: [read.ends.0, read.ends.1],
-                module: read.module,
-                count: 1,
-                score: read.margin,
-                // The first and the last may reach beyond the bars.
-                bands: (profiles.len() / 3, profiles.len() * 2 / 3),
-            };
-            vote.detection(frame, level, profiles)
-        })
+        if read.margin <= least {
+            return doubtful();
+        }
+        let vote = Vote {
+            barcode: read.barcode,
+            ends: [read.ends.0, read.ends.1],
+            module: read.module,
+            count: 1,
+            score: read.margin,
+            error: read.error,
+            latest: (read.margin, read.error),
+            // The first and the last may reach beyond the bars.
+            bands: (profiles.len() / 3, profiles.len() * 2 / 3),
+        };
+        Blurred::Read(vote.detection(frame, level, profiles))
     }
 }
 
@@ -216,6 +243,17 @@ struct Candidate {
     level: usize,
     frame: Frame,
     profiles: Vec<Vec<f32>>,
+    /// EAN and UPC that its runs seem to say, though badly.
+    doubtful: Vec<BarcodeDetection>,
+}
+
+/// What the pictures of the digits say of a region.
+enum Blurred {
+    Read(BarcodeDetection),
+    /// A number with a wrong check digit, with this point in it.
+    Invalid(Point),
+    /// Nothing, and what the runs said.
+    Doubtful(Vec<BarcodeDetection>),
 }
 
 /// What the runs of a region say.
@@ -250,12 +288,17 @@ const SHARES: [f32; 2] = [0.35, 0.15];
 /// A text and the profiles in which it was read.
 struct Vote {
     barcode: Barcode,
-    /// Sums over the reads.
+    /// Sum over the reads.
     ends: Point,
     /// Samples per module.
     module: f32,
+    /// Bands in which it was read, and the sums of their best scores and of
+    /// the errors that go with them.
     count: usize,
     score: f32,
+    error: f32,
+    /// Score and error in the last band.
+    latest: (f32, f32),
     /// First and last band.
     bands: (usize, usize),
 }
@@ -266,12 +309,22 @@ const LEAST_MODULE: f32 = 4.0;
 /// Score of a read without error whose second best text is far off.
 const FULL_SCORE: f32 = 20.0;
 
-/// Least score of a text: more than one read gives.
+/// Least score of a text: more than one band gives.
 const LEAST_SCORE: f32 = 22.0;
 
-/// Least mean score of its reads. A blurred code is misread in the same way
+/// Least mean score of its bands. A blurred code is misread in the same way
 /// in many profiles, but never clearly.
 const LEAST_MEAN: f32 = 4.0;
+
+/// Mean squared error of the runs, in modules squared, from which on blur is
+/// to be reckoned with. It moves the edges of all profiles alike, and a number
+/// with a wrong check digit or another kind of code may then look like a valid
+/// text. [`template`] knows blur and is asked first about an EAN-13 or UPC-A,
+/// alone about an EAN-8, which has no other safeguard than its check digit.
+const MOST_BLURRED: f32 = 0.044;
+
+/// Fewest bands that must agree on a blurred Code 128 or Code 39.
+const LEAST_BLURRED: usize = 3;
 
 fn cast(votes: &mut Vec<Vote>, band: usize, read: Read) {
     let score = read.margin.min(FULL_SCORE);
@@ -280,10 +333,20 @@ fn cast(votes: &mut Vec<Vote>, band: usize, read: Read) {
         .iter_mut()
         .find(|v| v.barcode == read.barcode && overlap(v.mean_ends(), ends));
     match same {
+        // Again with the other share of the contrast: no second witness.
+        Some(vote) if vote.bands.1 == band => {
+            if score > vote.latest.0 {
+                vote.score += score - vote.latest.0;
+                vote.error += read.error - vote.latest.1;
+                vote.latest = (score, read.error);
+            }
+        }
         Some(vote) => {
             vote.ends = [vote.ends[0] + ends[0], vote.ends[1] + ends[1]];
             vote.count += 1;
             vote.score += score;
+            vote.error += read.error;
+            vote.latest = (score, read.error);
             vote.bands.1 = band;
         }
         None => votes.push(Vote {
@@ -292,6 +355,8 @@ fn cast(votes: &mut Vec<Vote>, band: usize, read: Read) {
             module: read.module,
             count: 1,
             score,
+            error: read.error,
+            latest: (score, read.error),
             bands: (band, band),
         }),
     }
@@ -331,6 +396,19 @@ fn accepted(votes: Vec<Vote>) -> Vec<Vote> {
 }
 
 impl Vote {
+    /// Whether the runs are so far off that the text may be a wrong one.
+    fn is_blurred(&self) -> bool {
+        self.error > MOST_BLURRED * self.count as f32
+    }
+
+    /// Whether [`template`] reads this kind.
+    fn has_pictures(&self) -> bool {
+        !matches!(
+            self.barcode.symbology,
+            Symbology::Code128 | Symbology::Code39
+        )
+    }
+
     fn mean_ends(&self) -> Point {
         self.ends.map(|e| e / self.count as f64)
     }

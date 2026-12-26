@@ -202,6 +202,110 @@ fn corners_of_turned_codes() {
     }
 }
 
+/// A grey label on lighter ground: the quiet zone is a step between the ground
+/// and the first bar, not a maximum.
+#[test]
+fn reads_a_label_darker_than_the_ground_around_it() {
+    for (symbology, text) in [
+        (Symbology::Ean13, "4006381333931"),
+        (Symbology::Ean8, "96385074"),
+        (Symbology::Code128, "RETINA-128"),
+        (Symbology::Code39, "SN-0815"),
+    ] {
+        let symbol = BarcodeEncoder::new(symbology).encode(text).unwrap();
+        let label = symbol.draw(2, 60, 10).unwrap();
+        let (w, h) = (label.shape.width, label.shape.height);
+        let grey: Vec<u8> = label
+            .as_slice()
+            .unwrap()
+            .iter()
+            .map(|v| 90 + v / 6)
+            .collect();
+        let label = CpuTensor::from_vec(grey, TensorShape::new(1, h, w)).unwrap();
+        for ground in [100, 170, 250] {
+            let (width, height) = (w + 80, h + 80);
+            let mut canvas = vec![ground; width * height];
+            paste(&mut canvas, width, &label, 40, 40);
+            let image = CpuTensor::from_vec(canvas, TensorShape::new(1, height, width)).unwrap();
+            let found = read(&image);
+            assert_eq!(found.len(), 1, "{text} on {ground}");
+            assert_eq!(&found[0].barcode, symbol.barcode());
+            let (x, _) = found[0].corners[0];
+            assert!((x - 59.5).abs() < 0.5, "{text} on {ground}: {x}");
+        }
+    }
+}
+
+/// Nothing outside a long strip helps to find its wide bars: no level of the
+/// pyramid may be left out because the strip is low.
+#[test]
+fn reads_a_low_strip_with_wide_bars() {
+    for (symbology, text) in [
+        (Symbology::Ean13, "4006381333931"),
+        (Symbology::Code128, "RETINA-128"),
+    ] {
+        let symbol = BarcodeEncoder::new(symbology).encode(text).unwrap();
+        for (module, height) in [(3, 24), (6, 60), (12, 90), (20, 90)] {
+            let row: Vec<u8> = std::iter::repeat_n(false, 10)
+                .chain(symbol.modules().iter().copied())
+                .chain(std::iter::repeat_n(false, 10))
+                .flat_map(|dark| std::iter::repeat_n(if dark { 20 } else { 230 }, module))
+                .collect();
+            let shape = TensorShape::new(1, height, row.len());
+            let image = CpuTensor::from_vec(row.repeat(height), shape).unwrap();
+            let found = read(&image);
+            assert_eq!(found.len(), 1, "{text}, {module} pixels per module");
+            assert_eq!(&found[0].barcode, symbol.barcode());
+        }
+    }
+}
+
+/// A row of pixels after a Gaussian blur.
+fn blurred(row: &[f64], sigma: f64) -> Vec<u8> {
+    let weight = |d: f64| (-0.5 * (d / sigma).powi(2)).exp();
+    (0..row.len())
+        .map(|x| {
+            let near = x.saturating_sub(12)..(x + 13).min(row.len());
+            let (sum, all) = near.fold((0.0, 0.0), |(sum, all), i| {
+                let w = weight(i as f64 - x as f64);
+                (sum + w * row[i], all + w)
+            });
+            (sum / all).round() as u8
+        })
+        .collect()
+}
+
+/// A number with a wrong check digit is damaged or no EAN: the reader must
+/// not make up another number that would be right.
+#[test]
+fn does_not_repair_a_wrong_check_digit() {
+    let modules = |text: String| {
+        let symbol = BarcodeEncoder::new(Symbology::Ean13).encode(&text).unwrap();
+        symbol.modules().to_vec()
+    };
+    let left = modules("400638133393".into());
+    for k in 0..24 {
+        // The right half belongs to a number whose seventh digit is not 1
+        // but `other`, so its check digit is wrong behind this left half.
+        let other = [0, 2, 3, 4, 5, 6, 7, 8, 9][k % 9];
+        let right = modules(format!("400638{other}{:05}", k * 48271 % 100_000));
+        let row = [&left[..50], &right[50..]].concat();
+        let module = 1 + k % 3;
+        let quiet = 12 * module;
+        let line: Vec<f64> = (0..row.len() * module + 2 * quiet)
+            .map(|x| x.checked_sub(quiet).and_then(|x| row.get(x / module)))
+            .map(|dark| if dark == Some(&true) { 20.0 } else { 230.0 })
+            .collect();
+        // Sharp, and blurred by 0.6 modules.
+        for sigma in [1e-3, 0.6 * module as f64] {
+            let line = blurred(&line, sigma);
+            let shape = TensorShape::new(1, 80, line.len());
+            let image = CpuTensor::from_vec(line.repeat(80), shape).unwrap();
+            assert_eq!(read(&image), [], "{k}, blur {sigma}");
+        }
+    }
+}
+
 #[test]
 fn reads_only_the_kinds_asked_for() {
     let draw = |symbology, text| {

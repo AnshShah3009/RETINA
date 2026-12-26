@@ -1,6 +1,6 @@
 //! Reading a profile by the widths of its light and dark runs.
 
-use super::decode::{Read, cheapest_code128, cheapest_ean8, cheapest_ean13, plain};
+use super::decode::{Read, cheapest_code128, cheapest_ean8, cheapest_ean13, plain, unchecked};
 use super::symbol::*;
 use super::{Barcode, Symbology};
 use std::ops::Range;
@@ -15,6 +15,12 @@ const MOST_ERROR: f32 = 0.12;
 
 /// Expected error of a run on a clean image; keeps margins finite.
 const FLOOR: f32 = 0.01;
+
+/// Most that the characters may cost more than others that fail the check, in
+/// units of the usual error of a run. A right text reaches 12 at worst; a
+/// clear print of a number with a wrong check digit begins at 6 and mostly has
+/// more than 20.
+const MOST_REPAIR: f32 = 8.0;
 
 /// Most edges in a profile that are looked at. The time grows with the
 /// number of possible starts.
@@ -98,21 +104,24 @@ fn distance(runs: &[f32], modules: f32, pattern: impl Iterator<Item = f32>) -> f
     0.3 * own + 0.7 * pairs
 }
 
-/// A read from the costs of the best and the second best text, summed over
-/// `runs`, if the error is small.
+/// A read from the costs of the best text without regard to the check
+/// character, of the best and of the second best valid one, summed over `runs`,
+/// if the error is small and the check character agrees.
 fn finish(
     barcode: Barcode,
-    (cost, second): (f32, f32),
+    (free, cost, second): (f32, f32, f32),
     runs: usize,
     ends: (f32, f32),
     modules: f32,
 ) -> Option<Read> {
     let error = cost / runs as f32;
-    (error < MOST_ERROR).then(|| Read {
+    let repair = (cost - free) / (free / runs as f32 + FLOOR);
+    (error < MOST_ERROR && repair < MOST_REPAIR).then(|| Read {
         barcode,
         ends: (f64::from(ends.0), f64::from(ends.1)),
         module: (ends.1 - ends.0) / modules,
         margin: (second - cost) / (error + FLOOR),
+        error,
     })
 }
 
@@ -194,14 +203,16 @@ fn read_ean(edges: &[f32], start: usize, count: usize) -> Option<(usize, Read)> 
             .collect()
     };
     let right = costs(middle + 5, 1)?;
+    let left = costs(3, if digits == 6 { 2 } else { 1 })?;
+    let free = unchecked(&left) + unchecked(&right);
     let (barcode, cost, second) = if digits == 6 {
-        cheapest_ean13(&costs(3, 2)?, &right)?
+        cheapest_ean13(&left, &right)?
     } else {
-        cheapest_ean8(&[costs(3, 1)?, right].concat())?
+        cheapest_ean8(&[left, right].concat())?
     };
     let read = finish(
         barcode,
-        (cost, second),
+        (free, cost, second),
         8 * digits,
         (e[0], e[count - 1]),
         modules,
@@ -255,7 +266,13 @@ fn read_code128(edges: &[f32], start: usize) -> Option<(usize, Read)> {
                 let ends = (edges[start], e[7]);
                 return Some((
                     6 * n + 8,
-                    finish(barcode, (cost, second), 6 * n, ends, (11 * n + 13) as f32)?,
+                    finish(
+                        barcode,
+                        (unchecked(&costs), cost, second),
+                        6 * n,
+                        ends,
+                        (11 * n + 13) as f32,
+                    )?,
                 ));
             }
         }
@@ -332,7 +349,7 @@ fn read_code39(edges: &[f32], start: usize) -> Option<(usize, Read)> {
             let ends = (edges[start], e[9]);
             let read = finish(
                 barcode,
-                (cost, cost + margin),
+                (cost, cost, cost + margin),
                 9 * (n + 1),
                 ends,
                 13.5 * (n + 1) as f32,
@@ -389,7 +406,7 @@ mod tests {
                 let last = samples as f32 - 1.0;
                 let backwards: Vec<f32> = edges.iter().rev().map(|e| last - e).collect();
                 for (edges, turned) in [(edges, false), (backwards, true)] {
-                    let found = read(&edges, samples, &Symbology::ALL);
+                    let found = read(&edges, samples, Symbology::ALL);
                     assert_eq!(found.len(), 1, "{symbology:?} gain {gain}");
                     assert_eq!(found[0].barcode, plain(symbology, text.into()));
                     assert_eq!(found[0].ends.0 > found[0].ends.1, turned);
@@ -419,7 +436,7 @@ mod tests {
                 .filter(|&i| dark(i) != (i > 0 && dark(i - 1)))
                 .map(place)
                 .collect();
-            let found = read(&edges, 3 * n + 60, &Symbology::ALL);
+            let found = read(&edges, 3 * n + 60, Symbology::ALL);
             assert_eq!(found.len(), 1, "{symbology:?}");
             assert_eq!(found[0].barcode, plain(symbology, text.into()));
         }
@@ -428,10 +445,10 @@ mod tests {
     #[test]
     fn needs_a_quiet_zone_and_all_edges() {
         let (edges, samples) = edges_of(Symbology::Ean13, "4006381333931", 0.0);
-        assert!(read(&edges[2..], samples, &Symbology::ALL).is_empty());
+        assert!(read(&edges[2..], samples, Symbology::ALL).is_empty());
         let mut crowded = vec![edges[0] - 9.0, edges[0] - 6.0];
         crowded.extend(&edges);
-        assert!(read(&crowded, samples, &Symbology::ALL).is_empty());
-        assert!(read(&[], samples, &Symbology::ALL).is_empty());
+        assert!(read(&crowded, samples, Symbology::ALL).is_empty());
+        assert!(read(&[], samples, Symbology::ALL).is_empty());
     }
 }

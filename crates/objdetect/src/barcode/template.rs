@@ -8,7 +8,7 @@
 
 use super::Symbology;
 use super::decode::{Choice, Read, plain, text_ean13};
-use super::profile::edges;
+use super::profile::{Place, edges};
 use super::symbol::{EAN_DIGITS, in_set_g};
 use nalgebra::{Matrix4, Vector4};
 use std::sync::LazyLock;
@@ -409,8 +409,10 @@ impl Fit {
         (self, error)
     }
 
-    /// The best text with a right check digit.
-    fn read(&self, profile: &[f32]) -> Option<Read> {
+    /// The best text with a right check digit. `None` when others explain the
+    /// profile much better: `free` is the mean squared error of the best
+    /// pictures without regard to what they mean.
+    fn read(&self, profile: &[f32], free: f32) -> Option<Read> {
         let rest = self.rest(&self.sample(profile));
         let base: f32 = rest.iter().map(|r| r * r).sum();
         let costs = self.costs(&rest);
@@ -448,6 +450,10 @@ impl Fit {
         };
         let ends = self.ends.map(f64::from);
         let error = (base + best.cost) / rest.len() as f32;
+        let repair = (error - free) * rest.len() as f32 / DENSITY as f32 / (free + FLOOR);
+        if repair > MOST_REPAIR {
+            return None;
+        }
         Some(Read {
             barcode,
             ends: if turned {
@@ -457,6 +463,7 @@ impl Fit {
             },
             module: ((ends[1] - ends[0]) / self.layout.modules() as f64) as f32,
             margin: (best.second.min(next) - best.cost) / DENSITY as f32 / (error + FLOOR),
+            error,
         })
     }
 
@@ -550,6 +557,15 @@ const LEAST_FIT_STEP: f32 = 0.05;
 const MOST_FIRST_ERROR: f32 = 0.035;
 const MOST_ERROR: f32 = 0.01;
 
+/// Mean squared error below which there is no doubt that the pictures are of
+/// the digits in the profile. Other pictures than theirs leave 0.0018 or more.
+const CLEAR_ERROR: f32 = 0.001;
+
+/// Most that a text may add to that error, summed over the modules and in
+/// units of its mean. A clear picture of a number with a wrong check digit
+/// adds more than 25, a right text rarely more than 5.
+const MOST_REPAIR: f32 = 15.0;
+
 /// Index in [`BLURS`] of the first guess.
 const FIRST_BLUR: usize = 5;
 
@@ -587,12 +603,25 @@ fn argmin(values: &[f32]) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
-/// The clearest EAN or UPC between two of the edges of a profile.
-pub(super) fn read(profile: &[f32], kinds: &[Symbology]) -> Option<Read> {
+/// What the pictures of the digits say about a profile.
+#[derive(Debug, Clone)]
+pub(super) enum Answer {
+    /// The clearest EAN or UPC.
+    Text(Read),
+    /// Digits explain it well, but only with a wrong check digit.
+    Invalid,
+    /// It does not look like digits.
+    Unknown,
+}
+
+/// Looks for an EAN or UPC between two of the edges of a profile.
+pub(super) fn read(profile: &[f32], kinds: &[Symbology]) -> Answer {
     if profile.len() < 2 {
-        return None;
+        return Answer::Unknown;
     }
-    let edges = edges(profile, SHARE);
+    // Merged guard bars look like a grey quiet zone and the other way round, so
+    // both ways to place the edges are tried.
+    let both = [Place::Middle, Place::Dark].map(|place| edges(profile, SHARE, place));
     let mut fits: Vec<(Fit, f32)> = Vec::new();
     for (layout, of) in [
         (Layout::EAN13, &[Symbology::Ean13, Symbology::UpcA][..]),
@@ -601,7 +630,14 @@ pub(super) fn read(profile: &[f32], kinds: &[Symbology]) -> Option<Read> {
         if !of.iter().any(|kind| kinds.contains(kind)) {
             continue;
         }
-        for ends in spans(&edges, layout) {
+        let mut ends = spans(&both[0], layout);
+        for new in spans(&both[1], layout) {
+            let is_near = |old: &[f32; 2]| (0..2).all(|k| (old[k] - new[k]).abs() < 1.0);
+            if !ends.iter().any(is_near) {
+                ends.push(new);
+            }
+        }
+        for ends in ends {
             // Of each pair of ends the best bend.
             let bent = BENDS
                 .iter()
@@ -613,12 +649,20 @@ pub(super) fn read(profile: &[f32], kinds: &[Symbology]) -> Option<Read> {
     fits.sort_by(|a, b| a.1.total_cmp(&b.1));
     // The few digits of an EAN-8 fit into many patterns with a small error,
     // but not better than other digits: the margin tells them apart.
-    fits.into_iter()
+    let good: Vec<(Fit, f32)> = fits
+        .into_iter()
         .take(MOST_FITS)
         .map(|(fit, _)| fit.refined(profile))
         .filter(|(_, error)| *error < MOST_ERROR)
-        .filter_map(|(fit, _)| fit.read(profile)?.renamed(kinds))
-        .max_by(|a, b| a.margin.total_cmp(&b.margin))
+        .collect();
+    let reads = good
+        .iter()
+        .filter_map(|(fit, error)| fit.read(profile, *error)?.renamed(kinds));
+    match reads.max_by(|a, b| a.margin.total_cmp(&b.margin)) {
+        Some(read) => Answer::Text(read),
+        None if good.iter().any(|(_, error)| *error < CLEAR_ERROR) => Answer::Invalid,
+        None => Answer::Unknown,
+    }
 }
 
 /// Least step between light and dark, as a share of the contrast: of narrow
@@ -697,8 +741,9 @@ mod tests {
             for blur in [0.7, 1.0] {
                 let mut profile = blurred(symbology, text, blur);
                 for turned in [false, true] {
-                    let found = read(&profile, &Symbology::ALL)
-                        .unwrap_or_else(|| panic!("{text} {blur} {turned}"));
+                    let Answer::Text(found) = read(&profile, Symbology::ALL) else {
+                        panic!("{text} {blur} {turned}");
+                    };
                     assert_eq!(found.barcode, plain(symbology, text.into()));
                     assert_eq!(found.ends.0 > found.ends.1, turned);
                     let start = found.ends.0.min(found.ends.1);

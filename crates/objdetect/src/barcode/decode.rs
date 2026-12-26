@@ -16,6 +16,9 @@ pub(super) struct Read {
     /// By how much the errors of the second best text are larger, compared
     /// with those of the best one.
     pub(super) margin: f32,
+    /// Mean squared error of the runs, in modules squared, or of the picture
+    /// that a [`super::template`] gives.
+    pub(super) error: f32,
 }
 
 impl Read {
@@ -98,6 +101,12 @@ pub(super) fn cheapest(
         cost,
         second,
     })
+}
+
+/// Sum of the cheapest characters without regard to the check digit.
+pub(super) fn unchecked(costs: &[Vec<f32>]) -> f32 {
+    let least = |c: &Vec<f32>| c.iter().copied().fold(f32::INFINITY, f32::min);
+    costs.iter().map(least).sum()
 }
 
 /// The best EAN-13 or UPC-A. `left[k][v]` holds the costs of digit `v` in set
