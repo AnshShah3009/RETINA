@@ -134,37 +134,57 @@ fn non_finite_intrinsics_return_none_without_hanging() {
     );
 }
 
-/// Non-finite query data and landmarks must fail closed too (these already did:
-/// the correspondence guard in `cv_calib3d::pnp` catches them, and this test
-/// pins that the crate's boundary does not turn them into a pose).
+/// A keypoint or a landmark that is not finite takes no part: the other 19 matches give the
+/// pose. If all are broken there is none.
 #[test]
-fn non_finite_correspondences_return_none() {
+fn non_finite_correspondences_are_left_out() {
     let (db, keypoints, descriptors) = tiny_scene(20);
-    let localizer = Localizer::new(&db, LocalizerConfig::default());
+    let check = |db: &Database, keypoints: &[KeyPoint], broken: usize| {
+        let result = Localizer::new(db, LocalizerConfig::default())
+            .localize(keypoints, &descriptors, &intrinsics())
+            .expect("19 exact matches");
+        assert!(translation_error(&result.pose, &Pose::identity()) < 1e-9);
+        assert!(rotation_error_degrees(&result.pose, &Pose::identity()) < 1e-6);
+        let others: Vec<_> = (0..20).filter(|&i| i != broken).map(|i| (i, i)).collect();
+        assert_eq!(result.inlier_pairs, others);
+    };
 
     let mut bad_keypoints = keypoints.clone();
     bad_keypoints[2].x = f64::NAN;
-    assert!(
-        localizer
-            .localize(&bad_keypoints, &descriptors, &intrinsics())
-            .is_none()
-    );
+    check(&db, &bad_keypoints, 2);
 
-    // A NaN landmark position in the database.
-    let mut landmarks: Vec<Landmark> = db.landmarks().to_vec();
-    landmarks[3].position = Point3::new(f64::NAN, 0.0, 1.0);
-    let mut db_bad = Database::new(None);
-    for landmark in landmarks {
-        db_bad.add_landmark(landmark);
-    }
-    db_bad.add_image(db.images()[0].clone());
-    db_bad.build();
-    let localizer = Localizer::new(&db_bad, LocalizerConfig::default());
-    assert!(
-        localizer
-            .localize(&keypoints, &descriptors, &intrinsics())
-            .is_none()
-    );
+    let broken_map = |broken: std::ops::Range<usize>| {
+        let mut db_bad = Database::new(None);
+        for (i, landmark) in db.landmarks().iter().enumerate() {
+            let mut landmark = landmark.clone();
+            if broken.contains(&i) {
+                landmark.position.x = f64::NAN;
+            }
+            db_bad.add_landmark(landmark);
+        }
+        db_bad.add_image(db.images()[0].clone());
+        db_bad.build();
+        db_bad
+    };
+    check(&broken_map(3..4), &keypoints, 3);
+
+    let all = broken_map(0..20);
+    let localizer = Localizer::new(&all, LocalizerConfig::default());
+    let result = localizer.localize(&keypoints, &descriptors, &intrinsics());
+    assert!(result.is_none());
+}
+
+/// Without an image size the extent comes from the keypoints. One at infinity put all others
+/// into the first cell, and the pose was refused.
+#[test]
+fn an_infinite_keypoint_does_not_hide_the_others() {
+    let (db, mut keypoints, descriptors) = tiny_scene(20);
+    keypoints[2] = KeyPoint::new(f64::INFINITY, f64::INFINITY);
+    let camera = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 0, 0);
+    let found = Localizer::new(&db, LocalizerConfig::default())
+        .localize(&keypoints, &descriptors, &camera)
+        .expect("19 exact matches");
+    assert_eq!(found.inliers, 19);
 }
 
 /// Success rate is `succeeded / queries`: a real 0.0 when queries were asked and
@@ -178,6 +198,9 @@ fn success_rate_has_no_value_for_an_empty_batch() {
         matches: 40,
         candidates: vec![0],
         reprojection_rmse: 0.4,
+        inlier_pairs: vec![],
+        position_std: 0.0,
+        rotation_std_deg: 0.0,
     };
     let truth = [Pose::identity(), Pose::identity(), Pose::identity()];
 
@@ -222,6 +245,9 @@ fn zero_inlier_results_are_not_counted_as_successes() {
         matches: 0,
         candidates: vec![],
         reprojection_rmse: f64::INFINITY,
+        inlier_pairs: vec![],
+        position_std: 0.0,
+        rotation_std_deg: 0.0,
     };
     assert!(!failed.success());
 

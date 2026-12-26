@@ -9,14 +9,9 @@
 //!    [`cv_io::datasets::tum::associate`].
 //! 2. Select disjoint database/query frames (a second directory may be supplied
 //!    for the cross-sequence case).
-//! 3. Detect ORB features and descriptors on every selected frame.
-//! 4. Build a track-based landmark map: match descriptors between every database
-//!    frame pair inside a temporal window, keep the mutually consistent matches,
-//!    merge them into tracks with a union-find over `(frame, keypoint)` nodes,
-//!    triangulate each track from its widest-baseline pair of views and keep the
-//!    observations that reproject tightly. Every surviving observation is lifted
-//!    into a 2D observation of a 3D [`Landmark`], so a landmark seen by `k`
-//!    frames yields `k` correspondences rather than one.
+//! 3. Detect ORB or SIFT features on every selected frame.
+//! 4. Triangulate the landmarks of the database frames with [`Triangulation`], at their
+//!    ground-truth poses. A landmark seen by `k` frames yields `k` correspondences.
 //! 5. Build a [`Database`] (optionally with a BoW [`Vocabulary`]) and localize
 //!    every query frame.
 //! 6. Aggregate plain localization, retrieval and timing metrics.
@@ -26,15 +21,18 @@
 //! reported as such rather than papered over.
 
 use crate::localizer::{LocalizationResult, Localizer, LocalizerConfig};
-use crate::{Database, DatabaseImage, Landmark, evaluate_localization};
-use cv_calib3d::triangulate_points;
-use cv_core::{CameraIntrinsics, Descriptors, Distortion, KeyPoint, Pose};
+use crate::{
+    Database, PosedView, Triangulation, TriangulationConfig, evaluate_localization,
+    rotation_error_degrees, translation_error,
+};
+use cv_core::{CameraIntrinsics, CpuTensor, Descriptors, Distortion, KeyPoint, Pose, TensorShape};
 use cv_eval::retrieval::{hit_rate_at_k, mean_average_precision, recall_at_k};
-use cv_features::matcher::{MatchType, Matcher};
 use cv_features::orb::Orb;
 use cv_features::retrieval::{BowVector, Vocabulary, descriptors_to_bytes};
+use cv_features::sift::{Sift, to_root_sift};
+use cv_hal::{compute::ComputeDevice, cpu::CpuBackend};
 use cv_io::datasets::tum;
-use nalgebra::{Matrix3x4, Point3};
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -53,23 +51,16 @@ pub struct BenchmarkConfig {
     pub query_frames: usize,
     /// Index stride applied to each sequence before the even selection.
     pub stride: usize,
-    /// Maximum number of ORB features (keypoints) per frame.
+    /// Maximum number of features (keypoints) per frame.
     pub features: usize,
-    /// Lowe ratio-test threshold used both for map triangulation and for the
-    /// localizer's descriptor matching.
+    /// Lowe ratio-test threshold of the localizer's descriptor matching.
     pub ratio: f32,
     /// Retrieval hit radius in metres.
     pub hit_radius: f64,
     /// Timestamp association tolerance in seconds.
     pub max_dt: f64,
-    /// Triangulation reprojection tolerance in pixels. An observation whose
-    /// reprojection error under the reconstructed point exceeds this is dropped
-    /// from its track.
-    pub tri_reproj: f64,
-    /// Temporal matching window: database frame `i` is matched against frames
-    /// `i + 1 ..= i + match_window`. Must be at least 1; a value of 1 reproduces
-    /// the old consecutive-pairs behaviour.
-    pub match_window: usize,
+    /// How the landmarks of the database are found.
+    pub triangulation: TriangulationConfig,
     /// Optional vocabulary size. When set, a [`Vocabulary`] is trained on the
     /// database descriptors and used for BoW retrieval.
     pub vocab: Option<usize>,
@@ -85,7 +76,13 @@ pub struct BenchmarkConfig {
     /// Spread the features over the image ([`Orb::with_even_spread`]) instead of
     /// taking the strongest corners.
     pub even_spread: bool,
+    /// Detect SIFT features with square-root descriptors instead of ORB.
+    pub sift: bool,
 }
+
+/// The errors that recall is reported at: camera centre in metres and rotation in
+/// degrees.
+pub const RECALL_LIMITS: [(f64, f64); 3] = [(0.05, 5.0), (0.10, 10.0), (0.25, 10.0)];
 
 /// What was loaded and how large the reconstructed map turned out to be.
 #[derive(Debug, Clone)]
@@ -138,6 +135,10 @@ pub struct LocalizationReport {
     /// `attempted` is 0 and 0/0 must not read as "everything failed"); `0.0`
     /// when queries were attempted and none succeeded.
     pub success_rate: f64,
+    /// Queries whose pose is within each of the [`RECALL_LIMITS`].
+    pub within: [usize; 3],
+    /// Queries that returned a pose outside the last of the [`RECALL_LIMITS`].
+    pub wrong: usize,
     /// Mean camera-centre error over successful queries, in metres.
     pub mean_translation_m: f64,
     /// Median camera-centre error over successful queries, in metres.
@@ -300,23 +301,17 @@ pub fn run(config: &BenchmarkConfig) -> Result<BenchmarkReport, String> {
         );
     }
 
-    // ---- 3. Extract ORB features on every selected frame ----
-    let mut db_frames = Vec::with_capacity(db_indices.len());
-    for &i in &db_indices {
-        db_frames.push(extract_frame(&config.db_dir, &db_seq[i], config)?);
-    }
-
-    let mut query_frames = Vec::with_capacity(query_indices.len());
-    if cross_sequence {
-        for &i in &query_indices {
-            query_frames.push(extract_frame(&query_dir, &query_seq[i], config)?);
-        }
-    } else {
-        // Same directory: the query half is disjoint from the database half.
-        for &i in &query_indices {
-            query_frames.push(extract_frame(&config.db_dir, &db_seq[i], config)?);
-        }
-    }
+    // ---- 3. Extract features on every selected frame ----
+    let extract = |dir: &Path, sequence: &[SequenceFrame], indices: &[usize]| {
+        indices
+            .par_iter()
+            .map(|&i| extract_frame(dir, &sequence[i], config))
+            .collect::<Result<Vec<_>, String>>()
+    };
+    let db_frames = extract(&config.db_dir, &db_seq, &db_indices)?;
+    // In the same directory the query half is disjoint from the database half.
+    let query_sequence = if cross_sequence { &query_seq } else { &db_seq };
+    let query_frames = extract(&query_dir, query_sequence, &query_indices)?;
 
     let (image_width, image_height) = db_frames
         .iter()
@@ -337,25 +332,17 @@ pub fn run(config: &BenchmarkConfig) -> Result<BenchmarkReport, String> {
         total_descriptors as f64 / num_frames as f64
     };
 
-    // ---- 4. Build the landmark map from matched tracks of database frames ----
-    let map = build_map(
-        &db_frames,
-        &config.intrinsics,
-        config.ratio,
-        config.tri_reproj,
-        config.match_window,
-    );
-    let landmarks = &map.landmarks;
-    let per_image_landmarks = &map.per_image;
-    // An empty map has no landmarks to average over: NaN, not 0.0, so the mean
-    // agrees with the `median` below and with the crate's `mean()` helper
-    // rather than reporting a measured-looking zero.
-    let mean_observations_per_landmark = if map.landmarks.is_empty() {
-        f64::NAN
-    } else {
-        map.total_observations as f64 / map.landmarks.len() as f64
-    };
-    let median_observations_per_landmark = median(&map.observation_counts);
+    // ---- 4. Triangulate the landmarks from the database frames ----
+    let views: Vec<PosedView> = db_frames
+        .iter()
+        .map(|f| PosedView {
+            pose: f.pose_cw,
+            descriptors: f.descriptors.clone(),
+        })
+        .collect();
+    let map = Triangulation::new(&views, &config.intrinsics, &config.triangulation);
+    let (landmarks, tracks) = (map.landmarks.len(), map.tracks);
+    let observation_counts: Vec<usize> = map.observations.iter().map(Vec::len).collect();
 
     // ---- 5. Build the database and localize every query ----
     let vocabulary = config.vocab.map(|k| {
@@ -366,20 +353,7 @@ pub fn run(config: &BenchmarkConfig) -> Result<BenchmarkReport, String> {
         Vocabulary::train(&pool, k.max(1), 10, config.seed)
     });
 
-    let mut database = Database::new(vocabulary);
-    for landmark in landmarks {
-        database.add_landmark(landmark.clone());
-    }
-    for (id, frame) in db_frames.iter().enumerate() {
-        database.add_image(DatabaseImage {
-            id,
-            pose: Some(frame.pose_cw),
-            keypoints: frame.keypoints.clone(),
-            descriptors: frame.descriptors.clone(),
-            landmarks: per_image_landmarks[id].clone(),
-        });
-    }
-    database.build();
+    let database = map.into_database(views, vocabulary);
 
     let localizer = Localizer::new(
         &database,
@@ -417,6 +391,17 @@ pub fn run(config: &BenchmarkConfig) -> Result<BenchmarkReport, String> {
         .collect();
     let ground_truth: Vec<Pose> = query_frames.iter().map(|f| f.pose_wc).collect();
     let stats = evaluate_localization(&inverted, &ground_truth);
+    let within = RECALL_LIMITS.map(|(metres, degrees)| {
+        inverted
+            .iter()
+            .zip(&ground_truth)
+            .filter_map(|(result, truth)| Some((result.as_ref()?.pose, truth)))
+            .filter(|(pose, truth)| {
+                translation_error(pose, truth) <= metres
+                    && rotation_error_degrees(pose, truth) <= degrees
+            })
+            .count()
+    });
 
     let successes: Vec<&LocalizationResult> = results.iter().flatten().collect();
     let mean_inliers = mean(successes.iter().map(|r| r.inliers as f64));
@@ -424,10 +409,12 @@ pub fn run(config: &BenchmarkConfig) -> Result<BenchmarkReport, String> {
 
     // ---- Retrieval metrics (independent of PnP) ----
     let all = database.len();
-    let mut predictions: Vec<Vec<usize>> = Vec::with_capacity(query_frames.len());
+    let predictions: Vec<Vec<usize>> = query_frames
+        .iter()
+        .map(|query| rank_images(&database, &query.descriptors, all))
+        .collect();
     let mut relevant: Vec<Vec<usize>> = Vec::with_capacity(query_frames.len());
     for query in &query_frames {
-        predictions.push(rank_images(&database, &query.descriptors, all));
         let centre = query.pose_wc.translation;
         let hits: Vec<usize> = db_frames
             .iter()
@@ -475,11 +462,12 @@ pub fn run(config: &BenchmarkConfig) -> Result<BenchmarkReport, String> {
             query_frames_requested: config.query_frames,
             features_requested: config.features,
             mean_features_per_frame,
-            landmarks: map.landmarks.len(),
-            mean_observations_per_landmark,
-            median_observations_per_landmark,
-            triangulated_tracks: map.triangulated_tracks,
-            rejected_tracks: map.rejected_tracks,
+            landmarks,
+            // An empty map has nothing to average over: both are NaN then, not zero.
+            mean_observations_per_landmark: mean(observation_counts.iter().map(|&n| n as f64)),
+            median_observations_per_landmark: median(&observation_counts),
+            triangulated_tracks: tracks,
+            rejected_tracks: tracks - landmarks,
             image_width,
             image_height,
         },
@@ -487,6 +475,8 @@ pub fn run(config: &BenchmarkConfig) -> Result<BenchmarkReport, String> {
             attempted: query_frames.len(),
             succeeded: stats.succeeded,
             success_rate: stats.success_rate,
+            within,
+            wrong: stats.succeeded - within[RECALL_LIMITS.len() - 1],
             mean_translation_m: stats.mean_translation_error,
             median_translation_m: stats.median_translation_error,
             mean_rotation_deg: stats.mean_rotation_error_deg,
@@ -563,7 +553,7 @@ fn load_sequence(dir: &Path, max_dt: f64, label: &str) -> Result<Vec<SequenceFra
     Ok(frames)
 }
 
-/// Detect ORB features on one frame and load its descriptors.
+/// Detect features on one frame and load its descriptors.
 fn extract_frame(
     dir: &Path,
     frame: &SequenceFrame,
@@ -575,11 +565,15 @@ fn extract_frame(
     let gray = image.to_luma8();
     let (width, height) = (gray.width(), gray.height());
 
-    let mut orb = Orb::new().with_n_features(config.features.max(1));
-    if config.even_spread {
-        orb = orb.with_even_spread(7);
-    }
-    let (_keypoints, mut descriptors) = orb.detect_and_describe(&gray);
+    let mut descriptors = if config.sift {
+        sift_features(&gray, config.features.max(1))?
+    } else {
+        let mut orb = Orb::new().with_n_features(config.features.max(1));
+        if config.even_spread {
+            orb = orb.with_even_spread(7);
+        }
+        orb.detect_and_describe(&gray).1
+    };
     if let Some(lens) = &config.lens {
         cv_calib3d::undistort_features(&mut descriptors, &config.intrinsics, lens)
             .map_err(|e| e.to_string())?;
@@ -599,303 +593,22 @@ fn extract_frame(
     })
 }
 
-/// Result of [`build_map`]: the accepted landmarks and everything needed to
-/// describe how well the map was reconstructed.
-struct MapBuild {
-    /// One landmark per surviving track.
-    landmarks: Vec<Landmark>,
-    /// Per-frame landmark assignment, parallel to each frame's descriptors.
-    per_image: Vec<Vec<Option<usize>>>,
-    /// Number of `Some` entries across `per_image` (total 2D observations).
-    total_observations: usize,
-    /// Observations per accepted landmark, in landmark order.
-    observation_counts: Vec<usize>,
-    /// Tracks with `>= 2` observations handed to triangulation, before filtering.
-    triangulated_tracks: usize,
-    /// Tracks dropped by triangulation or the reprojection/cheirality filter.
-    rejected_tracks: usize,
-}
-
-/// A disjoint-set (union-find) over `(frame, keypoint)` nodes.
-///
-/// Links are unioned, then each node is grouped by its root to recover the
-/// tracks. Union by rank with path compression keeps the merges near-linear; the
-/// resulting tracks do not depend on the iteration order of any map because
-/// tracks are emitted by scanning nodes in ascending id order.
-struct UnionFind {
-    parent: Vec<usize>,
-    rank: Vec<u8>,
-}
-
-impl UnionFind {
-    fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
-            rank: vec![0; n],
-        }
-    }
-
-    fn find(&mut self, mut x: usize) -> usize {
-        let mut root = x;
-        while self.parent[root] != root {
-            root = self.parent[root];
-        }
-        // Path compression.
-        while self.parent[x] != root {
-            let next = self.parent[x];
-            self.parent[x] = root;
-            x = next;
-        }
-        root
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let (mut ra, mut rb) = (self.find(a), self.find(b));
-        if ra == rb {
-            return;
-        }
-        if self.rank[ra] < self.rank[rb] {
-            std::mem::swap(&mut ra, &mut rb);
-        }
-        self.parent[rb] = ra;
-        if self.rank[ra] == self.rank[rb] {
-            self.rank[ra] += 1;
-        }
-    }
-}
-
-/// Triangulate a set of observations `(frame, keypoint)` and keep the ones that
-/// reproject tightly.
-///
-/// The 3D point is triangulated from the two observing views with the largest
-/// camera-centre baseline (ties keep the earliest pair, for determinism). The
-/// point is then projected into every observing view and the observations whose
-/// reprojection error is within `tri_reproj` pixels, and which lie in front of
-/// their camera, are returned. `None` is returned when the point is degenerate
-/// or fewer than two observations survive.
-fn reconstruct_track(
-    obs: &[(usize, usize)],
-    frames: &[ExtractedFrame],
-    intrinsics: &CameraIntrinsics,
-    tri_reproj: f64,
-) -> Option<(Point3<f64>, Vec<(usize, usize)>)> {
-    if obs.len() < 2 {
-        return None;
-    }
-
-    // Pick the two views with the largest camera-centre baseline. Ties keep the
-    // earliest pair because the scan order is deterministic.
-    let mut best_pair = (0usize, 1usize);
-    let mut best_baseline = -1.0_f64;
-    for p in 0..obs.len() {
-        for q in p + 1..obs.len() {
-            let centre_p = frames[obs[p].0].pose_wc.translation;
-            let centre_q = frames[obs[q].0].pose_wc.translation;
-            let baseline = (centre_p - centre_q).norm();
-            if baseline > best_baseline {
-                best_baseline = baseline;
-                best_pair = (p, q);
-            }
-        }
-    }
-    let (fa, ka) = obs[best_pair.0];
-    let (fb, kb) = obs[best_pair.1];
-    let proj_a = projection_matrix(&frames[fa].pose_cw, intrinsics);
-    let proj_b = projection_matrix(&frames[fb].pose_cw, intrinsics);
-    let point_a = frames[fa].keypoints[ka].pt();
-    let point_b = frames[fb].keypoints[kb].pt();
-    let triangulated = triangulate_points(&proj_a, &proj_b, &[point_a], &[point_b]).ok()?;
-    let point = triangulated[0];
-    if !point.coords.iter().all(|c| c.is_finite()) {
-        return None;
-    }
-
-    // Reproject into every observing view; keep the in-front observations whose
-    // reprojection error is within tolerance.
-    let mut survivors: Vec<(usize, usize)> = Vec::with_capacity(obs.len());
-    for &(frame, kp) in obs {
-        let pose_cw = &frames[frame].pose_cw;
-        let camera = pose_cw.rotation * point.coords + pose_cw.translation;
-        if camera[2] <= 1e-6 {
-            continue;
-        }
-        let reprojected = intrinsics.project(&Point3::from(camera));
-        let keypoint = frames[frame].keypoints[kp].pt();
-        let error =
-            ((reprojected.x - keypoint.x).powi(2) + (reprojected.y - keypoint.y).powi(2)).sqrt();
-        if error <= tri_reproj {
-            survivors.push((frame, kp));
-        }
-    }
-    if survivors.len() < 2 {
-        return None;
-    }
-    Some((point, survivors))
-}
-
-/// Build a track-based landmark map from the database frames.
-///
-/// Every frame pair inside the temporal `match_window` is matched with the ratio
-/// test and only *mutually consistent* matches (the reverse best match from `j`
-/// back to `i` agrees) become links. A union-find over `(frame, keypoint)` nodes
-/// merges the links into tracks (at most one observation per frame per track),
-/// each track is triangulated from its largest-baseline pair of views, and only
-/// observations that reproject within `tri_reproj` pixels and lie in front of
-/// their camera survive. Each surviving track becomes one [`Landmark`] carrying
-/// the descriptors of all its surviving observations, and every surviving
-/// observation is assigned to it — so a landmark seen by `k` frames contributes
-/// `k` 2D-3D correspondences.
-///
-/// The result is deterministic: links are processed in a fixed order, tracks are
-/// processed in ascending first-observation order, and no hash-map iteration
-/// order is observed.
-fn build_map(
-    frames: &[ExtractedFrame],
-    intrinsics: &CameraIntrinsics,
-    ratio: f32,
-    tri_reproj: f64,
-    match_window: usize,
-) -> MapBuild {
-    let per_image: Vec<Vec<Option<usize>>> = frames
-        .iter()
-        .map(|frame| vec![None; frame.descriptors.len()])
-        .collect();
-
-    let mut result = MapBuild {
-        landmarks: Vec::new(),
-        per_image,
-        total_observations: 0,
-        observation_counts: Vec::new(),
-        triangulated_tracks: 0,
-        rejected_tracks: 0,
+/// SIFT features of an image with square-root descriptors, on the CPU.
+fn sift_features(gray: &image::GrayImage, n: usize) -> Result<Descriptors, String> {
+    let shape = TensorShape::new(1, gray.height() as usize, gray.width() as usize);
+    let image = CpuTensor::from_vec(gray.as_raw().clone(), shape).map_err(|e| e.to_string())?;
+    let cpu = CpuBackend::new().ok_or("no CPU backend")?;
+    let detector = Sift {
+        n_features: n,
+        // Half of the usual contrast, as COLMAP has it: maps need the faint features too.
+        contrast_threshold: 0.02,
+        ..Sift::new()
     };
-
-    let total_nodes: usize = frames.iter().map(|f| f.descriptors.len()).sum();
-    if frames.len() < 2 || total_nodes == 0 {
-        return result;
-    }
-
-    // Node id for `(frame, keypoint)` is `offset[frame] + keypoint`; frames are
-    // laid out consecutively, so ascending node id is ascending (frame, kp).
-    let mut offset = Vec::with_capacity(frames.len() + 1);
-    offset.push(0usize);
-    for frame in frames {
-        offset.push(offset[offset.len() - 1] + frame.descriptors.len());
-    }
-    let mut node_frame = vec![0usize; total_nodes];
-    let mut node_kp = vec![0usize; total_nodes];
-    for (fi, frame) in frames.iter().enumerate() {
-        for kp in 0..frame.descriptors.len() {
-            node_frame[offset[fi] + kp] = fi;
-            node_kp[offset[fi] + kp] = kp;
-        }
-    }
-
-    // ---- 2. Link mutually consistent matches inside the temporal window ----
-    let window = match_window.max(1);
-    let mut uf = UnionFind::new(total_nodes);
-    for i in 0..frames.len() {
-        let a = &frames[i];
-        if a.descriptors.is_empty() {
-            continue;
-        }
-        let end = (i + 1 + window).min(frames.len());
-        for j in i + 1..end {
-            let b = &frames[j];
-            if b.descriptors.is_empty() {
-                continue;
-            }
-            // Lowe ratio test in the forward direction; a match survives only if
-            // the reverse best match from `j` back to `i` agrees (cross-check).
-            let matcher = Matcher::new(MatchType::BruteForce)
-                .with_ratio_test(ratio)
-                .with_cross_check();
-            let matches = matcher.match_descriptors(&a.descriptors, &b.descriptors);
-
-            for m in &matches.matches {
-                let (Ok(ai), Ok(bi)) = (usize::try_from(m.query_idx), usize::try_from(m.train_idx))
-                else {
-                    continue;
-                };
-                if ai >= a.descriptors.len() || bi >= b.descriptors.len() {
-                    continue;
-                }
-                uf.union(offset[i] + ai, offset[j] + bi);
-            }
-        }
-    }
-
-    // ---- 3. Group nodes into tracks ----
-    // Scanning node ids in ascending order means each track is created (and its
-    // members appended) the first time its smallest node is seen, so tracks come
-    // out in ascending first-observation order. The map is only ever looked up,
-    // never iterated, so its order cannot leak into the result.
-    let mut tracks: Vec<Vec<usize>> = Vec::new();
-    let mut track_of_root: std::collections::HashMap<usize, usize> =
-        std::collections::HashMap::new();
-    for node in 0..total_nodes {
-        let root = uf.find(node);
-        let track = *track_of_root.entry(root).or_insert_with(|| {
-            tracks.push(Vec::new());
-            tracks.len() - 1
-        });
-        tracks[track].push(node);
-    }
-
-    // ---- 4. Triangulate and filter each track ----
-    for track in &tracks {
-        if track.len() < 2 {
-            continue;
-        }
-
-        // Enforce at most one observation per frame. Nodes are visited in
-        // ascending order, so the first node of each frame has the lowest
-        // keypoint index; later nodes from the same frame are dropped.
-        let mut obs: Vec<(usize, usize)> = Vec::with_capacity(track.len());
-        let mut last_frame = usize::MAX;
-        for &node in track {
-            let frame = node_frame[node];
-            if frame == last_frame {
-                continue;
-            }
-            obs.push((frame, node_kp[node]));
-            last_frame = frame;
-        }
-        if obs.len() < 2 {
-            continue;
-        }
-        result.triangulated_tracks += 1;
-
-        let Some((point, survivors)) = reconstruct_track(&obs, frames, intrinsics, tri_reproj)
-        else {
-            result.rejected_tracks += 1;
-            continue;
-        };
-
-        // ---- 5. One landmark per surviving track, all its descriptors ----
-        let landmark_id = result.landmarks.len();
-        let descriptors = survivors
-            .iter()
-            .map(|&(frame, kp)| frames[frame].descriptors.descriptors[kp].clone())
-            .collect();
-        result.landmarks.push(Landmark {
-            position: point,
-            descriptors,
-        });
-        for &(frame, kp) in &survivors {
-            result.per_image[frame][kp] = Some(landmark_id);
-        }
-        result.total_observations += survivors.len();
-        result.observation_counts.push(survivors.len());
-    }
-
-    result
-}
-
-/// Build the 3x4 pixel projection matrix `K * [R | t]` for a world-to-camera pose.
-fn projection_matrix(pose_cw: &Pose, intrinsics: &CameraIntrinsics) -> Matrix3x4<f64> {
-    let rt = pose_cw.matrix().fixed_view::<3, 4>(0, 0).into_owned();
-    intrinsics.matrix() * rt
+    let (_, mut descriptors) = detector
+        .detect_and_compute(&ComputeDevice::Cpu(&cpu), &image)
+        .map_err(|e| e.to_string())?;
+    to_root_sift(&mut descriptors);
+    Ok(descriptors)
 }
 
 /// Rank database images for a query, mirroring the localizer's retrieval path.

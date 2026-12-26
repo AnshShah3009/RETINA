@@ -9,6 +9,7 @@
 #![cfg(feature = "synthetic")]
 
 use cv_core::CameraIntrinsics;
+use cv_localization::TriangulationConfig;
 use cv_localization::benchmark::{BenchmarkConfig, run};
 use std::fs;
 use std::path::PathBuf;
@@ -90,14 +91,14 @@ impl TempSequence {
             ratio: 0.75,
             hit_radius: 1.0,
             max_dt: 0.02,
-            tri_reproj: 3.0,
-            match_window: 2,
+            triangulation: TriangulationConfig::default(),
             vocab: None,
             seed: 0,
             candidates: 10,
             intrinsics: CameraIntrinsics::new(500.0, 500.0, 32.0, 24.0, 64, 64),
             lens: None,
             even_spread: false,
+            sift: false,
         }
     }
 }

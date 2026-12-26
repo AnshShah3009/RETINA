@@ -1987,6 +1987,7 @@ dependencies = [
  "cv-io",
  "image",
  "nalgebra",
+ "rand 0.10.5",
  "rayon",
 ]
 
@@ -2081,6 +2082,7 @@ dependencies = [
  "cv-hal",
  "cv-imgproc",
  "cv-io",
+ "cv-localization",
  "cv-math",
  "cv-objdetect",
  "cv-optimize",
