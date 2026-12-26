@@ -86,31 +86,63 @@ impl Est {
 impl Hypothesis {
     /// Keep the larger side of a map whose sides contradict each other. Another seed finds
     /// the other side, and all matches between two finished maps together say more about
-    /// how they lie than those of a single view did.
+    /// how they lie than those of a single view did. Returns the other sides as they were,
+    /// for [`add_unreached`].
     pub(super) fn keep_one_side(
         &mut self,
         verified: &[VerifiedPair],
         views: &[View],
         intrinsics: &CameraIntrinsics,
         config: &MapperConfig,
-    ) {
-        let (sides, against) = sides(&self.est, verified, views, intrinsics, config);
-        // The first of equals.
-        let largest = sides
-            .into_iter()
-            .reduce(|a, b| if b.len() > a.len() { b } else { a });
-        let Some(kept) = largest.filter(|_| against > 0) else {
-            return;
-        };
-        self.est.keep_views(&kept);
-        for (view, outcome) in self.outcomes.iter_mut().enumerate() {
+    ) -> Vec<Self> {
+        let (mut sides, against) = sides(&self.est, verified, views, intrinsics, config);
+        if against == 0 {
+            return Vec::new();
+        }
+        // The first of equals stays the first.
+        sides.sort_by_key(|side| std::cmp::Reverse(side.len()));
+        let others = sides.split_off(1);
+        let others = others.iter().map(|side| self.only(side)).collect();
+        *self = self.only(&sides[0]);
+        if refine(&mut self.est, views, intrinsics, config) {
+            self.ba_runs += 1;
+        }
+        others
+    }
+
+    /// The part of the map that the views in `kept` show.
+    fn only(&self, kept: &[usize]) -> Self {
+        let mut part = self.clone();
+        part.est.keep_views(kept);
+        for (view, outcome) in part.outcomes.iter_mut().enumerate() {
             if !kept.contains(&view) {
                 *outcome = None;
             }
         }
-        if refine(&mut self.est, views, intrinsics, config) {
-            self.ba_runs += 1;
+        part
+    }
+}
+
+/// Add those of the sides that were `cut_off` whose views no other seed has reached.
+pub(super) fn add_unreached(
+    parts: &mut Vec<Hypothesis>,
+    cut_off: Vec<Hypothesis>,
+    verified: &[VerifiedPair],
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+    config: &MapperConfig,
+) {
+    for mut side in cut_off {
+        let reached = |view: usize| parts.iter().any(|p| p.est.cam_of_view[view].is_some());
+        let new = side.est.views_of_cam.iter().filter(|&&view| !reached(view));
+        if new.count() < MIN_SEPARATE_VIEWS {
+            continue;
         }
+        if refine(&mut side.est, views, intrinsics, config) {
+            side.ba_runs += 1;
+        }
+        side.judge(verified, views, intrinsics, config);
+        parts.push(side);
     }
 }
 
@@ -254,7 +286,7 @@ mod tests {
         for point in &mut map.est.points {
             *point = fold.inverse().transform_point(point);
         }
-        map.keep_one_side(&verified, &scene.views, &scene.k, &config);
+        let cut_off = map.keep_one_side(&verified, &scene.views, &scene.k, &config);
         assert_eq!(map.est.views_of_cam, [4, 5, 6, 7, 8]);
         for (cam, &view) in map.est.views_of_cam.iter().enumerate() {
             assert_eq!(map.est.cam_of_view[view], Some(cam));
@@ -273,5 +305,23 @@ mod tests {
         assert_eq!(known, (0..VIEWS).map(|view| view >= 4).collect::<Vec<_>>());
         map.judge(&verified, &scene.views, &scene.k, &config);
         assert!(map.settled);
+
+        // The other side is not lost if no seed leads to it, and not there twice.
+        assert_eq!(cut_off.len(), 1);
+        assert_eq!(cut_off[0].est.views_of_cam, [0, 1, 2, 3]);
+        let mut parts = vec![map];
+        for _ in 0..2 {
+            add_unreached(
+                &mut parts,
+                cut_off.clone(),
+                &verified,
+                &scene.views,
+                &scene.k,
+                &config,
+            );
+            assert_eq!(parts.len(), 2);
+        }
+        let known: Vec<bool> = parts[1].outcomes.iter().map(Option::is_some).collect();
+        assert_eq!(known, (0..VIEWS).map(|view| view < 4).collect::<Vec<_>>());
     }
 }

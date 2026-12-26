@@ -148,7 +148,7 @@ use partners::{
 };
 use parts::join;
 use revision::revise_views;
-use sides::is_refuted;
+use sides::{add_unreached, is_refuted};
 
 /// A single input view: its keypoints, their descriptors and the image size.
 ///
@@ -801,6 +801,7 @@ fn map_usable_views(
     let mut parts: Vec<Hypothesis> = Vec::new();
     let mut loop_pairs = LoopPairs::new();
     let mut seeds = candidates;
+    let mut cut_off: Vec<Hypothesis> = Vec::new();
     while parts.len() < config.seed_hypotheses.max(1) {
         let Some(next) = next_seed(&seeds, &parts, &verified, config) else {
             break;
@@ -813,13 +814,14 @@ fn map_usable_views(
         if revise_views(&mut part.est, &verified, views, intrinsics, config) > 0 {
             part = run_incremental(part, &verified, &mut loop_pairs, views, intrinsics, config);
         }
-        part.keep_one_side(&verified, views, intrinsics, config);
+        cut_off.extend(part.keep_one_side(&verified, views, intrinsics, config));
         part.judge(&verified, views, intrinsics, config);
         parts.push(part);
         if same_views_twice(&parts) {
             break;
         }
     }
+    add_unreached(&mut parts, cut_off, &verified, views, intrinsics, config);
     // The one that explains most of the images first; the sort keeps the first of equals.
     parts.sort_by_key(|part| std::cmp::Reverse(part.explained));
     let mut parts = parts.into_iter();
@@ -1013,7 +1015,7 @@ impl Hypothesis {
         config: &MapperConfig,
     ) {
         let est = &mut self.est;
-        let missing: Vec<usize> = (0..views.len())
+        let mut missing: Vec<usize> = (0..views.len())
             .filter(|&v| est.cam_of_view[v].is_none())
             .collect();
         if missing.len() >= MIN_SEPARATE_VIEWS {
@@ -1025,15 +1027,16 @@ impl Hypothesis {
             max_reproj_px: STRAGGLER_LIMITS * config.max_reproj_px,
             ..config.clone()
         };
-        for view in missing {
-            // An image of another place finds something to agree with if the limits are wide.
-            let is_registered = |v: usize| est.cam_of_view[v].is_some();
-            let linked = |p: &VerifiedPair| {
-                (p.a == view && is_registered(p.b)) || (p.b == view && is_registered(p.a))
-            };
-            if !verified.iter().any(linked) {
-                continue;
-            }
+        // An image of another place finds something to agree with if the limits are wide, so
+        // a pair has to link it to the map. One of two may do so only through the other.
+        let is_linked = |est: &Est, view: usize| {
+            let registered = |v: usize| est.cam_of_view[v].is_some();
+            verified
+                .iter()
+                .any(|p| (p.a == view && registered(p.b)) || (p.b == view && registered(p.a)))
+        };
+        while let Some(next) = missing.iter().position(|&view| is_linked(est, view)) {
+            let view = missing.remove(next);
             // Its neighbours were taken in the same turn, and lack the landmarks that did
             // not fit them. These do for this one view, but do not stay.
             let mut rough = est.clone();
@@ -1053,6 +1056,8 @@ impl Hypothesis {
             est.add_camera(view, placement.pose);
             attach_matches(est, view, &placement.placed);
             extend_tracks_for_view(est, view, verified, views, intrinsics, config);
+            // What it sees within the usual limits. It adds no landmarks of its own.
+            add_sightings(est, views, intrinsics, config);
             self.outcomes[view] = Some(ViewOutcome {
                 view,
                 registered: true,
@@ -4408,11 +4413,55 @@ mod tests {
         let error = scene.error(&part.est, 5);
         assert!(error < 0.08, "{error}");
         assert!(part.outcomes[5].as_ref().is_some_and(|o| o.registered));
+        // It is part of the map: what it sees within the usual limits is there, and no more.
+        let pose = part.est.pose_of(5).unwrap();
+        let near = |i: &usize| {
+            let at = scene.k.project(&pose.transform_point(&part.est.points[*i]));
+            (at - scene.views[5].keypoints[*i].pt()).norm() <= config.max_reproj_px
+        };
+        let near: Vec<usize> = (0..scene.points.len()).filter(near).collect();
+        let seen: Vec<usize> = (0..scene.points.len())
+            .filter(|&i| part.est.point_obs[i].contains(&(5, i)))
+            .collect();
+        assert_eq!(seen, near);
+        assert!(seen.len() >= 5, "{seen:?}");
 
         // Where more is missing, other views may yet be built on this one.
         let mut half = map(&[0, 1, 2]);
         half.place_stragglers(&verified, &scene.views, &scene.k, &config);
         assert_eq!(half.est.poses.len(), 3);
+    }
+
+    /// Whether the first or the last views are missing makes no difference.
+    #[test]
+    fn a_missing_view_may_be_linked_by_the_other_missing_one() {
+        let scene = test_scene::Scene::new(6);
+        let config = MapperConfig::default();
+        for (known, pairs) in [
+            ([2, 3, 4, 5], [(0, 1), (1, 2)]),
+            ([0, 1, 2, 3], [(3, 4), (4, 5)]),
+        ] {
+            let mut part = Hypothesis {
+                est: scene.map(&known),
+                outcomes: vec![None; 6],
+                ba_runs: 0,
+                local_ba_runs: 0,
+                loop_closures: 0,
+                seed: SeedChoice {
+                    a: 0,
+                    b: 1,
+                    pose_b: Pose::identity(),
+                    score: 0.0,
+                },
+                explained: 0,
+                settled: true,
+            };
+            let verified = pairs.map(|(a, b)| scene.pair(a, b));
+            part.place_stragglers(&verified, &scene.views, &scene.k, &config);
+            for view in 0..6 {
+                assert!(scene.error(&part.est, view) < 1e-3, "{known:?}: {view}");
+            }
+        }
     }
 
     #[test]
