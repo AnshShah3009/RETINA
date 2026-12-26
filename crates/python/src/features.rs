@@ -8,7 +8,6 @@ use cv_imgproc::hough::LineSegment;
 use image::GrayImage;
 use numpy::{Element, PyArray1, PyArray2, PyArrayMethods};
 use pyo3::prelude::*;
-use rayon::prelude::*;
 
 use crate::errors::Result;
 use crate::helpers::{
@@ -636,23 +635,10 @@ fn brief_compute<'py>(
         "16, 32 or 64",
     )?;
     let (kept, descriptors) = run(py, "brief_compute", || {
-        // The extractor drops keypoints near the border without saying which, so
-        // describe them one by one.
-        let brief = BriefDescriptor::new(n_bytes, 31);
-        let described: Vec<(KeyPoint, Descriptor)> = keypoints
-            .0
-            .keypoints
-            .par_iter()
-            .filter_map(|&keypoint| {
-                let one = KeyPoints {
-                    keypoints: vec![keypoint],
-                };
-                let descriptor = brief.extract(&image, &one).descriptors.pop()?;
-                Some((keypoint, descriptor))
-            })
-            .collect();
-        let (keypoints, descriptors) = described.into_iter().unzip();
-        Ok((KeyPoints { keypoints }, Descriptors { descriptors }))
+        // The extractor drops keypoints near the border.
+        let descriptors = BriefDescriptor::new(n_bytes, 31).extract(&image, &keypoints.0);
+        let keypoints = descriptors.iter().map(|d| d.keypoint).collect();
+        Ok((KeyPoints { keypoints }, descriptors))
     })?;
     Ok((
         PyKeyPoints(kept),
