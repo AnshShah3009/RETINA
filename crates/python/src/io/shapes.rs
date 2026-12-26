@@ -34,7 +34,8 @@ const CLOUDS: &[(&str, CloudFormat)] = &[
 ///
 /// Args:
 ///     path: a file that ends in .ply, .pcd, .obj, .las or .laz. Text, binary and compressed
-///         forms are told apart by their content. Of an .obj file the vertices are read.
+///         forms are told apart by their content. Of an .obj file the vertices are read, with
+///         their normals and colors.
 ///
 /// Returns:
 ///     A geometry.PointCloud. Its points are float32: for map coordinates, which need more
@@ -122,7 +123,7 @@ fn las_cloud(data: cv_io::LasData) -> PointCloud {
 ///
 /// Args:
 ///     path: a file that ends in .ply, .pcd, .obj, .las or .laz. An existing file is replaced.
-///         An .obj file only gets the points, a .las or .laz file points and colors.
+///         A .las or .laz file gets the points and colors, the others the normals too.
 ///     cloud: geometry.PointCloud or (N, 3) float32.
 ///     ascii: write text instead of binary numbers, for .ply and .pcd. An .obj file is always
 ///         text.
