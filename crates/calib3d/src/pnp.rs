@@ -5,6 +5,7 @@
 use crate::Result;
 use crate::p3p::poses_of_triangle;
 use crate::project::{camera_point_jacobian, rotation_vector_jacobian};
+use crate::robust_fit::samples_needed;
 use cv_core::{CameraIntrinsics, CameraModel, Distortion, LensModel, Pose};
 use cv_hal;
 use cv_runtime::RuntimeRunner;
@@ -444,7 +445,26 @@ impl Hypothesis {
     }
 }
 
+/// Certainty with which a sample without outliers is drawn before the search ends.
+const RANSAC_CONFIDENCE: f64 = 0.9999;
+
+/// How many more samples are drawn than [`RANSAC_CONFIDENCE`] asks for. Three noisy
+/// points without an outlier still give a pose that some of the inliers miss, so the
+/// first of them is rarely the best. With COLMAP's factor of 3, maps of `cv-sfm` stopped
+/// growing earlier.
+const RANSAC_SPARE: f64 = 10.0;
+
+/// Samples after which no better pose is to be expected than one with `inliers` of `n`
+/// points.
+fn samples_enough(inliers: usize, n: usize) -> f64 {
+    RANSAC_SPARE * samples_needed(inliers as f64 / n as f64, 3, RANSAC_CONFIDENCE)
+}
+
 /// [`solve_pnp_ransac`] for any [`LensModel`], a fisheye lens included.
+///
+/// At most `max_iters` samples of three points are tried, and at least 64. The search ends
+/// earlier once a better pose has become unlikely: after some 700 samples if half of the
+/// points are inliers.
 ///
 /// Errors are measured in the distorted image, in pixels. OpenCV's
 /// `fisheye::solvePnPRansac` measures them after undistortion, where a pixel
@@ -553,6 +573,13 @@ pub fn solve_pnp_ransac_lens<L: LensModel>(
             if best.as_ref().is_none_or(|b| found.beats(b)) {
                 best = Some(found);
             }
+        }
+        let tried = (first + RANSAC_ROUND) as f64;
+        if best
+            .as_ref()
+            .is_some_and(|b| tried >= samples_enough(b.count, n))
+        {
+            break;
         }
     }
     let Some(best) = best else {

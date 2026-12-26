@@ -260,6 +260,26 @@ fn the_result_is_reproducible() {
     assert_eq!(a.inliers, b.inliers);
 }
 
+/// Where nearly every point has to be an inlier, a few samples show that no motion has
+/// enough of them. All that the limits allow used to be drawn, here without an end.
+#[test]
+fn unrelated_points_are_given_up_early() {
+    let mut rng = Lcg(5);
+    let mut random = || -> Vec<Point2<f64>> {
+        (0..18)
+            .map(|_| Point2::new(320.0 + 320.0 * rng.signed(), 240.0 + 240.0 * rng.signed()))
+            .collect()
+    };
+    let config = TwoViewConfig {
+        essential_iterations: usize::MAX,
+        homography_iterations: usize::MAX,
+        ..TwoViewConfig::default()
+    };
+    let k = camera();
+    let found = estimate_two_view_geometry(&random(), &random(), &k, &k, &config).unwrap();
+    assert!(found.is_none(), "{found:?}");
+}
+
 /// `H` is `-2.7 * K (R + t n') K^-1`: the scale and sign of a homography are
 /// arbitrary.
 #[test]

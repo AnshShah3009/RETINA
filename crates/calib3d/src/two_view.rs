@@ -369,7 +369,7 @@ pub fn estimate_two_view_geometry(
     let epipolar = squared(config.epipolar_threshold_px);
     let transfer = squared(config.homography_threshold_px);
 
-    let motion = ransac_motion(&pairs, epipolar, config);
+    let motion = ransac_motion(&pairs, epipolar, min_inliers, config);
     let count = |mask: &[bool]| mask.iter().filter(|&&m| m).count();
     let essential_mask = motion.map(|m| epipolar_inliers(&m.essential(), &pairs, epipolar));
     let essential_inliers = essential_mask.as_deref().map_or(0, count);
@@ -713,7 +713,15 @@ const FINALISTS: usize = 10;
 /// forward motion badly, and the refinement of one such model often ends at a
 /// local minimum. The refined model is then ahead of every unrefined one, better
 /// starts among them included, so those have to be tried as well.
-fn ransac_motion(pairs: &[Pair], threshold: f64, config: &TwoViewConfig) -> Option<Motion> {
+///
+/// It stops once a model with `wanted_inliers` would have been found, with some samples
+/// to spare for five points that are noisy.
+fn ransac_motion(
+    pairs: &[Pair],
+    threshold: f64,
+    wanted_inliers: usize,
+    config: &TwoViewConfig,
+) -> Option<Motion> {
     let n = pairs.len();
     if n < 5 {
         return None;
@@ -733,9 +741,11 @@ fn ransac_motion(pairs: &[Pair], threshold: f64, config: &TwoViewConfig) -> Opti
         }
         None
     };
-    let mut needed = config.essential_iterations as f64;
+    let most = (3.0 * samples_needed(wanted_inliers as f64 / n as f64, 5, config.confidence))
+        .min(config.essential_iterations as f64);
+    let mut needed = most;
     let mut iteration = 0usize;
-    while (iteration as f64) < needed.min(config.essential_iterations as f64) {
+    while (iteration as f64) < needed {
         iteration += 1;
         let sample: [usize; 5] = sampler.draw(n);
         let a = sample.map(|i| [pairs[i].0.x, pairs[i].0.y]);
@@ -766,7 +776,7 @@ fn ransac_motion(pairs: &[Pair], threshold: f64, config: &TwoViewConfig) -> Opti
             .iter()
             .filter(|&&m| m)
             .count();
-        needed = samples_needed(inliers as f64 / n as f64, 5, config.confidence);
+        needed = samples_needed(inliers as f64 / n as f64, 5, config.confidence).min(most);
     }
     for (_, e) in &finalists {
         try_model(e);
@@ -1015,7 +1025,8 @@ mod tests {
                     t: t.normalize(),
                 };
                 let near_truth = truth.refine(&pairs, threshold);
-                let found = ransac_motion(&pairs, threshold, &TwoViewConfig::default()).unwrap();
+                let config = TwoViewConfig::default();
+                let found = ransac_motion(&pairs, threshold, config.min_inliers, &config).unwrap();
                 worse += usize::from(cost(&found) > cost(&near_truth) + 0.5 * threshold);
             }
             assert!(worse <= 2, "{t:?}: {worse} of 20");
