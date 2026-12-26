@@ -92,26 +92,25 @@ pub fn undistort_features<L: LensModel>(
     Ok(kept)
 }
 
-/// Undistort points for fisheye cameras
+/// [`undistort_points`] for a fisheye lens.
+///
+/// # Errors
+/// As there: a point that is not finite, or that the lens sees 90 degrees or more from its
+/// axis, where a flat image has no place for it.
 pub fn fisheye_undistort_points(
     distorted_points: &[nalgebra::Point2<f64>],
     intrinsics: &CameraIntrinsics,
     distortion: &FisheyeDistortion,
 ) -> Result<Vec<nalgebra::Point2<f64>>> {
-    let mut out = Vec::with_capacity(distorted_points.len());
-    for p in distorted_points {
-        let xd = (p.x - intrinsics.cx) / intrinsics.fx;
-        let yd = (p.y - intrinsics.cy) / intrinsics.fy;
-        let (xu, yu) = distortion.remove(xd, yd);
-        out.push(nalgebra::Point2::new(
-            intrinsics.fx * xu + intrinsics.cx,
-            intrinsics.fy * yu + intrinsics.cy,
-        ));
-    }
-    Ok(out)
+    undistort_points(distorted_points, intrinsics, distortion)
 }
 
+/// Rays less deep than this do not reach the image of the source camera.
+const MIN_DEPTH: f64 = 1e-12;
+
 /// Create remap matrices for undistortion with optional rectification.
+///
+/// A pixel whose ray points away from the source camera maps to (-1, -1).
 pub fn init_undistort_rectify_map<L: LensModel>(
     image_size: (u32, u32),
     intrinsics: &CameraIntrinsics,
@@ -164,10 +163,11 @@ pub fn init_undistort_rectify_map<L: LensModel>(
                 let rectified_norm = k_new_inv * dst;
                 let original_norm = r_inv * rectified_norm;
 
-                if original_norm[2].abs() <= 1e-12 {
-                    // Point on/behind the plane of the rectified camera:
-                    // mark invalid (-1,-1) rather than letting remap sample
-                    // pixel (0,0).
+                if original_norm[2] <= MIN_DEPTH {
+                    // On or behind the plane of the source camera, where
+                    // dividing by the depth would mirror the ray into the
+                    // image: mark invalid (-1,-1) rather than letting remap
+                    // sample pixel (0,0).
                     row_x[x as usize] = -1.0;
                     row_y[x as usize] = -1.0;
                     continue;
@@ -187,6 +187,8 @@ pub fn init_undistort_rectify_map<L: LensModel>(
 }
 
 /// Initialize remap maps for fisheye undistortion
+///
+/// A pixel whose ray points away from the source camera maps to (-1, -1).
 pub fn fisheye_init_undistort_rectify_map(
     image_size: (u32, u32),
     intrinsics: &CameraIntrinsics,
@@ -227,10 +229,11 @@ pub fn fisheye_init_undistort_rectify_map(
                 let rectified_norm = k_new_inv * dst;
                 let original_norm = r_inv * rectified_norm;
 
-                if original_norm[2].abs() <= 1e-12 {
-                    // Point on/behind the plane of the rectified camera:
-                    // mark invalid (-1,-1) rather than letting remap sample
-                    // pixel (0,0).
+                if original_norm[2] <= MIN_DEPTH {
+                    // On or behind the plane of the source camera, where
+                    // dividing by the depth would mirror the ray into the
+                    // image: mark invalid (-1,-1) rather than letting remap
+                    // sample pixel (0,0).
                     row_x[x as usize] = -1.0;
                     row_y[x as usize] = -1.0;
                     continue;
@@ -288,8 +291,10 @@ pub fn undistort_image_ex_ctx<L: LensModel>(
     group: &cv_runtime::orchestrator::RuntimeRunner,
 ) -> Result<GrayImage> {
     // 1. Try direct fused GPU undistort (fastest). The kernel has only the
-    // five-coefficient model.
+    // five-coefficient model, and mirrors what is behind the camera into the
+    // image.
     if let Some(distortion) = &distortion.as_brown_conrady()
+        && sees_every_pixel(rectification, new_intrinsics)
         && let Ok(cv_hal::compute::ComputeDevice::Gpu(gpu)) = group.device()
         && let Ok(result) = undistort_gpu(
             gpu,
@@ -324,6 +329,24 @@ pub fn undistort_image_ex_ctx<L: LensModel>(
         border,
         group,
     ))
+}
+
+/// Whether all rays of the new image point to the front of the source camera.
+/// Their depth changes linearly over the image, so the corners tell.
+fn sees_every_pixel(rectification: &Matrix3<f64>, new_intrinsics: &CameraIntrinsics) -> bool {
+    let (Some(r_inv), Some(k_inv)) = (
+        rectification.try_inverse(),
+        new_intrinsics.try_inverse_matrix(),
+    ) else {
+        return false;
+    };
+    let (right, bottom) = (
+        f64::from(new_intrinsics.width.saturating_sub(1)),
+        f64::from(new_intrinsics.height.saturating_sub(1)),
+    );
+    [(0.0, 0.0), (right, 0.0), (0.0, bottom), (right, bottom)]
+        .into_iter()
+        .all(|(x, y)| (r_inv * k_inv * Vector3::new(x, y, 1.0)).z > MIN_DEPTH)
 }
 
 fn undistort_gpu(
@@ -588,5 +611,62 @@ mod tests {
         let k = CameraIntrinsics::new(0.0, 300.0, 320.0, 240.0, 640, 480);
         let mut none = cv_core::Descriptors::new();
         assert!(undistort_features(&mut none, &k, &Distortion::none()).is_err());
+    }
+
+    /// No ray behind the camera reaches its image. Dividing by the negative depth used to
+    /// mirror such a ray to the opposite side, where a ghost of the scene appeared.
+    #[test]
+    fn what_is_behind_the_camera_is_not_in_its_image() {
+        let k = CameraIntrinsics::new(300.0, 300.0, 320.0, 240.0, 640, 480);
+        let fisheye = FisheyeDistortion::new(0.05, -0.01, 0.002, -0.0005);
+        let size = (640, 480);
+        assert!(sees_every_pixel(&Matrix3::identity(), &k));
+        for degrees in [80.0_f64, 100.0] {
+            let turn = nalgebra::Rotation3::from_scaled_axis(Vector3::y() * degrees.to_radians());
+            let turn = turn.into_inner();
+            let maps = [
+                init_undistort_rectify_map(size, &k, &fisheye, &turn, &k).unwrap(),
+                fisheye_init_undistort_rectify_map(size, &k, &fisheye, &turn, &k).unwrap(),
+                init_undistort_rectify_map(size, &k, &Distortion::none(), &turn, &k).unwrap(),
+            ];
+            for (map, (map_x, map_y)) in maps.iter().enumerate() {
+                let (mut behind, mut seen) = (0, 0);
+                for (i, (&u, &v)) in map_x.iter().zip(map_y).enumerate() {
+                    let pixel = Vector3::new((i % 640) as f64, (i / 640) as f64, 1.0);
+                    let ray = turn.transpose() * k.inverse_matrix() * pixel;
+                    let inside = (0.0..=639.0).contains(&u) && (0.0..=479.0).contains(&v);
+                    if ray.z <= 0.0 {
+                        behind += 1;
+                        assert!(!inside, "{degrees} degrees, ray {ray:?} at ({u}, {v})");
+                    } else {
+                        seen += usize::from(inside);
+                    }
+                }
+                // As many as `cv2.fisheye.initUndistortRectifyMap` writes infinities for.
+                assert_eq!(behind, if degrees == 80.0 { 128640 } else { 179040 });
+                // A flat image reaches 47 degrees from its axis, a fisheye one further.
+                assert_eq!(
+                    seen > 0,
+                    map < 2 || degrees == 80.0,
+                    "{degrees} degrees, map {map}"
+                );
+            }
+            assert!(!sees_every_pixel(&turn, &k));
+        }
+    }
+
+    /// 1.6 rad from the axis there is no point on a flat image. The tangent of that angle is
+    /// negative, so the point came back at x = -9950.
+    #[test]
+    fn fisheye_points_without_an_inverse_are_an_error() {
+        let k = CameraIntrinsics::new(300.0, 300.0, 320.0, 240.0, 640, 480);
+        let none = FisheyeDistortion::none();
+        let undistort = |k, x| fisheye_undistort_points(&[Point2::new(x, 240.0)], k, &none);
+        // tan(0.5) * 300 + 320.
+        let seen = undistort(&k, 470.0).unwrap()[0];
+        assert!((seen.x - 483.890_746_9).abs() < 1e-6 && (seen.y - 240.0).abs() < 1e-9);
+        assert!(undistort(&k, 800.0).is_err());
+        assert!(undistort(&k, f64::NAN).is_err());
+        assert!(undistort(&CameraIntrinsics { fx: 0.0, ..k }, 400.0).is_err());
     }
 }

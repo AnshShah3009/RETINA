@@ -7,14 +7,17 @@
 //! Provides both incremental ([`Isam2Solver::update`]) and batch
 //! ([`Isam2Solver::optimize_batch`]) modes. The incremental mode only
 //! re-linearizes factors touching variables whose estimates have changed beyond
-//! a configurable threshold.
+//! a configurable threshold, and factorises only the part of the normal
+//! equations that this and the new factors change.
 //!
 //! All factor graph types come from [`crate::factor_graph`].
 
 use crate::factor_graph::{Factor, Key, NoiseModel, Values, Variable, numerical_jacobians_in};
 use nalgebra::{DMatrix, DVector, Isometry3, Point3};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ops::AddAssign;
+use tree::{EliminationTree, Linear};
+
+mod tree;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -37,11 +40,12 @@ impl Default for GNParams {
 
 /// iSAM2 configuration.
 pub struct Isam2Config {
-    /// Variables are re-linearized when their tangent-space delta exceeds this.
+    /// A variable whose estimate is further than this from the point where its factors
+    /// were linearized gets them linearized again.
     pub relinearize_threshold: f64,
     /// Only check for relinearization every N updates.
     pub relinearize_skip: usize,
-    /// Whether to enable partial (selective) relinearization.
+    /// Whether to check at all. The variables of new factors are always linearized again.
     pub enable_partial_relinearization: bool,
     /// Gauss-Newton solver parameters.
     pub gauss_newton_params: GNParams,
@@ -63,176 +67,117 @@ impl Default for Isam2Config {
 // ---------------------------------------------------------------------------
 
 /// iSAM2 incremental nonlinear solver.
+///
+/// An [`update`](Self::update) gives every variable, old ones too, its value at the
+/// minimum of all factors so far. It is exact for linear factors; for others the factors
+/// of old variables stay linearized where these were, see [`Isam2Config`]. Its cost
+/// depends on how much of the graph the new factors tie together, not on its size.
+#[derive(Default)]
 pub struct Isam2Solver {
     config: Isam2Config,
+    /// Where the factors are linearized.
     theta: Values,
+    /// Solution of the linear system, a step from `theta`.
+    delta: HashMap<Key, DVector<f64>>,
+    /// `theta` moved by `delta`.
+    estimate: Values,
     factors: Vec<Box<dyn Factor>>,
+    linear: Vec<Option<Linear>>,
     key_to_factors: HashMap<Key, Vec<usize>>,
-    last_linearized: Values,
+    tree: EliminationTree,
     update_count: usize,
-    last_error: f64,
 }
 
 impl Isam2Solver {
     pub fn new(config: Isam2Config) -> Self {
         Self {
             config,
-            theta: Values::new(),
-            factors: Vec::new(),
-            key_to_factors: HashMap::new(),
-            last_linearized: Values::new(),
-            update_count: 0,
-            last_error: f64::INFINITY,
+            ..Self::default()
         }
     }
 
-    /// Incremental update: add new factors and initial values, then optimize
-    /// only the affected sub-problem.
+    /// Add factors and first values of new variables, and solve.
+    ///
+    /// A factor may name a variable whose value comes with a later update; until then it
+    /// has no effect. Factors between variables that exist already are fine too.
     pub fn update(
         &mut self,
         new_factors: Vec<Box<dyn Factor>>,
         new_values: Values,
     ) -> Result<(), String> {
-        let new_keys: Vec<Key> = new_values.keys().copied().collect();
-        for &k in &new_keys {
-            let v = new_values.get(&k).unwrap().clone();
-            self.last_linearized.insert(k, v.clone());
-            self.theta.insert(k, v);
+        let mut touched: BTreeSet<Key> = new_values.keys().copied().collect();
+        let mut stale: BTreeSet<usize> = BTreeSet::new();
+        for (key, value) in new_values.values {
+            stale.extend(self.key_to_factors.get(&key).into_iter().flatten());
+            self.delta.remove(&key);
+            self.estimate.insert(key, value.clone());
+            self.theta.insert(key, value);
         }
-
-        let base_idx = self.factors.len();
-        let mut new_factor_keys: HashSet<Key> = HashSet::new();
-        for (i, factor) in new_factors.into_iter().enumerate() {
-            let fi = base_idx + i;
-            for &k in factor.keys() {
-                self.key_to_factors.entry(k).or_default().push(fi);
-                new_factor_keys.insert(k);
+        for factor in new_factors {
+            let index = self.factors.len();
+            for &key in factor.keys() {
+                self.key_to_factors.entry(key).or_default().push(index);
+                if self.theta.contains(&key) {
+                    touched.insert(key);
+                }
             }
+            stale.insert(index);
             self.factors.push(factor);
+            self.linear.push(None);
         }
 
+        let GNParams {
+            max_iters,
+            tolerance,
+        } = self.config.gauss_newton_params;
         self.update_count += 1;
-
-        // A new factor constrains the variables it touches just as much as a new
-        // value defines one, so both seeds belong in the affected set. Seeding it
-        // from `new_values` alone dropped every factor added in an update that
-        // introduced no new variable — which is exactly a loop closure between
-        // poses that already exist — at the `affected.is_empty()` early return
-        // below: the factor stayed in `self.factors` and in `key_to_factors`,
-        // but nothing was linearised and `last_error` was never refreshed.
-        //
-        // Measured on a two-variable graph (prior x0 = 0, between x0->x1 = 1)
-        // followed by an update carrying only a second between x0->x1 = 3:
-        //
-        // ```text
-        //                          before fix     after fix
-        //   estimate of x1          1.000000      2.980198
-        //   total_error()           4.245e-52     4.245e-52
-        //   cost of the graph       4.000e+04     4.245e-52
-        // ```
-        //
-        // Both the estimate and the reported cost described a graph that no
-        // longer matched the factors the solver held.
-        let mut affected: HashSet<Key> = new_keys.into_iter().collect();
-        affected.extend(new_factor_keys);
-
-        if self.config.enable_partial_relinearization
-            && self
-                .update_count
-                .is_multiple_of(self.config.relinearize_skip)
-        {
-            affected.extend(self.needs_relinearization());
+        let skip = self.config.relinearize_skip;
+        let check =
+            self.config.enable_partial_relinearization && self.update_count.is_multiple_of(skip);
+        let mut moved = self.far_from_theta(&touched, tolerance);
+        if check {
+            let all: BTreeSet<Key> = self.delta.keys().copied().collect();
+            moved.extend(self.far_from_theta(&all, self.config.relinearize_threshold));
         }
-
-        // Expand to neighbours
-        let mut expanded: HashSet<Key> = affected.clone();
-        for &k in &affected {
-            if let Some(fi_list) = self.key_to_factors.get(&k) {
-                for &fi in fi_list {
-                    for &fk in self.factors[fi].keys() {
-                        expanded.insert(fk);
-                    }
-                }
+        for _ in 0..max_iters {
+            for key in &moved {
+                self.move_theta(key);
+                stale.extend(self.key_to_factors.get(key).into_iter().flatten());
             }
-        }
-        let affected = expanded;
-
-        if affected.is_empty() || self.factors.is_empty() {
-            return Ok(());
-        }
-
-        let mut affected_factor_set: BTreeSet<usize> = BTreeSet::new();
-        for &k in &affected {
-            if let Some(fi_list) = self.key_to_factors.get(&k) {
-                for &fi in fi_list {
-                    affected_factor_set.insert(fi);
-                }
-            }
-        }
-        let affected_factors: Vec<usize> = affected_factor_set.into_iter().collect();
-
-        let mut ordered_keys: Vec<Key> = affected.into_iter().collect();
-        ordered_keys.sort_by_key(|k| k.0);
-        // A factor may legally reference a key that has no value; skip such keys
-        // so `build_ordering`/`apply_delta` cannot panic on a missing variable.
-        ordered_keys.retain(|k| self.theta.get(k).is_some());
-        if ordered_keys.is_empty() {
-            return Ok(());
-        }
-
-        let (key_to_col, total_dim) = Self::build_ordering(&self.theta, &ordered_keys);
-
-        for _gn in 0..self.config.gauss_newton_params.max_iters {
-            let (h, b) = self.build_linear_system(&affected_factors, &key_to_col, total_dim);
-
-            let mut h_reg = h;
-            for i in 0..total_dim {
-                h_reg[(i, i)] += 1e-6;
-            }
-
-            let delta = match h_reg.clone().cholesky() {
-                Some(chol) => chol.solve(&b),
-                None => {
-                    for i in 0..total_dim {
-                        h_reg[(i, i)] += 1e-3;
-                    }
-                    h_reg
-                        .cholesky()
-                        .ok_or("Cholesky decomposition failed")?
-                        .solve(&b)
-                }
-            };
-
-            let delta_norm = delta.norm();
-            Self::apply_delta(&mut self.theta, &ordered_keys, &key_to_col, &delta);
-
-            if delta_norm < self.config.gauss_newton_params.tolerance {
+            self.solve(std::mem::take(&mut stale), &touched)?;
+            moved = self.far_from_theta(&touched, tolerance);
+            if moved.is_empty() {
                 break;
             }
         }
-
-        for &k in &ordered_keys {
-            self.last_linearized
-                .insert(k, self.theta.get(&k).unwrap().clone());
-        }
-        self.last_error = self.compute_total_error();
         Ok(())
     }
 
     pub fn estimate(&self, key: &Key) -> Option<&Variable> {
-        self.theta.get(key)
+        self.estimate.get(key)
     }
 
     pub fn estimate_pose3(&self, key: &Key) -> Option<Isometry3<f64>> {
-        self.theta.at_pose3(key).copied()
+        self.estimate.at_pose3(key).copied()
     }
 
     pub fn estimate_point3(&self, key: &Key) -> Option<Point3<f64>> {
-        self.theta.at_point3(key).copied()
+        self.estimate.at_point3(key).copied()
     }
 
+    /// Sum of the squared whitened errors at the estimate, infinite without variables.
+    ///
+    /// It evaluates every factor. One that names a variable without a value yet is left
+    /// out, as it is from the system that is solved.
     pub fn total_error(&self) -> f64 {
-        self.last_error
+        if self.estimate.is_empty() {
+            return f64::INFINITY;
+        }
+        self.factors
+            .iter()
+            .filter(|f| self.estimate.contains_all(f.keys()))
+            .map(|f| f.whitened_error(&self.estimate).norm_squared())
+            .sum()
     }
 
     pub fn num_variables(&self) -> usize {
@@ -248,164 +193,103 @@ impl Isam2Solver {
         if self.factors.is_empty() || self.theta.is_empty() {
             return Ok(0.0);
         }
-
-        let all_factors: Vec<usize> = (0..self.factors.len()).collect();
-        let mut ordered_keys: Vec<Key> = self.theta.keys().copied().collect();
-        ordered_keys.sort_by_key(|k| k.0);
-        let (key_to_col, total_dim) = Self::build_ordering(&self.theta, &ordered_keys);
-
-        for _gn in 0..self.config.gauss_newton_params.max_iters {
-            let (h, b) = self.build_linear_system(&all_factors, &key_to_col, total_dim);
-
-            let mut h_reg = h;
-            for i in 0..total_dim {
-                h_reg[(i, i)] += 1e-6;
+        let all: BTreeSet<Key> = self.theta.keys().copied().collect();
+        for _ in 0..self.config.gauss_newton_params.max_iters {
+            for key in &all {
+                self.move_theta(key);
             }
-
-            let delta = match h_reg.clone().cholesky() {
-                Some(chol) => chol.solve(&b),
-                None => {
-                    for i in 0..total_dim {
-                        h_reg[(i, i)] += 1e-3;
-                    }
-                    h_reg
-                        .cholesky()
-                        .ok_or("Cholesky decomposition failed in batch mode")?
-                        .solve(&b)
-                }
-            };
-
-            let delta_norm = delta.norm();
-            Self::apply_delta(&mut self.theta, &ordered_keys, &key_to_col, &delta);
-
-            if delta_norm < self.config.gauss_newton_params.tolerance {
+            self.tree.clear();
+            self.solve((0..self.factors.len()).collect(), &BTreeSet::new())?;
+            // In order of the keys, so that rounding is the same in every run.
+            let steps = all.iter().filter_map(|k| self.delta.get(k));
+            let squares: f64 = steps.map(DVector::norm_squared).sum();
+            if squares.sqrt() < self.config.gauss_newton_params.tolerance {
                 break;
             }
         }
-
-        for &k in &ordered_keys {
-            self.last_linearized
-                .insert(k, self.theta.get(&k).unwrap().clone());
-        }
-        self.last_error = self.compute_total_error();
-        Ok(self.last_error)
+        Ok(self.total_error())
     }
 
     // -- helpers --
 
-    fn build_ordering(theta: &Values, ordered_keys: &[Key]) -> (HashMap<Key, usize>, usize) {
-        let mut map = HashMap::new();
-        let mut offset = 0usize;
-        for &k in ordered_keys {
-            map.insert(k, offset);
-            offset += theta.get(&k).unwrap().dim();
-        }
-        (map, offset)
+    /// The variables of `keys` that are to move by more than `threshold`.
+    fn far_from_theta(&self, keys: &BTreeSet<Key>, threshold: f64) -> BTreeSet<Key> {
+        let far = |k: &&Key| self.delta.get(k).is_some_and(|d| d.norm() > threshold);
+        keys.iter().filter(far).copied().collect()
     }
 
-    fn apply_delta(
-        theta: &mut Values,
-        ordered_keys: &[Key],
-        key_to_col: &HashMap<Key, usize>,
-        delta: &DVector<f64>,
-    ) {
-        for &k in ordered_keys {
-            let col = key_to_col[&k];
-            let var = theta.get(&k).unwrap();
-            let dim = var.dim();
-            let dk = delta.rows(col, dim).into_owned();
-            let updated = var.retract(&dk);
-            theta.insert(k, updated);
+    /// Makes the estimate of a variable the point where its factors are linearized.
+    fn move_theta(&mut self, key: &Key) {
+        if let (Some(value), Some(delta)) = (self.estimate.get(key), self.delta.get_mut(key)) {
+            self.theta.insert(*key, value.clone());
+            delta.fill(0.0);
         }
     }
 
-    fn needs_relinearization(&self) -> HashSet<Key> {
-        let mut result = HashSet::new();
-        for k in self.last_linearized.keys() {
-            if let (Some(last_val), Some(cur_val)) =
-                (self.last_linearized.get(k), self.theta.get(k))
-            {
-                let delta = last_val.local(cur_val);
-                if delta.norm() > self.config.relinearize_threshold {
-                    result.insert(*k);
-                }
-            }
-        }
-        result
-    }
-
-    fn build_linear_system(
-        &self,
-        factor_indices: &[usize],
-        key_to_col: &HashMap<Key, usize>,
-        total_dim: usize,
-    ) -> (DMatrix<f64>, DVector<f64>) {
-        let mut h = DMatrix::zeros(total_dim, total_dim);
-        let mut b = DVector::zeros(total_dim);
+    /// Linearizes the factors `stale` again and brings the solution up to date. New
+    /// variables must be in `touched`.
+    fn solve(&mut self, stale: BTreeSet<usize>, touched: &BTreeSet<Key>) -> Result<(), String> {
         // Copied only once a factor has no analytic Jacobians.
         let mut scratch: Option<Values> = None;
-
-        for &fi in factor_indices {
-            let factor = &self.factors[fi];
-            // Same contract as `FactorGraph::linearize`: a factor naming a
-            // variable that has no value yet contributes to neither `H` nor `b`.
-            if !self.theta.contains_all(factor.keys()) {
-                continue;
-            }
-            let err = factor.error(&self.theta);
-            let sqrt_info = factor.noise_model().sqrt_information();
-            let raw_jacs = factor.jacobians(&self.theta).unwrap_or_else(|| {
-                let scratch = scratch.get_or_insert_with(|| self.theta.clone());
-                numerical_jacobians_in(factor.as_ref(), scratch)
-            });
-            let jacs: Vec<DMatrix<f64>> = raw_jacs.iter().map(|j| &sqrt_info * j).collect();
-            let wr = &sqrt_info * &err;
-            let keys = factor.keys();
-
-            for (i, ki) in keys.iter().enumerate() {
-                if let Some(&ci) = key_to_col.get(ki) {
-                    let di = jacs[i].ncols();
-                    let jt_wr = jacs[i].transpose() * &wr;
-                    b.rows_mut(ci, di).add_assign(&(-&jt_wr));
-
-                    for (j, kj) in keys.iter().enumerate() {
-                        if let Some(&cj) = key_to_col.get(kj) {
-                            let dj = jacs[j].ncols();
-                            let hij = jacs[i].transpose() * &jacs[j];
-                            h.view_mut((ci, cj), (di, dj)).add_assign(&hij);
-                        }
-                    }
-                }
+        let mut seeds: HashSet<Key> = HashSet::new();
+        for index in stale {
+            self.linear[index] = self.linearize(index, &mut scratch);
+            if let Some(linear) = &self.linear[index] {
+                seeds.extend(linear.keys.iter().map(|k| k.0));
             }
         }
-        (h, b)
+        // New variables may have no factor. After a failure the tree is empty.
+        seeds.extend(touched.iter().filter(|k| !self.tree.contains(k)));
+        if self.tree.is_empty() {
+            seeds.extend(self.theta.keys());
+        }
+        let mut seeds: Vec<(Key, usize)> = seeds
+            .into_iter()
+            .filter_map(|k| Some((k, self.theta.get(&k)?.dim())))
+            .collect();
+        seeds.sort_unstable();
+
+        let done = self
+            .tree
+            .eliminate(&seeds, touched, &self.key_to_factors, &self.linear)?;
+        // Changes far below the tolerance of the iteration need not travel on.
+        let tolerance = 1e-3 * self.config.gauss_newton_params.tolerance;
+        for key in self.tree.solve(&done, &mut self.delta, tolerance) {
+            if let Some(value) = self.theta.get(&key) {
+                self.estimate.insert(key, value.retract(&self.delta[&key]));
+            }
+        }
+        Ok(())
     }
 
-    fn compute_total_error(&self) -> f64 {
-        self.factors
-            .iter()
-            // A factor may name a variable whose value has not arrived yet:
-            // `update` deliberately tolerates that (see the missing-key comment
-            // in `update`, and the missing-key case in `build_ordering`), and
-            // `build_linear_system` only ever assembles the factors whose
-            // variables all have values. The cost that `H`/`b` minimises must be
-            // the same set of factors, so skip the others here too. Evaluating
-            // them panicked on `Values::get(..).expect(..)` inside the
-            // ready-made factors, which turned the ordinary incremental order
-            // (a pose's value delivered one update after the constraint that
-            // reaches the next pose) into a panic.
-            .filter(|f| self.theta.contains_all(f.keys()))
-            .map(|f| {
-                let we = f.whitened_error(&self.theta);
-                we.dot(&we)
-            })
-            .sum()
-    }
-}
-
-impl Default for Isam2Solver {
-    fn default() -> Self {
-        Self::new(Isam2Config::default())
+    /// Part of a factor in the normal equations at `theta`. `None` when a variable has no
+    /// value yet.
+    fn linearize(&self, index: usize, scratch: &mut Option<Values>) -> Option<Linear> {
+        let factor = &self.factors[index];
+        let keys = factor.keys().iter();
+        let keys: Vec<(Key, usize)> = keys
+            .map(|k| Some((*k, self.theta.get(k)?.dim())))
+            .collect::<Option<_>>()?;
+        let weights = factor.noise_model().sqrt_information();
+        let error = &weights * factor.error(&self.theta);
+        let jacobians = factor.jacobians(&self.theta).unwrap_or_else(|| {
+            let scratch = scratch.get_or_insert_with(|| self.theta.clone());
+            numerical_jacobians_in(factor.as_ref(), scratch)
+        });
+        let size = keys.iter().map(|k| k.1).sum();
+        let mut jacobian = DMatrix::zeros(error.len(), size);
+        let mut column = 0;
+        for (part, (_, dim)) in jacobians.iter().zip(&keys) {
+            jacobian
+                .columns_mut(column, *dim)
+                .gemm(1.0, &weights, part, 0.0);
+            column += dim;
+        }
+        Some(Linear {
+            keys,
+            h: jacobian.tr_mul(&jacobian),
+            b: -jacobian.tr_mul(&error),
+        })
     }
 }
 
@@ -510,7 +394,7 @@ impl Isam2 {
         // landmarks/other variables). Iterate the stored keys directly — a
         // previous revision probed all 10^6 candidate ids with HashMap hits.
         let mut result: Vec<_> = solver
-            .theta
+            .estimate
             .values
             .iter()
             .filter(|(k, _)| k.0 == k.index() && k.index() < 1_000_000)
@@ -759,16 +643,10 @@ mod tests {
             },
             ..Default::default()
         });
-        batch
-            .theta
-            .insert(k0, Variable::Vector(DVector::from_element(1, 0.5)));
-        batch
-            .theta
-            .insert(k1, Variable::Vector(DVector::from_element(1, 1.5)));
-        batch
-            .theta
-            .insert(k2, Variable::Vector(DVector::from_element(1, 3.5)));
-        batch.last_linearized = batch.theta.clone();
+        let mut start = Values::new();
+        for (k, v) in [(k0, 0.5), (k1, 1.5), (k2, 3.5)] {
+            start.insert(k, Variable::Vector(DVector::from_element(1, v)));
+        }
 
         let fv: Vec<Box<dyn Factor>> = vec![
             Box::new(PriorFactor::new(
@@ -789,12 +667,7 @@ mod tests {
                 iso_noise(1, sigma),
             )),
         ];
-        for (i, f) in fv.into_iter().enumerate() {
-            for &k in f.keys() {
-                batch.key_to_factors.entry(k).or_default().push(i);
-            }
-            batch.factors.push(f);
-        }
+        batch.update(fv, start).unwrap();
         batch.optimize_batch().unwrap();
 
         for k in [k0, k1, k2] {
@@ -807,7 +680,7 @@ mod tests {
                 _ => panic!(),
             };
             assert!(
-                (vi - vb).abs() < 0.15,
+                (vi - vb).abs() < 1e-8,
                 "Key {:?}: inc={} batch={}",
                 k,
                 vi,

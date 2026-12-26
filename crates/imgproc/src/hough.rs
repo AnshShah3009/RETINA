@@ -2,6 +2,7 @@ use cv_hal::compute::ComputeDevice;
 pub use cv_hal::context::HoughCirclesParams;
 use cv_hal::tensor_ext::TensorToGpu;
 use cv_runtime::orchestrator::{ResourceGroup, scheduler};
+use fearless_simd::{Level, dispatch, f32x8, i32x8, prelude::*};
 use image::GrayImage;
 use rayon::prelude::*;
 use tracing::warn;
@@ -213,6 +214,32 @@ pub fn validate_hough_resolutions(rho_res: f32, theta_res: f32) -> crate::Result
     Ok(())
 }
 
+/// Most cells an accumulator may have: 1 GiB of votes.
+const MAX_CELLS: f64 = (1u64 << 28) as f64;
+
+/// [`validate_hough_resolutions`], and that the accumulator for an image of
+/// this size has at most [`MAX_CELLS`]. The trigonometric tables are as long
+/// as it has angles, so they are bounded too.
+fn check_accumulator(edges: &GrayImage, rho_res: f32, theta_res: f32) -> crate::Result<()> {
+    validate_hough_resolutions(rho_res, theta_res)?;
+    let sides = f64::from(edges.width()) + f64::from(edges.height());
+    let num_rho = (sides * 2.0 + 1.0) / f64::from(rho_res) + 1.0;
+    let num_angle = std::f64::consts::PI / f64::from(theta_res) + 1.0;
+    if num_rho * num_angle > MAX_CELLS {
+        return Err(crate::ImgprocError::InvalidInput(format!(
+            "hough: rho_res {rho_res} and theta_res {theta_res} are too fine for an image of \
+             {}x{}: {num_rho:.0} distances times {num_angle:.0} angles are more than \
+             {MAX_CELLS} cells",
+            edges.width(),
+            edges.height()
+        )));
+    }
+    Ok(())
+}
+
+/// Votes cast one after the other; more are spread over the threads.
+const SERIAL_VOTES: usize = 1 << 16;
+
 /// `cvRound` on a float: round half to even, saturating.
 #[inline]
 fn cv_round(v: f32) -> i32 {
@@ -289,61 +316,51 @@ impl StandardLayout {
         (r >= 0 && (r as usize) < self.num_rho).then(|| n * self.num_rho + r as usize)
     }
 
+    /// The votes of all edge pixels, angle by angle. Every angle has cells of
+    /// its own, so the threads need no copies of the accumulator.
     fn accumulate(&self, edges: &GrayImage) -> Vec<u32> {
-        let w = edges.width() as usize;
-        let h = edges.height() as usize;
-        let src = edges.as_raw();
-        let len = self.num_angle * self.num_rho;
-        (0..h)
-            .into_par_iter()
-            .fold(
-                || vec![0u32; len],
-                |mut acc, y| {
-                    for x in 0..w {
-                        if src[y * w + x] == 0 {
-                            continue;
-                        }
-                        for n in 0..self.num_angle {
-                            if let Some(i) = self.index(x, y, n) {
-                                acc[i] += 1;
-                            }
-                        }
-                    }
-                    acc
-                },
-            )
-            .reduce(
-                || vec![0u32; len],
-                |mut a, b| {
-                    a.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
-                    a
-                },
-            )
+        let mut acc = vec![0u32; self.num_angle * self.num_rho];
+        let (xs, ys) = edge_points(edges);
+        let vote = |(n, cells): (usize, &mut [u32])| {
+            cast_votes(
+                &xs,
+                &ys,
+                [self.tab_cos[n], self.tab_sin[n]],
+                self.rho_offset,
+                cells,
+            );
+        };
+        if xs.len() * self.num_angle < SERIAL_VOTES {
+            acc.chunks_mut(self.num_rho).enumerate().for_each(vote);
+        } else {
+            acc.par_chunks_mut(self.num_rho).enumerate().for_each(vote);
+        }
+        acc
     }
 
     /// findLocalMaximums + hough_cmp_gt ordering.
     fn lines(&self, acc: &[u32], rho: f32, theta: f32, threshold: u32) -> Vec<Line> {
         let (num_rho, num_angle) = (self.num_rho, self.num_angle);
         // `>` the lower and `>=` the upper neighbour in rho and theta;
-        // out-of-range neighbours are 0. Scan order is rho-major as in
-        // OpenCV, but ties are broken by accumulator index (theta-major).
+        // out-of-range neighbours are 0.
         let at = |n: usize, r: usize| acc[n * num_rho + r];
-        let mut peaks: Vec<(u32, usize, usize)> = Vec::new();
-        for r in 0..num_rho {
-            for n in 0..num_angle {
-                let v = at(n, r);
-                if v <= threshold {
-                    continue;
-                }
-                let r_lo = if r > 0 { at(n, r - 1) } else { 0 };
-                let r_hi = if r + 1 < num_rho { at(n, r + 1) } else { 0 };
-                let n_lo = if n > 0 { at(n - 1, r) } else { 0 };
-                let n_hi = if n + 1 < num_angle { at(n + 1, r) } else { 0 };
-                if v > r_lo && v >= r_hi && v > n_lo && v >= n_hi {
-                    peaks.push((v, n, r));
-                }
-            }
-        }
+        let mut peaks: Vec<(u32, usize, usize)> = (0..num_angle)
+            .into_par_iter()
+            .flat_map_iter(|n| {
+                let cells = &acc[n * num_rho..][..num_rho];
+                cells
+                    .iter()
+                    .enumerate()
+                    .filter(move |&(r, &v)| {
+                        v > threshold
+                            && v > if r > 0 { at(n, r - 1) } else { 0 }
+                            && v >= if r + 1 < num_rho { at(n, r + 1) } else { 0 }
+                            && v > if n > 0 { at(n - 1, r) } else { 0 }
+                            && v >= if n + 1 < num_angle { at(n + 1, r) } else { 0 }
+                    })
+                    .map(move |(r, &v)| (v, n, r))
+            })
+            .collect();
         // hough_cmp_gt: more votes first, then smaller accumulator index.
         peaks.sort_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
         peaks
@@ -360,11 +377,46 @@ impl StandardLayout {
     }
 }
 
+/// Coordinates of the nonzero pixels.
+fn edge_points(edges: &GrayImage) -> (Vec<f32>, Vec<f32>) {
+    let width = (edges.width() as usize).max(1);
+    let rows = edges.as_raw().chunks(width).enumerate();
+    rows.flat_map(|(y, row)| {
+        let columns = row.iter().enumerate().filter(|&(_, &v)| v != 0);
+        columns.map(move |(x, _)| (x as f32, y as f32))
+    })
+    .unzip()
+}
+
+/// One vote per point at one angle: in cell `round(x cos + y sin) + offset`,
+/// the arithmetic of [`StandardLayout::index`].
+fn cast_votes(xs: &[f32], ys: &[f32], [cos, sin]: [f32; 2], offset: i32, cells: &mut [u32]) {
+    let mut vote = |r: i32| {
+        // A negative index is too large as well.
+        if let Some(cell) = cells.get_mut((r + offset) as usize) {
+            *cell += 1;
+        }
+    };
+    let (blocks, xs_rest) = xs.as_chunks::<8>();
+    let (y_blocks, ys_rest) = ys.as_chunks::<8>();
+    dispatch!(Level::new(), simd => {
+        for (x, y) in blocks.iter().zip(y_blocks) {
+            let x = f32x8::load_array_ref(simd, x);
+            let y = f32x8::load_array_ref(simd, y);
+            let r: i32x8<_> = (x * cos + y * sin).round_ties_even().to_int();
+            <[i32; 8]>::from(r).into_iter().for_each(&mut vote);
+        }
+    });
+    for (x, y) in xs_rest.iter().zip(ys_rest) {
+        vote(cv_round(x * cos + y * sin));
+    }
+}
+
 /// OpenCV `HoughLinesStandard` on a binary edge map (nonzero = edge).
 fn hough_lines_cpu(edges: &GrayImage, rho: f32, theta: f32, threshold: u32) -> Vec<Line> {
     let w = edges.width() as usize;
     let h = edges.height() as usize;
-    if w == 0 || h == 0 {
+    if edges.as_raw().iter().all(|&v| v == 0) {
         return Vec::new();
     }
     let layout = StandardLayout::new(w, h, rho, theta);
@@ -389,14 +441,15 @@ fn hough_lines_cpu(edges: &GrayImage, rho: f32, theta: f32, threshold: u32) -> V
 ///
 /// # Errors
 /// Returns [`crate::ImgprocError::InvalidInput`] if `rho_res` or `theta_res` is
-/// not finite and positive.
+/// not finite and positive, or so fine that the accumulator would have more
+/// than 2^28 cells (1 GiB).
 pub fn hough_lines(
     edges: &GrayImage,
     rho_res: f32,
     theta_res: f32,
     threshold: u32,
 ) -> crate::Result<Vec<Line>> {
-    validate_hough_resolutions(rho_res, theta_res)?;
+    check_accumulator(edges, rho_res, theta_res)?;
     if let Ok(s) = scheduler()
         && let Ok(group) = s.get_default_group()
     {
@@ -412,7 +465,8 @@ pub fn hough_lines(
 ///
 /// # Errors
 /// Returns [`crate::ImgprocError::InvalidInput`] if `rho_res` or `theta_res` is
-/// not finite and positive.
+/// not finite and positive, or so fine that the accumulator would have more
+/// than 2^28 cells (1 GiB).
 pub fn hough_lines_ctx(
     edges: &GrayImage,
     rho_res: f32,
@@ -420,7 +474,7 @@ pub fn hough_lines_ctx(
     threshold: u32,
     group: &ResourceGroup,
 ) -> crate::Result<Vec<Line>> {
-    validate_hough_resolutions(rho_res, theta_res)?;
+    check_accumulator(edges, rho_res, theta_res)?;
     if edges.width() == 0 || edges.height() == 0 {
         return Ok(Vec::new());
     }
@@ -438,7 +492,11 @@ pub fn hough_lines_ctx(
 /// within rounding noise of a bin boundary are cast on the host with the CPU
 /// formula, so the accumulator is bit-identical to the CPU one. Peak finding
 /// and ordering are the CPU code. The result equals [`hough_lines`] on the
-/// CPU exactly. Resolutions are not validated here.
+/// CPU exactly.
+///
+/// # Errors
+/// [`cv_hal::Error::InvalidInput`] for the resolutions that [`hough_lines`]
+/// rejects, and the errors of the GPU.
 pub fn hough_lines_gpu(
     gpu: &cv_hal::gpu::GpuContext,
     edges: &GrayImage,
@@ -446,6 +504,8 @@ pub fn hough_lines_gpu(
     theta_res: f32,
     threshold: u32,
 ) -> cv_hal::Result<Vec<Line>> {
+    check_accumulator(edges, rho_res, theta_res)
+        .map_err(|e| cv_hal::Error::InvalidInput(e.to_string()))?;
     let w = edges.width() as usize;
     let h = edges.height() as usize;
     if w == 0 || h == 0 {
@@ -486,7 +546,8 @@ pub fn hough_lines_gpu(
 ///
 /// # Errors
 /// Returns [`crate::ImgprocError::InvalidInput`] if `rho_res` or `theta_res` is
-/// not finite and positive.
+/// not finite and positive, or so fine that the accumulator would have more
+/// than 2^28 cells (1 GiB).
 pub fn hough_lines_p(
     edges: &GrayImage,
     rho_res: f32,
@@ -495,7 +556,7 @@ pub fn hough_lines_p(
     min_line_length: f32,
     max_line_gap: f32,
 ) -> crate::Result<Vec<LineSegment>> {
-    validate_hough_resolutions(rho_res, theta_res)?;
+    check_accumulator(edges, rho_res, theta_res)?;
     let width = edges.width() as usize;
     let height = edges.height() as usize;
     if width == 0 || height == 0 {
@@ -655,6 +716,35 @@ mod tests {
         for (w, h) in [(0u32, 0u32), (0, 3), (1, 1), (2, 1), (1, 2), (2, 2)] {
             let img = GrayImage::new(w, h);
             assert!(hough_circles(&img, 0.0, 5.0, 0).is_empty(), "{w}x{h}");
+        }
+    }
+
+    /// Every cell against a loop over the pixels, with more votes than one
+    /// thread casts and with fewer, on both kinds of rho resolution.
+    #[test]
+    fn the_accumulator_counts_every_pixel_at_every_angle() {
+        let mut state = 5u32;
+        for (w, h, keep) in [(97, 61, 40), (13, 40, 90), (3, 2, 255), (200, 1, 30)] {
+            let edges = GrayImage::from_fn(w, h, |_, _| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                Luma([if state >> 24 < keep {
+                    (state >> 16) as u8
+                } else {
+                    0
+                }])
+            });
+            for (rho, theta) in [(1.0, 0.0174), (0.3, 0.05), (2.5, 0.011), (500.0, 3.0)] {
+                let layout = StandardLayout::new(w as usize, h as usize, rho, theta);
+                let mut want = vec![0; layout.num_angle * layout.num_rho];
+                for (x, y, _) in edges.enumerate_pixels().filter(|(_, _, p)| p[0] != 0) {
+                    for n in 0..layout.num_angle {
+                        if let Some(i) = layout.index(x as usize, y as usize, n) {
+                            want[i] += 1;
+                        }
+                    }
+                }
+                assert_eq!(layout.accumulate(&edges), want, "{w}x{h} at {rho}, {theta}");
+            }
         }
     }
 

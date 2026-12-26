@@ -208,6 +208,7 @@ impl GpuContext {
             "matching" => include_str!("../../shaders/matching.wgsl"),
             "match_template" => include_str!("../../shaders/match_template.wgsl"),
             "stereo_match" => include_str!("../../shaders/stereo_match.wgsl"),
+            "stereo_sgm" => include_str!("../../shaders/stereo_sgm.wgsl"),
             "hough" => include_str!("../../shaders/hough.wgsl"),
             "hough_f32" => include_str!("../../shaders/hough.wgsl"),
             "hough_circles" => include_str!("../../shaders/hough_circles.wgsl"),

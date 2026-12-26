@@ -87,8 +87,10 @@ pub fn histogram_equalization(image: &GrayImage) -> GrayImage {
 ///
 /// Follows OpenCV's algorithm:
 /// * if the size is not a multiple of the grid, tile statistics are taken on
-///   an image padded right/bottom with BORDER_REFLECT_101 up to the next
-///   multiple; the tile size is that padded size divided by the grid;
+///   an image padded right/bottom with BORDER_REFLECT_101; the tile size is
+///   that padded size divided by the grid. Both sides are padded as soon as
+///   one of them is not divisible, to the next multiple *above* their size: a
+///   side that is divisible then grows by one pixel per tile;
 /// * each tile histogram is clipped at `max(int(clip_limit * tileArea / 256), 1)`
 ///   (no clipping when `clip_limit <= 0`), the excess is spread evenly over all
 ///   bins and the remainder added to every `256 / residual`-th bin;
@@ -113,9 +115,13 @@ pub fn clahe(image: &GrayImage, clip_limit: f32, tile_grid: (u32, u32)) -> GrayI
         return image.clone();
     }
 
-    // OpenCV pads by `tiles - size % tiles` when the size is not divisible.
-    let ext_w = if w % nx != 0 { w + nx - w % nx } else { w };
-    let ext_h = if h % ny != 0 { h + ny - h % ny } else { h };
+    // OpenCV pads both sides by `tiles - size % tiles` when one of them is not
+    // divisible, so the other may grow by a whole `tiles`.
+    let (ext_w, ext_h) = if w % nx != 0 || h % ny != 0 {
+        (w + nx - w % nx, h + ny - h % ny)
+    } else {
+        (w, h)
+    };
     let tw = ext_w / nx;
     let th = ext_h / ny;
     let src = image.as_raw();

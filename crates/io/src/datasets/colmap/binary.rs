@@ -20,7 +20,8 @@
 //! Counts come from the file and size the output, so each is checked against
 //! the bytes that are left before anything is allocated.
 
-use super::{Camera, Image, Point2D, Point3D, colmap_component, pinhole_intrinsics};
+use super::rig::pose_to_file;
+use super::{Camera, Image, Point2D, Point3D, pinhole_intrinsics};
 use crate::datasets::unit_quaternion_from_wxyz;
 use cv_core::{Error, Pose, Result};
 use nalgebra::{Point3, Vector3};
@@ -50,17 +51,29 @@ const CAMERA_MODELS: [(&str, usize); 18] = [
     ("EQUIRECTANGULAR", 2),
 ];
 
+/// How many parameters a camera model has, if COLMAP knows the model.
+pub(super) fn model_params(model: &str) -> Option<usize> {
+    CAMERA_MODELS
+        .iter()
+        .find(|(name, _)| *name == model)
+        .map(|&(_, n)| n)
+}
+
 /// The id COLMAP stores for an observation without a 3-D point.
 const NO_POINT3D: u64 = u64::MAX;
 
 /// A bounds-checked cursor over a whole file.
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     rest: &'a [u8],
-    path: &'a Path,
+    pub path: &'a Path,
 }
 
 impl<'a> Reader<'a> {
-    fn error(&self, message: std::fmt::Arguments) -> Error {
+    pub fn new(rest: &'a [u8], path: &'a Path) -> Self {
+        Self { rest, path }
+    }
+
+    pub fn error(&self, message: std::fmt::Arguments) -> Error {
         Error::ParseError(format!("{}: {message}", self.path.display()))
     }
 
@@ -75,22 +88,22 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         let mut out = [0; N];
         out.copy_from_slice(self.take(N)?);
         Ok(out)
     }
 
-    fn u32(&mut self) -> Result<u32> {
+    pub fn u32(&mut self) -> Result<u32> {
         self.array().map(u32::from_le_bytes)
     }
 
-    fn u64(&mut self) -> Result<u64> {
+    pub fn u64(&mut self) -> Result<u64> {
         self.array().map(u64::from_le_bytes)
     }
 
     /// Finite numbers only, like the text reader.
-    fn f64(&mut self) -> Result<f64> {
+    pub fn f64(&mut self) -> Result<f64> {
         let v = self.array().map(f64::from_le_bytes)?;
         if v.is_finite() {
             Ok(v)
@@ -100,7 +113,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Read a record count, rejecting one the rest of the file cannot hold.
-    fn count(&mut self, min_record_bytes: usize, what: &str) -> Result<usize> {
+    pub fn count(&mut self, min_record_bytes: usize, what: &str) -> Result<usize> {
         let count = self.u64()?;
         let limit = self.rest.len() / min_record_bytes;
         match usize::try_from(count) {
@@ -112,7 +125,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn finish(self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
         if self.rest.is_empty() {
             Ok(())
         } else {
@@ -133,7 +146,7 @@ impl<'a> Reader<'a> {
 pub fn read_cameras_binary<P: AsRef<Path>>(path: P) -> Result<Vec<Camera>> {
     let path = path.as_ref();
     let bytes = fs::read(path)?;
-    let mut r = Reader { rest: &bytes, path };
+    let mut r = Reader::new(&bytes, path);
 
     let count = r.count(4 + 4 + 8 + 8, "cameras")?;
     let mut cameras = Vec::with_capacity(count);
@@ -179,7 +192,7 @@ pub fn read_cameras_binary<P: AsRef<Path>>(path: P) -> Result<Vec<Camera>> {
 pub fn read_images_binary<P: AsRef<Path>>(path: P) -> Result<Vec<Image>> {
     let path = path.as_ref();
     let bytes = fs::read(path)?;
-    let mut r = Reader { rest: &bytes, path };
+    let mut r = Reader::new(&bytes, path);
 
     let count = r.count(4 + 7 * 8 + 4 + 1 + 8, "images")?;
     let mut images = Vec::with_capacity(count);
@@ -242,7 +255,7 @@ pub fn read_images_binary<P: AsRef<Path>>(path: P) -> Result<Vec<Image>> {
 pub fn read_points3d_binary<P: AsRef<Path>>(path: P) -> Result<Vec<Point3D>> {
     let path = path.as_ref();
     let bytes = fs::read(path)?;
-    let mut r = Reader { rest: &bytes, path };
+    let mut r = Reader::new(&bytes, path);
 
     let count = r.count(8 + 3 * 8 + 3 + 8 + 8, "points")?;
     let mut points = Vec::with_capacity(count);
@@ -268,8 +281,10 @@ pub fn read_points3d_binary<P: AsRef<Path>>(path: P) -> Result<Vec<Point3D>> {
 }
 
 /// Append little-endian doubles.
-fn put_f64s(out: &mut Vec<u8>, values: &[f64]) {
-    out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+pub(super) fn put_f64s(out: &mut Vec<u8>, values: &[f64]) {
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
 }
 
 /// Write `cameras.bin`.
@@ -321,7 +336,9 @@ pub fn write_cameras_binary<P: AsRef<Path>>(path: P, cameras: &[Camera]) -> Resu
 /// [`Error::InvalidInput`] if an image name is empty or contains a zero byte,
 /// which would end it early. An I/O error if `path` cannot be written.
 pub fn write_images_binary<P: AsRef<Path>>(path: P, images: &[Image]) -> Result<()> {
-    let mut out = (images.len() as u64).to_le_bytes().to_vec();
+    let size = |image: &Image| 72 + image.name.len() + 24 * image.points2d.len();
+    let mut out = Vec::with_capacity(8 + images.iter().map(size).sum::<usize>());
+    out.extend((images.len() as u64).to_le_bytes());
     for image in images {
         if image.name.is_empty() || image.name.contains('\0') {
             return Err(Error::InvalidInput(format!(
@@ -329,13 +346,8 @@ pub fn write_images_binary<P: AsRef<Path>>(path: P, images: &[Image]) -> Result<
                 image.id, image.name
             )));
         }
-        let w2c = image.pose.inverse();
-        let (q, t) = (&w2c.rotation, &w2c.translation);
         out.extend(image.id.to_le_bytes());
-        put_f64s(
-            &mut out,
-            &[q.w, q.i, q.j, q.k, t.x, t.y, t.z].map(colmap_component),
-        );
+        put_f64s(&mut out, &pose_to_file(&image.pose));
         out.extend(image.camera_id.to_le_bytes());
         out.extend(image.name.as_bytes());
         out.push(0);
@@ -356,7 +368,9 @@ pub fn write_images_binary<P: AsRef<Path>>(path: P, images: &[Image]) -> Result<
 ///
 /// An I/O error if `path` cannot be written.
 pub fn write_points3d_binary<P: AsRef<Path>>(path: P, points: &[Point3D]) -> Result<()> {
-    let mut out = (points.len() as u64).to_le_bytes().to_vec();
+    let size = |point: &Point3D| 51 + 8 * point.track.len();
+    let mut out = Vec::with_capacity(8 + points.iter().map(size).sum::<usize>());
+    out.extend((points.len() as u64).to_le_bytes());
     for point in points {
         out.extend(point.id.to_le_bytes());
         put_f64s(&mut out, point.position.coords.as_slice());
