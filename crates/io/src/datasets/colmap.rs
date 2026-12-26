@@ -1,5 +1,8 @@
 //! COLMAP dataset loader, for the text and the binary model.
 //!
+//! [`Model`] reads and writes a whole folder and checks that its files fit
+//! together, rigs and frames included. The functions below do single files.
+//!
 //! Both forms use the same [`Camera`], [`Image`] and [`Point3D`]. The binary
 //! functions ([`read_cameras_binary`] and so on) document their layout in
 //! `colmap/binary.rs`; the rest of this page is about the text form.
@@ -76,9 +79,17 @@ use std::fs;
 use std::path::Path;
 
 mod binary;
+mod model;
+mod rig;
 pub use binary::{
     read_cameras_binary, read_images_binary, read_points3d_binary, write_cameras_binary,
     write_images_binary, write_points3d_binary,
+};
+pub use model::Model;
+pub use rig::{
+    Frame, FrameData, Rig, RigSensor, SensorId, SensorKind, read_frames_binary, read_frames_text,
+    read_rigs_binary, read_rigs_text, write_frames_binary, write_frames_text, write_rigs_binary,
+    write_rigs_text,
 };
 
 /// A camera from `cameras.txt` or `cameras.bin`.
@@ -146,8 +157,8 @@ pub struct Point3D {
 /// Read `cameras.txt` from a COLMAP text model.
 ///
 /// Each non-comment line must contain at least `CAMERA_ID MODEL WIDTH HEIGHT`;
-/// `SIMPLE_PINHOLE` requires 3 parameters and `PINHOLE` 4, otherwise an error is
-/// returned. `WIDTH`/`HEIGHT` must be positive, and for the two pinhole models
+/// a COLMAP model with another number of parameters than it needs is an error.
+/// `WIDTH`/`HEIGHT` must be positive, and for the two pinhole models
 /// the parameters are value-checked as well as counted: focal lengths must be
 /// finite and strictly positive and the principal point must be finite (see
 /// [`check_intrinsics_values`]). Models other than those two are stored raw and
@@ -196,6 +207,12 @@ pub fn read_cameras_text<P: AsRef<Path>>(path: P) -> Result<Vec<Camera>> {
             params.push(parse_f64(field, &ctx)?);
         }
 
+        if let Some(needed) = binary::model_params(&model).filter(|&n| n != params.len()) {
+            return Err(Error::ParseError(format!(
+                "{ctx}: {model} has {needed} parameters, found {}",
+                params.len()
+            )));
+        }
         let intrinsics = pinhole_intrinsics(&model, &params, width, height, &ctx)?;
 
         cameras.push(Camera {
@@ -259,6 +276,17 @@ fn pinhole_intrinsics(
     })
 }
 
+/// Parse a token as an integer; `what` names it in the error.
+fn parse_int<T: std::str::FromStr<Err = std::num::ParseIntError>>(
+    field: &str,
+    what: &str,
+    ctx: &str,
+) -> Result<T> {
+    field
+        .parse()
+        .map_err(|e| Error::ParseError(format!("{ctx}: invalid {what} {field:?}: {e}")))
+}
+
 /// Value-check the intrinsic parameters of a pinhole camera model.
 ///
 /// `entries` is the model's parameters paired with their COLMAP names.
@@ -281,7 +309,7 @@ fn pinhole_intrinsics(
 /// matrix is still perfectly invertible, so rejecting it would refuse files that
 /// are mathematically sound. Finiteness is the line; the range is a decision the
 /// caller can make for itself.
-fn check_intrinsics_values(ctx: &str, entries: &[(f64, &str)]) -> Result<()> {
+pub(super) fn check_intrinsics_values(ctx: &str, entries: &[(f64, &str)]) -> Result<()> {
     for (value, name) in entries {
         if !value.is_finite() {
             return Err(Error::InvalidInput(format!(
