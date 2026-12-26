@@ -4,6 +4,7 @@ use rayon::prelude::*;
 use rstar::{AABB, RTree, RTreeObject};
 
 pub use crate::orientation::{orient_normals, orient_normals_to_viewpoint};
+use crate::shapes::{Shape, ShapeKind, ShapeSearch, segment_shapes};
 
 /// Downsample a point cloud with a voxel grid.
 /// Returns a new point cloud with one point per voxel (the centroid).
@@ -326,8 +327,9 @@ pub fn remove_radius_outliers(
     )
 }
 
-use cv_core::{Ransac, RobustConfig, RobustModel};
+use cv_core::RobustModel;
 
+/// A plane through three points, or the least-squares plane of more.
 pub struct PlaneEstimator;
 
 impl RobustModel<Point3<f32>> for PlaneEstimator {
@@ -338,6 +340,11 @@ impl RobustModel<Point3<f32>> for PlaneEstimator {
     }
 
     fn estimate(&self, data: &[&Point3<f32>]) -> Option<Self::Model> {
+        if data.len() > 3 {
+            let points: Vec<_> = data.iter().map(|p| p.coords.cast::<f64>()).collect();
+            let (n, d) = crate::shapes::fit_plane(&points)?;
+            return Some([n.x, n.y, n.z, d].map(|v| v as f32));
+        }
         let p1 = data[0];
         let p2 = data[1];
         let p3 = data[2];
@@ -364,16 +371,33 @@ impl RobustModel<Point3<f32>> for PlaneEstimator {
     }
 }
 
-/// Segment a plane using RANSAC.
-/// Returns (a, b, c, d) plane model and list of inlier indices.
-/// Plane equation: ax + by + cz + d = 0.
+/// Find the plane with the most points by RANSAC, as `(a, b, c, d)` with
+/// `ax + by + cz + d = 0`, and the indices of the points within
+/// `distance_threshold` of it.
 ///
-/// `ransac_n` is validated against the cloud size but, contrary to the Open3D
-/// convention it is named after, it does not change the fit: the plane is always
-/// estimated from the first three sampled points (`PlaneEstimator`'s
-/// `min_sample_size`), so any value `>= 3` returns the same model as `3`
-/// (measured: `ransac_n` of 3, 4 and 100 on the same cloud all recovered the
-/// same plane with the same 400 inliers).
+/// The plane is the least-squares fit to its own points, as in Open3D, not the
+/// plane through the three points of the best sample. The result is the same for
+/// equal input.
+///
+/// This is [`segment_shapes`](crate::segment_shapes) for a single plane, which has
+/// more options. `(None, [])` if there is no plane, for a threshold that is not
+/// positive, or for fewer than `ransac_n` points. `ransac_n` must be at least 3
+/// and changes nothing else: samples always have three points.
+///
+/// ```
+/// use cv_core::PointCloud;
+/// use cv_pointcloud::segment_plane;
+/// use nalgebra::Point3;
+///
+/// let mut points: Vec<_> = (0..100)
+///     .map(|i| Point3::new((i % 10) as f32, (i / 10) as f32, 2.0))
+///     .collect();
+/// points.push(Point3::new(0.0, 0.0, 9.0));
+/// let (plane, on_it) = segment_plane(&PointCloud::new(points), 0.01, 3, 1000);
+/// let [_, _, c, d] = plane.unwrap();
+/// assert!((c.abs() - 1.0).abs() < 1e-6 && (d + 2.0 * c).abs() < 1e-5);
+/// assert_eq!(on_it, (0..100).collect::<Vec<_>>());
+/// ```
 pub fn segment_plane(
     pc: &PointCloud,
     distance_threshold: f32,
@@ -383,25 +407,16 @@ pub fn segment_plane(
     if pc.points.len() < ransac_n || ransac_n < 3 {
         return (None, Vec::new());
     }
-
-    let config = RobustConfig {
-        threshold: distance_threshold as f64,
+    let search = ShapeSearch {
+        min_inliers: 3,
         max_iterations: num_iterations,
-        confidence: 0.99,
+        ..ShapeSearch::new(ShapeKind::Plane, distance_threshold)
     };
-
-    let ransac = Ransac::new(config);
-    let res = ransac.run(&PlaneEstimator, &pc.points);
-
-    let inlier_indices: Vec<usize> = res
-        .inliers
-        .iter()
-        .enumerate()
-        .filter(|&(_, &is_inlier)| is_inlier)
-        .map(|(i, _)| i)
-        .collect();
-
-    (res.model, inlier_indices)
+    let found = segment_shapes(pc, &search).ok().and_then(|mut f| f.pop());
+    let Some((Shape::Plane { normal, d }, inliers)) = found.map(|f| (f.shape, f.inliers)) else {
+        return (None, Vec::new());
+    };
+    (Some([normal.x, normal.y, normal.z, d]), inliers)
 }
 
 /// DBSCAN clustering.
