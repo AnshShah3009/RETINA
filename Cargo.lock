@@ -2135,7 +2135,6 @@ dependencies = [
 name = "cv-runtime"
 version = "0.2.0"
 dependencies = [
- "atomic-wait",
  "bytemuck",
  "core_affinity",
  "cv-core",

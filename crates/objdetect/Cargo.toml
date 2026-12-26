@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "Object and marker detection: ArUco, ChArUco, AprilTag, QR codes, HOG and Haar cascades"
 
