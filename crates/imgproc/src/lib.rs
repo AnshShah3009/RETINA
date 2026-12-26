@@ -10,6 +10,7 @@ pub mod connected_components;
 pub mod contours;
 pub mod convolve;
 pub mod corner_subpix;
+mod cross_correlation;
 pub mod distance_transform;
 pub mod drawing;
 pub mod edges;

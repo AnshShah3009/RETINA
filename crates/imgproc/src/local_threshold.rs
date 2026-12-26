@@ -147,7 +147,7 @@ fn scaled_variance(sum: u64, sum_sq: u64, count: u64) -> f64 {
 
 /// Integrals of the pixel values and of their squares.
 /// Index `(y, x)` is the sum of `src[0..y][0..x]`.
-pub(crate) fn integral_sum_and_squares(src: &[u8], w: usize, h: usize) -> (Vec<u64>, Vec<u64>) {
+fn integral_sum_and_squares(src: &[u8], w: usize, h: usize) -> (Vec<u64>, Vec<u64>) {
     let stride = w + 1;
     let mut sum = vec![0u64; stride * (h + 1)];
     let mut sum_sq = vec![0u64; stride * (h + 1)];
@@ -169,7 +169,7 @@ pub(crate) fn integral_sum_and_squares(src: &[u8], w: usize, h: usize) -> (Vec<u
 }
 
 /// The sum over the columns `x0..x1` of the rows `y0..y1`.
-pub(crate) fn rect(ii: &[u64], stride: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> u64 {
+fn rect(ii: &[u64], stride: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> u64 {
     (ii[y1 * stride + x1] + ii[y0 * stride + x0]) - (ii[y0 * stride + x1] + ii[y1 * stride + x0])
 }
 
