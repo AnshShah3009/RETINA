@@ -354,8 +354,9 @@ fn command_model(argv: &[String]) -> Result<(), String> {
         None => None,
     };
 
-    // COLMAP lists every detected feature of an image. An observation is one
-    // that sees a 3D point, and an image without any was not registered.
+    // COLMAP lists every detected feature of an image, and an observation is one
+    // that sees a 3D point. It calls every image of the file registered; here
+    // an image counts only with an observation, as its pose has no other support.
     let observations = images.iter().map(|image| {
         let seen = image.points2d.iter().filter(|p| p.point3d_id >= 0);
         seen.count()
