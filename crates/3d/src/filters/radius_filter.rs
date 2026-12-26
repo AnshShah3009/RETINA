@@ -33,7 +33,9 @@ pub fn radius_outlier_removal(
         .iter()
         .map(|p| Point3::from(((p - origin) / radius).cast::<f32>()))
         .collect();
-    let grid = HashGrid::build(&pts_f32, 1.0);
+    // A cell a little larger than the search radius below, which so touches 27
+    // cells and not 125.
+    let grid = HashGrid::build(&pts_f32, 1.01);
     let radius_sq = radius * radius;
 
     let counts: Vec<usize> = pts_f32

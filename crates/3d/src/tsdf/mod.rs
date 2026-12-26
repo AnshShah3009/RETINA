@@ -319,7 +319,7 @@ impl TSDFVolume {
                         // point at camera depth z is `(rx * z, ry * z, z)`.
                         let rx = (u as f32 - cx) / fx;
                         let ry = (v as f32 - cy) / fy;
-                        let z0 = (depth - trunc).max(0.01);
+                        let z0 = (depth - trunc).max(0.0);
                         let z1 = depth + trunc;
                         let end = |z: f32| {
                             let p = extrinsics.transform_point(&Point3::new(rx * z, ry * z, z));

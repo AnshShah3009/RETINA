@@ -30,6 +30,27 @@ fn a_wall_at_twenty_metres_is_meshed() {
     }
 }
 
+/// The band started no nearer than 0.01 of any unit, so a wall at 5 mm was
+/// missed in metres and meshed in millimetres.
+#[test]
+fn the_unit_of_length_does_not_matter() {
+    let faces = |unit: f32| {
+        let mut volume = TSDFVolume::new(0.02 * unit, 0.08 * unit).with_depth_scale(1.0);
+        // Just behind the border between two blocks, at 31 * 0.16.
+        integrate(&mut volume, 4.965 * unit).unwrap();
+        for v in volume.extract_mesh().iter().flat_map(|t| &t.vertices) {
+            assert!((v.z / unit - 4.965).abs() < 0.01, "{v:?}");
+        }
+        volume.extract_mesh().len()
+    };
+    let want = faces(1.0);
+    assert!(want > 10_000);
+    // Powers of two, so that the rounding is the same.
+    for unit in [1.0 / 1024.0, 1024.0] {
+        assert_eq!(faces(unit), want, "unit {unit}");
+    }
+}
+
 #[test]
 fn max_depth_is_the_last_depth_that_counts() {
     for (depth, any) in [(9.5, true), (10.0, true), (10.5, false)] {

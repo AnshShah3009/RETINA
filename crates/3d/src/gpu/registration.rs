@@ -4,9 +4,20 @@ use nalgebra::{
 use rayon::prelude::*;
 
 /// Eigenvalues of the normal equations below this fraction of the largest count
-/// as zero. The points are f32, so a direction that nothing determines (sliding
+/// as zero. The normals are f32, so a direction that nothing determines (sliding
 /// along a plane) shows up as the square of f32 rounding, about 1e-14.
 const RCOND: f64 = 1e-10;
+
+/// [`RCOND`], or more where the f32 coordinates are too coarse for it.
+///
+/// Points at distance `c` from the origin are rounded by up to `c * 2^-24`. In
+/// units of the radius that is the error of a lever arm, and its square is what
+/// an undetermined turn shows up as: 1e-7 for a pipe of 1 m, 5 km away. The
+/// factor 4 is a margin.
+fn rcond(centre: &Vector3<f64>, radius: f64) -> f64 {
+    let rounding = f64::from(f32::EPSILON) * centre.amax() / radius;
+    RCOND.max(4.0 * rounding * rounding)
+}
 
 /// Simple ICP point-to-plane registration.
 ///
@@ -43,6 +54,7 @@ pub fn icp_point_to_plane(
     // columns for turning and for sliding, and the squares in J^T J lose what
     // tells them apart.
     let (centre, radius) = centre_and_radius(source);
+    let rcond = rcond(&centre, radius);
     let to_centre = Translation3::from(-centre);
     // World to the centred frame, after the motion found so far.
     let mut pose = Isometry3::from_parts(to_centre, UnitQuaternion::identity());
@@ -87,7 +99,7 @@ pub fn icp_point_to_plane(
             return Err(format!("Too few correspondences: {n_corr}"));
         }
 
-        let x = solve_determined(&ata, &atb).ok_or("Failed to solve ICP linear system")?;
+        let x = solve_determined(&ata, &atb, rcond).ok_or("Failed to solve ICP linear system")?;
         let turn = x.fixed_rows::<3>(0) / radius;
         let slide = x.fixed_rows::<3>(3).into_owned();
 
@@ -144,13 +156,14 @@ fn centre_and_radius(points: &[Point3<f32>]) -> (Vector3<f64>, f64) {
 }
 
 /// The smallest solution of `ata * x = atb` in the directions that `ata`
-/// determines, zero in the others. `None` if it determines none.
+/// determines, those with an eigenvalue above `rcond` times the largest, and
+/// zero in the others. `None` if it determines none.
 ///
 /// An LU decomposition only notices a singular matrix when rounding leaves it
 /// exactly singular. For a level plane that was the case and an error; for a
 /// tilted one the step was rounding noise divided by rounding noise, degrees
 /// and decimetres along the plane.
-fn solve_determined(ata: &Matrix6<f64>, atb: &Vector6<f64>) -> Option<Vector6<f64>> {
+fn solve_determined(ata: &Matrix6<f64>, atb: &Vector6<f64>, rcond: f64) -> Option<Vector6<f64>> {
     let eigen = ata.symmetric_eigen();
     let largest = eigen.eigenvalues.max();
     if largest.is_nan() || largest <= 0.0 {
@@ -158,7 +171,7 @@ fn solve_determined(ata: &Matrix6<f64>, atb: &Vector6<f64>) -> Option<Vector6<f6
     }
     let along = eigen.eigenvectors.transpose() * atb;
     let solved = along.zip_map(&eigen.eigenvalues, |b, l| {
-        if l > RCOND * largest { b / l } else { 0.0 }
+        if l > rcond * largest { b / l } else { 0.0 }
     });
     let x = eigen.eigenvectors * solved;
     x.iter().all(|v| v.is_finite()).then_some(x)

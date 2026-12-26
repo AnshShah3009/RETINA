@@ -68,3 +68,42 @@ fn a_tilted_source_is_laid_onto_the_plane() {
         assert!((m.transform_point(p).z - 0.5).abs() < 1e-5);
     }
 }
+
+/// A pipe can turn about its axis and slide along it. Far from the origin the
+/// rounding of the f32 points must not pass for a direction that is determined.
+#[test]
+fn a_pipe_does_not_spin_or_slide() {
+    let axis = nalgebra::Rotation3::from_euler_angles(0.4, -0.3, 0.0) * Vector3::z();
+    let (a, b) = {
+        let a = axis.cross(&Vector3::x()).normalize();
+        (a, axis.cross(&a))
+    };
+    for (centre, tolerance) in [
+        (Vector3::zeros(), 1e-5),
+        (Vector3::new(500.0, -300.0, 20.0), 3e-4),
+        (Vector3::new(4000.0, 3000.0, 100.0), 3e-3),
+    ] {
+        let pipe = |radius: f64, shift: Vector3<f64>| -> (Points, Vec<Vector3<f32>>) {
+            (0..4000)
+                .map(|i| {
+                    let angle = f64::from(i % 100) * std::f64::consts::TAU / 100.0;
+                    let n = a * angle.cos() + b * angle.sin();
+                    let along = axis * (f64::from(i / 100) / 20.0 - 1.0);
+                    let p = centre + shift + along + n * radius;
+                    (Point3::from(p.cast::<f32>()), n.cast::<f32>())
+                })
+                .unzip()
+        };
+        let (target, normals) = pipe(0.5, Vector3::zeros());
+        let (source, _) = pipe(0.5, a * 0.01);
+        let m = icp_point_to_plane(&source, &target, &normals, 0.1, 30).unwrap();
+        assert!(rotation_angle(&m) < tolerance, "at {centre:?}: {m}");
+        // In f64, about the centre.
+        let c = centre.push(1.0);
+        let shift = (m.cast::<f64>() * c - c).xyz();
+        assert!(
+            (shift + a * 0.01).norm() < 2.0 * f64::from(tolerance),
+            "{shift:?}"
+        );
+    }
+}

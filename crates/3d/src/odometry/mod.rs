@@ -500,7 +500,7 @@ fn nearest_pixel(
 
 /// Luminance of an RGB triple, the photometric signal direct alignment uses.
 fn luminance(c: &Vector3<u8>) -> f32 {
-    0.299 * c.x as f32 + 0.589 * c.y as f32 + 0.114 * c.z as f32
+    0.299 * c.x as f32 + 0.587 * c.y as f32 + 0.114 * c.z as f32
 }
 
 /// Bilinear sample of a single-channel image at floating coordinates;
@@ -1143,6 +1143,12 @@ mod tests {
         let input: Vec<f32> = (0..16).map(|i| i as f32).collect();
         let out = downsample_depth(&input, 4, 4, 0.5);
         assert_eq!(out, vec![0.0, 2.0, 8.0, 10.0]);
+    }
+
+    /// The weights of BT.601 add up to 1; green was 0.589 instead of 0.587.
+    #[test]
+    fn white_has_full_luminance() {
+        assert!((luminance(&Vector3::repeat(255)) - 255.0).abs() < 1e-3);
     }
 
     #[test]
