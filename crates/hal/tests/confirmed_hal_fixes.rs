@@ -104,21 +104,18 @@ fn match_descriptors_rejects_zero_second_best() {
     );
 }
 
-/// A point at `(0, 0)` with window 21 does not fit. It must not come back as
-/// a successful stationary track.
+/// A quarter of the window of a point in the corner is visible, which is enough. A
+/// point outside must not come back as a successful stationary track.
 #[test]
-fn lk_rejects_point_whose_window_does_not_fit() {
+fn lk_rejects_points_outside_of_the_frame() {
     let cpu = cpu();
     let img = f32_tensor((0..64 * 64).map(|i| (i % 17) as f32).collect(), 1, 64, 64);
+    let pts = [[0.0, 0.0], [-1.0, 0.0], [64.0, 20.0]];
     let out = cpu
-        .optical_flow_lk(&[img.clone()], &[img], &[[0.0, 0.0]], 21, 5)
+        .optical_flow_lk(&[img.clone()], &[img], &pts, 21, 5)
         .unwrap();
-    assert_eq!(out.len(), 1);
-    assert!(
-        !out[0][0].is_finite() || !out[0][1].is_finite(),
-        "window that does not fit must not be reported as a track, got {:?}",
-        out[0]
-    );
+    assert!(out[0][0].abs() < 1e-3 && out[0][1].abs() < 1e-3, "{out:?}");
+    assert!(out[1..].iter().flatten().all(|v| v.is_nan()), "{out:?}");
 }
 
 /// Left-neighbour-only dilate, offset `(-1, 0)`, row `[1, 2, 3]`.
