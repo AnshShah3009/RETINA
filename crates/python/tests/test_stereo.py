@@ -111,6 +111,142 @@ def test_calibration_checks_its_input():
         stereo.calibrate_stereo(BOARD, [], [], *cameras)
 
 
+# ── More than two cameras ────────────────────────────────────────────────────
+
+# Four cameras in a row, every other one with a fisheye lens, and a board that is shown to each
+# two neighbours. No other two ever see it together.
+RING = [make_pose([0, 0.5 * i + 1e-9, 0], [0, 0.01 * i, 1.0]) for i in range(4)]
+RING_POSES = [pose @ np.linalg.inv(RING[0]) for pose in RING]
+RING_FISHEYE = [False, True, False, True]
+RING_CAMERAS = [(LEFT, LEFT_LENS), (RIGHT, FISHEYE), (RIGHT, RIGHT_LENS), (LEFT, FISHEYE)]
+
+
+def ring(noise=0.0, views=6, seed=0):
+    """The pixels by camera and view, None where a camera does not see the board."""
+    rng = np.random.default_rng(seed)
+    images = [[] for _ in RING]
+    middle = make_pose([0, 0, 1e-9], [-0.2, -0.125, 0])
+    for left in range(3):
+        for _ in range(views):
+            turn = rng.uniform(-0.45, 0.45, 3)
+            board = make_pose(turn, rng.uniform(-0.05, 0.05, 3)) @ middle
+            # Facing the point between the two cameras.
+            board = make_pose([0, -0.5 * (left + 0.5), 0], [0, 0, 0]) @ board
+            for i, (k, lens) in enumerate(RING_CAMERAS):
+                seen = None
+                if i in (left, left + 1):
+                    seen = calib.project_points(BOARD, RING[i] @ board, k, lens, RING_FISHEYE[i])
+                    seen = seen + rng.normal(0, noise, seen.shape)
+                images[i].append(seen)
+    return images
+
+
+def test_a_rig_is_found_from_cameras_that_never_see_the_same_board():
+    poses, error, cameras, boards, view_errors, uncertainty = stereo.calibrate_cameras(
+        BOARD, ring(), [SIZE] * 4, fisheye=RING_FISHEYE, fix_k3=True
+    )
+    assert error < 1e-6
+    np.testing.assert_allclose(poses, RING_POSES, atol=1e-6)
+    for (k, lens), (want_k, want_lens) in zip(cameras, RING_CAMERAS, strict=True):
+        np.testing.assert_allclose(k, want_k, atol=1e-3)
+        np.testing.assert_allclose(lens, want_lens, atol=1e-4)
+    assert boards.shape == (18, 4, 4)
+    seen = [[image is not None for image in images] for images in ring()]
+    np.testing.assert_array_equal(np.isfinite(view_errors), seen)
+    camera, lens, pose = uncertainty[0]
+    assert camera.shape == (4,)
+    assert lens.shape == (5,)
+    assert lens[4] == 0
+    np.testing.assert_array_equal(pose, np.zeros((6, 6)))
+
+
+def multiview(cv2, images, cameras=None):
+    """`cv2.calibrateMultiview`, which wants points for every view and a mask."""
+    seen = np.array([[image is not None for image in views] for views in images], np.uint8)
+    points = [[np.float32(BOARD[:, :2] if p is None else p) for p in views] for views in images]
+    models = np.array([[int(fisheye)] for fisheye in RING_FISHEYE], np.uint8)
+    lens = [cv2.CALIB_FIX_SKEW | cv2.CALIB_RECOMPUTE_EXTRINSIC, cv2.CALIB_FIX_K3]
+    flags = np.array([[lens[0] if fisheye else lens[1]] for fisheye in RING_FISHEYE], np.int32)
+    ks, lenses, use = None, None, 0
+    if cameras:
+        ks = [k.copy() for k, _ in cameras]
+        lenses = [lens.reshape(-1, 1).copy() for _, lens in cameras]
+        use = cv2.CALIB_USE_INTRINSIC_GUESS
+    error, ks, _, turns, shifts, _, _, _, errors = cv2.calibrateMultiviewExtended(
+        [np.float32(BOARD)] * len(images[0]), points, [SIZE] * 4, seen, models, ks, lenses,
+        None, None, flagsForIntrinsics=flags, flags=use, criteria=(3, 200, 1e-12),
+    )  # fmt: skip
+    poses = np.tile(np.eye(4), (4, 1, 1))
+    for pose, turn, shift in zip(poses, turns, shifts, strict=True):
+        pose[:3, :3], pose[:3, 3] = cv2.Rodrigues(turn)[0], shift.ravel()
+    return error, poses, ks, errors
+
+
+def test_a_rig_of_known_cameras_is_opencvs(cv2):
+    images = ring(noise=0.3)
+    poses, error, cameras, _, view_errors, _ = stereo.calibrate_cameras(
+        BOARD, images, cameras=RING_CAMERAS, fisheye=RING_FISHEYE
+    )
+    want_error, want_poses, _, want_errors = multiview(cv2, images, RING_CAMERAS)
+    np.testing.assert_allclose(poses, want_poses, atol=1e-4)
+    assert error == pytest.approx(want_error, rel=1e-4)
+    seen = np.isfinite(view_errors)
+    np.testing.assert_allclose(view_errors[seen], want_errors[seen], rtol=1e-2)
+    np.testing.assert_array_equal(cameras[1][0], RIGHT)
+
+
+def test_a_rig_of_unknown_cameras_fits_better_than_opencvs(cv2):
+    """OpenCV keeps the cameras as they are found alone."""
+    ours, theirs = [], []
+    for seed in range(5):
+        images = ring(noise=0.3, seed=seed)
+        poses, error, *_ = stereo.calibrate_cameras(
+            BOARD, images, [SIZE] * 4, fisheye=RING_FISHEYE, fix_k3=True
+        )
+        want_error, want_poses, *_ = multiview(cv2, images)
+        assert error < want_error
+        ours.append(np.linalg.norm(poses[:, :3, 3] - np.array(RING_POSES)[:, :3, 3]))
+        theirs.append(np.linalg.norm(want_poses[:, :3, 3] - np.array(RING_POSES)[:, :3, 3]))
+    assert np.mean(ours) < np.mean(theirs)
+
+
+def test_a_rig_leaves_out_what_was_not_seen():
+    images = ring()
+    images[1][0][:20] = np.nan
+    images[0][1][5:] = np.nan  # five points on a line do not place a board
+    images[1][1] = None
+    poses, error, _, boards, view_errors, _ = stereo.calibrate_cameras(
+        BOARD, images, cameras=RING_CAMERAS, fisheye=RING_FISHEYE
+    )
+    assert error < 1e-6
+    np.testing.assert_allclose(poses, RING_POSES, atol=1e-6)
+    assert np.isnan(boards[1]).all()
+    assert np.isnan(view_errors[:, 1]).all()
+
+
+def test_a_rig_checks_its_input():
+    images = ring(views=1)
+    known = {"cameras": RING_CAMERAS, "fisheye": RING_FISHEYE}
+    with pytest.raises(ValueError, match="sizes"):
+        stereo.calibrate_cameras(BOARD, images)
+    with pytest.raises(ValueError, match="sizes"):
+        stereo.calibrate_cameras(BOARD, images, [SIZE] * 3)
+    with pytest.raises(ValueError, match="fisheye"):
+        stereo.calibrate_cameras(BOARD, images, [SIZE] * 4, fisheye=[True])
+    with pytest.raises(ValueError, match="camera 0 needs 3 views"):
+        stereo.calibrate_cameras(BOARD, images, [SIZE] * 4)
+    with pytest.raises(ValueError, match=r"image_points\[3\]"):
+        stereo.calibrate_cameras(BOARD, [*images[:3], images[3][:2]], **known)
+    with pytest.raises(ValueError, match=r"image_points\[0\]\[0\]"):
+        stereo.calibrate_cameras(BOARD, [[images[0][0][:9], None, None], *images[1:]], **known)
+    with pytest.raises(ValueError, match="image_points"):
+        stereo.calibrate_cameras(BOARD, [], [])
+    with pytest.raises(ValueError, match="outlier_scale"):
+        stereo.calibrate_cameras(BOARD, images, **known, outlier_scale=0.0)
+    with pytest.raises(ValueError, match=r"links the cameras \[1, 2, 3\]"):
+        stereo.calibrate_cameras(BOARD, [[None] * 3, *images[1:]], **known)
+
+
 # ── Rectification ────────────────────────────────────────────────────────────
 
 

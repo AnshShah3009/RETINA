@@ -261,6 +261,16 @@ pub fn points_f64<const D: usize>(
     name: &str,
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<Vec<Point<f64, D>>> {
+    let points = points_or_nan(name, obj)?;
+    finite(name, &points)?;
+    Ok(points)
+}
+
+/// [`points_f64`] where a NaN marks a point that is missing.
+pub fn points_or_nan<const D: usize>(
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Vec<Point<f64, D>>> {
     let shape = format!("(N, {D})");
     let data: Vec<f64> = if has_dtype::<f32>(obj) {
         let input = read::<f32>(name, obj, &shape)?;
@@ -268,14 +278,8 @@ pub fn points_f64<const D: usize>(
     } else {
         read::<f64>(name, obj, &shape)?.data
     };
-    let points: Vec<Point<f64, D>> = data
-        .as_chunks::<D>()
-        .0
-        .iter()
-        .map(|&p| Point::from(p))
-        .collect();
-    finite(name, &points)?;
-    Ok(points)
+    let points = data.as_chunks::<D>().0.iter();
+    Ok(points.map(|&p| Point::from(p)).collect())
 }
 
 /// Check that a per-item array has one row per item.
