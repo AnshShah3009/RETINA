@@ -562,7 +562,7 @@ pub fn calibrate_camera_fisheye(
     })
 }
 
-/// The pose of every planar view under a given fisheye camera.
+/// The pose of every planar view under a given camera.
 pub(crate) fn board_poses<L: LensModel>(
     object_points: &[Vec<Point3<f64>>],
     image_points: &[Vec<Point2<f64>>],

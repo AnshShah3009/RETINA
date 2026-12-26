@@ -48,7 +48,8 @@ const WRONG: f64 = 0.15;
 ///
 /// # Errors
 /// A pattern of less than two columns or rows, or no such board in the image. A larger board
-/// is not such a board, as nothing tells which part of it is meant.
+/// is not such a board, as nothing tells which part of it is meant. Neither is one with a corner
+/// more than 0.15 squares away from where its neighbours put it.
 ///
 /// ```
 /// use cv_calib3d::find_chessboard_corners;

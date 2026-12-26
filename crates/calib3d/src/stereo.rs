@@ -569,7 +569,8 @@ pub struct StereoRectifyOptions {
     /// 0 shows only valid pixels, 1 every pixel of both images; `None` keeps
     /// the scale of the cameras, enlarged as far as `new_size` is larger.
     /// Where the cameras turn so far that no scale fills both images, 0 leaves
-    /// a part of one empty; see [`StereoRectification::valid`].
+    /// a part of one empty; see [`StereoRectification::valid`]. 1 can cut off
+    /// a side that lies beyond the principal point, as in cropped images.
     pub alpha: Option<f64>,
     /// Size of the rectified images, by default that of the left camera.
     pub new_size: Option<(u32, u32)>,
@@ -607,9 +608,10 @@ pub struct StereoRectification {
 ///
 /// # Errors
 /// Cameras that are not finite or stand at the same place, empty images, an
-/// `alpha` outside 0 to 1, or a lens without an inverse on the border of its
-/// image. With an `alpha` above 0, also cameras that have to turn so far that no
-/// scale shows all of both images.
+/// `alpha` outside 0 to 1, a lens without an inverse on the border of its image,
+/// or cameras that have to turn so far that a part of their image ends up 90
+/// degrees or more from the new axis. With `alpha`, also cameras that turn so
+/// far that no scale fills any of the images, or, above 0, brings them in whole.
 /// For fisheye lenses see [`stereo_rectify_fisheye`].
 pub fn stereo_rectify<L: LensModel>(
     left: (&CameraIntrinsics, &L),
@@ -793,7 +795,11 @@ fn fill_scale(inner: &[Bounds], centers: &[[f64; 2]; 2], last: [f64; 2]) -> Resu
     }
 }
 
-/// The largest scale that brings all of both images into the new ones.
+/// The largest scale at which neither image reaches beyond a side of the new ones.
+///
+/// Where both the image and the side lie on the other side of the principal point, the image
+/// has to be large enough instead. That is left out as in [`fill_scale`], because two cropped
+/// images rarely have a scale that suits both.
 fn show_all_scale(outer: &[Bounds], centers: &[[f64; 2]; 2], last: [f64; 2]) -> Result<f64> {
     let mut scale = f64::INFINITY;
     for (side, reach) in reaches(outer, centers, last).filter(|&(_, reach)| reach > 0.0) {

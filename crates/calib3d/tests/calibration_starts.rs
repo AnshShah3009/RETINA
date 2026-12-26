@@ -4,6 +4,7 @@ use cv_calib3d::{
     CameraCalibrationOptions, ExtendedCalibrationOptions, calibrate_camera_extended,
     calibrate_camera_planar, calibrate_camera_planar_with_options,
     generate_chessboard_object_points, project_points_with_distortion,
+    stereo_calibrate_planar_with_options,
 };
 use cv_core::{CameraIntrinsics, Distortion, Pose};
 use nalgebra::{Point2, Point3, Rotation3, Vector3};
@@ -174,4 +175,51 @@ fn few_random_views_rarely_lead_to_a_wrong_minimum() {
         }
         assert!(bad.len() <= most, "{views} views: {bad:?}");
     }
+}
+
+/// Four corners a view are enough for a given camera, and both cameras of a rig start from it.
+#[test]
+fn a_known_camera_needs_four_corners_and_serves_a_stereo_rig() {
+    let (k, lens, boards, images) = barrel_views();
+    let four = |i: &usize| [0, 8, 45, 53].contains(i);
+    let few_boards: Vec<Vec<_>> = boards
+        .iter()
+        .map(|v| (0..54).filter(four).map(|i| v[i]).collect())
+        .collect();
+    let few_images: Vec<Vec<_>> = images
+        .iter()
+        .map(|v| (0..54).filter(four).map(|i| v[i]).collect())
+        .collect();
+    let options = CameraCalibrationOptions {
+        initial: Some((k, lens)),
+        fix_focal_length: true,
+        fix_k1: true,
+        fix_k2: true,
+        fix_k3: true,
+        ..Default::default()
+    };
+    let size = (640, 480);
+    let found =
+        calibrate_camera_planar_with_options(&few_boards, &few_images, size, options).unwrap();
+    assert_found(&found.intrinsics, &k, found.rms_reprojection_error);
+
+    let baseline = Vector3::new(-0.03, 0.0, 0.0);
+    let right: Vec<_> = found
+        .extrinsics
+        .iter()
+        .map(|pose| {
+            let pose = Pose::new(pose.rotation_matrix(), pose.translation + baseline);
+            project_points_with_distortion(&boards[0], &k, &pose, &lens).unwrap()
+        })
+        .collect();
+    let rig =
+        stereo_calibrate_planar_with_options(&boards, &images, &right, size, options).unwrap();
+    for camera in [&rig.left, &rig.right] {
+        assert_found(&camera.intrinsics, &k, camera.rms_reprojection_error);
+        assert_eq!(
+            (camera.intrinsics.fx, camera.intrinsics.fy),
+            (1200.0, 1200.0)
+        );
+    }
+    assert!((rig.relative_extrinsics.translation - baseline).norm() < 1e-6);
 }

@@ -66,6 +66,32 @@ fn parallel_cameras_with_cropped_images_keep_their_matrix() {
     }
 }
 
+/// Columns 700 and 710 are shared as 705. The left image is full from f = 500 * 66 / 61 = 541 on
+/// at the right, but the right one only up to 500 * 66 / 71 = 465, and at the left both need
+/// f >= 705 / 1.4 = 503.6. That one leaves the fewest columns empty: 705 - 0.142 * 503.6 = 633.5.
+#[test]
+fn different_crops_get_the_smallest_scale_that_fills_the_near_side() {
+    let camera = |cx| CameraIntrinsics::new(500.0, 500.0, cx, 240.0, 640, 480);
+    let rectify = |alpha| {
+        stereo_rectify(
+            (&camera(700.0), &Distortion::none()),
+            (&camera(710.0), &Distortion::none()),
+            &Pose::new(nalgebra::Matrix3::identity(), Vector3::new(-0.2, 0.0, 0.0)),
+            &StereoRectifyOptions {
+                alpha: Some(alpha),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let filled = rectify(0.0);
+    assert_camera(&filled.matrices.p1, [705.0 / 1.4, 705.0, 240.0]);
+    assert_valid(&filled.valid[0], [0.0, 0.0, 640.0, 480.0]);
+    assert_valid(&filled.valid[1], [0.0, 0.0, 634.0, 480.0]);
+    // The left side of the right image, 710 columns from its axis, touches the border.
+    assert_camera(&rectify(1.0).matrices.p1, [705.0 / 1.42, 705.0, 240.0]);
+}
+
 /// Without a scale that fills both images a part of one is empty, and `valid` says so.
 #[test]
 fn both_images_are_filled_as_far_as_possible() {
