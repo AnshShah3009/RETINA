@@ -45,18 +45,20 @@ fn cross_check_against_an_empty_train_set_does_not_panic() {
 }
 
 /// An 8-byte zero descriptor against a 128-byte zero descriptor used to
-/// report L2 distance 0, because `zip` stopped at the shorter slice.
+/// report L2 distance 0, because `zip` stopped at the shorter slice, and then
+/// to match at distance 4294967295.
 #[test]
-fn l2_short_zeros_against_long_zeros_is_not_distance_zero() {
+fn l2_short_zeros_against_long_zeros_is_not_a_match() {
     let query = descs_raw(&[&[0u8; 8]]);
     let train = descs_raw(&[&[0u8; 128]]);
-    let m = Matcher::new(MatchType::BruteForceL2).match_descriptors(&query, &train);
-    assert_eq!(m.matches.len(), 1);
+    let kind = MatchType::BruteForceL2;
     assert_eq!(
-        m.matches[0].distance,
+        kind.distance(&query.descriptors[0], &train.descriptors[0]),
         u32::MAX as f32,
         "unequal lengths must take the Hamming sentinel, not a prefix distance"
     );
+    let m = Matcher::new(kind).match_descriptors(&query, &train);
+    assert!(m.matches.is_empty());
 }
 
 /// A longer descriptor that only shares a zero prefix must not beat a real

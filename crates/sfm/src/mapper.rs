@@ -1295,7 +1295,13 @@ fn retrieval_pairs(
     let vocabulary = Vocabulary::train(&pool, vocab_size.max(1), 10, seed);
     let bows: Vec<BowVector> = bytes
         .iter()
-        .map(|descriptors| BowVector::from_descriptors(&vocabulary, descriptors))
+        .map(|descriptors| {
+            // `score_l1` is a similarity only for vectors of length 1; without
+            // this, views of few common words are near to everything.
+            let mut bow = BowVector::from_descriptors(&vocabulary, descriptors);
+            bow.normalize_l1();
+            bow
+        })
         .collect();
 
     let mut out: Vec<(usize, usize)> = Vec::new();
@@ -2873,6 +2879,29 @@ fn point_is_finite(point: &Point3<f64>) -> bool {
 mod tests {
     use super::*;
     use cv_core::Descriptor;
+
+    /// View 1 shares a word with view 0, view 2 is a wall of one common word.
+    /// The common word weighs little, so without normalisation the short vector
+    /// of view 2 was nearer to view 0 (L1 distance 5.0) than view 1 (6.1).
+    #[test]
+    fn retrieval_prefers_a_view_that_shares_words() {
+        let view = |words: &[(u8, usize)]| {
+            let mut descriptors = Descriptors::new();
+            for &(byte, count) in words {
+                for _ in 0..count {
+                    descriptors.push(Descriptor::new(vec![byte; 32], KeyPoint::new(0.0, 0.0)));
+                }
+            }
+            let keypoints = descriptors.iter().map(|d| d.keypoint).collect();
+            View::new(keypoints, descriptors, 640, 480)
+        };
+        let views = [
+            view(&[(0x00, 4)]),
+            view(&[(0x00, 1), (0xff, 3)]),
+            view(&[(0x0f, 100)]),
+        ];
+        assert_eq!(retrieval_pairs(&views, 3, 1, 1)[0], (0, 1));
+    }
 
     /// Build a synthetic scene: `n_views` cameras looking at a 3D point cloud,
     /// with each view's "descriptor" being a unique id per 3D point so that the

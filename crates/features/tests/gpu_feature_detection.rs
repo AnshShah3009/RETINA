@@ -179,10 +179,9 @@ fn scene() -> (image::GrayImage, Tensor<u8, CpuStorage<u8>>) {
     (img, tensor)
 }
 
-/// Every GPU call failed: the first blur was handed a host tensor, which
-/// `GpuContext` rejects. The two devices must find the same corners.
+/// AKAZE works on the CPU; an image on the GPU must give the same result.
 #[test]
-fn akaze_runs_on_the_gpu_and_agrees_with_the_cpu() {
+fn akaze_reads_an_image_on_the_gpu() {
     use cv_features::Akaze;
     use cv_hal::compute::ComputeDevice;
 
@@ -195,16 +194,13 @@ fn akaze_runs_on_the_gpu_and_agrees_with_the_cpu() {
     let cpu = akaze
         .detect_ctx(&ComputeDevice::Cpu(&backend), &tensor)
         .expect("CPU");
+    let uploaded = tensor.to_gpu_ctx(ctx).expect("upload");
     let gpu = akaze
-        .detect_ctx(&ComputeDevice::Gpu(ctx), &tensor)
+        .detect_ctx(&ComputeDevice::Gpu(ctx), &uploaded)
         .expect("GPU");
-    let key = |k: &cv_features::KeyPoint| (k.class_id, k.x as i32, k.y as i32);
-    let on_cpu: std::collections::HashSet<_> = cpu.iter().map(key).collect();
-    let shared = gpu.iter().filter(|k| on_cpu.contains(&key(k))).count();
-    println!("{} CPU, {} GPU, {shared} shared", cpu.len(), gpu.len());
-    assert!(cpu.len() > 100);
-    // Level 0 upwards accumulates f32 rounding differences between the devices.
-    assert!(shared * 10 > cpu.len().max(gpu.len()) * 8);
+    let key = |k: &cv_features::KeyPoint| (k.class_id, k.x, k.y, k.angle);
+    assert!(cpu.len() > 20, "{} keypoints", cpu.len());
+    assert!(cpu.iter().map(key).eq(gpu.iter().map(key)));
 }
 
 /// `Sift::compute` picks the GPU when there is one, and the GPU pipeline

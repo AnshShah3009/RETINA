@@ -1,5 +1,6 @@
 use nalgebra::{Point3, Vector3};
-use rand::RngExt;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 use super::rasterize::{DifferentiableRasterizer, GaussianGradient};
 use super::types::{Gaussian, GaussianCloud, unit_quaternion};
@@ -145,6 +146,8 @@ pub struct GaussianOptimizer {
     pub config: TrainingConfig,
     iteration: usize,
     state: Vec<GaussianState>,
+    /// Draws the positions of split Gaussians.
+    rng: StdRng,
 }
 
 const ADAM_BETA1: f32 = 0.9;
@@ -167,7 +170,15 @@ impl GaussianOptimizer {
             config,
             iteration: 0,
             state: Vec::new(),
+            rng: StdRng::seed_from_u64(0),
         }
+    }
+
+    /// The same optimizer with another seed for the positions of split
+    /// Gaussians. Equal seeds and inputs give equal results.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.rng = StdRng::seed_from_u64(seed);
+        self
     }
 
     fn sync_state(&mut self, n: usize) {
@@ -320,7 +331,7 @@ impl GaussianOptimizer {
         let size_threshold = cfg.size_threshold;
         let factor = cfg.density_factor;
 
-        let mut rng = rand::rng();
+        let rng = &mut self.rng;
         let mut normal = || {
             // Box-Muller; `1 - u` keeps the logarithm's argument in (0, 1].
             let u1: f32 = 1.0 - rng.random::<f32>();

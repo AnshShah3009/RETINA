@@ -4,7 +4,7 @@
 //! and refinement of calibration results through iterative optimization.
 
 use crate::Result;
-use crate::calibration_solver::{self, Camera, Fixed, Views};
+use crate::calibration_solver::{self, Eye, Fixed, Loss, Rig, sights};
 use crate::new_camera::require_camera;
 use cv_core::{
     CameraIntrinsics, Distortion, ExtendedDistortion, FisheyeDistortion, LensModel, Pose,
@@ -368,6 +368,7 @@ pub struct ExtendedCalibrationOptions {
 }
 
 impl ExtendedCalibrationOptions {
+    /// [`fixed_parameters`] for the model with fourteen coefficients.
     pub(crate) fn fixed(&self) -> Fixed {
         let mut fixed = fixed_parameters(&self.base);
         fixed.lens[5..8].fill(!self.rational);
@@ -631,12 +632,7 @@ pub fn calibrate_camera_fisheye(
                 .to_vec()
         }
     };
-    let mut fixed = Fixed {
-        focal: options.fix_focal_length,
-        center: options.fix_principal_point,
-        ..Fixed::default()
-    };
-    fixed.lens[..4].copy_from_slice(&options.fix_k);
+    let fixed = fisheye_fixed_parameters(&options);
 
     let mut best: Option<CameraCalibrationResult<FisheyeDistortion>> = None;
     let mut failure = None;
@@ -927,6 +923,17 @@ pub(crate) fn fixed_parameters(options: &CameraCalibrationOptions) -> Fixed {
     fixed
 }
 
+/// [`fixed_parameters`] for a fisheye lens.
+pub(crate) fn fisheye_fixed_parameters(options: &FisheyeCalibrationOptions) -> Fixed {
+    let mut fixed = Fixed {
+        focal: options.fix_focal_length,
+        center: options.fix_principal_point,
+        ..Fixed::default()
+    };
+    fixed.lens[..4].copy_from_slice(&options.fix_k);
+    fixed
+}
+
 /// Minimises the reprojection error of a calibration with any lens model.
 fn refine_calibration<L: LensModel>(
     initial: &CameraCalibrationResult<L>,
@@ -968,29 +975,31 @@ fn refine_calibration<L: LensModel>(
         ));
     }
 
-    let camera = calibration_solver::minimize(
-        Camera {
-            intrinsics: initial.intrinsics,
-            lens: initial.distortion,
-            poses: initial.extrinsics.clone(),
+    let rig = calibration_solver::minimize(
+        Rig {
+            cameras: vec![Eye {
+                intrinsics: initial.intrinsics,
+                lens: initial.distortion,
+            }],
+            poses: vec![Pose::identity()],
+            boards: initial.extrinsics.clone(),
         },
-        Views {
-            object: object_points,
-            image: image_points,
-        },
-        fixed,
+        &sights(object_points, image_points),
+        std::slice::from_ref(fixed),
+        Loss::Squares,
         max_iters,
     );
+    let camera = rig.cameras[0];
     let rms = compute_rms_reprojection(
         &camera.intrinsics,
-        &camera.poses,
+        &rig.boards,
         &camera.lens,
         object_points,
         image_points,
     )?;
     Ok(CameraCalibrationResult {
         intrinsics: camera.intrinsics,
-        extrinsics: camera.poses,
+        extrinsics: rig.boards,
         distortion: camera.lens,
         rms_reprojection_error: rms,
     })

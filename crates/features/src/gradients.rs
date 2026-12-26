@@ -26,7 +26,7 @@ fn sobel_kernels_1d(ksize: i32) -> (Vec<f64>, Vec<f64>) {
 }
 
 /// Build a normalised 1-D Gaussian kernel of the given (odd) size and sigma.
-pub(crate) fn gaussian_kernel_1d(size: usize, sigma: f64) -> Vec<f64> {
+fn gaussian_kernel_1d(size: usize, sigma: f64) -> Vec<f64> {
     let center = (size / 2) as isize;
     let mut kernel = Vec::with_capacity(size);
     let mut sum = 0.0f64;
@@ -102,7 +102,7 @@ fn convolve_cols(src: &[f64], width: usize, kernel: &[f64]) -> Vec<f64> {
 /// Compute Sobel gradients Ix, Iy for every pixel using separable 1-D kernels.
 ///
 /// Returns two `Vec<f64>` of length width*height, stored in row-major order.
-pub(crate) fn compute_sobel_gradients(image: &GrayImage, ksize: i32) -> (Vec<f64>, Vec<f64>) {
+fn compute_sobel_gradients(image: &GrayImage, ksize: i32) -> (Vec<f64>, Vec<f64>) {
     let w = image.width() as usize;
     let pixels = &image.as_raw()[..w * image.height() as usize];
     let (deriv, smooth) = sobel_kernels_1d(ksize);
@@ -115,14 +115,80 @@ pub(crate) fn compute_sobel_gradients(image: &GrayImage, ksize: i32) -> (Vec<f64
 }
 
 /// Apply separable 1-D Gaussian blur to an f64 buffer (row-major, width x height).
-pub(crate) fn gaussian_blur_f64(
-    buf: &[f64],
-    width: usize,
-    height: usize,
-    kernel: &[f64],
-) -> Vec<f64> {
+fn gaussian_blur_f64(buf: &[f64], width: usize, height: usize, kernel: &[f64]) -> Vec<f64> {
     let rows = convolve_rows(&buf[..width * height], width, kernel, |v| v);
     convolve_cols(&rows, width, kernel)
+}
+
+/// The entries of the 2x2 gradient matrix at every pixel, row-major.
+pub(crate) struct GradientMatrix {
+    pub xx: Vec<f64>,
+    pub yy: Vec<f64>,
+    pub xy: Vec<f64>,
+}
+
+impl GradientMatrix {
+    /// Products of the Sobel gradients of aperture `ksize`, weighted by a
+    /// Gaussian window of side `block_size` (made odd, at least 3).
+    pub fn new(image: &GrayImage, block_size: i32, ksize: i32) -> Self {
+        let (width, height) = (image.width() as usize, image.height() as usize);
+        let (ix, iy) = compute_sobel_gradients(image, ksize);
+        let side = (block_size.max(3) | 1) as usize;
+        let window = gaussian_kernel_1d(side, side as f64 * 0.5);
+        let smooth_product = |a: &[f64], b: &[f64]| {
+            let product: Vec<f64> = a.par_iter().zip(b).map(|(a, b)| a * b).collect();
+            gaussian_blur_f64(&product, width, height, &window)
+        };
+        Self {
+            xx: smooth_product(&ix, &ix),
+            yy: smooth_product(&iy, &iy),
+            xy: smooth_product(&ix, &iy),
+        }
+    }
+
+    /// `f(xx, yy, xy)` at every pixel.
+    pub fn response(&self, f: impl Fn(f64, f64, f64) -> f64 + Sync) -> Vec<f64> {
+        self.xx
+            .par_iter()
+            .zip(&self.yy)
+            .zip(&self.xy)
+            .map(|((&xx, &yy), &xy)| f(xx, yy, xy))
+            .collect()
+    }
+}
+
+/// How the pixel at `i` of a row-major image compares with its 8 neighbours.
+/// The caller keeps `i` off the border.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Peak {
+    /// A neighbour is greater.
+    No,
+    /// No neighbour is greater, but one that comes later in raster order is
+    /// equal.
+    Tied,
+    /// No neighbour is greater, and this is the last of the equal ones.
+    Yes,
+}
+
+/// An ideal corner between two pixels gives equal responses on both sides, so
+/// a test for "greater than every neighbour" would drop both. Of a tied group
+/// only the last pixel is a [`Peak::Yes`]; OpenCV's `goodFeaturesToTrack`
+/// prefers that one too.
+pub(crate) fn peak_at(values: &[f64], width: usize, i: usize) -> Peak {
+    let v = values[i];
+    let row = |start: usize| &values[start..start + 3];
+    let (above, below) = (row(i - width - 1), row(i + width - 1));
+    let greater = |n: &f64| *n > v;
+    if above.iter().any(greater) || below.iter().any(greater) {
+        return Peak::No;
+    }
+    if values[i - 1] > v || values[i + 1] > v {
+        return Peak::No;
+    }
+    if values[i + 1] == v || below.contains(&v) {
+        return Peak::Tied;
+    }
+    Peak::Yes
 }
 
 #[cfg(test)]

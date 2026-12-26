@@ -26,6 +26,7 @@
 //! - [`reconstruction`]: registration rate, reprojection RMSE, scale-free RMSE,
 //!   symmetric Chamfer distance and F-score.
 //! - [`retrieval`]: recall@K, precision@K and mean average precision.
+//! - [`image`]: PSNR, SSIM and MS-SSIM between two images.
 //!
 //! # Example
 //!
@@ -49,11 +50,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod image;
 mod nearest;
 pub mod reconstruction;
 pub mod retrieval;
 pub mod trajectory;
 
+pub use image::{ms_ssim, psnr, ssim};
 pub use reconstruction::{
     chamfer_distance, f_score, registration_rate, reprojection_rmse, rmse_over_extent,
 };
