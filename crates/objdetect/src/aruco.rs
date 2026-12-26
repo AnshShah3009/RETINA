@@ -32,7 +32,7 @@ use cv_calib3d::{
     corner_subpix, project_points_with_distortion, solve_dlt_homography, undistort_points,
 };
 use cv_core::{CameraIntrinsics, CpuTensor, Distortion, Error, Float, Result, TensorShape};
-use cv_imgproc::{Contour, approx_poly_dp, find_contours};
+use cv_imgproc::{Contour, approx_poly_dp, find_contours_of_length};
 use nalgebra::{Point2, Point3};
 use rayon::prelude::*;
 
@@ -1356,11 +1356,8 @@ fn find_marker_quads(
     let max_perimeter = (p.max_marker_perimeter_rate * max_side) as usize;
     let binary = CpuTensor::from_vec(binary, TensorShape::new(1, h, w))?;
     let mut out = Vec::new();
-    for contour in find_contours(&binary)? {
+    for contour in find_contours_of_length(&binary, min_perimeter..=max_perimeter)? {
         let len = contour.points.len();
-        if len < min_perimeter || len > max_perimeter {
-            continue;
-        }
         let contour = Contour {
             points: contour
                 .points
