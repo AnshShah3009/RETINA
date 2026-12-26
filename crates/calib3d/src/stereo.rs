@@ -1,7 +1,7 @@
 use crate::calibration::*;
 use crate::calibration_solver::{self, Eye, Fixed, Pair, Views};
 use crate::essential_fundamental::*;
-use crate::new_camera::{fisheye_new_camera_matrix, ideal, require_camera, turned};
+use crate::new_camera::{Bounds, fisheye_new_camera_matrix, ideal, require_camera, turned};
 use crate::new_camera::{undistorted_border, valid_part};
 use crate::pattern::find_chessboard_corners;
 use cv_core::{CameraIntrinsics, Distortion, Error, FisheyeDistortion, LensModel, Pose, Rect};
@@ -568,6 +568,8 @@ fn level(m: &Matrix3<f64>, t_rel: &Vector3<f64>) -> Leveled {
 pub struct StereoRectifyOptions {
     /// 0 shows only valid pixels, 1 every pixel of both images; `None` keeps
     /// the scale of the cameras, enlarged as far as `new_size` is larger.
+    /// Where the cameras turn so far that no scale fills both images, 0 leaves
+    /// a part of one empty; see [`StereoRectification::valid`].
     pub alpha: Option<f64>,
     /// Size of the rectified images, by default that of the left camera.
     pub new_size: Option<(u32, u32)>,
@@ -605,8 +607,9 @@ pub struct StereoRectification {
 ///
 /// # Errors
 /// Cameras that are not finite or stand at the same place, empty images, an
-/// `alpha` outside 0 to 1, a lens without an inverse on the border of its
-/// image, or cameras that have to turn so far that nothing is left to show.
+/// `alpha` outside 0 to 1, or a lens without an inverse on the border of its
+/// image. With an `alpha` above 0, also cameras that have to turn so far that no
+/// scale shows all of both images.
 /// For fisheye lenses see [`stereo_rectify_fisheye`].
 pub fn stereo_rectify<L: LensModel>(
     left: (&CameraIntrinsics, &L),
@@ -647,21 +650,23 @@ pub fn stereo_rectify<L: LensModel>(
     share_center(&mut centers, axis, options.zero_disparity);
 
     let mut inner = Vec::with_capacity(2);
-    let (mut fill, mut show_all) = (0.0f64, f64::INFINITY);
-    for (((k, lens), rotation), c) in views.iter().zip(&centers) {
+    let mut outer = Vec::with_capacity(2);
+    for ((k, lens), rotation) in &views {
         let (inside, outside) = undistorted_border(k, *lens, (k.width, k.height), rotation)?;
-        for i in 0..2 {
-            // Distances from the principal point to both sides of the image.
-            let sides = [c[i], last[i] - c[i]];
-            let reach = |b: &crate::new_camera::Bounds| [-b.min[i], b.max[i]];
-            for ((side, near), far) in sides.into_iter().zip(reach(&inside)).zip(reach(&outside)) {
-                fill = fill.max(positive_ratio(side, near)?);
-                show_all = show_all.min(positive_ratio(side, far)?);
-            }
-        }
         inner.push(inside);
+        outer.push(outside);
     }
     if let Some(alpha) = options.alpha {
+        let fill = if alpha < 1.0 {
+            fill_scale(&inner, &centers, last)?
+        } else {
+            0.0
+        };
+        let show_all = if alpha > 0.0 {
+            show_all_scale(&outer, &centers, last)?
+        } else {
+            0.0
+        };
         f = fill * (1.0 - alpha) + show_all * alpha;
     }
     let valid = [0, 1].map(|i| valid_part(&inner[i], [f, f], centers[i], new_size));
@@ -754,14 +759,54 @@ fn share_center(centers: &mut [[f64; 2]; 2], axis: usize, both: bool) {
     }
 }
 
-fn positive_ratio(a: f64, b: f64) -> Result<f64> {
-    if a > 0.0 && b > 0.0 {
-        Ok(a / b)
+/// For each side of both images: the distance from the principal point to the side, and how
+/// far `bounds` reach that way at a focal length of 1. Both are negative beyond the other side.
+fn reaches<'a>(
+    bounds: &'a [Bounds],
+    centers: &'a [[f64; 2]; 2],
+    last: [f64; 2],
+) -> impl Iterator<Item = (f64, f64)> + 'a {
+    bounds.iter().zip(centers).flat_map(move |(b, c)| {
+        [0, 1]
+            .into_iter()
+            .flat_map(move |i| [(c[i], -b.min[i]), (last[i] - c[i], b.max[i])])
+    })
+}
+
+/// The smallest scale at which both images are full.
+///
+/// In a rig that turns a lot, or with a principal point outside the image, a camera may not see
+/// the axis. Then `inner` has to end before a side, at every scale or at small ones only, and
+/// there may be no such scale. As in OpenCV this is left out: a part of the image stays empty,
+/// and the valid rectangles tell which.
+fn fill_scale(inner: &[Bounds], centers: &[[f64; 2]; 2], last: [f64; 2]) -> Result<f64> {
+    let scale = reaches(inner, centers, last)
+        .filter(|&(side, reach)| side > 0.0 && reach > 0.0)
+        .map(|(side, reach)| side / reach)
+        .fold(0.0, f64::max);
+    if scale > 0.0 {
+        Ok(scale)
     } else {
         Err(Error::AlgorithmError(
-            "the cameras turn too far for a rectified image that both fill".into(),
+            "neither rectified image shows anything of its camera".into(),
         ))
     }
+}
+
+/// The largest scale that brings all of both images into the new ones.
+fn show_all_scale(outer: &[Bounds], centers: &[[f64; 2]; 2], last: [f64; 2]) -> Result<f64> {
+    let mut scale = f64::INFINITY;
+    for (side, reach) in reaches(outer, centers, last).filter(|&(_, reach)| reach > 0.0) {
+        if side <= 0.0 {
+            return Err(Error::AlgorithmError(
+                "the cameras turn too far for a rectified image that shows all of both; without \
+                 alpha the scale of the cameras stays"
+                    .into(),
+            ));
+        }
+        scale = scale.min(side / reach);
+    }
+    Ok(scale)
 }
 
 /// `t` is the distance between the cameras along `axis`, with its sign.
