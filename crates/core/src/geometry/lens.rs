@@ -1,6 +1,6 @@
 //! The lens models behind one interface, and the 14-coefficient model.
 
-use super::distortion::{Distortion, FisheyeDistortion, invert_distortion};
+use super::distortion::{Distortion, FisheyeDistortion, RadialMap, invert_distortion};
 
 /// A lens distortion model on normalised image coordinates.
 ///
@@ -426,14 +426,9 @@ impl LensModel for ExtendedDistortion {
         invert_distortion(
             x,
             y,
-            |r| {
-                let r2 = r * r;
-                let below = 1.0 + r2 * (k4 + r2 * (k5 + r2 * k6));
-                // Beyond a pole of the rational function there is no lens.
-                if below <= 0.0 {
-                    return f64::NAN;
-                }
-                r * (1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))) / below
+            &RadialMap {
+                above: [1.0, k1, k2, k3],
+                below: [1.0, k4, k5, k6],
             },
             |x, y| self.flat(x, y),
             |x, y| self.flat_jacobian(x, y),
