@@ -569,6 +569,17 @@ fn distances_of_almost_equal_descriptors_are_exact() -> Result<()> {
     Ok(())
 }
 
+/// 300 equal descriptors on both sides, spread over threads: the first ones
+/// belong together, and nobody else is chosen by both.
+#[test]
+fn the_first_of_equal_descriptors_wins() -> Result<()> {
+    let equal = features(&[(0.0, 0.0); 300], &[[0.0, 1.0, 0.0]; 300], (9, 9));
+    let matches = match_mutual_nearest(&equal, &equal, -1.0)?.matches;
+    let pairs: Vec<_> = matches.iter().map(|m| (m.query_idx, m.train_idx)).collect();
+    assert_eq!(pairs, [(0, 0)]);
+    Ok(())
+}
+
 /// Unit vectors from a fixed sequence of pseudo-random numbers.
 fn unit_vectors(count: usize, len: usize, mut state: u64) -> ImageFeatures {
     let mut values = Vec::new();
