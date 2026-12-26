@@ -1981,6 +1981,7 @@ dependencies = [
  "cv-io",
  "image",
  "nalgebra",
+ "rand 0.10.5",
  "rayon",
 ]
 

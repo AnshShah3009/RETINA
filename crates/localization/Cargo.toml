@@ -15,17 +15,19 @@ cv-features = { workspace = true }
 cv-calib3d = { workspace = true }
 cv-io = { workspace = true }
 nalgebra = { workspace = true }
+rayon = { workspace = true }
 # Only needed by the real-data benchmark support module (and the `tum_benchmark`
 # example): image decoding and the retrieval metrics. Optional so the default
 # build of the crate stays free of them.
 cv-eval = { workspace = true, optional = true }
+cv-hal = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 
 [dev-dependencies]
 cv-eval = { workspace = true }
 cv-hal = { workspace = true }
 image = { workspace = true }
-rayon = { workspace = true }
+rand = { workspace = true }
 
 [features]
 default = []
@@ -33,7 +35,7 @@ default = []
 # crate's own unit tests via `cfg(test)`) and the real-data benchmark support
 # module. Enable it to build the bundled examples or to script your own runnable
 # demo.
-synthetic = ["dep:cv-eval", "dep:image"]
+synthetic = ["dep:cv-eval", "dep:cv-hal", "dep:image"]
 
 [[example]]
 name = "synthetic_localization"

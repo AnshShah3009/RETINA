@@ -9,12 +9,15 @@
 //!   [`Landmark`]s those images observe. When a BoW [`Vocabulary`] is supplied
 //!   the images are indexed in a [`cv_features::retrieval::BowDatabase`];
 //!   otherwise candidate images are ranked by raw descriptor-match counts.
+//! * **Mapping** ([`Triangulation`]) makes the landmarks from images whose poses are
+//!   known: it matches neighbouring views along their epipolar lines and triangulates.
 //! * **Matching + PnP** ([`Localizer`]) retrieves the top candidates, matches
-//!   the query descriptors to the best candidate with a ratio test and a mutual
+//!   the query descriptors to each of them with a ratio test and a mutual
 //!   check (Hamming distance for binary descriptors, L2 for SIFT), lifts the
-//!   surviving matches to 2D–3D correspondences through the candidate's
-//!   landmark indices, and runs a PnP + RANSAC solver
-//!   ([`cv_calib3d::pnp::solve_pnp_ransac`]) followed by a refinement pass.
+//!   surviving matches to 2D–3D correspondences through the candidates'
+//!   landmark indices, and solves them together with a robust PnP solver
+//!   ([`cv_calib3d::solve_pnp_usac`]). The pose finds more matches, is refined on
+//!   all of them, and is returned only if no other pose fits nearly as well.
 //! * **Evaluation** ([`evaluate_localization`]) aggregates a batch of
 //!   [`LocalizationResult`]s against known ground-truth poses into translation
 //!   and rotation error statistics plus a success rate.
@@ -43,6 +46,8 @@
 mod database;
 mod evaluate;
 mod localizer;
+mod refine;
+mod triangulate;
 
 #[cfg(any(test, feature = "synthetic"))]
 pub mod synthetic;
@@ -55,6 +60,7 @@ pub use evaluate::{
     LocalizationStats, evaluate_localization, rotation_error_degrees, translation_error,
 };
 pub use localizer::{LocalizationResult, Localizer, LocalizerConfig};
+pub use triangulate::{PosedView, Triangulation, TriangulationConfig};
 
 // Re-exported so users can name the retrieval types without depending on
 // `cv-features` directly.
