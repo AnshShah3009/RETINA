@@ -1013,8 +1013,10 @@ impl BoardEquations {
         let (normalize_board, board) = hartley_normalize(corners.board.as_flattened())?;
         let (normalize_image, image) = hartley_normalize(corners.image.as_flattened())?;
         let of_marker = board
-            .chunks_exact(4)
-            .zip(image.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(image.as_chunks::<4>().0)
             .map(|(board, image)| {
                 board
                     .iter()
