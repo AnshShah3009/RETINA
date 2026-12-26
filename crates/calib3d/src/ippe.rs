@@ -27,7 +27,8 @@ pub struct PlanarPose {
 /// form, from the change of the homography at the centre of the target; see
 /// Collins and Bartoli, "Infinitesimal Plane-Based Pose Estimation", IJCV 2014.
 /// If the errors of the two are close, the image alone does not tell which is
-/// right.
+/// right. If only one of them has the whole target in front of the camera, it
+/// is returned twice.
 ///
 /// The poses are not refined; [`solve_pnp_refine_lens`](crate::solve_pnp_refine_lens)
 /// does that. The plane of the target may have any place in its frame.
@@ -53,7 +54,7 @@ pub struct PlanarPose {
 /// assert!(best.pose.rotation.angle_to(&truth.rotation) < 1e-6);
 /// // Tilted by 25 degrees the other way, the square fits to less than two pixels.
 /// assert!(other.pose.rotation.angle_to(&truth.rotation) > 0.8);
-/// // `cv2.solvePnPGeneric` has an error of 1.717757 there.
+/// // `cv2.solvePnPGeneric` says 1.214638, which is this over the square root of 2.
 /// assert!(best.rms_error < 1e-6 && (other.rms_error - 1.717757).abs() < 1e-5);
 /// ```
 pub fn solve_pnp_ippe<L: LensModel>(
