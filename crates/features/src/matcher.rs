@@ -1,5 +1,6 @@
 use crate::descriptor::Descriptors;
 use cv_core::{FeatureMatch, Matches};
+use nalgebra::{DMatrix, DMatrixViewMut};
 use rayon::prelude::*;
 
 /// How the bytes of a descriptor are to be compared.
@@ -198,34 +199,39 @@ impl Matcher {
         // gives exactly the values `MatchType::distance` would.
         match PackedDistance::new(&self.match_type, query, train) {
             Some(PackedDistance::Hamming(p)) => {
-                self.brute_force_match_with(query.len(), train.len(), |q, t| p.distance(q, t))
+                self.brute_force_match_with(query.len(), train.len(), &p)
             }
-            Some(PackedDistance::L2(p)) => {
-                self.brute_force_match_with(query.len(), train.len(), |q, t| p.distance(q, t))
-            }
-            None => self.brute_force_match_with(query.len(), train.len(), |q, t| {
+            Some(PackedDistance::L2(p)) => match L2Products::new(&p) {
+                Some(products) => self.brute_force_match_with(query.len(), train.len(), &products),
+                None => {
+                    self.brute_force_match_with(query.len(), train.len(), &|q, t| p.distance(q, t))
+                }
+            },
+            None => self.brute_force_match_with(query.len(), train.len(), &|q, t| {
                 self.match_type
                     .distance(&query.descriptors[q], &train.descriptors[t])
             }),
         }
     }
 
-    /// Brute-force matching over `n_query` x `n_train` pairs, with
-    /// `distance(query_idx, train_idx)` giving each pair's distance (which is
-    /// symmetric for every [`MatchType`]).
-    fn brute_force_match_with<D>(&self, n_query: usize, n_train: usize, distance: D) -> Matches
-    where
-        D: Fn(usize, usize) -> f32 + Sync,
-    {
-        let mut matches: Vec<FeatureMatch> = (0..n_query)
-            .into_par_iter()
-            .filter_map(|query_idx| {
+    /// Brute-force matching over `n_query` x `n_train` pairs, whose distances `table`
+    /// gives.
+    fn brute_force_match_with<T: DistanceTable>(
+        &self,
+        n_query: usize,
+        n_train: usize,
+        table: &T,
+    ) -> Matches {
+        let mut matches: Vec<FeatureMatch> = for_each_row(
+            n_query,
+            n_train,
+            |i| i,
+            |q, rows| table.rows(q, rows),
+            |query_idx, row| {
                 let mut best_match: Option<(usize, f32)> = None;
                 let mut second_best: Option<f32> = None;
 
-                for train_idx in 0..n_train {
-                    let distance = distance(query_idx, train_idx);
-
+                for (train_idx, &distance) in row.iter().enumerate() {
                     match best_match {
                         None => {
                             best_match = Some((train_idx, distance));
@@ -279,8 +285,11 @@ impl Matcher {
                     }
                 }
                 None
-            })
-            .collect();
+            },
+        )
+        .into_iter()
+        .flatten()
+        .collect();
 
         if self.cross_check {
             // One reverse pass: the winning query index for each training
@@ -292,7 +301,7 @@ impl Matcher {
             let mut wanted: Vec<usize> = matches.iter().map(|m| m.train_idx as usize).collect();
             wanted.sort_unstable();
             wanted.dedup();
-            let winners = best_query_per_train(n_query, &wanted, &distance);
+            let winners = best_query_per_train(n_query, &wanted, table);
             matches.retain(|m| {
                 wanted
                     .binary_search(&(m.train_idx as usize))
@@ -311,24 +320,89 @@ impl Matcher {
 ///
 /// An empty query set leaves each entry `None`. Equal distances keep the
 /// lower query index.
-fn best_query_per_train<D>(n_query: usize, train: &[usize], distance: &D) -> Vec<Option<usize>>
-where
-    D: Fn(usize, usize) -> f32 + Sync,
-{
-    train
-        .par_iter()
-        .map(|&train_idx| {
+fn best_query_per_train<T: DistanceTable>(
+    n_query: usize,
+    train: &[usize],
+    table: &T,
+) -> Vec<Option<usize>> {
+    let columns = |t: &[usize], rows: &mut [f32]| table.columns(t, rows);
+    for_each_row(
+        train.len(),
+        n_query,
+        |i| train[i],
+        columns,
+        |_, row| {
             let mut best: Option<(usize, f32)> = None;
-            for query_idx in 0..n_query {
-                let distance = distance(query_idx, train_idx);
+            for (query_idx, &distance) in row.iter().enumerate() {
                 match best {
                     Some((_, best_dist)) if best_dist <= distance => {}
                     _ => best = Some((query_idx, distance)),
                 }
             }
             best.map(|(idx, _)| idx)
-        })
-        .collect()
+        },
+    )
+}
+
+/// Descriptors whose distances are computed at the same time.
+const ROWS_AT_ONCE: usize = 64;
+
+/// The distances between all query and all train descriptors, computed as they are needed.
+trait DistanceTable: Sync {
+    /// The distances of each of `query` to every train descriptor, one row after the other.
+    fn rows(&self, query: &[usize], out: &mut [f32]);
+
+    /// The distances of each of `train` to every query descriptor, one row after the other.
+    fn columns(&self, train: &[usize], out: &mut [f32]);
+}
+
+/// A function of `(query_idx, train_idx)`.
+impl<D: Fn(usize, usize) -> f32 + Sync> DistanceTable for D {
+    fn rows(&self, query: &[usize], out: &mut [f32]) {
+        for (row, &q) in out.chunks_exact_mut(out.len() / query.len()).zip(query) {
+            for (t, d) in row.iter_mut().enumerate() {
+                *d = self(q, t);
+            }
+        }
+    }
+
+    fn columns(&self, train: &[usize], out: &mut [f32]) {
+        for (row, &t) in out.chunks_exact_mut(out.len() / train.len()).zip(train) {
+            for (q, d) in row.iter_mut().enumerate() {
+                *d = self(q, t);
+            }
+        }
+    }
+}
+
+/// `take(index, row)` for `n` rows of `width` distances, in order. `fill` computes the rows
+/// of several indices at once.
+fn for_each_row<R: Send>(
+    n: usize,
+    width: usize,
+    index: impl Fn(usize) -> usize + Sync,
+    fill: impl Fn(&[usize], &mut [f32]) + Sync,
+    take: impl Fn(usize, &[f32]) -> R + Sync,
+) -> Vec<R> {
+    if width == 0 {
+        return (0..n).map(|i| take(index(i), &[])).collect();
+    }
+    let blocks: Vec<Vec<R>> = (0..n.div_ceil(ROWS_AT_ONCE))
+        .into_par_iter()
+        .map_init(
+            || vec![0.0; ROWS_AT_ONCE * width],
+            |rows, block| {
+                let first = block * ROWS_AT_ONCE;
+                let indices: Vec<usize> =
+                    (first..n.min(first + ROWS_AT_ONCE)).map(&index).collect();
+                let rows = &mut rows[..indices.len() * width];
+                fill(&indices, rows);
+                let rows = rows.chunks_exact(width);
+                rows.zip(&indices).map(|(row, &i)| take(i, row)).collect()
+            },
+        )
+        .collect();
+    blocks.into_iter().flatten().collect()
 }
 
 /// Query and train descriptors copied into flat, fixed-stride buffers.
@@ -351,7 +425,7 @@ impl PackedDistance {
             .iter()
             .chain(train.descriptors.iter())
             .all(|d| d.data.len() == len);
-        if !uniform {
+        if !uniform || len == 0 {
             return None;
         }
         match match_type {
@@ -398,12 +472,54 @@ impl PackedHamming {
     fn distance_u32(&self, query_idx: usize, train_idx: usize) -> u32 {
         let q = &self.query[query_idx * self.words..(query_idx + 1) * self.words];
         let t = &self.train[train_idx * self.words..(train_idx + 1) * self.words];
-        q.iter().zip(t).map(|(a, b)| (a ^ b).count_ones()).sum()
+        hamming_words(q, t)
     }
 
     #[inline]
     fn distance(&self, query_idx: usize, train_idx: usize) -> f32 {
         self.distance_u32(query_idx, train_idx) as f32
+    }
+}
+
+/// The Hamming distances of `one`, of `W` words, to all descriptors in `set`.
+fn hamming_row<const W: usize>(one: &[u64], set: &[u64], out: &mut [f32]) {
+    let one: &[u64; W] = one.try_into().expect("a descriptor of W words");
+    for (d, other) in out.iter_mut().zip(set.as_chunks::<W>().0) {
+        *d = hamming_words(one, other) as f32;
+    }
+}
+
+impl PackedHamming {
+    /// The distances of each of `of` in `from` to all of `to`, one row after the other.
+    fn distances(&self, of: &[usize], from: &[u64], to: &[u64], out: &mut [f32]) {
+        let w = self.words;
+        for (row, &i) in out.chunks_exact_mut(out.len() / of.len()).zip(of) {
+            let one = &from[i * w..(i + 1) * w];
+            match w {
+                4 => hamming_row::<4>(one, to, row),
+                8 => hamming_row::<8>(one, to, row),
+                _ => {
+                    for (d, other) in row.iter_mut().zip(to.chunks_exact(w)) {
+                        *d = hamming_words(one, other) as f32;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn hamming_words(a: &[u64], b: &[u64]) -> u32 {
+    a.iter().zip(b).map(|(a, b)| (a ^ b).count_ones()).sum()
+}
+
+impl DistanceTable for PackedHamming {
+    fn rows(&self, query: &[usize], out: &mut [f32]) {
+        self.distances(query, &self.query, &self.train, out);
+    }
+
+    fn columns(&self, train: &[usize], out: &mut [f32]) {
+        self.distances(train, &self.train, &self.query, out);
     }
 }
 
@@ -456,6 +572,70 @@ impl PackedL2 {
             sum.wrapping_add(d.wrapping_mul(d))
         });
         (sum as f32).sqrt()
+    }
+}
+
+/// The distances of [`PackedL2`] from scalar products: `|q - t|^2 = |q|^2 + |t|^2 - 2 q.t`.
+///
+/// A table of scalar products is a product of matrices, for which `matrixmultiply` uses the
+/// widest instructions the processor has. All numbers in it are integers that `f32` holds
+/// exactly, so the distances are those of [`PackedL2::distance`] to the last bit.
+struct L2Products {
+    query: L2Side,
+    train: L2Side,
+}
+
+/// One set of descriptors for [`L2Products`].
+struct L2Side {
+    /// One descriptor in each row.
+    rows: DMatrix<f32>,
+    squares: Vec<f32>,
+}
+
+impl L2Side {
+    fn new(len: usize, bytes: &[u8]) -> Self {
+        let square = |d: &[u8]| d.iter().map(|&v| u32::from(v).pow(2)).sum::<u32>() as f32;
+        let values = bytes.iter().map(|&v| f32::from(v));
+        Self {
+            rows: DMatrix::from_row_iterator(bytes.len() / len, len, values),
+            squares: bytes.chunks_exact(len).map(square).collect(),
+        }
+    }
+
+    /// The distances of each of `of` in `self` to all of `to`, one row after the other.
+    fn distances(&self, of: &[usize], to: &Self, out: &mut [f32]) {
+        let columns = DMatrix::from_fn(self.rows.ncols(), of.len(), |i, j| self.rows[(of[j], i)]);
+        let mut products = DMatrixViewMut::from_slice(out, to.squares.len(), of.len());
+        products.gemm(1.0, &to.rows, &columns, 0.0);
+        for (row, &i) in out.chunks_exact_mut(to.squares.len()).zip(of) {
+            for (d, square) in row.iter_mut().zip(&to.squares) {
+                *d = (self.squares[i] + square - 2.0 * *d).sqrt();
+            }
+        }
+    }
+}
+
+impl L2Products {
+    /// Longest descriptor for which `|q|^2 + |t|^2` stays below 2^24
+    /// (`2 * 129 * 255^2 = 16_776_450`).
+    const MAX_EXACT_LEN: usize = 129;
+
+    fn new(packed: &PackedL2) -> Option<Self> {
+        let side = |bytes: &[u8]| L2Side::new(packed.len, bytes);
+        (packed.len <= Self::MAX_EXACT_LEN).then(|| Self {
+            query: side(&packed.query),
+            train: side(&packed.train),
+        })
+    }
+}
+
+impl DistanceTable for L2Products {
+    fn rows(&self, query: &[usize], out: &mut [f32]) {
+        self.query.distances(query, &self.train, out);
+    }
+
+    fn columns(&self, train: &[usize], out: &mut [f32]) {
+        self.train.distances(train, &self.query, out);
     }
 }
 
@@ -777,6 +957,61 @@ mod tests {
             ));
         }
         ds
+    }
+
+    /// The tables hold what `MatchType::distance` gives to the last bit, in both directions,
+    /// for more rows than are computed at once, and for the extremes: all bits set against
+    /// none, and the longest descriptors whose products `f32` holds exactly.
+    #[test]
+    fn distance_tables_equal_the_per_descriptor_distance() {
+        let check =
+            |table: &dyn DistanceTable, kind: MatchType, q: &Descriptors, t: &Descriptors| {
+                let expect =
+                    |qi: usize, ti: usize| kind.distance(&q.descriptors[qi], &t.descriptors[ti]);
+                let all_q: Vec<usize> = (0..q.len()).collect();
+                let all_t: Vec<usize> = (0..t.len()).rev().collect();
+                let mut out = vec![0.0; q.len() * t.len()];
+                table.rows(&all_q, &mut out);
+                for (row, &qi) in out.chunks(t.len()).zip(&all_q) {
+                    for (ti, d) in row.iter().enumerate() {
+                        assert_eq!(d.to_bits(), expect(qi, ti).to_bits(), "{qi} {ti}");
+                    }
+                }
+                table.columns(&all_t, &mut out);
+                for (row, &ti) in out.chunks(q.len()).zip(&all_t) {
+                    for (qi, d) in row.iter().enumerate() {
+                        assert_eq!(d.to_bits(), expect(qi, ti).to_bits(), "{qi} {ti}");
+                    }
+                }
+            };
+        for (len, seed) in [
+            (1, 3u64),
+            (30, 5),
+            (32, 5),
+            (61, 7),
+            (64, 9),
+            (128, 11),
+            (129, 13),
+        ] {
+            let mut q = random_descriptors(ROWS_AT_ONCE + 7, len, seed);
+            let mut t = random_descriptors(23, len, seed * 31);
+            let flat = |value| cv_core::Descriptor::new(vec![value; len], KeyPoint::new(0.0, 0.0));
+            q.push(flat(0));
+            q.push(flat(255));
+            t.push(flat(255));
+            let hamming = PackedHamming::new(len, &q, &t);
+            check(&hamming, MatchType::BruteForceHamming, &q, &t);
+            let l2 = L2Products::new(&PackedL2::new(len, &q, &t).unwrap()).unwrap();
+            check(&l2, MatchType::BruteForceL2, &q, &t);
+        }
+        let q = random_descriptors(2, 130, 1);
+        assert!(L2Products::new(&PackedL2::new(130, &q, &q).unwrap()).is_none());
+        // Descriptors of no bytes are all alike, and none of them is the best match.
+        let empty = random_descriptors(2, 0, 1);
+        for kind in [MatchType::BruteForceHamming, MatchType::BruteForceL2] {
+            let matcher = Matcher::new(kind).with_ratio_test(0.8);
+            assert!(matcher.match_descriptors(&empty, &empty).matches.is_empty());
+        }
     }
 
     /// The packed kernels give exactly `MatchType::distance` for every pair,
