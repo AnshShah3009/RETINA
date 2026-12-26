@@ -169,9 +169,11 @@ impl CsrMatrix {
         );
 
         let mut triplets = Vec::new();
+        // One dense accumulator for all rows; only the touched entries are
+        // reset, so a row costs as much as its products and not `ncols`.
+        let mut acc = vec![0.0f64; other.ncols];
         for r in 0..self.nrows {
-            // Accumulate row r of C using a dense accumulator
-            let mut acc = vec![0.0f64; other.ncols];
+            // Accumulate row r of C
             let mut touched = Vec::new();
             for idx_a in self.row_ptr[r]..self.row_ptr[r + 1] {
                 let k = self.col_idx[idx_a];
@@ -306,9 +308,11 @@ fn deterministic_start(n: usize, seed: u64) -> DVector<f64> {
 /// Which eigenvalues to compute.
 #[derive(Debug, Clone, Copy)]
 pub enum EigWhich {
-    /// Largest magnitude eigenvalues.
+    /// The algebraically largest eigenvalues, as SciPy's `which="LA"`: of -10,
+    /// 1 and 2 that is 2.
     Largest,
-    /// Smallest magnitude eigenvalues.
+    /// The algebraically smallest eigenvalues, as SciPy's `which="SA"`: of -10,
+    /// 1 and 2 that is -10. For the smallest magnitude use `NearSigma(0.0)`.
     Smallest,
     /// Eigenvalues closest to a given shift.
     NearSigma(f64),

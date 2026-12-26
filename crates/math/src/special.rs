@@ -298,16 +298,7 @@ pub fn gamma(x: f64) -> f64 {
         return factorial(x as u64 - 1);
     }
     // `log_gamma` returns log|Gamma|, so the sign has to be reapplied here.
-    // Reflection gives Gamma(x) = sign(pi/sin(pi x)) * |Gamma(x)|, and
-    // Gamma(1-x) > 0 for x < 0, so the sign is that of sin(pi*x): Gamma is
-    // negative on x in (-1,0), (-3,-2), (-5,-4), ... and positive on
-    // (-2,-1), (-4,-3), ....
-    let sign = if x < 0.0 && (PI * x).sin() < 0.0 {
-        -1.0
-    } else {
-        1.0
-    };
-    sign * log_gamma(x).exp()
+    gamma_sign(x) * log_gamma(x).exp()
 }
 
 /// Beta function B(x, y) = Gamma(x)Gamma(y)/Gamma(x+y).
@@ -316,10 +307,31 @@ pub fn gamma(x: f64) -> f64 {
 /// first: the product overflows to infinity (and the quotient to NaN) long
 /// before the ratio itself does. `beta(200, 200)` is ~9.7e-122 while
 /// `gamma(200)` already overflows.
+///
+/// ```
+/// // Gamma(-1/2) is negative: -2 sqrt(pi).
+/// assert!((cv_math::special::beta(-0.5, 2.0) + 4.0).abs() < 1e-9);
+/// ```
 pub fn beta(x: f64, y: f64) -> f64 {
-    log_beta(x, y).exp()
+    let size = log_beta(x, y).exp();
+    if size == f64::INFINITY {
+        // A pole has no sign; SciPy returns +inf as well.
+        return size;
+    }
+    gamma_sign(x) * gamma_sign(y) * gamma_sign(x + y) * size
 }
 
+/// The sign of `Gamma(x)`, which `log_gamma` drops: negative on (-1, 0),
+/// (-3, -2), (-5, -4), ... and taken as positive at the poles.
+fn gamma_sign(x: f64) -> f64 {
+    if x < 0.0 && x.fract() != 0.0 && x.floor() % 2.0 != 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+/// `ln |B(x, y)|`; [`beta`] also has the sign.
 pub fn log_beta(x: f64, y: f64) -> f64 {
     log_gamma(x) + log_gamma(y) - log_gamma(x + y)
 }
@@ -338,13 +350,14 @@ pub fn factorial(n: u64) -> f64 {
 }
 
 pub fn double_factorial(n: u64) -> f64 {
-    if n <= 1 {
-        1.0
-    } else if n == 2 {
-        2.0
-    } else {
-        n as f64 * double_factorial(n - 2)
+    let mut product = 1.0;
+    let mut k = n;
+    // A loop, since one call per factor overflows the stack for a large n.
+    while k > 1 && product < f64::INFINITY {
+        product *= k as f64;
+        k -= 2;
     }
+    product
 }
 
 pub fn bessel_j0(x: f64) -> f64 {
@@ -611,6 +624,10 @@ pub fn bessel_yn(n: i32, x: f64) -> f64 {
     let mut by = bessel_y1(x);
 
     for j in 1..n {
+        // Y_n only falls from here on; the next step would be inf - inf.
+        if by == f64::NEG_INFINITY {
+            break;
+        }
         let byp = 2.0 * j as f64 / x * by - bjm;
         bjm = by;
         by = byp;
@@ -693,43 +710,26 @@ pub fn bessel_i0(x: f64) -> f64 {
 
 /// Modified Bessel function of the second kind, order zero, `K_0(x)`.
 ///
-/// Numerical-Recipes 3rd-edition structure: the small-argument form (the exact
-/// logarithmic singular term `-ln(x/2) * I_0(x)` plus the polynomial completing
-/// it) below `x <= 2`, the asymptotic expansion `sqrt(pi/2x) e^-x (1 - 1/8x +
-/// 9/128x^2 - ...)` above it.
+/// `K_0` has a logarithmic singularity at 0 and is defined only for `x > 0`:
+/// `k0(0) = +inf`, and `k0` of a negative number or NaN is NaN, as in SciPy.
 ///
-/// **Measured accuracy against `scipy.special.k0` (stated, not asserted):**
-/// relative error `3.8e-08` at `x = 0.49`, `6.5e-05` at `x = 1.99`, then
-/// `1.6e-03` at `x = 2.01`, `5.7e-04` at `x = 2.5`, `2.4e-04` at `x = 3`,
-/// decaying like `1/x^2` — `1.8e-06` at `x = 10`, `1.2e-07` at `x = 20`.
+/// Evaluated from its definitions and not from a polynomial fit, to a few units
+/// in the last place of `scipy.special.k0`:
 ///
-/// **The jump at `x = 2` is a real limitation of the published fits, not a
-/// threshold that can be moved, and moving it was tried and rejected by
-/// measurement.** Two alternatives were implemented and measured:
+/// * `x <= 1`: the power series
+///   `-(ln(x/2) + gamma) I_0(x) + sum_k H_k (x^2/4)^k / (k!)^2`, whose terms
+///   cancel only for larger `x`;
+/// * `x > 1`: the trapezoidal rule on `int_0^inf exp(-x cosh t) dt`. For an
+///   integrand that is analytic and vanishes at both ends its error falls as
+///   `exp(-pi^2 / h)`, so 12 to 22 steps are enough.
 ///
-/// * Extending the *exact* representation `K_0 = -(ln(x/2)+gamma) I_0 +
-///   sum_k (x^2/4)^k H_k/(k!)^2` up to `x = 8` — it is exact to `1.3e-10` at
-///   `x = 8` given an exact `I_0`, but its two terms cancel with depth
-///   `1.2e+01` at `x = 2`, `1.3e+03` at `x = 4` and `5.7e+06` at `x = 8`.
-///   Seven digits gone, so with the in-tree 7-digit `bessel_i0` the measured
-///   error at `x = 7.99` was **1.2e-01** — forty times worse than the code it
-///   replaced.
-/// * Optimal truncation of the asymptotic series (stopping where the terms
-///   stop decreasing, instead of at a fixed 4). Better for `x >~ 4`
-///   (`1.8e-10` at `x = 10` against NR's `6.0e-07`) but **worse** where it
-///   would actually be used (`3.5e-03` at `x = 2` against NR's `1.7e-03`).
+/// The Abramowitz-Stegun polynomials used before (9.8.5 and 9.8.6) lacked their
+/// last terms, which cost up to 1.6e-3 of the value just above `x = 2`.
 ///
-/// Raising this to machine precision needs a published minimax rational
-/// approximation over the whole range (Cody ALGORITHM 715), which is a larger
-/// change than this audit's evidence base supports. The profile above is the
-/// honest state.
-///
-/// **Domain fix made here.** `K_0` has a logarithmic singularity at 0 and is
-/// defined only for `x > 0`, so `k0(0) = +inf`, `k0(x < 0) = NaN` and
-/// `k0(NaN) = NaN`. The previous code returned `+inf` for *every* `x <= 0`,
-/// which made `k0(-1)` indistinguishable from the singularity at the origin —
-/// a plausible answer no caller could recognise as wrong. `scipy.special.k0`
-/// returns `nan` for negative arguments.
+/// ```
+/// let k0 = cv_math::special::bessel_k0(2.5);
+/// assert!((k0 - 0.062347553200366196).abs() < 1e-16);
+/// ```
 pub fn bessel_k0(x: f64) -> f64 {
     if x.is_nan() || x < 0.0 {
         return f64::NAN;
@@ -737,20 +737,34 @@ pub fn bessel_k0(x: f64) -> f64 {
     if x == 0.0 {
         return f64::INFINITY;
     }
-    if x <= 2.0 {
-        let y = x * x / 4.0;
-        // The log singular term is -ln(x/2)*I0(x); the polynomial below is
-        // paired with ln(x/2).
-        -(x / 2.0).ln() * bessel_i0(x)
-            + (-std::f64::consts::EULER_GAMMA
-                + y * (0.42278420
-                    + y * (0.23069756 + y * (0.3488590e-1 + y * (0.262698e-2 + y * 0.10750e-3)))))
-    } else {
-        let y = 2.0 / x;
-        ((-x).exp() / x.sqrt())
-            * (1.25331414
-                + y * (-0.7832358e-1 + y * (0.2189568e-1 + y * (-0.1062446e-1 + y * 0.587872e-2))))
+    if x <= 1.0 {
+        let z = 0.25 * x * x;
+        let (mut term, mut harmonic, mut sum) = (1.0, 0.0, 0.0);
+        for k in 1..=20 {
+            let k = f64::from(k);
+            term *= z / (k * k);
+            harmonic += 1.0 / k;
+            sum += term * harmonic;
+        }
+        return sum - ((x / 2.0).ln() + std::f64::consts::EULER_GAMMA) * bessel_i0(x);
     }
+    let scale = (-x).exp();
+    if scale == 0.0 {
+        return 0.0;
+    }
+    // exp(-x cosh t) = exp(-x) exp(-2 x sinh(t/2)^2). The integrand narrows as
+    // 1 / sqrt(x), and the step with it.
+    let h = (0.7 / x.sqrt()).min(0.2);
+    let mut sum = 0.5;
+    for k in 1..200 {
+        let s = (0.5 * h * f64::from(k)).sinh();
+        let term = (-2.0 * x * s * s).exp();
+        sum += term;
+        if term < 1e-18 {
+            break;
+        }
+    }
+    scale * h * sum
 }
 
 /// Spherical Bessel j_n.
@@ -759,8 +773,8 @@ pub fn bessel_k0(x: f64) -> f64 {
 /// `k < x`; for `n > x` the growing `y_k` solution contaminates `j_n` and the
 /// result is not merely inaccurate but the WRONG SIGN (e.g. `spherical_jn(20, 1)`
 /// came out -1.33e7 instead of 7.54e-26). For `n >= x` the downward (Miller
-/// backward) recurrence is used, normalised with the exact identity
-/// `1 = j_0 + 2*sum_{m>=1} j_{2m}`.
+/// backward) recurrence is used, normalised with whichever of `j_0` and `j_1` is
+/// larger: each of them vanishes somewhere, but never both at once.
 pub fn spherical_jn(n: i32, x: f64) -> f64 {
     if n < 0 || !x.is_finite() {
         return f64::NAN;
@@ -845,27 +859,31 @@ pub fn spherical_jn(n: i32, x: f64) -> f64 {
             j1_miller = j_k;
         }
     }
-    // Normalise against the exactly evaluable j_0 (falling back to j_1) rather
-    // than with the `1 = j_0 + 2*sum(j_2m)` series: the Miller RATIOS are
-    // stable, but that series has to be summed to n significant digits before
-    // it reaches 1, which throws away the accuracy the Miller step bought —
-    // measured 0.8% error for n = 5, x = 0.5 in exact arithmetic.
+    // Normalise against the exactly evaluable j_0 or j_1 rather than with the
+    // `1 = j_0 + 2*sum(j_2m)` series: the Miller RATIOS are stable, but that
+    // series has to be summed to n significant digits before it reaches 1,
+    // which throws away the accuracy the Miller step bought — measured 0.8%
+    // error for n = 5, x = 0.5 in exact arithmetic.
     let j0_exact = x.sin() / x;
     let j1_exact = x.sin() / (x * x) - x.cos() / x;
-    let (exact_anchor, miller_anchor) = if j0_miller != 0.0 && j0_miller.is_finite() {
+    // The larger one: at a multiple of pi, j_0 is rounding noise, and so was
+    // every result scaled by it.
+    let (exact_anchor, miller_anchor) = if j0_exact.abs() >= j1_exact.abs() {
         (j0_exact, j0_miller)
-    } else if j1_miller != 0.0 && j1_miller.is_finite() {
-        (j1_exact, j1_miller)
     } else {
-        (1.0, 1.0) // degenerate: x so small every Miller value underflowed
+        (j1_exact, j1_miller)
     };
     ans * (exact_anchor / miller_anchor) * sign
 }
 
-/// Spherical Neumann y_n via upward recurrence from y0, y1.
+/// Spherical Neumann y_n via upward recurrence from y0, y1; `-inf` at `x = 0`
+/// and where the value is out of range, NaN for a negative `x`.
 pub fn spherical_yn(n: i32, x: f64) -> f64 {
-    if n < 0 || x <= 0.0 {
+    if n < 0 || x < 0.0 {
         return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
     }
     match n {
         0 => return -x.cos() / x,
@@ -875,6 +893,9 @@ pub fn spherical_yn(n: i32, x: f64) -> f64 {
     let mut bjm = -x.cos() / x;
     let mut by = -x.cos() / (x * x) - x.sin() / x;
     for k in 1..n {
+        if by == f64::NEG_INFINITY {
+            break;
+        }
         let byp = (2.0 * f64::from(k) + 1.0) / x * by - bjm;
         bjm = by;
         by = byp;
@@ -977,6 +998,14 @@ pub fn expn(n: i32, x: f64) -> f64 {
     h * (-x).exp()
 }
 
+/// Exponential integral `Ei(x) = -int_{-x}^inf exp(-t)/t dt`, the principal
+/// value for `x > 0`; `-inf` at 0.
+///
+/// ```
+/// // scipy.special.expi(10.5)
+/// let ei = cv_math::special::expi(10.5);
+/// assert!((ei / 3883.737465326969 - 1.0).abs() < 1e-14);
+/// ```
 pub fn expi(x: f64) -> f64 {
     if x < 0.0 {
         // Ei is not odd: Ei(-x) = -E1(x) = -expn(1, x).
@@ -986,7 +1015,15 @@ pub fn expi(x: f64) -> f64 {
         return f64::NEG_INFINITY;
     }
 
-    if x <= 10.0 {
+    if x == f64::INFINITY {
+        return x;
+    }
+
+    // Every term of the power series is positive, so it is good for any x and
+    // only gets longer. The asymptotic series has its smallest term near
+    // k = x, of the size exp(-x): 4e-4 at x = 10, where it used to take over,
+    // and below rounding from 40 on.
+    if x <= 40.0 {
         // Series: Ei(x) = gamma + ln(x) + sum_{k>=1} x^k/(k*k!)
         // A previous revision dropped the ln(x) term and alternated signs.
         let mut sum = std::f64::consts::EULER_GAMMA + x.ln();
@@ -1015,7 +1052,9 @@ pub fn expi(x: f64) -> f64 {
             t = next;
             k += 1;
         }
-        x.exp() / x * acc
+        // Two factors, since exp(x) overflows before exp(x) / x does.
+        let half = (0.5 * x).exp();
+        half / x * acc * half
     }
 }
 
