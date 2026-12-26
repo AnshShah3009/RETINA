@@ -405,7 +405,21 @@ impl Patches {
             }
         }
         let (xx, xy, yy) = (xx.reduce_sum(), xy.reduce_sum(), yy.reduce_sum());
-        let (xx, xy, yy) = (f64::from(xx), f64::from(xy), f64::from(yy));
+        let (mut xx, mut xy, mut yy) = (f64::from(xx), f64::from(xy), f64::from(yy));
+        // Along an edge the determinant is the difference of two large numbers, and
+        // the rounding of `f32` sums would pass for texture.
+        if xx * yy - xy * xy < 1e-2 * xx * yy {
+            [xx, xy, yy] = [0.0; 3];
+            for row in window.starts(part) {
+                let (gx, gy) = (&self.gx[row..][..columns], &self.gy[row..][..columns]);
+                for (&x, &y) in gx.iter().zip(gy) {
+                    let (x, y) = (f64::from(x), f64::from(y));
+                    xx += x * x;
+                    xy += x * y;
+                    yy += y * y;
+                }
+            }
+        }
         // The smaller eigenvalue.
         let least = (xx + yy - ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt()) / 2.0;
         if least.is_nan() || least < 1e-4 {

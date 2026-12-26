@@ -87,7 +87,8 @@ fn sample_next(x: i32, y: i32, t: vec2<f32>) -> f32 {
 }
 
 // Structure tensor and right-hand side over a window, for a point that is at
-// `at` in the previous and at `there` in the next image.
+// `at` in the previous and at `there` in the next image. The gradients are
+// turned so that `axis` is their x.
 struct Equations {
     xx: f32,
     xy: f32,
@@ -95,7 +96,7 @@ struct Equations {
     b: vec2<f32>,
 }
 
-fn equations(at: vec2<f32>, there: vec2<f32>, window: Window) -> Equations {
+fn equations(at: vec2<f32>, there: vec2<f32>, window: Window, axis: vec2<f32>) -> Equations {
     let from_first = vec2<i32>(floor(at));
     let to_first = vec2<i32>(floor(there));
     let from_part = at - floor(at);
@@ -105,19 +106,34 @@ fn equations(at: vec2<f32>, there: vec2<f32>, window: Window) -> Equations {
         for (var dx = window.low.x; dx <= window.high.x; dx++) {
             let old = sample_prev(from_first.x + dx, from_first.y + dy, from_part);
             let less = old.x - sample_next(to_first.x + dx, to_first.y + dy, to_part);
-            e.xx += old.y * old.y;
-            e.xy += old.y * old.z;
-            e.yy += old.z * old.z;
-            e.b += old.yz * less;
+            let g = vec2<f32>(dot(axis, old.yz), axis.x * old.z - axis.y * old.y);
+            e.xx += g.x * g.x;
+            e.xy += g.x * g.y;
+            e.yy += g.y * g.y;
+            e.b += g * less;
         }
     }
     return e;
 }
 
+// Whether the determinant is the difference of two large numbers, as along an
+// edge: its rounding would pass for texture.
+fn cancels(e: Equations) -> bool {
+    return e.xx * e.yy - e.xy * e.xy < 1e-2 * e.xx * e.yy;
+}
+
+// The direction of the larger eigenvalue. Of the two rows of the matrix that
+// give it, the one without cancellation.
+fn main_axis(e: Equations) -> vec2<f32> {
+    let half = 0.5 * (e.xx - e.yy);
+    let long = abs(half) + length(vec2<f32>(half, e.xy));
+    return normalize(select(vec2<f32>(e.xy, long), vec2<f32>(long, e.xy), half >= 0.0));
+}
+
 fn textured(e: Equations) -> bool {
-    let gap = e.xx - e.yy;
-    let min_eig = 0.5 * (e.xx + e.yy - sqrt(gap * gap + 4.0 * e.xy * e.xy));
-    return e.xx * e.yy - e.xy * e.xy > 0.0 && min_eig >= params.min_eigenvalue;
+    let larger = 0.5 * (e.xx + e.yy + length(vec2<f32>(e.xx - e.yy, 2.0 * e.xy)));
+    let det = e.xx * e.yy - e.xy * e.xy;
+    return det > 0.0 && det >= params.min_eigenvalue * larger;
 }
 
 @compute @workgroup_size(64)
@@ -147,8 +163,15 @@ fn main(
 
     var motion = g;
     var tracked = area(window) >= least;
+    // Turned to the axes of the structure tensor once that is needed: its small
+    // eigenvalue is a sum of squares then, not a difference.
+    var axis = vec2<f32>(1.0, 0.0);
     if (tracked && params.max_iters == 0u) {
-        tracked = textured(equations(p, p, window));
+        var e = equations(p, p, window, axis);
+        if (cancels(e)) {
+            e = equations(p, p, window, main_axis(e));
+        }
+        tracked = textured(e);
     }
     var last = vec2<f32>(0.0, 0.0);
     for (var iter = 0u; tracked && iter < params.max_iters; iter++) {
@@ -159,13 +182,19 @@ fn main(
             tracked = false;
             break;
         }
-        let e = equations(p, there, seen);
+        var e = equations(p, there, seen, axis);
+        if (cancels(e)) {
+            let turn = main_axis(e);
+            axis = vec2<f32>(axis.x * turn.x - axis.y * turn.y, axis.x * turn.y + axis.y * turn.x);
+            e = equations(p, there, seen, axis);
+        }
         if (!textured(e)) {
             tracked = false;
             break;
         }
-        let delta = vec2<f32>(e.yy * e.b.x - e.xy * e.b.y, e.xx * e.b.y - e.xy * e.b.x)
+        let turned = vec2<f32>(e.yy * e.b.x - e.xy * e.b.y, e.xx * e.b.y - e.xy * e.b.x)
             / (e.xx * e.yy - e.xy * e.xy);
+        let delta = turned.x * axis + turned.y * vec2<f32>(-axis.y, axis.x);
         motion += delta;
         if (dot(delta, delta) < 1e-4) { break; }
         // OpenCV's oscillation guard: a step that undoes the previous one means

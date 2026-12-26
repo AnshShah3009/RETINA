@@ -1909,6 +1909,6 @@ On 27 December 2026.
 | | |
 | --- | ---: |
 | Defects in the tables above | about 500 |
-| Rust tests, on an NVIDIA GPU | 4,653 (from 1,267) |
+| Rust tests, on an NVIDIA GPU | 4,655 (from 1,267) |
 | Python tests | 884 |
 | Duplicate implementations removed | 12 |

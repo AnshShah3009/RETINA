@@ -936,6 +936,8 @@ through the entries marked **Breaking** before an update.
 - `cv_video::LucasKanade` and `ComputeContext::optical_flow_lk` (CPU and GPU) lost large
   motions within 40 pixels of the border and every point at the border itself. A point
   that is lost or leaves the frame is now NaN on every device.
+  On the GPU, rounding passed for texture: points on a plain edge, whose motion cannot
+  be known, were tracked; now they are lost, as on the CPU.
 - `cv_video::KcfTracker` did not follow its object: the box stayed up to 88 pixels behind.
 - `cv_video::MosseTracker` gave up on objects that it saw well.
 - `cv_video::Farneback` was 1.4 pixels off within 20 pixels of the border on frames that
