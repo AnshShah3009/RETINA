@@ -154,13 +154,13 @@ fn is_finite(p: &Point3<f64>) -> bool {
 }
 
 pub(crate) struct SpatialIndex {
-    grid: HashMap<(i32, i32, i32), Vec<usize>>,
+    grid: hashbrown::HashMap<(i32, i32, i32), Vec<usize>>,
     cell_size: f32,
 }
 
 impl SpatialIndex {
     pub(crate) fn new(cloud: &PointCloud, cell_size: f32) -> Self {
-        let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+        let mut grid: hashbrown::HashMap<(i32, i32, i32), Vec<usize>> = hashbrown::HashMap::new();
 
         for (i, point) in cloud.points.iter().enumerate() {
             if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
@@ -186,6 +186,22 @@ impl SpatialIndex {
     /// around `point` touches (a superset of the points within `radius`;
     /// callers filter by distance).
     pub(crate) fn find_neighbors(&self, point: &Point3<f32>, radius: f32) -> Vec<usize> {
+        let mut neighbors = Vec::new();
+        self.any_neighbor(point, radius, |i| {
+            neighbors.push(i);
+            false
+        });
+        neighbors
+    }
+
+    /// Whether `f` holds for one of these points, looking no further than the
+    /// first.
+    fn any_neighbor(
+        &self,
+        point: &Point3<f32>,
+        radius: f32,
+        mut f: impl FnMut(usize) -> bool,
+    ) -> bool {
         let range = |x: f32| {
             let (x, r) = (x / self.cell_size, radius / self.cell_size);
             // Room for the rounding of both divisions, here and in `cell`.
@@ -193,18 +209,18 @@ impl SpatialIndex {
             (x - r).floor() as i32..=(x + r).floor() as i32
         };
 
-        let mut neighbors = Vec::new();
         for x in range(point.x) {
             for y in range(point.y) {
                 for z in range(point.z) {
-                    if let Some(indices) = self.grid.get(&(x, y, z)) {
-                        neighbors.extend(indices);
+                    if let Some(indices) = self.grid.get(&(x, y, z))
+                        && indices.iter().any(|&i| f(i))
+                    {
+                        return true;
                     }
                 }
             }
         }
-
-        neighbors
+        false
     }
 }
 
@@ -311,9 +327,12 @@ impl Bpa<'_> {
     /// tolerance for rounding.
     fn ball_is_empty(&self, center: &Point3<f64>, tri: [usize; 3]) -> bool {
         let inner = self.radius * (1.0 - 1e-6);
-        self.neighbors(center, self.radius)
-            .into_iter()
-            .all(|j| tri.contains(&j) || (self.points[j] - center).norm_squared() >= inner * inner)
+        // Most balls are not empty, and the first point inside says so.
+        !self
+            .index
+            .any_neighbor(&center.cast::<f32>(), self.radius as f32, |j| {
+                (self.points[j] - center).norm_squared() < inner * inner && !tri.contains(&j)
+            })
     }
 
     /// The winding normal of `tri` agrees with the normal of each vertex.

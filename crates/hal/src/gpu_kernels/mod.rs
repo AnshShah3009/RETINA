@@ -221,6 +221,7 @@ pub mod sobel;
 pub mod sparse;
 pub mod spatial;
 pub mod stereo;
+pub mod stereo_sgm;
 pub mod subtract;
 pub mod template_matching;
 pub mod threshold;
@@ -2264,7 +2265,7 @@ pub mod odometry_gpu {
         _pad: [u32; 2],
     }
 
-    /// Compute RGBD odometry on GPU
+    /// Point-to-plane odometry on the GPU, see [`super::odometry::compute_odometry`]. The colors are not used.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_odometry(
         gpu: &crate::gpu::GpuContext,

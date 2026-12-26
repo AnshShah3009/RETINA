@@ -1,19 +1,22 @@
 //! `cv_native.stereo`: depth from two cameras (cv-calib3d).
 
 use cv_calib3d::{
-    DisparityMap, SgmMatcher, StereoCalibrationResult, StereoMatcherCtx, StereoRectifyOptions,
+    DisparityMap, ExtendedCalibrationOptions, SgmMatcher, StereoCalibrationResult,
+    StereoMatcherCtx, StereoRectifyOptions,
 };
 use cv_core::{ExtendedDistortion, FisheyeDistortion, LensModel, Rect};
 use cv_slam::Lens;
 use numpy::{PyArray1, PyArray2, PyArray3};
 use pyo3::prelude::*;
 
-use crate::calib::{read_boards, read_camera, read_images, same_points};
+use crate::calib::{
+    coefficient_count, read_boards, read_camera, read_coefficients, read_images, same_points,
+};
 use crate::errors::Error;
 use crate::functions;
 use crate::helpers::{
     Gray, array_nd, array1, array2, image_size, lens as read_lens, matrix, matrix_to_py,
-    pose as read_pose, read, require, run, size as checked_size,
+    pose as read_pose, read, require, run, size as checked_size, value_error,
 };
 use crate::runtime::runner_if;
 
@@ -63,7 +66,12 @@ macro_rules! with_lenses {
 ///     left_dist_coeffs, right_dist_coeffs: float64 in OpenCV's order. None is no lens.
 ///     fisheye: the coefficients are the four of OpenCV's `fisheye` model.
 ///     refine_cameras: also improve both cameras, such that all points fit best. A
-///         coefficient that is 0 stays 0. Needs 3 views; otherwise one is enough.
+///         coefficient that is 0 stays 0, unless its model is asked for next. Needs 3 views;
+///         otherwise one is enough.
+///     rational, thin_prism, tilted: with `refine_cameras` also fit k4 to k6, s1 to s4, or the
+///         tilt of the sensor, whatever they were. Not for fisheye lenses.
+///     fix_coefficients: names of coefficients that `refine_cameras` keeps as they are, see
+///         `calib.calibrate_camera`. Not for fisheye lenses.
 ///
 /// Returns:
 ///     (pose, error, (left_camera_matrix, left_dist_coeffs), (right_camera_matrix,
@@ -85,8 +93,11 @@ macro_rules! with_lenses {
 #[pyfunction]
 #[pyo3(signature = (
     object_points, left_points, right_points, left_camera_matrix, left_dist_coeffs,
-    right_camera_matrix, right_dist_coeffs, fisheye=false, refine_cameras=false
-))]
+    right_camera_matrix, right_dist_coeffs, fisheye=false, refine_cameras=false, rational=false,
+    thin_prism=false, tilted=false, fix_coefficients=vec![]
+), text_signature = "(object_points, left_points, right_points, left_camera_matrix, \
+    left_dist_coeffs, right_camera_matrix, right_dist_coeffs, fisheye=False, \
+    refine_cameras=False, rational=False, thin_prism=False, tilted=False, fix_coefficients=())")]
 #[allow(clippy::too_many_arguments)]
 fn calibrate_stereo<'py>(
     py: Python<'py>,
@@ -99,11 +110,23 @@ fn calibrate_stereo<'py>(
     right_dist_coeffs: Option<&Bound<'py, PyAny>>,
     fisheye: bool,
     refine_cameras: bool,
+    rational: bool,
+    thin_prism: bool,
+    tilted: bool,
+    fix_coefficients: Vec<String>,
 ) -> PyResult<(Matrix<'py>, f64, Lenses<'py>, Lenses<'py>)> {
     let left_k = read_camera("left_camera_matrix", left_camera_matrix, (0, 0))?;
     let right_k = read_camera("right_camera_matrix", right_camera_matrix, (0, 0))?;
     let left_lens = lens("left_dist_coeffs", left_dist_coeffs, fisheye)?;
     let right_lens = lens("right_dist_coeffs", right_dist_coeffs, fisheye)?;
+    let choose = rational || thin_prism || tilted || !fix_coefficients.is_empty();
+    if choose && (fisheye || !refine_cameras) {
+        return Err(value_error(
+            "refine_cameras",
+            "a choice of coefficients needs refine_cameras=True and fisheye=False",
+        ));
+    }
+    let kept = read_coefficients(&fix_coefficients)?;
     let least = if refine_cameras { 3 } else { 1 };
     let left = read_images("left_points", left_points, least)?;
     let right = read_images("right_points", right_points, least)?;
@@ -123,7 +146,36 @@ fn calibrate_stereo<'py>(
         Some(c) => c.len(),
         None => Ok(if fisheye { 4 } else { 5 }),
     };
-    let lengths = (length(left_dist_coeffs)?, length(right_dist_coeffs)?);
+    let mut lengths = (length(left_dist_coeffs)?, length(right_dist_coeffs)?);
+    if let (Lens::Perspective(l), Lens::Perspective(r), true) = (&left_lens, &right_lens, choose) {
+        let fitted = |i: usize| match i {
+            0..5 => false,
+            5..8 => rational,
+            8..12 => thin_prism,
+            _ => tilted,
+        };
+        let options = [(left_k, l), (right_k, r)].map(|(k, lens)| {
+            let c = lens.coefficients();
+            ExtendedCalibrationOptions {
+                rational: true,
+                thin_prism: true,
+                tilted: true,
+                initial: Some((k, *lens)),
+                fix_coefficients: std::array::from_fn(|i| kept[i] || (c[i] == 0.0 && !fitted(i))),
+                ..Default::default()
+            }
+        });
+        let result = run(py, "calibrate_stereo", || {
+            let sizes = [(0, 0); 2]; // Only an estimate of the cameras would need them.
+            let options = [&options[0], &options[1]];
+            Ok::<_, Error>(cv_calib3d::stereo_calibrate_extended(
+                &boards, &left, &right, sizes, options,
+            )?)
+        })?;
+        let least = coefficient_count(rational, thin_prism, tilted);
+        lengths = (lengths.0.max(least), lengths.1.max(least));
+        return result_to_py(py, &result, lengths);
+    }
     with_lenses!(&left_lens, &right_lens, (l, r) => {
         let result = run(py, "calibrate_stereo", || {
             let result = cv_calib3d::stereo_calibrate_lens(

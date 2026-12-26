@@ -141,6 +141,17 @@ impl Canvas {
         [(0.0, 0.0), (n, 0.0), (n, n), (0.0, n)].map(|(x, y)| project(x, y))
     }
 
+    /// Averages each pixel with its neighbours, a blur of 0.7 pixels.
+    fn blur(&mut self) {
+        let width = self.width;
+        for step in [1, width] {
+            let old = self.pixels.clone();
+            for i in width..old.len() - width {
+                self.pixels[i] = (old[i - step] + 2.0 * old[i] + old[i + step]) / 4.0;
+            }
+        }
+    }
+
     /// The image, with noise of up to `noise` grey levels either way.
     fn image(&self, noise: f64) -> CpuTensor<u8> {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -207,6 +218,86 @@ fn reads_every_version_at_any_angle() {
         // `detect` finds the same corners, mirrored or not.
         let corners = QrDetector::new().detect(&image).unwrap();
         assert_eq!(corners, [found[0].corners], "version {version}");
+    }
+}
+
+/// Sharp images, where many places fit an alignment pattern equally well: the
+/// corners are where the symbol was drawn. The far one was 1.5 px off.
+#[test]
+fn corners_of_sharp_codes_are_exact() {
+    for version in [1, 2, 3, 7, 14, 25] {
+        for module in [3, 4, 5, 8] {
+            let symbol = encoder(version).encode(b"sharp").unwrap();
+            let image = symbol.draw(module, 4).unwrap();
+            let found = QrDetector::new().detect_and_decode(&image).unwrap();
+            let low = (4 * module) as f64 - 0.5;
+            let high = low + (symbol.side() * module) as f64;
+            let truth = [(low, low), (high, low), (high, high), (low, high)];
+            let error = corner_error(&found[0].corners, &truth);
+            assert!(error < 0.1, "version {version}, {module} px: {error}");
+        }
+    }
+}
+
+/// Dirt or a reflection on the dark centre of the alignment pattern leaves
+/// nothing that the light ring stands out from. The rest of the pattern still
+/// says where the far corner is, to a tenth of a module.
+#[test]
+fn a_light_alignment_centre_does_not_move_the_corners() {
+    const MODULE: usize = 6;
+    for version in [2, 5, 10] {
+        let symbol = encoder(version).encode(b"reflection").unwrap();
+        let drawn = symbol.draw(MODULE, 4).unwrap();
+        let size = drawn.shape.width;
+        // The last alignment pattern has its centre 7 modules before the edge.
+        let spot = (4 + symbol.side() - 7) * MODULE;
+        for centre in [175.0, 195.0, 215.0, 225.0, 235.0, 245.0, 255.0] {
+            let mut canvas = Canvas::new(size, size);
+            for (pixel, &v) in canvas.pixels.iter_mut().zip(drawn.as_slice().unwrap()) {
+                *pixel = if v == 0 { 25.0 } else { 235.0 };
+            }
+            for row in canvas.pixels.chunks_mut(size).skip(spot).take(MODULE) {
+                row[spot..spot + MODULE].fill(centre);
+            }
+            let found = QrDetector::new()
+                .detect_and_decode(&canvas.image(3.0))
+                .unwrap();
+            assert_eq!(found.len(), 1, "version {version}, centre {centre}");
+            let low = (4 * MODULE) as f64 - 0.5;
+            let high = low + (symbol.side() * MODULE) as f64;
+            let truth = [(low, low), (high, low), (high, high), (low, high)];
+            let error = corner_error(&found[0].corners, &truth);
+            assert!(
+                error < 0.1 * MODULE as f64,
+                "version {version}, centre {centre}: {error}"
+            );
+        }
+    }
+}
+
+/// Blur leaves little contrast between the light ring and the dark centre of an
+/// alignment pattern, which still says best where the far corner is.
+#[test]
+fn corners_of_blurred_codes_are_exact() {
+    for (module, passes) in [(4.0, 3), (3.0, 2)] {
+        let mut errors = Vec::new();
+        for i in 0..40 {
+            let symbol = encoder([2, 5, 9][i % 3]).encode(b"blurred").unwrap();
+            let size = (symbol.side() as f64 * module * 1.8) as usize;
+            let middle = size as f64 / 2.0;
+            let center = (middle + 0.13 * (i % 7) as f64, middle);
+            let mut canvas = Canvas::new(size, size);
+            let truth = canvas.draw(&symbol, module, center, 9.0 * i as f64, 20.0, false);
+            for _ in 0..passes {
+                canvas.blur();
+            }
+            let found = QrDetector::new().detect(&canvas.image(5.0)).unwrap();
+            assert_eq!(found.len(), 1, "{module} px, view {i}");
+            errors.push(corner_error(&found[0], &truth));
+        }
+        errors.sort_by(f64::total_cmp);
+        // Nine in ten.
+        assert!(errors[35] < 0.15, "{module} px: {}", errors[35]);
     }
 }
 
