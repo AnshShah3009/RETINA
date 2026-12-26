@@ -1,7 +1,7 @@
 //! Triangulation of points that any number of cameras see.
 
 use crate::triangulation::Triangulator;
-use nalgebra::{Matrix3x4, OMatrix, Point2, Point3, Vector3};
+use nalgebra::{Matrix3x4, OMatrix, Point2, Point3, Vector3, Vector4};
 use rayon::prelude::*;
 
 /// One sighting of a point: the index of the camera and the pixel.
@@ -16,9 +16,9 @@ pub type Sighting = (usize, Point2<f64>);
 /// followed by [`triangulate_points`](crate::triangulate_points) gives.
 ///
 /// There is no answer for less than two sightings, for a camera index beyond
-/// `projections`, for values that are not finite, and for rays that are
-/// parallel or the same. Whether a point is in front of the cameras is not
-/// checked.
+/// `projections`, for values that are not finite, for cameras that all stand at
+/// one place, and for rays that are parallel. Whether a point is in front of the
+/// cameras is not checked.
 ///
 /// ```
 /// use cv_calib3d::triangulate_tracks;
@@ -43,14 +43,32 @@ pub fn triangulate_tracks(
     projections: &[Matrix3x4<f64>],
     tracks: &[Vec<Sighting>],
 ) -> Vec<Option<Point3<f64>>> {
+    let centres: Vec<Vector4<f64>> = projections.iter().map(centre).collect();
     tracks
         .par_iter()
         .with_min_len(64)
-        .map(|track| triangulate(projections, track))
+        .map(|track| triangulate(projections, &centres, track))
         .collect()
 }
 
-fn triangulate(projections: &[Matrix3x4<f64>], track: &[Sighting]) -> Option<Point3<f64>> {
+/// The homogeneous centre of a camera, which `P` maps to zero.
+fn centre(p: &Matrix3x4<f64>) -> Vector4<f64> {
+    Vector4::from_fn(|column, _| {
+        let minor = p.remove_column(column).determinant();
+        if column % 2 == 0 { minor } else { -minor }
+    })
+}
+
+/// Whether `centre` is also the centre of the camera `p`, up to rounding.
+fn stands_at(p: &Matrix3x4<f64>, centre: &Vector4<f64>) -> bool {
+    (p * centre).norm() <= 1e-12 * (p.abs() * centre.abs()).norm()
+}
+
+fn triangulate(
+    projections: &[Matrix3x4<f64>],
+    centres: &[Vector4<f64>],
+    track: &[Sighting],
+) -> Option<Point3<f64>> {
     if track.len() < 2 {
         return None;
     }
@@ -58,6 +76,11 @@ fn triangulate(projections: &[Matrix3x4<f64>], track: &[Sighting]) -> Option<Poi
         .iter()
         .map(|&(view, _)| projections.get(view).copied())
         .collect::<Option<_>>()?;
+    // The rays then meet at the centre, whatever the pixels.
+    let centre = &centres[track[0].0];
+    if cameras.iter().all(|p| stands_at(p, centre)) {
+        return None;
+    }
     let pixels: Vec<[f64; 2]> = track.iter().map(|(_, p)| [p.x, p.y]).collect();
     let start = linear(&cameras, &pixels)?;
     let point = Triangulator::refine_triangulation(&cameras, &pixels, start, 10);

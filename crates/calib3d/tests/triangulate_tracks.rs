@@ -60,6 +60,41 @@ fn exact_sightings_give_the_point() {
     }
 }
 
+/// The rays of a camera that only turns meet in its centre, whatever the pixels.
+#[test]
+fn a_camera_that_only_turns_decides_nothing() {
+    let turn = |i: f64| Rotation3::new(Vector3::new(0.03 * i, -0.08 * i, 0.02 * i)).into_inner();
+    let k = Matrix3::new(600.0, 0.0, 330.0, 0.0, 590.0, 235.0, 0.0, 0.0, 1.0);
+    for centre in [
+        Vector3::zeros(),
+        Vector3::new(1.3, 0.2, -0.7),
+        Vector3::repeat(5e5),
+    ] {
+        let turned = [0.0, 1.0, 2.0].map(|i| {
+            let left = k * turn(i);
+            let mut p = left.insert_column(3, 0.0);
+            p.set_column(3, &(-left * centre));
+            p
+        });
+        let point = Point3::from(centre + Vector3::new(0.4, -0.3, 5.0));
+        for noise in [0.0, 1e-9, 0.5] {
+            let track = (0..3)
+                .map(|i| {
+                    (
+                        i,
+                        see(&turned[i], &point) + nalgebra::Vector2::new(noise, 0.0),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                triangulate_tracks(&turned, &[track]),
+                [None],
+                "{centre} {noise}"
+            );
+        }
+    }
+}
+
 /// With noise the result is the minimum of the squared distances in the images:
 /// no small step lowers them.
 #[test]
