@@ -2029,9 +2029,14 @@ dependencies = [
 name = "cv-photo"
 version = "0.2.0"
 dependencies = [
+ "cv-calib3d",
  "cv-core",
+ "cv-features",
+ "cv-hal",
  "cv-imgproc",
  "image",
+ "nalgebra",
+ "rayon",
 ]
 
 [[package]]
