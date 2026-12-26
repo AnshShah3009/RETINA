@@ -1,7 +1,8 @@
 //! `marker_pose::fit_marker_pose` against known poses and OpenCV 5.1.
 
 use cv_calib3d::project_points_with_distortion;
-use cv_core::{CameraIntrinsics, ExtendedDistortion, FisheyeDistortion, LensModel, Pose};
+use cv_core::{CameraIntrinsics, Error, ExtendedDistortion, FisheyeDistortion, LensModel, Pose};
+use cv_objdetect::aruco::{DetectedMarker, estimate_marker_pose};
 use cv_objdetect::marker_pose::fit_marker_pose;
 use nalgebra::{Point2, Point3, UnitQuaternion, Vector3};
 use std::f64::consts::PI;
@@ -125,5 +126,23 @@ fn corners_of_no_square_have_no_pose() {
     let nan = [[0.0, 0.0], [50.0, f64::NAN], [50.0, 50.0], [0.0, 50.0]];
     for corners in [folded, nan] {
         assert!(fit_marker_pose(&corners.map(Point2::from), LENGTH, &camera(), &none).is_err());
+    }
+}
+
+#[test]
+fn a_marker_has_a_positive_length() {
+    let none = ExtendedDistortion::none();
+    let corners = [[270., 190.], [370., 190.], [370., 290.], [270., 290.]];
+    let matrix = [[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]];
+    let marker = DetectedMarker {
+        id: 0,
+        corners: corners.map(|[x, y]| (x, y)),
+    };
+    // A negative one would turn the marker by half a turn.
+    for length in [0.0, -0.1, f64::NAN, f64::INFINITY] {
+        let fit = fit_marker_pose(&corners.map(Point2::from), length, &camera(), &none);
+        assert!(matches!(fit, Err(Error::InvalidInput(_))), "{length}");
+        let fit = estimate_marker_pose(&marker, length, &matrix, &[0.0; 5]);
+        assert!(matches!(fit, Err(Error::InvalidInput(_))), "{length}");
     }
 }

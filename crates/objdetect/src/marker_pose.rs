@@ -27,9 +27,10 @@ const MAX_ERROR: f64 = 0.25;
 /// reprojection error, and compared.
 ///
 /// # Errors
-/// When no pose explains the corners: they are not finite, do not form a
-/// convex quadrilateral (coincident, collinear or folded), or the best pose
-/// misses one of them by more than a quarter of the marker's size.
+/// [`Error::InvalidInput`] when `marker_length` is not a positive number. Any
+/// other error means that no pose explains the corners: they are not finite, do
+/// not form a convex quadrilateral (coincident, collinear or folded), or the
+/// best pose misses one of them by more than a quarter of the marker's size.
 ///
 /// ```
 /// use cv_core::{CameraIntrinsics, ExtendedDistortion};
@@ -57,13 +58,19 @@ pub fn fit_marker_pose<L: LensModel>(
 }
 
 /// [`fit_marker_pose`] for the corners of a square in the plane `z = 0`, which
-/// fix its frame.
+/// fix its frame. The second one lies in the direction of x from the first.
 pub(crate) fn fit_square<L: LensModel>(
     points: &[Point3<f64>; 4],
     corners: &[Point2<f64>; 4],
     camera: &CameraIntrinsics,
     lens: &L,
 ) -> Result<(Pose, f64)> {
+    let length = points[1].x - points[0].x;
+    if !(length > 0.0 && length.is_finite()) {
+        return Err(Error::InvalidInput(format!(
+            "marker pose: marker_length must be a positive number, got {length}"
+        )));
+    }
     let square = points.map(|p| [p.x, p.y]);
     let straight = undistort_points(corners, camera, lens)?;
     if !is_strictly_convex(&straight) {

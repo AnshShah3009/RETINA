@@ -1058,7 +1058,8 @@ impl ArucoDetector {
 ///
 /// # Arguments
 /// * `marker` - detected marker with image-space corners
-/// * `marker_length` - physical side length of the marker in world units (e.g. metres)
+/// * `marker_length` - physical side length of the marker in world units (e.g. metres),
+///   a positive number
 /// * `camera_matrix` - 3x3 camera intrinsic matrix (row-major)
 /// * `dist_coeffs` - 5-element distortion coefficients `[k1, k2, p1, p2, k3]`
 ///
