@@ -2,15 +2,14 @@
 //!
 //! Point clouds are bags of independent samples, so this draws one screen-space
 //! quad per point rather than meshing anything: no adjacency, no indices, no
-//! lighting. What it does do is size each quad by depth and discard the corners
-//! of the sprite, so a dense cloud reads as a cloud instead of a solid block.
+//! lighting. The corners of each quad are discarded, so a dense cloud reads as a
+//! cloud instead of a solid block.
 //!
-//! Integration is through `egui_wgpu::Callback`, which is how egui 0.33 expects
-//! custom wgpu drawing to be done. The detail that matters is that the
-//! callback's `viewport` rect is *already* in normalised device coordinates,
-//! `[-1, +1]`, so no projection is needed here - only the view transform and
-//! the egui-provided mapping into that space.
+//! Integration is through `egui_wgpu::Callback`. The render pass viewport is the
+//! callback's rect, so clip space spans the canvas; `projection.rs` turns the
+//! camera into the matrix for a canvas of that shape.
 
+use super::projection::clip_from_world;
 use cv_core::point_cloud::PointCloud;
 use eframe::wgpu::util::DeviceExt;
 use std::sync::Arc;
@@ -26,12 +25,12 @@ struct Vertex {
     has_color: f32,
 }
 
-/// Uniforms: the view transform and the point radius in NDC.
+/// Uniforms: the camera, the canvas and the point radius in pixels.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
-    /// Row-major view matrix.
-    view: [[f32; 4]; 4],
+    /// Columns of the matrix from world to clip space.
+    clip_from_world: [[f32; 4]; 4],
     /// The drawable area in **pixels**, `(width, height)`.
     ///
     /// This is the size of the **callback's rect**, not of the window: egui sets
@@ -199,6 +198,9 @@ impl PointCloudRenderer {
     }
 
     /// Set the camera and point radius used by the next frame.
+    ///
+    /// `view` holds rows: `clip[i] = sum_j view[i][j] * p[j]`, where `clip[3]` is
+    /// the depth in front of the camera.
     pub fn set_camera(&self, view: [[f32; 4]; 4], point_radius: f32) {
         if let Ok(mut v) = self.view.lock() {
             *v = view;
@@ -209,7 +211,10 @@ impl PointCloudRenderer {
     }
 
     /// Append `pc`'s vertices, returning the slot used to update or drop it.
+    ///
+    /// Fails if the cloud does not fit in one buffer of this device.
     pub fn upload(&mut self, pc: &PointCloud) -> Result<usize, String> {
+        check_size(pc.points.len(), self.device.limits().max_buffer_size)?;
         let (min_z, max_z) = z_range(pc);
         let verts = build_vertices(pc, min_z, max_z);
         let buffer = self
@@ -228,6 +233,7 @@ impl PointCloudRenderer {
 
     /// Replace the vertices of an existing slot.
     pub fn update(&mut self, slot: usize, pc: &PointCloud) -> Result<(), String> {
+        check_size(pc.points.len(), self.device.limits().max_buffer_size)?;
         let Some(existing) = self.clouds.get_mut(slot) else {
             return Err(format!("no cloud in slot {slot}"));
         };
@@ -264,9 +270,10 @@ impl PointCloudRenderer {
     fn draw_into(&self, pass: &mut eframe::wgpu::RenderPass<'static>, pixel_size: [f32; 2]) {
         let view = self.view.lock().map(|v| *v).unwrap_or_else(|_| identity());
         let radius = self.point_radius.lock().map(|r| *r).unwrap_or(3.0);
+        let pixel_size = pixel_size.map(|side| side.max(1.0));
         let uniforms = Uniforms {
-            view,
-            pixel_size: [pixel_size[0].max(1.0), pixel_size[1].max(1.0)],
+            clip_from_world: clip_from_world(&view, pixel_size),
+            pixel_size,
             point_radius: radius,
             _pad: 0.0,
         };
@@ -325,6 +332,18 @@ impl egui_wgpu::CallbackTrait for CloudCallback {
 fn sprite_viewport_px(info: &epaint::PaintCallbackInfo) -> [f32; 2] {
     let vp = info.viewport_in_pixels();
     [vp.width_px as f32, vp.height_px as f32]
+}
+
+/// Refuse a cloud whose vertices exceed the largest buffer of the device. wgpu
+/// reports that as an uncaptured error, which ends the program.
+fn check_size(points: usize, max_buffer_size: u64) -> Result<(), String> {
+    let most = max_buffer_size / std::mem::size_of::<Vertex>() as u64;
+    if points as u64 > most {
+        return Err(format!(
+            "the cloud has {points} points, and this device takes at most {most} in one buffer"
+        ));
+    }
+    Ok(())
 }
 
 fn build_vertices(pc: &PointCloud, min_z: f32, max_z: f32) -> Vec<Vertex> {
@@ -489,6 +508,55 @@ mod tests {
         assert_eq!(verts[0].has_color, 0.0);
         assert_eq!(verts[0].color, [0.0, 0.0, 1.0], "t = 0 is the blue end");
         assert_eq!(verts[1].color, [1.0, 0.0, 0.0], "t = 1 is the red end");
+    }
+
+    /// 256 MiB is the default limit of wgpu, and a point takes 28 bytes.
+    #[test]
+    fn a_cloud_beyond_the_buffer_limit_is_refused() {
+        let limit = 256 << 20;
+        assert_eq!(check_size(9_586_980, limit), Ok(()));
+        let error = check_size(9_586_981, limit).unwrap_err();
+        assert!(
+            error.contains("9586981") && error.contains("9586980"),
+            "{error}"
+        );
+    }
+
+    /// The shader is valid WGSL and its uniforms have the layout of [`Uniforms`].
+    /// This needs no GPU, unlike the tests that read pixels back.
+    #[test]
+    fn the_shader_is_valid_and_reads_the_uniforms_as_written() {
+        use eframe::wgpu::naga;
+        let module = naga::front::wgsl::parse_str(SHADER).expect("valid WGSL");
+        naga::valid::Validator::new(Default::default(), Default::default())
+            .validate(&module)
+            .expect("a valid shader");
+        let members = module
+            .types
+            .iter()
+            .find_map(|(_, t)| match &t.inner {
+                naga::TypeInner::Struct { members, .. }
+                    if t.name.as_deref() == Some("Uniforms") =>
+                {
+                    Some(members)
+                }
+                _ => None,
+            })
+            .expect("the uniform block");
+        let layout: Vec<(&str, u32)> = members
+            .iter()
+            .map(|m| (m.name.as_deref().unwrap_or(""), m.offset))
+            .collect();
+        let want = [
+            (
+                "clip_from_world",
+                std::mem::offset_of!(Uniforms, clip_from_world),
+            ),
+            ("pixel_size", std::mem::offset_of!(Uniforms, pixel_size)),
+            ("point_radius", std::mem::offset_of!(Uniforms, point_radius)),
+            ("_pad", std::mem::offset_of!(Uniforms, _pad)),
+        ];
+        assert_eq!(layout, want.map(|(name, offset)| (name, offset as u32)));
     }
 
     /// The sprite shader must be told the size of the **callback's viewport**,
