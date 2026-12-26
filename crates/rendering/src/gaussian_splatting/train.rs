@@ -158,7 +158,8 @@ impl<'a> SceneTrainer<'a> {
     ///
     /// # Errors
     /// If the scene has no training view or too few points, a view does not fit
-    /// its camera, or a setting is out of range.
+    /// its camera or has its near plane beyond the extent of the scene, or a
+    /// setting is out of range.
     pub fn new(scene: &'a SplatScene, config: SceneTrainingConfig) -> Result<Self> {
         let cloud = GaussianCloud::from_points(&scene.points)?;
         Self::from_cloud(scene, cloud, config)
