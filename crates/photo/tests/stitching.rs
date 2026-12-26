@@ -657,3 +657,29 @@ fn the_same_image_twice_is_that_image() {
     );
     assert!(panorama.alignment.rms_error < 0.01);
 }
+
+#[test]
+fn a_whole_sphere_has_no_gaps() {
+    // Eight views around the horizon, eight above and below, and both poles.
+    let wide = |yaw: f64, pitch: f64| View {
+        focal: 250.0,
+        ..view(yaw, pitch, 0.0)
+    };
+    let mut views = Vec::new();
+    for pitch in [0.0, 0.85, -0.85] {
+        views.extend((0..8).map(|i| wide(std::f64::consts::FRAC_PI_4 * f64::from(i), pitch)));
+    }
+    let quarter = std::f64::consts::FRAC_PI_2;
+    views.extend([wide(0.3, quarter), wide(0.0, -quarter)]);
+    let panorama = Stitcher::new().stitch(&photos(&views)).unwrap();
+    assert_eq!(panorama.alignment.cameras.len(), 26);
+    let (turn, focal) = errors(&panorama, &views);
+    assert!(turn < 0.1 && focal < 0.003, "{turn} degrees, {focal}");
+    let (w, h) = panorama.image.dimensions();
+    let half = 250.0 * std::f64::consts::PI;
+    assert!((f64::from(w) - 2.0 * half).abs() < 5.0 && (f64::from(h) - half).abs() < 5.0);
+    let holes = panorama.mask.pixels().filter(|p| p[0] == 0).count();
+    assert_eq!(holes, 0);
+    let difference = difference(&panorama, &views);
+    assert!(difference < 2.0, "{difference} grey levels");
+}

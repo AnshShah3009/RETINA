@@ -249,7 +249,7 @@ impl PyStitchAlignment {
         self.matrices(py, |camera| &camera.rotation)
     }
 
-    /// Root of the mean squared distance between matching features, in pixels of the images.
+    /// Root of the mean squared distance between matching features without outliers, in pixels.
     #[getter]
     fn rms_error(&self) -> f64 {
         self.0.rms_error

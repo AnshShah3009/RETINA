@@ -231,7 +231,7 @@ pub struct StitchAlignment {
     /// The cameras in the order of their images.
     pub cameras: Vec<StitchCamera>,
     /// Root of the mean squared distance between the places of matching
-    /// features, in pixels of the images.
+    /// features, in pixels of the images. Outliers do not count.
     pub rms_error: f64,
 }
 
