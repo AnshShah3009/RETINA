@@ -407,7 +407,8 @@ pub(crate) struct Refined {
     pub inliers: Vec<bool>,
     /// How much the sightings speak for the pose. Each inlier counts up to the square of the
     /// threshold, less its squared errors in standard deviations, and what the pose is away
-    /// from the expected one is taken off.
+    /// from the expected one is taken off. An error in depth costs at most that square, so an
+    /// inlier that is much too near or too far speaks against the pose.
     pub score: f64,
 }
 
@@ -2176,6 +2177,34 @@ mod tests {
         near(score(None), most);
         near(score(Some(&at(0.1 + 1200.0, 1600.0))), most - 4.0);
         near(score(Some(&at(0.1 + 5e3, 12e3))), most - 69.0);
+    }
+
+    /// The camera is held where it is. A depth 2 standard deviations off costs 4, one that
+    /// is 10 off no more than 25, and a feature 3 off in the image 9.
+    #[test]
+    fn a_wrong_depth_lowers_the_score_up_to_a_limit() {
+        let known = 200;
+        let mut room = Room::new(known, known);
+        let truth = moved(0.1);
+        let frame = room.see(&truth, 0.0);
+        let pairs: Vec<_> = (0..known).map(|i| (i, i)).collect();
+        let mut seen = sightings(&room.map, &frame, &[], &pairs);
+        for (sighting, errors) in seen.iter_mut().zip([2.0, 10.0, 10.0]) {
+            let z = (truth.rotation * sighting.point + truth.translation).z + 0.5;
+            sighting.depth = Some(FeatureDepth {
+                z: z as f32,
+                weight: (errors * z / (0.5 * room.k.fx)) as f32,
+            });
+        }
+        seen[2].uv.y += 3.0 * seen[2].sigma;
+        let held = Expected {
+            pose: truth,
+            sigma_place: 1e-9,
+            sigma_turn: 1e-9,
+        };
+        let refined = refine_pose(&room.k, &truth, Some(&held), &seen, 5.0);
+        let score = 25.0 * known as f64 - 4.0 - 25.0 - (25.0 + 9.0);
+        assert!((refined.score - score).abs() < 1e-2, "{}", refined.score);
     }
 
     /// Beside the expected pose, for the way that [`refine_pose`] moves a pose.
