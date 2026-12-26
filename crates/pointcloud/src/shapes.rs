@@ -539,7 +539,7 @@ impl Remaining {
 }
 
 /// Normal and offset of the plane with the least sum of squared distances to
-/// `points`; `None` for fewer than three.
+/// `points`; `None` for fewer than three, or if all are on a line.
 pub(crate) fn fit_plane(points: &[Vector3<f64>]) -> Option<(Vector3<f64>, f64)> {
     if points.len() < 3 {
         return None;
@@ -549,6 +549,13 @@ pub(crate) fn fit_plane(points: &[Vector3<f64>]) -> Option<(Vector3<f64>, f64)> 
         let e = p - mean;
         s + e * e.transpose()
     });
+    // The sum of the products of two eigenvalues: of points on a line, only one is
+    // not zero. The limit is a width of 1e-6 of the length, as for the samples.
+    let trace = spread.trace();
+    let products = 0.5 * (trace * trace - spread.norm_squared());
+    if products <= 1e-12 * trace * trace {
+        return None;
+    }
     let n = cv_math::linalg::min_eigenvector_3x3(&spread);
     Some((n, -n.dot(&mean)))
 }

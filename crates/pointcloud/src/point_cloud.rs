@@ -637,6 +637,38 @@ mod tests {
     }
 
     #[test]
+    fn the_plane_estimator_fits_all_points_and_rejects_lines() {
+        // z = 1 + x / 2 with heights off by +-h in a pattern that is orthogonal
+        // to 1, x and y: the least-squares plane stays as it is.
+        let square = [
+            (-1.0, -1.0, 0.1),
+            (1.0, -1.0, -0.1),
+            (-1.0, 1.0, -0.1),
+            (1.0, 1.0, 0.1),
+        ];
+        let points = square.map(|(x, y, h)| {
+            let normal = Vector3::new(-0.5, 0.0, 1.0) / 1.25f32.sqrt();
+            Point3::from(Vector3::new(x, y, 1.0 + 0.5 * x) + h * normal)
+        });
+        let plane = PlaneEstimator
+            .estimate(&points.iter().collect::<Vec<_>>())
+            .unwrap();
+        for p in &points {
+            assert!((PlaneEstimator.compute_error(&plane, p) - 0.1).abs() < 1e-6);
+        }
+
+        // Any plane through a line is as good as another.
+        for direction in [Vector3::new(1.0, 0.0, 1.0), Vector3::new(0.3, -0.7, 0.2)] {
+            let line: Vec<_> = (0..9).map(|i| Point3::from(direction * i as f32)).collect();
+            for count in [3, 4, 9] {
+                let some: Vec<_> = line[..count].iter().collect();
+                assert_eq!(PlaneEstimator.estimate(&some), None, "{count} points");
+            }
+            assert_eq!(PlaneEstimator.estimate(&[&line[1]; 5]), None);
+        }
+    }
+
+    #[test]
     fn test_segment_plane() {
         // Create plane z=0 points + noise
         let mut points = Vec::new();
