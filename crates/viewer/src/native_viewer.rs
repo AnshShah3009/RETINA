@@ -349,10 +349,11 @@ impl NativeViewer {
                 }
             };
             if delta.x != 0.0 {
-                // Scaled by distance so a drag moves the scene by about the same
-                // number of pixels whether the camera is near or far.
-                self.camera_yaw =
-                    (self.camera_yaw + delta.x * 0.5 * self.camera_dist / 4.0).rem_euclid(360.0);
+                // Scaled by the zoom so a drag moves the scene by about the same
+                // number of pixels whether the camera is near or far. The zoom
+                // and not the distance, whose unit is that of the cloud.
+                let zoom = self.camera_dist / self.framed_dist;
+                self.camera_yaw = (self.camera_yaw + delta.x * 0.3125 * zoom).rem_euclid(360.0);
                 moved = true;
             }
             if delta.y != 0.0 {
@@ -503,13 +504,15 @@ impl NativeViewer {
             (lo[1] + hi[1]) * 0.5,
             (lo[2] + hi[2]) * 0.5,
         ];
-        // The largest half-extent, times a margin. `FOV_SCALE` is the tangent of
-        // the half-angle, so the distance that fits a half-extent `r` is
-        // `r / FOV_SCALE` - the margin then leaves room for the frame.
-        let radius = ((hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2])) * 0.5;
+        // The sphere around the bounds fits from every direction, which the
+        // largest half-extent does not: the corners of a cube reach further.
+        // The edge of the view, at the angle `a` with `tan a = FOV_SCALE`,
+        // touches a sphere of radius `r` at the distance `r / sin a`. The rest is
+        // a margin for the sprites.
+        let radius = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).hypot(hi[2] - lo[2]) * 0.5;
         // A single position has no size and is viewed from any distance.
         self.camera_dist = if radius > 0.0 {
-            radius / Self::FOV_SCALE * 1.35
+            radius * (1.0 / Self::FOV_SCALE).hypot(1.0) * 1.05
         } else {
             1.0
         };
@@ -899,10 +902,11 @@ pub fn run_native_viewer() -> Result<(), eframe::Error> {
         Box::new(move |cc| {
             let mut viewer = NativeViewer::new(cc);
 
-            if image_path.is_none() {
+            let add_demo = |viewer: &mut NativeViewer| {
                 // The demo cube has no colours of its own.
                 viewer.color_mode = ColorMode::Height;
-            }
+                viewer.add_point_cloud(NativeViewer::demo_cloud());
+            };
             match image_path {
                 Some(ref path) => match NativeViewer::from_image(path, 1.6) {
                     Ok(pc) => {
@@ -916,10 +920,10 @@ pub fn run_native_viewer() -> Result<(), eframe::Error> {
                     }
                     Err(e) => {
                         eprintln!("viewer: {e}");
-                        viewer.add_point_cloud(NativeViewer::demo_cloud());
+                        add_demo(&mut viewer);
                     }
                 },
-                None => viewer.add_point_cloud(NativeViewer::demo_cloud()),
+                None => add_demo(&mut viewer),
             }
 
             Ok(Box::new(viewer))
@@ -1933,8 +1937,15 @@ mod tests {
         assert!(viewer.camera_dist >= 0.02);
     }
 
-    /// Orbit with a press followed by `frames` moves of `dx_per_frame` pixels.
+    /// A viewer after [`drag`].
     fn viewer_after_drag(dx_per_frame: f32, frames: usize) -> NativeViewer {
+        let mut viewer = headless_viewer();
+        drag(&mut viewer, dx_per_frame, frames);
+        viewer
+    }
+
+    /// Orbit with a press followed by `frames` moves of `dx_per_frame` pixels.
+    fn drag(viewer: &mut NativeViewer, dx_per_frame: f32, frames: usize) {
         let ctx = egui::Context::default();
         let canvas = canvas_rect(&ctx);
         let screen = Some(egui::Rect::from_min_size(
@@ -1942,7 +1953,6 @@ mod tests {
             egui::vec2(800.0, 800.0),
         ));
         let from = canvas.center();
-        let mut viewer = headless_viewer();
 
         let press = egui::RawInput {
             screen_rect: screen,
@@ -1984,7 +1994,6 @@ mod tests {
                 });
             });
         }
-        viewer
     }
 
     /// The orbit follows how far the pointer travelled, not the frame rate.
@@ -2010,7 +2019,7 @@ mod tests {
         viewer.camera_dist = 2.5;
         assert!(
             (one_frame - 9.375).abs() < 1e-3,
-            "30 px of drag at distance 2.5 is 30 * 0.5 * 2.5 / 4 = 9.375 degrees, \
+            "30 px of drag at the framed distance are 30 * 0.3125 = 9.375 degrees, \
              got {one_frame}"
         );
     }
@@ -2089,10 +2098,13 @@ mod tests {
         viewer.clouds.push((Arc::new(cube), usize::MAX));
         viewer.frame_bounds();
         assert_eq!(viewer.target, [1.0, 1.5, -1.0]);
-        // Half-extents 1.0, 1.5, 0.0 -> the largest is 1.5, framed at 1.35x.
+        // The sphere around the half-extents 1.0, 1.5, 0.0 has a radius of
+        // sqrt(3.25). A cone of half-angle atan(0.5) touches it at sqrt(5) radii,
+        // and 5% are left as a margin.
+        let want = (3.25f32 * 5.0).sqrt() * 1.05;
         assert!(
-            (viewer.camera_dist - 1.5 / 0.5 * 1.35).abs() < 1e-5,
-            "camera_dist should frame the 1.5 half-extent, got {}",
+            (viewer.camera_dist - want).abs() < 1e-5,
+            "camera_dist should be {want}, got {}",
             viewer.camera_dist
         );
     }
@@ -2251,14 +2263,51 @@ mod tests {
             viewer.clouds.push((Arc::new(cloud), usize::MAX));
             viewer.frame_bounds();
             let framed = viewer.camera_dist;
-            assert!(
-                (framed / (1.35 * size) - 1.0).abs() < 1e-5,
-                "{size}: {framed}"
-            );
+            // The sphere around the cube has a radius of sqrt(3) / 2 sides.
+            let want = (0.75f32 * 5.0).sqrt() * 1.05 * size;
+            assert!((framed / want - 1.0).abs() < 1e-5, "{size}: {framed}");
+
+            // A drag turns a coin and a city by the same angle: 30 px used to be
+            // 0.005 degrees for the one and 140 turns for the other.
+            drag(&mut viewer, 10.0, 3);
+            let yaw = viewer.camera_yaw;
+            assert!((yaw - 9.375).abs() < 1e-3, "{size}: 30 px gave {yaw}");
 
             scroll(&mut viewer, 50.0);
             let ratio = viewer.camera_dist / framed;
             assert!((ratio - 0.9).abs() < 1e-5, "{size}: one notch gave {ratio}");
+        }
+    }
+
+    /// A framed cloud is inside the canvas from every direction. The corners of
+    /// a cube used to reach 1.63 times the half canvas at the default angles.
+    #[test]
+    fn a_framed_cloud_is_inside_the_canvas_from_everywhere() {
+        for extent in [[1.0f32, 1.0, 1.0], [1.6, 1.2, 0.0], [0.0, 0.0, 3.0]] {
+            let corners: Vec<[f32; 3]> = (0..8)
+                .map(|corner| std::array::from_fn(|i| (corner >> i & 1) as f32 * extent[i]))
+                .collect();
+            let mut viewer = headless_viewer();
+            let cloud = PointCloud::new(corners.iter().map(|&c| c.into()).collect());
+            viewer.clouds.push((Arc::new(cloud), usize::MAX));
+            viewer.frame_bounds();
+
+            let canvas = [1000.0, 420.0];
+            let mut largest = 0f32;
+            for (yaw, pitch) in (0..360)
+                .step_by(15)
+                .flat_map(|yaw| [-89, -60, -25, 0, 25, 60, 89].map(|pitch| (yaw, pitch)))
+            {
+                viewer.camera_yaw = yaw as f32;
+                viewer.camera_pitch = pitch as f32;
+                let view = viewer.view_matrix();
+                for &corner in &corners {
+                    let [x, y, _] = on_canvas(&view, canvas, corner);
+                    largest = largest.max(x.abs().max(y.abs()));
+                }
+            }
+            // Half the shorter side is 210 px, and it is well used.
+            assert!((140.0..210.0).contains(&largest), "{extent:?}: {largest}");
         }
     }
 
