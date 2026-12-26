@@ -4,6 +4,7 @@
 //! Vectors must be inlined into `dispatch!`; see `sampling.rs`.
 
 use fearless_simd::{Level, dispatch, f32x8, prelude::*, u8x32, u16x16, u32x8};
+use std::ops::{AddAssign, Mul, SubAssign};
 
 /// `out[i] = row[i]`.
 pub(crate) fn to_f32(row: &[u8], out: &mut [f32]) {
@@ -26,25 +27,19 @@ pub(crate) fn to_f32(row: &[u8], out: &mut [f32]) {
 /// `out[i] = rows[0][i] * weights[0] + rows[1][i] * weights[1] + ...`, added
 /// in that order.
 pub(crate) fn weighted_sum(out: &mut [f32], rows: &[&[f32]], weights: &[f32]) {
-    let len = out.len();
-    dispatch!(Level::new(), simd => {
-        let (chunks, tail) = out.as_chunks_mut::<32>();
-        for (i, out) in chunks.iter_mut().enumerate() {
-            let mut sum = [f32x8::splat(simd, 0.0); 4];
-            for (row, &w) in rows.iter().zip(weights) {
-                let (row, _) = row[i * 32..][..32].as_chunks::<8>();
-                for (sum, row) in sum.iter_mut().zip(row) {
-                    *sum += f32x8::load_array_ref(simd, row) * w;
+    // A block stays in the first-level cache while the rows are added to it.
+    const BLOCK: usize = 2048;
+    for (i, out) in out.chunks_mut(BLOCK).enumerate() {
+        out.fill(0.0);
+        for (row, &w) in rows.iter().zip(weights) {
+            let row = &row[i * BLOCK..][..out.len()];
+            dispatch!(Level::new(), _simd => {
+                for (out, &v) in out.iter_mut().zip(row) {
+                    *out += v * w;
                 }
-            }
-            for (out, sum) in out.as_chunks_mut::<8>().0.iter_mut().zip(sum) {
-                sum.store_array(out);
-            }
+            });
         }
-        for (i, out) in (len - tail.len()..len).zip(tail) {
-            *out = rows.iter().zip(weights).map(|(row, w)| row[i] * w).sum();
-        }
-    });
+    }
 }
 
 /// `out[i] = row[i] * scale + delta`, halves to even and saturated, as OpenCV
@@ -163,9 +158,149 @@ impl Divisor {
     }
 }
 
+/// The largest total weight of the bytes a `u32` can sum and divide as a
+/// [`WindowSum`].
+pub(crate) const MAX_U32_WEIGHT: u64 = 1 << 24;
+
+/// Integer sums over the pixels a filter or a resize averages, and their
+/// division by the total weight.
+pub(crate) trait WindowSum:
+    Copy + Default + Send + Sync + From<u32> + AddAssign + SubAssign + Mul<Output = Self>
+{
+    /// `out[i] = sums[i] / weight`, rounded to the nearest; ties go up, or to
+    /// even. The sums are at most `255 * weight`.
+    fn divide(sums: &[Self], weight: u64, ties_even: bool, out: &mut [u8]);
+
+    /// `sums[i] += row[i] * weight`.
+    fn accumulate(sums: &mut [Self], row: &[u8], weight: u32) {
+        let weight = Self::from(weight);
+        dispatch!(Level::new(), _simd => {
+            for (sum, &v) in sums.iter_mut().zip(row) {
+                *sum += Self::from(u32::from(v)) * weight;
+            }
+        });
+    }
+}
+
+impl WindowSum for u64 {
+    fn divide(sums: &[u64], weight: u64, ties_even: bool, out: &mut [u8]) {
+        for (out, &sum) in out.iter_mut().zip(sums) {
+            *out = divide_one(sum, weight, ties_even);
+        }
+    }
+}
+
+impl WindowSum for u32 {
+    fn divide(sums: &[u32], weight: u64, ties_even: bool, out: &mut [u8]) {
+        debug_assert!(weight <= MAX_U32_WEIGHT);
+        let n = weight as u32;
+        let ties_even = ties_even && n.is_multiple_of(2);
+        dispatch!(Level::new(), simd => {
+            let (chunks, tail) = sums.as_chunks::<32>();
+            let (outs, out_tail) = out.as_chunks_mut::<32>();
+            for (out, sums) in outs.iter_mut().zip(chunks) {
+                let mut words = [u32x8::splat(simd, 0); 4];
+                for (word, sums) in words.iter_mut().zip(sums.as_chunks::<8>().0) {
+                    let sums = u32x8::load_array_ref(simd, sums) + n / 2;
+                    // The estimate is off by less than 6e-5, so it gives the
+                    // quotient or one less.
+                    let estimate = sums.to_float::<f32x8<_>>() * (1.0 / n as f32) - 1e-4;
+                    let mut quotient: u32x8<_> = estimate.max(0.0).to_int();
+                    let mut rest = sums - quotient * n;
+                    let one = u32x8::splat(simd, 1);
+                    let zero = u32x8::splat(simd, 0);
+                    let more = rest.simd_ge(n);
+                    quotient += more.select(one, zero);
+                    if ties_even {
+                        rest -= more.select(u32x8::splat(simd, n), zero);
+                        quotient -= rest.simd_eq(0).select(quotient & 1, zero);
+                    }
+                    *word = quotient;
+                }
+                let [a, b, c, d] = words;
+                a.narrow(b).narrow(c.narrow(d)).store_array(out);
+            }
+            for (out, &sum) in out_tail.iter_mut().zip(tail) {
+                *out = divide_one(u64::from(sum), weight, ties_even);
+            }
+        });
+    }
+}
+
+fn divide_one(sum: u64, weight: u64, ties_even: bool) -> u8 {
+    let sum = sum + weight / 2;
+    let quotient = sum / weight;
+    let tie = weight.is_multiple_of(2) && sum.is_multiple_of(weight);
+    (quotient - u64::from(ties_even && tie && quotient % 2 == 1)) as u8
+}
+
+/// `out[i] = row[i]`, halves up and saturated.
+pub(crate) fn round_half_up_to_bytes(row: &[f32], out: &mut [u8]) {
+    dispatch!(Level::new(), simd => {
+        let (rows, row_tail) = row.as_chunks::<32>();
+        let (outs, out_tail) = out.as_chunks_mut::<32>();
+        for (out, row) in outs.iter_mut().zip(rows) {
+            let mut words = [u32x8::splat(simd, 0); 4];
+            for (word, row) in words.iter_mut().zip(row.as_chunks::<8>().0) {
+                let v = f32x8::load_array_ref(simd, row) + 0.5;
+                *word = v.max(0.0).min(255.0).to_int();
+            }
+            let [a, b, c, d] = words;
+            a.narrow(b).narrow(c.narrow(d)).store_array(out);
+        }
+        for (out, &v) in out_tail.iter_mut().zip(row_tail) {
+            *out = (v + 0.5) as u8;
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sums next to every multiple and every tie, against integer division.
+    #[test]
+    fn window_sums_are_divided_exactly() {
+        for n in [
+            1, 2, 3, 4, 6, 9, 36, 256, 257, 324, 961, 65025, 65536, 160_801, 2_073_600, 16_777_213,
+            16_777_215, 16_777_216,
+        ] {
+            let near = |v: u64| [v.saturating_sub(1), v, v + 1];
+            let mut sums: Vec<u64> = (0..=255)
+                .flat_map(|q| [near(q * n), near(q * n + n / 2)])
+                .flatten()
+                .filter(|&s| s <= 255 * n)
+                .collect();
+            sums.extend([0; 5]);
+            let narrow: Vec<u32> = sums.iter().map(|&s| s as u32).collect();
+            for ties_even in [false, true] {
+                let want: Vec<u8> = sums
+                    .iter()
+                    .map(|&s| match (s / n, (2 * (s % n)).cmp(&n)) {
+                        (q, std::cmp::Ordering::Less) => q as u8,
+                        (q, std::cmp::Ordering::Equal) if ties_even => (q + q % 2) as u8,
+                        (q, _) => (q + 1) as u8,
+                    })
+                    .collect();
+                let mut out = vec![0; sums.len()];
+                u32::divide(&narrow, n, ties_even, &mut out);
+                assert_eq!(out, want, "u32 / {n}, to even: {ties_even}");
+                out.fill(0);
+                u64::divide(&sums, n, ties_even, &mut out);
+                assert_eq!(out, want, "u64 / {n}, to even: {ties_even}");
+            }
+        }
+    }
+
+    #[test]
+    fn halves_are_rounded_up() {
+        let values = [-1.0, -0.4, 0.49, 0.5, 1.5, 2.5, 254.4, 254.5, 255.9, 1e9];
+        let want = [0, 0, 0, 1, 2, 3, 254, 255, 255, 255];
+        let row: Vec<f32> = values.into_iter().cycle().take(47).collect();
+        let mut out = [9; 47];
+        round_half_up_to_bytes(&row, &mut out);
+        assert!((0..47).all(|i| out[i] == want[i % 10]), "{out:?}");
+    }
 
     #[test]
     fn division_is_exact() {

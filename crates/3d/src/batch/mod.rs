@@ -186,6 +186,8 @@ pub mod mesh {
         iterations: usize,
         lambda: f32,
     ) {
+        assert_eq!(vertices_list.len(), faces_list.len());
+
         vertices_list
             .par_iter_mut()
             .zip(faces_list.par_iter())
@@ -199,6 +201,8 @@ pub mod mesh {
         vertices_list: &[Vec<Point3<f32>>],
         faces_list: &[Vec<[usize; 3]>],
     ) -> Vec<Vec<Vector3<f32>>> {
+        assert_eq!(vertices_list.len(), faces_list.len());
+
         vertices_list
             .par_iter()
             .zip(faces_list.par_iter())

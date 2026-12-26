@@ -132,12 +132,27 @@ def test_erosion_and_dilation(cv2, ksize):
         off_by(imgproc.dilate(GRAY, kernel), cv2.dilate(GRAY, kernel))
 
 
-def test_ellipse_element_is_symmetric():
-    # Its outline differs from OpenCV's by single cells, so check what it is instead.
-    kernel = imgproc.structuring_element("ellipse", (9, 5))
-    assert kernel.shape == (5, 9) and kernel[2].all() and kernel[:, 4].all()
-    assert not kernel[[0, 0, -1, -1], [0, -1, 0, -1]].any()
-    assert np.array_equal(kernel, kernel[::-1]) and np.array_equal(kernel, kernel[:, ::-1])
+def test_structuring_elements_of_all_sizes(cv2):
+    codes = {"rect": cv2.MORPH_RECT, "cross": cv2.MORPH_CROSS, "ellipse": cv2.MORPH_ELLIPSE}
+    for shape, code in codes.items():
+        for ksize in np.ndindex(15, 15):
+            ksize = (ksize[0] + 1, ksize[1] + 1)
+            want = cv2.getStructuringElement(code, ksize)
+            assert np.array_equal(imgproc.structuring_element(shape, ksize), want), (shape, ksize)
+
+
+@pytest.mark.parametrize("size", [51, 101, 255, 401])
+def test_blur_with_a_large_box(cv2, size):
+    # The window sums are integers: both round the exact mean.
+    assert np.array_equal(imgproc.blur(GRAY, (size, size)), cv2.blur(GRAY, (size, size)))
+
+
+def test_nearest_resize_picks_the_columns_of_opencv(cv2):
+    for w in range(1, 60):
+        row = np.arange(w, dtype=np.uint8)[None]
+        for new in [*range(1, 100), 640, 1000]:
+            want = cv2.resize(row, (new, 1), interpolation=cv2.INTER_NEAREST)
+            assert np.array_equal(imgproc.resize(row, (new, 1), "nearest"), want), (w, new)
 
 
 def test_morphology_ex(cv2):
