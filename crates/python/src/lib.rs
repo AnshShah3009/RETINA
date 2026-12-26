@@ -11,6 +11,7 @@ mod features;
 mod geometry;
 pub mod helpers;
 mod imgproc;
+mod imu;
 mod optimize;
 mod photo;
 mod runtime;
