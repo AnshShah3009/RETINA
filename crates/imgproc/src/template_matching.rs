@@ -1,3 +1,4 @@
+use crate::cross_correlation::{GrayView, cross_correlation};
 use cv_core::{Tensor, storage::Storage};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::context::TemplateMatchMethod;
@@ -19,6 +20,32 @@ impl MatchResult {
     }
 }
 
+/// Compare a template with every window of an image, `cv2.matchTemplate`: how
+/// well it fits with its top-left corner at `(x, y)` is `result.get(x, y)`.
+///
+/// The sums behind the scores are exact, unlike OpenCV's: an identical patch
+/// scores exactly 0 under `SqDiff`. For large templates they come from Fourier
+/// transforms, so the time hardly depends on the size of the template.
+///
+/// # Panics
+///
+/// If the template is empty or does not fit inside the image. An empty image
+/// gives an empty result.
+///
+/// # Example
+///
+/// ```
+/// use cv_hal::context::TemplateMatchMethod;
+/// use cv_imgproc::{match_template, min_max_loc};
+/// use image::{GrayImage, Luma, imageops};
+///
+/// let image = GrayImage::from_fn(64, 48, |x, y| Luma([(x * x + 3 * y * y) as u8]));
+/// let patch = imageops::crop_imm(&image, 20, 10, 16, 12).to_image();
+/// let scores = match_template(&image, &patch, TemplateMatchMethod::CcoeffNormed);
+/// let (_, (x, y, score)) = min_max_loc(&scores);
+/// assert_eq!((x, y), (20, 10));
+/// assert!(score > 0.9999);
+/// ```
 pub fn match_template(
     image: &GrayImage,
     templ: &GrayImage,
@@ -36,7 +63,7 @@ pub fn match_template(
     match_template_ctx(image, templ, method, &runner)
 }
 
-#[allow(clippy::needless_range_loop)]
+/// [`match_template`] on a given device.
 pub fn match_template_ctx(
     image: &GrayImage,
     templ: &GrayImage,
@@ -74,17 +101,14 @@ pub fn match_template_ctx(
         return res;
     }
 
-    let mut out = vec![0.0f32; (out_w * out_h) as usize];
-
     let tw = templ.width() as usize;
     let th = templ.height() as usize;
     let iw = image.width() as usize;
     let i_raw = image.as_raw();
     let t_raw = templ.as_raw();
 
-    // Every window sum is a sum of integers, so it is accumulated exactly in
-    // u64 and only the normalisation is floating point (f64), as OpenCV does
-    // with its CV_64F integral images.
+    // Every window sum is a sum of integers and exact in u64; only the
+    // normalisation is floating point (f64).
     let n = (tw * th) as f64;
     let t_sum: u64 = t_raw.iter().map(|&v| v as u64).sum();
     let t_sum2: u64 = t_raw.iter().map(|&v| (v as u64) * (v as u64)).sum();
@@ -106,34 +130,88 @@ pub fn match_template_ctx(
         _ => (t_sum2 as f64).sqrt(),
     };
 
-    group.run(|| {
-        out.par_chunks_mut(out_w as usize)
+    let columns = out_w as usize;
+    let data = group.run(|| {
+        let cross = cross_correlation(gray_view(image), gray_view(templ));
+        let mut out = vec![0.0f32; cross.len()];
+        // Every thread slides a window of its own down its part of the rows.
+        let part = columns * (out_h as usize).div_ceil(rayon::current_num_threads());
+        out.par_chunks_mut(part)
+            .zip(cross.par_chunks(part))
             .enumerate()
-            .for_each(|(y, row)| {
-                for (x, o) in row.iter_mut().enumerate() {
-                    let mut sum_i = 0u64;
-                    let mut sum_i_sq = 0u64;
-                    let mut cross = 0u64;
-
-                    for j in 0..th {
-                        let src = &i_raw[(y + j) * iw + x..][..tw];
-                        let tpl = &t_raw[j * tw..][..tw];
-                        for (&iv, &tv) in src.iter().zip(tpl) {
-                            let (iv, tv) = (iv as u64, tv as u64);
-                            sum_i += iv;
-                            sum_i_sq += iv * iv;
-                            cross += iv * tv;
-                        }
+            .for_each(|(k, (out, cross))| {
+                let first = k * part / columns;
+                let line = |y: usize| &i_raw[(first + y) * iw..][..iw];
+                let mut window = ColumnSums::new(iw, tw);
+                (0..th - 1).for_each(|y| window.add(line(y)));
+                let rows = out.chunks_mut(columns).zip(cross.chunks(columns));
+                for (y, (row, cross)) in rows.enumerate() {
+                    window.add(line(y + th - 1));
+                    for ((o, &cross), [sum, sum_sq]) in row.iter_mut().zip(cross).zip(window.sums())
+                    {
+                        *o = score(method, sum, sum_sq, cross, n, t_mean, t_sum2, t_norm) as f32;
                     }
-                    *o = score(method, sum_i, sum_i_sq, cross, n, t_mean, t_sum2, t_norm) as f32;
+                    window.remove(line(y));
                 }
             });
+        out
     });
 
     MatchResult {
-        data: out,
+        data,
         width: out_w,
         height: out_h,
+    }
+}
+
+/// Sum and sum of squares of each column of a window as wide as the image.
+struct ColumnSums {
+    columns: Vec<[u64; 2]>,
+    /// Width of the windows to sum up.
+    width: usize,
+}
+
+impl ColumnSums {
+    fn new(image_width: usize, width: usize) -> Self {
+        ColumnSums {
+            columns: vec![[0; 2]; image_width],
+            width,
+        }
+    }
+
+    fn add(&mut self, line: &[u8]) {
+        for ([sum, squares], &v) in self.columns.iter_mut().zip(line) {
+            *sum += u64::from(v);
+            *squares += u64::from(v) * u64::from(v);
+        }
+    }
+
+    fn remove(&mut self, line: &[u8]) {
+        for ([sum, squares], &v) in self.columns.iter_mut().zip(line) {
+            *sum -= u64::from(v);
+            *squares -= u64::from(v) * u64::from(v);
+        }
+    }
+
+    /// The sums of every window, from left to right.
+    fn sums(&self) -> impl Iterator<Item = [u64; 2]> {
+        let (head, tail) = self.columns.split_at(self.width - 1);
+        let mut total = head.iter().fold([0; 2], |total, column| {
+            [total[0] + column[0], total[1] + column[1]]
+        });
+        tail.iter().zip(&self.columns).map(move |(right, left)| {
+            let window = [total[0] + right[0], total[1] + right[1]];
+            total = [window[0] - left[0], window[1] - left[1]];
+            window
+        })
+    }
+}
+
+fn gray_view(image: &GrayImage) -> GrayView<'_> {
+    GrayView {
+        data: image.as_raw(),
+        width: image.width() as usize,
+        height: image.height() as usize,
     }
 }
 
@@ -294,6 +372,69 @@ mod tests {
         let res = match_template(&img, &templ, TemplateMatchMethod::CcorrNormed);
         let (_min, max) = min_max_loc(&res);
         assert_eq!((max.0, max.1), (3, 2));
+    }
+
+    /// All six methods against sums over every window, for templates that are
+    /// correlated directly and for some that are transformed.
+    #[test]
+    fn scores_equal_those_of_plain_sums() {
+        use TemplateMatchMethod::*;
+        let mut state = 3u32;
+        let mut noise = |w, h| {
+            GrayImage::from_fn(w, h, |_, _| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                Luma([(state >> 24) as u8])
+            })
+        };
+        let image = noise(170, 140);
+        for (tw, th) in [(1, 1), (7, 5), (33, 17), (128, 128), (170, 140)] {
+            let mut templ = noise(tw, th);
+            if tw < 100 {
+                templ = image::imageops::crop_imm(&image, 40, 30, tw, th).to_image();
+            }
+            let n = f64::from(tw * th);
+            let pixels = || templ.pixels().map(|p| u64::from(p[0]));
+            let (t_sum, t_sum2) = (pixels().sum::<u64>(), pixels().map(|v| v * v).sum::<u64>());
+            let t_mean = t_sum as f64 / n;
+            let variance = t_sum2 as f64 - t_sum as f64 * t_mean;
+            for method in [
+                SqDiff,
+                SqDiffNormed,
+                Ccorr,
+                CcorrNormed,
+                Ccoeff,
+                CcoeffNormed,
+            ] {
+                if (method, tw) == (CcoeffNormed, 1) {
+                    continue; // Constant template: 1 everywhere.
+                }
+                let energy = if method == CcoeffNormed {
+                    variance
+                } else {
+                    t_sum2 as f64
+                };
+                let result = match_template(&image, &templ, method);
+                assert_eq!((result.width, result.height), (171 - tw, 141 - th));
+                for y in (0..result.height).step_by(5) {
+                    for x in 0..result.width {
+                        let mut sums = [0; 3];
+                        for (i, j, t) in templ.enumerate_pixels() {
+                            let v = u64::from(image.get_pixel(x + i, y + j)[0]);
+                            for (sum, add) in sums.iter_mut().zip([v, v * v, v * u64::from(t[0])]) {
+                                *sum += add;
+                            }
+                        }
+                        let [sum, sum2, cross] = sums;
+                        let norm = energy.sqrt();
+                        let want = score(method, sum, sum2, cross, n, t_mean, t_sum2, norm) as f32;
+                        assert_eq!(result.get(x, y), want, "{method:?} {tw}x{th} at ({x}, {y})");
+                    }
+                }
+                if method == SqDiff && (7..100).contains(&tw) {
+                    assert_eq!(result.get(40, 30), 0.0);
+                }
+            }
+        }
     }
 
     #[test]

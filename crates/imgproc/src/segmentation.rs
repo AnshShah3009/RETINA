@@ -1,8 +1,10 @@
 //! Image segmentation algorithms: watershed, GrabCut, and flood fill.
 
 use cv_core::{CpuTensor, Float};
-use std::collections::BinaryHeap;
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
+
+pub use crate::grab_cut::{GC_BGD, GC_FGD, GC_PR_BGD, GC_PR_FGD, GrabCutMode, grab_cut};
 
 type Result<T> = cv_core::Result<T>;
 
@@ -10,51 +12,46 @@ type Result<T> = cv_core::Result<T>;
 // Watershed
 // ---------------------------------------------------------------------------
 
-/// A pixel entry for the watershed priority queue.
-/// Lower gradient = higher priority, so we reverse the ordering.
-#[derive(Debug, Clone)]
-struct WatershedPixel {
-    gradient: f64,
-    row: usize,
-    col: usize,
-}
+/// Label of the pixels between two basins.
+const BORDER: i32 = -1;
+/// Label of a pixel that waits in the queue.
+const QUEUED: i32 = -2;
 
-impl PartialEq for WatershedPixel {
-    fn eq(&self, other: &Self) -> bool {
-        self.gradient == other.gradient
-    }
-}
-
-impl Eq for WatershedPixel {}
-
-impl PartialOrd for WatershedPixel {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for WatershedPixel {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Reverse order: smallest gradient has highest priority
-        other
-            .gradient
-            .partial_cmp(&self.gradient)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    }
-}
-
-/// Watershed segmentation via priority-queue region growing.
+/// Watershed segmentation, `cv2.watershed`: the labels grow from their seeds,
+/// the pixels most similar to a labelled neighbour first, until they meet.
+///
+/// Neighbours are the four pixels above, below, left and right. Among equally
+/// similar pixels, the one found first comes first. For images with whole
+/// values from 0 to 255 the result equals OpenCV's in every pixel.
 ///
 /// # Arguments
 /// * `image` - 3-channel color image in CHW layout (channels=3).
 /// * `markers` - Integer marker tensor (channels=1, same H x W as image).
 ///   - Positive values are seed labels.
-///   - `0` means unknown / unlabeled.
-///   - After the call, boundary pixels are set to `-1`.
+///   - `0` means unknown / unlabeled, and so do negative values, which a
+///     previous call may have left.
+///   - After the call, boundary pixels are set to `-1`. The outermost pixels
+///     of the image are always boundary, seeds among them included.
+///   - Without any seed off the image border, the other pixels stay `0`.
 ///
 /// # Errors
 /// Returns an error if the image is not 3-channel, the markers are not 1-channel,
 /// or if the spatial dimensions do not match.
+///
+/// # Example
+///
+/// ```
+/// use cv_core::{CpuTensor, TensorShape};
+///
+/// let image: CpuTensor<f32> = CpuTensor::from_vec(vec![0.0; 21], TensorShape::new(3, 1, 7))?;
+/// let image = CpuTensor::from_vec(image.as_slice()?.repeat(3), TensorShape::new(3, 3, 7))?;
+/// let mut seeds = vec![0; 21];
+/// (seeds[8], seeds[12]) = (1, 2);
+/// let mut markers = CpuTensor::from_vec(seeds, TensorShape::new(1, 3, 7))?;
+/// cv_imgproc::segmentation::watershed(&image, &mut markers)?;
+/// assert_eq!(markers.as_slice()?[7..14], [-1, 1, 1, -1, 2, 2, -1]);
+/// # Ok::<(), cv_core::Error>(())
+/// ```
 pub fn watershed<T: Float>(image: &CpuTensor<T>, markers: &mut CpuTensor<i32>) -> Result<()> {
     let (c, h, w) = image.shape.chw();
     if c != 3 {
@@ -73,389 +70,153 @@ pub fn watershed<T: Float>(image: &CpuTensor<T>, markers: &mut CpuTensor<i32>) -
             w, h, markers.shape.width, markers.shape.height
         )));
     }
-
-    // Pre-compute gradient magnitude for every pixel (sum of squared differences
-    // between neighbours across all 3 channels, approximated by Sobel-like
-    // forward differences).
-    let img_data = image.as_slice()?;
-    let hw = h * w;
-
-    let gradient = compute_gradient_magnitude::<T>(img_data, h, w, hw);
-
-    // 8-connected neighbours (Meyer's algorithm)
-    let offsets: [(i32, i32); 8] = [
-        (-1, -1),
-        (-1, 0),
-        (-1, 1),
-        (0, -1),
-        (0, 1),
-        (1, -1),
-        (1, 0),
-        (1, 1),
-    ];
-
-    let marker_data = markers.as_mut_slice()?;
-
-    // Seed the priority queue with every unlabeled pixel that is adjacent to a
-    // labeled seed pixel.
-    let mut heap = BinaryHeap::new();
-    let mut in_queue = vec![false; hw];
-
-    for r in 0..h {
-        for col in 0..w {
-            let idx = r * w + col;
-            if marker_data[idx] > 0 {
-                // This pixel is a seed. Push unlabeled neighbours.
-                for &(dr, dc) in &offsets {
-                    let nr = r as i32 + dr;
-                    let nc = col as i32 + dc;
-                    if nr >= 0 && nr < h as i32 && nc >= 0 && nc < w as i32 {
-                        let nidx = nr as usize * w + nc as usize;
-                        if marker_data[nidx] == 0 && !in_queue[nidx] {
-                            in_queue[nidx] = true;
-                            heap.push(WatershedPixel {
-                                gradient: gradient[nidx],
-                                row: nr as usize,
-                                col: nc as usize,
-                            });
-                        }
-                    }
-                }
-            }
-        }
+    let planes = image.as_slice()?;
+    let markers = markers.as_mut_slice()?;
+    let value = |i: usize, c: usize| planes[c * w * h + i].to_f64();
+    let is_byte = |&v: &T| v.to_f64() == f64::from(v.to_f64() as u8);
+    if planes.iter().all(is_byte) {
+        let pixels: Vec<[u8; 3]> = (0..w * h)
+            .map(|i| [0, 1, 2].map(|c| value(i, c) as u8))
+            .collect();
+        let difference = |a: usize, b: usize| {
+            let (a, b) = (pixels[a], pixels[b]);
+            let by_channel = [0, 1, 2].map(|c| a[c].abs_diff(b[c]));
+            u64::from(by_channel[0].max(by_channel[1]).max(by_channel[2]))
+        };
+        flood(markers, w, h, difference, Buckets::new());
+    } else {
+        // The bits of positive numbers are ordered like the numbers.
+        let difference = |a: usize, b: usize| {
+            [0, 1, 2]
+                .map(|c| (value(a, c) - value(b, c)).abs().to_bits())
+                .into_iter()
+                .fold(0, u64::max)
+        };
+        flood(markers, w, h, difference, Heap::default());
     }
-
-    // Region growing
-    while let Some(px) = heap.pop() {
-        let idx = px.row * w + px.col;
-        // Already assigned (could happen if pushed from multiple sides)
-        if marker_data[idx] != 0 {
-            continue;
-        }
-
-        // Find the unique label among labelled neighbours
-        let mut label: i32 = 0;
-        let mut is_boundary = false;
-
-        for &(dr, dc) in &offsets {
-            let nr = px.row as i32 + dr;
-            let nc = px.col as i32 + dc;
-            if nr >= 0 && nr < h as i32 && nc >= 0 && nc < w as i32 {
-                let nidx = nr as usize * w + nc as usize;
-                let nl = marker_data[nidx];
-                if nl > 0 {
-                    if label == 0 {
-                        label = nl;
-                    } else if nl != label {
-                        is_boundary = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if is_boundary {
-            marker_data[idx] = -1;
-        } else if label > 0 {
-            marker_data[idx] = label;
-        } else {
-            // No labelled neighbour yet — should not happen, but be safe
-            continue;
-        }
-
-        // Push unlabeled neighbours
-        for &(dr, dc) in &offsets {
-            let nr = px.row as i32 + dr;
-            let nc = px.col as i32 + dc;
-            if nr >= 0 && nr < h as i32 && nc >= 0 && nc < w as i32 {
-                let nidx = nr as usize * w + nc as usize;
-                if marker_data[nidx] == 0 && !in_queue[nidx] {
-                    in_queue[nidx] = true;
-                    heap.push(WatershedPixel {
-                        gradient: gradient[nidx],
-                        row: nr as usize,
-                        col: nc as usize,
-                    });
-                }
-            }
-        }
-    }
-
     Ok(())
 }
 
-/// Compute per-pixel gradient magnitude from a 3-channel CHW image.
-fn compute_gradient_magnitude<T: Float>(img_data: &[T], h: usize, w: usize, hw: usize) -> Vec<f64> {
-    let mut gradient = vec![0.0f64; hw];
-    for r in 0..h {
-        for col in 0..w {
-            let mut g = 0.0f64;
-            for ch in 0..3usize {
-                let base = ch * hw + r * w + col;
-                let v = img_data[base].to_f64();
-
-                // Horizontal difference
-                if col + 1 < w {
-                    let d = img_data[base + 1].to_f64() - v;
-                    g += d * d;
-                }
-                // Vertical difference
-                if r + 1 < h {
-                    let d = img_data[base + w].to_f64() - v;
-                    g += d * d;
-                }
-            }
-            gradient[r * w + col] = g.sqrt();
-        }
-    }
-    gradient
+/// Pixels waiting for a label. The lowest priority leaves first, and equal
+/// ones in the order they came.
+trait FloodQueue {
+    fn push(&mut self, priority: u64, pixel: usize);
+    fn pop(&mut self) -> Option<usize>;
 }
 
-// ---------------------------------------------------------------------------
-// GrabCut (simplified)
-// ---------------------------------------------------------------------------
-
-/// Mode for `grab_cut`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GrabCutMode {
-    /// Initialize the mask from a bounding rectangle.
-    InitWithRect,
-    /// Initialise from the provided mask (caller sets PR_FGD / PR_BGD etc.).
-    InitWithMask,
-    /// Run additional iterations on an already-initialised mask.
-    Eval,
+/// For priorities below 256: one queue for each.
+struct Buckets {
+    queues: Vec<VecDeque<usize>>,
+    /// The queues below are empty.
+    lowest: usize,
 }
 
-/// GrabCut mask values.
-pub const GC_BGD: u8 = 0;
-pub const GC_FGD: u8 = 1;
-pub const GC_PR_BGD: u8 = 2;
-pub const GC_PR_FGD: u8 = 3;
-
-/// Simplified GrabCut segmentation using K-means colour models (K=5).
-///
-/// This is an iterative foreground / background segmentation. A full GrabCut
-/// would use Gaussian Mixture Models and graph-cut (max-flow / min-cut); this
-/// simplified version replaces those with K-means colour prototypes and a
-/// 4-connected smoothness pass.
-///
-/// # Arguments
-/// * `image` - 3-channel colour image (CHW).
-/// * `mask`  - 1-channel `u8` tensor (same H x W). Values: 0=BGD, 1=FGD, 2=PR_BGD, 3=PR_FGD.
-/// * `rect`  - Bounding rectangle `(x, y, w, h)`, required when `mode == InitWithRect`.
-/// * `iter_count` - Number of EM-like iterations.
-/// * `mode`  - Initialisation mode.
-///
-/// # Errors
-/// Returns an error on dimension / argument problems.
-pub fn grab_cut<T: Float>(
-    image: &CpuTensor<T>,
-    mask: &mut CpuTensor<u8>,
-    rect: Option<(u32, u32, u32, u32)>,
-    iter_count: u32,
-    mode: GrabCutMode,
-) -> Result<()> {
-    let (c, h, w) = image.shape.chw();
-    if c != 3 {
-        return Err(cv_core::Error::InvalidInput(
-            "GrabCut requires a 3-channel image".into(),
-        ));
-    }
-    if mask.shape.channels != 1 || mask.shape.height != h || mask.shape.width != w {
-        return Err(cv_core::Error::DimensionMismatch(
-            "Mask dimensions must match image spatial dimensions (1, H, W)".into(),
-        ));
-    }
-
-    let hw = h * w;
-    let img_data = image.as_slice()?;
-
-    // --- Initialisation ---
-    if mode == GrabCutMode::InitWithRect {
-        let (rx, ry, rw, rh) = rect.ok_or_else(|| {
-            cv_core::Error::InvalidInput("rect is required for InitWithRect mode".into())
-        })?;
-        let mask_data = mask.as_mut_slice()?;
-        for r in 0..h {
-            for col in 0..w {
-                let inside = (col as u32) >= rx
-                    && (col as u32) < rx + rw
-                    && (r as u32) >= ry
-                    && (r as u32) < ry + rh;
-                mask_data[r * w + col] = if inside { GC_PR_FGD } else { GC_BGD };
-            }
+impl Buckets {
+    fn new() -> Self {
+        Buckets {
+            queues: vec![VecDeque::new(); 256],
+            lowest: 0,
         }
     }
+}
 
-    // Collect pixel colours (as f64 triples) for convenience.
-    let pixels: Vec<[f64; 3]> = (0..hw)
-        .map(|i| {
-            [
-                img_data[i].to_f64(),
-                img_data[hw + i].to_f64(),
-                img_data[2 * hw + i].to_f64(),
-            ]
-        })
-        .collect();
+impl FloodQueue for Buckets {
+    fn push(&mut self, priority: u64, pixel: usize) {
+        self.queues[priority as usize].push_back(pixel);
+        self.lowest = self.lowest.min(priority as usize);
+    }
 
-    // --- Iterative refinement ---
-    const K: usize = 5;
+    fn pop(&mut self) -> Option<usize> {
+        loop {
+            let first = self.queues.get_mut(self.lowest)?.pop_front();
+            if first.is_some() {
+                return first;
+            }
+            self.lowest += 1;
+        }
+    }
+}
 
-    for _iter in 0..iter_count {
-        let mask_data = mask.as_slice()?;
+/// For any priority. The second number counts the pushes.
+#[derive(Default)]
+struct Heap {
+    entries: BinaryHeap<Reverse<(u64, u64, usize)>>,
+    pushes: u64,
+}
 
-        // 1. Build colour models via K-means
-        let fg_model = build_kmeans_model(&pixels, mask_data, true, K);
-        let bg_model = build_kmeans_model(&pixels, mask_data, false, K);
+impl FloodQueue for Heap {
+    fn push(&mut self, priority: u64, pixel: usize) {
+        self.entries.push(Reverse((priority, self.pushes, pixel)));
+        self.pushes += 1;
+    }
 
-        // 2. Assign probable pixels
-        let mask_data = mask.as_mut_slice()?;
-        for i in 0..hw {
-            let m = mask_data[i];
-            if m == GC_PR_FGD || m == GC_PR_BGD {
-                let fg_dist = nearest_cluster_dist(&pixels[i], &fg_model);
-                let bg_dist = nearest_cluster_dist(&pixels[i], &bg_model);
-                mask_data[i] = if fg_dist <= bg_dist {
-                    GC_PR_FGD
+    fn pop(&mut self) -> Option<usize> {
+        self.entries.pop().map(|Reverse((_, _, pixel))| pixel)
+    }
+}
+
+/// Meyer's flooding as in OpenCV 5's `imgproc/src/segmentation.cpp`
+/// (Apache-2.0). `difference` compares two pixels, given by their indices.
+fn flood(
+    markers: &mut [i32],
+    w: usize,
+    h: usize,
+    difference: impl Fn(usize, usize) -> u64,
+    mut queue: impl FloodQueue,
+) {
+    if w < 3 || h < 3 {
+        markers.fill(BORDER);
+        return;
+    }
+    markers[..w].fill(BORDER);
+    markers[(h - 1) * w..].fill(BORDER);
+    for row in markers[w..(h - 1) * w].chunks_mut(w) {
+        (row[0], row[w - 1]) = (BORDER, BORDER);
+        for v in &mut row[1..w - 1] {
+            *v = (*v).max(0);
+        }
+    }
+    // Left, right, above, below.
+    let neighbours = |i: usize| [i - 1, i + 1, i - w, i + w];
+
+    for i in (1..h - 1).flat_map(|y| y * w + 1..(y + 1) * w - 1) {
+        if markers[i] != 0 {
+            continue;
+        }
+        let nearest = neighbours(i)
+            .into_iter()
+            .filter(|&n| markers[n] > 0)
+            .map(|n| difference(i, n))
+            .min();
+        if let Some(priority) = nearest {
+            queue.push(priority, i);
+            markers[i] = QUEUED;
+        }
+    }
+    while let Some(i) = queue.pop() {
+        // Only pixels next to a label are queued, and labels stay.
+        let mut label = 0;
+        for n in neighbours(i) {
+            let other = markers[n];
+            if other > 0 {
+                label = if label == 0 || label == other {
+                    other
                 } else {
-                    GC_PR_BGD
+                    BORDER
                 };
             }
         }
-
-        // 3. Smoothness: 4-connected consistency (simple majority vote among neighbours
-        //    for probable pixels only).
-        let snap: Vec<u8> = mask_data.to_vec();
-        let offsets: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
-        for r in 0..h {
-            for col in 0..w {
-                let idx = r * w + col;
-                let m = snap[idx];
-                if m != GC_PR_FGD && m != GC_PR_BGD {
-                    continue;
-                }
-                let mut fg_count = 0i32;
-                let mut bg_count = 0i32;
-                for &(dr, dc) in &offsets {
-                    let nr = r as i32 + dr;
-                    let nc = col as i32 + dc;
-                    if nr >= 0 && nr < h as i32 && nc >= 0 && nc < w as i32 {
-                        let nm = snap[nr as usize * w + nc as usize];
-                        if nm == GC_FGD || nm == GC_PR_FGD {
-                            fg_count += 1;
-                        } else {
-                            bg_count += 1;
-                        }
-                    }
-                }
-                // Only flip if neighbours strongly disagree (>= 3 of 4)
-                if m == GC_PR_FGD && bg_count >= 3 {
-                    mask_data[idx] = GC_PR_BGD;
-                } else if m == GC_PR_BGD && fg_count >= 3 {
-                    mask_data[idx] = GC_PR_FGD;
-                }
+        markers[i] = label;
+        if label == BORDER {
+            continue;
+        }
+        for n in neighbours(i) {
+            if markers[n] == 0 {
+                queue.push(difference(i, n), n);
+                markers[n] = QUEUED;
             }
         }
     }
-
-    Ok(())
-}
-
-/// Build a K-means colour model from all pixels whose mask indicates foreground
-/// (if `foreground == true`) or background.
-fn build_kmeans_model(
-    pixels: &[[f64; 3]],
-    mask: &[u8],
-    foreground: bool,
-    k: usize,
-) -> Vec<[f64; 3]> {
-    // Collect relevant pixel colours
-    let relevant: Vec<[f64; 3]> = pixels
-        .iter()
-        .zip(mask.iter())
-        .filter_map(|(&px, &m)| {
-            let is_fg = m == GC_FGD || m == GC_PR_FGD;
-            if foreground == is_fg { Some(px) } else { None }
-        })
-        .collect();
-
-    if relevant.is_empty() {
-        return vec![[0.0; 3]; k];
-    }
-
-    // Initialise centroids by uniform sampling
-    let mut centroids: Vec<[f64; 3]> = (0..k)
-        .map(|i| {
-            let idx = i * relevant.len() / k.max(1);
-            relevant[idx.min(relevant.len() - 1)]
-        })
-        .collect();
-
-    // Run a few K-means iterations
-    let max_iters = 10;
-    for _ in 0..max_iters {
-        let mut sums = vec![[0.0f64; 3]; k];
-        let mut counts = vec![0usize; k];
-
-        for px in &relevant {
-            let best = nearest_cluster_idx(px, &centroids);
-            for d in 0..3 {
-                sums[best][d] += px[d];
-            }
-            counts[best] += 1;
-        }
-
-        let mut changed = false;
-        for j in 0..k {
-            if counts[j] > 0 {
-                let new_c = [
-                    sums[j][0] / counts[j] as f64,
-                    sums[j][1] / counts[j] as f64,
-                    sums[j][2] / counts[j] as f64,
-                ];
-                if (new_c[0] - centroids[j][0]).abs() > 1e-6
-                    || (new_c[1] - centroids[j][1]).abs() > 1e-6
-                    || (new_c[2] - centroids[j][2]).abs() > 1e-6
-                {
-                    changed = true;
-                }
-                centroids[j] = new_c;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    centroids
-}
-
-fn nearest_cluster_idx(px: &[f64; 3], centroids: &[[f64; 3]]) -> usize {
-    let mut best = 0;
-    let mut best_d = f64::MAX;
-    for (i, c) in centroids.iter().enumerate() {
-        let d = sq_dist3(px, c);
-        if d < best_d {
-            best_d = d;
-            best = i;
-        }
-    }
-    best
-}
-
-fn nearest_cluster_dist(px: &[f64; 3], centroids: &[[f64; 3]]) -> f64 {
-    centroids
-        .iter()
-        .map(|c| sq_dist3(px, c))
-        .fold(f64::MAX, f64::min)
-}
-
-#[inline]
-fn sq_dist3(a: &[f64; 3], b: &[f64; 3]) -> f64 {
-    let d0 = a[0] - b[0];
-    let d1 = a[1] - b[1];
-    let d2 = a[2] - b[2];
-    d0 * d0 + d1 * d1 + d2 * d2
 }
 
 // ---------------------------------------------------------------------------
@@ -622,17 +383,18 @@ mod tests {
 
         let m = markers.as_slice().unwrap();
 
-        // All pixels should be assigned (no zeros left)
-        let zeros: usize = m.iter().filter(|&&v| v == 0).count();
-        assert_eq!(zeros, 0, "all pixels should be labelled or boundary");
-
-        // The left seed region should dominate left columns, right seed the right columns
-        assert_eq!(m[5 * w], 1);
-        assert_eq!(m[5 * w + 9], 2);
-
-        // There should be at least one boundary pixel (-1) somewhere in the middle
-        let boundaries: usize = m.iter().filter(|&&v| v == -1).count();
-        assert!(boundaries > 0, "expected boundary pixels between blobs");
+        // The basins meet on the middle column, and the frame of the image is
+        // boundary as well.
+        for (i, &v) in m.iter().enumerate() {
+            let (r, c) = (i / w, i % w);
+            let want = match c {
+                _ if r == 0 || r == h - 1 || c == 0 || c == w - 1 => -1,
+                0..=4 => 1,
+                5 => -1,
+                _ => 2,
+            };
+            assert_eq!(v, want, "row {r} column {c}");
+        }
     }
 
     #[test]
