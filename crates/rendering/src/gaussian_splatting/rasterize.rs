@@ -1,5 +1,7 @@
 use nalgebra::{Matrix2, Matrix2x3, Matrix3, Matrix3x4, Point3, Vector2, Vector3, Vector4};
 
+use rayon::prelude::*;
+
 use super::types::{Gaussian, GaussianCloud, ProjectedGaussian, SphericalHarmonics};
 
 /// The alpha below which a splat contributes nothing.
@@ -10,8 +12,8 @@ use super::types::{Gaussian, GaussianCloud, ProjectedGaussian, SphericalHarmonic
 /// outside it. See the note on the cull radius in `compute_tile_bounds`.
 pub(crate) const ALPHA_CUTOFF: f32 = 1e-4;
 
-/// The least work worth a thread in [`GaussianRasterizer::rasterize_over`].
-const PIXELS_PER_THREAD: usize = 8192;
+/// The least work worth a task in [`GaussianRasterizer::rasterize_over`].
+const PIXELS_PER_TASK: usize = 4096;
 
 impl From<cv_core::CameraIntrinsicsF32> for Camera {
     /// Convert from cv-core CameraIntrinsicsF32 to a rendering Camera at identity pose.
@@ -181,6 +183,33 @@ impl Camera {
         }
     }
 
+    /// The same camera at `pose`, which maps camera coordinates to the world:
+    /// its translation is the camera centre, as in the dataset readers of
+    /// `cv-io`. The camera looks along its z axis with y down.
+    ///
+    /// ```
+    /// use cv_core::{CameraIntrinsicsF32, Pose};
+    /// use cv_rendering::gaussian_splatting::Camera;
+    /// use nalgebra::Vector3;
+    ///
+    /// let mut pose = Pose::identity();
+    /// pose.translation = Vector3::new(1.0, 2.0, 3.0);
+    /// let intrinsics = CameraIntrinsicsF32::new(60.0, 60.0, 32.0, 24.0, 64, 48);
+    /// let camera = Camera::from(intrinsics).with_pose(&pose);
+    /// assert!((camera.center().coords - Vector3::new(1.0, 2.0, 3.0)).norm() < 1e-6);
+    /// ```
+    pub fn with_pose(mut self, pose: &cv_core::Pose) -> Self {
+        let world_to_camera = pose.inverse().matrix().cast::<f32>();
+        self.view_matrix = world_to_camera.fixed_view::<3, 4>(0, 0).into_owned();
+        self
+    }
+
+    /// The camera centre in the world.
+    pub fn center(&self) -> Point3<f32> {
+        let rotation = self.view_matrix.fixed_view::<3, 3>(0, 0);
+        Point3::from(-rotation.tr_mul(&self.view_matrix.column(3)))
+    }
+
     /// The rotation as a matrix, normalising `rotation` first.
     ///
     /// The formula below is the *unit*-quaternion form. Fed a quaternion of norm
@@ -290,6 +319,14 @@ pub struct GaussianRasterizer {
     pub camera: Camera,
     pub tile_width: u32,
     pub tile_height: u32,
+    /// Variance, in square pixels, added to every splat's footprint; 0 by
+    /// default.
+    ///
+    /// A splat much smaller than a pixel falls between the pixel centres and
+    /// disappears, and training cannot recover it because it has no gradient
+    /// either. The 3DGS renderers add 0.3 to keep such splats visible, and scenes
+    /// trained with it should be rendered with it.
+    pub footprint_blur: f32,
 }
 
 impl GaussianRasterizer {
@@ -298,7 +335,14 @@ impl GaussianRasterizer {
             camera,
             tile_width,
             tile_height,
+            footprint_blur: 0.0,
         }
+    }
+
+    /// The same rasterizer with [`footprint_blur`](Self::footprint_blur) set.
+    pub fn with_footprint_blur(mut self, variance: f32) -> Self {
+        self.footprint_blur = variance;
+        self
     }
 
     pub fn num_tiles(&self) -> (u32, u32) {
@@ -311,7 +355,7 @@ impl GaussianRasterizer {
         let view = &self.camera.view_matrix;
         cloud
             .gaussians
-            .iter()
+            .par_iter()
             .map(|g| {
                 g.project(
                     view,
@@ -422,12 +466,16 @@ impl GaussianRasterizer {
     /// invalid or has a singular footprint and is therefore skipped), and per
     /// tile the indices of the splats overlapping it, sorted front to back.
     fn prepare(&self, cloud: &GaussianCloud) -> Prepared {
-        let projected: Vec<ProjectedGaussian> = self.project_gaussians(cloud);
+        let mut projected: Vec<ProjectedGaussian> = self.project_gaussians(cloud);
+        for pg in projected.iter_mut().filter(|pg| pg.is_valid()) {
+            pg.covariance[(0, 0)] += self.footprint_blur;
+            pg.covariance[(1, 1)] += self.footprint_blur;
+        }
         let (tiles_x, tiles_y) = self.num_tiles();
         let num_tiles = (tiles_x * tiles_y) as usize;
 
         let conics: Vec<Option<[f32; 3]>> = projected
-            .iter()
+            .par_iter()
             .map(|pg| {
                 if !pg.is_valid() {
                     return None;
@@ -452,18 +500,10 @@ impl GaussianRasterizer {
                 }
             }
         }
-        for list in &mut tiles {
-            list.sort_by(|&a, &b| {
-                projected[a]
-                    .depth
-                    .partial_cmp(&projected[b].depth)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-        }
-
         let tiles = tiles
-            .iter()
+            .par_iter_mut()
             .map(|list| {
+                list.sort_by(|&a, &b| projected[a].depth.total_cmp(&projected[b].depth));
                 list.iter()
                     .filter_map(|&idx| Some(BinnedSplat::new(idx, &projected[idx], conics[idx]?)))
                     .collect()
@@ -489,7 +529,7 @@ impl GaussianRasterizer {
         let tile_y = py / self.tile_height;
         let list = &prep.tiles[(tile_y * prep.tiles_x + tile_x) as usize];
         let mut t = 1.0f32;
-        for s in list {
+        for (slot, s) in list.iter().enumerate() {
             // Once the pixel is (almost) opaque nothing behind it is drawn.
             if t < 0.001 {
                 break;
@@ -511,6 +551,7 @@ impl GaussianRasterizer {
             }
             visit(&Contribution {
                 idx: s.idx,
+                slot,
                 dx,
                 dy,
                 gauss,
@@ -537,32 +578,28 @@ impl GaussianRasterizer {
         cloud: &GaussianCloud,
         background: Vector3<f32>,
     ) -> RasterizationResult {
-        let prep = self.prepare(cloud);
+        self.composite(&self.prepare(cloud), background)
+    }
 
-        let n_pixels = (self.camera.width * self.camera.height) as usize;
+    /// The compositing half of [`rasterize_over`](Self::rasterize_over).
+    fn composite(&self, prep: &Prepared, background: Vector3<f32>) -> RasterizationResult {
+        let n_pixels = self.camera.width as usize * self.camera.height as usize;
         let mut output_image = vec![Vector3::zeros(); n_pixels];
         let mut output_alpha = vec![0.0f32; n_pixels];
         let mut output_depth = vec![f32::MAX; n_pixels];
 
-        // Pixels are independent, so bands of rows go to separate threads. A
-        // small image is done sooner than the threads would start.
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(n_pixels / PIXELS_PER_THREAD)
-            .max(1);
-        let band_rows = (self.camera.height as usize).div_ceil(threads).max(1);
-        let band_len = (band_rows * self.camera.width as usize).max(1);
-
-        let render_band = |first_row: usize, color: &mut [_], alpha: &mut [_], depth: &mut [_]| {
-            for (i, ((color_out, alpha_out), depth_out)) in
-                color.iter_mut().zip(alpha).zip(depth).enumerate()
-            {
-                let px = i as u32 % self.camera.width;
-                let py = first_row as u32 + i as u32 / self.camera.width;
+        output_image
+            .par_iter_mut()
+            .zip(&mut output_alpha)
+            .zip(&mut output_depth)
+            .enumerate()
+            .with_min_len(PIXELS_PER_TASK)
+            .for_each(|(i, ((color_out, alpha_out), depth_out))| {
+                let (px, py) = self.pixel(i);
                 let mut color = Vector3::zeros();
                 let mut alpha = 0.0f32;
                 let mut depth = f32::MAX;
-                let t_final = self.composite_pixel(&prep, px, py, |c| {
+                let t_final = self.composite_pixel(prep, px, py, |c| {
                     let pg = &prep.projected[c.idx];
                     let w = c.alpha * c.transmittance;
                     color += pg.color * w;
@@ -572,23 +609,7 @@ impl GaussianRasterizer {
                 *color_out = color + background * t_final;
                 *alpha_out = alpha;
                 *depth_out = depth;
-            }
-        };
-        std::thread::scope(|scope| {
-            let bands = output_image
-                .chunks_mut(band_len)
-                .zip(output_alpha.chunks_mut(band_len))
-                .zip(output_depth.chunks_mut(band_len))
-                .enumerate();
-            for (band, ((color, alpha), depth)) in bands {
-                let render = &render_band;
-                if threads == 1 {
-                    render(0, color, alpha, depth);
-                } else {
-                    scope.spawn(move || render(band * band_rows, color, alpha, depth));
-                }
-            }
-        });
+            });
 
         RasterizationResult {
             color: output_image,
@@ -597,6 +618,77 @@ impl GaussianRasterizer {
             width: self.camera.width,
             height: self.camera.height,
         }
+    }
+
+    /// Column and row of the pixel at index `i` of the image.
+    fn pixel(&self, i: usize) -> (u32, u32) {
+        let width = self.camera.width;
+        (i as u32 % width, i as u32 / width)
+    }
+
+    /// Depth along the optical axis of the visible surface, one value per
+    /// pixel, 0 where the splats cover less than half of the pixel.
+    ///
+    /// The surface is where the light that reaches the camera falls below one
+    /// half: the depth of the splat that crosses it. That is a real surface even
+    /// at an edge, where the mean depth lies between the object and its
+    /// background. A splat counts with its mean depth along the pixel's ray, not
+    /// with the depth of its centre, so a tilted flat splat is a tilted plane:
+    /// with `S` the covariance in (column, row, depth), that is
+    /// `z + S_zp S_pp^-1 d` at an offset `d` from the centre (Zhang et al.,
+    /// *RaDe-GS: Rasterizing Depth in Gaussian Splatting*, 2024).
+    ///
+    /// [`RasterizationResult::depth`] is something else, the depth of the
+    /// nearest splat that contributes at all.
+    ///
+    /// ```
+    /// use cv_rendering::gaussian_splatting::{Camera, Gaussian, GaussianCloud, GaussianRasterizer};
+    /// use nalgebra::{Point3, Vector3, Vector4};
+    ///
+    /// let upright = Vector4::new(0.0, 0.0, 0.0, 1.0);
+    /// let disc = Gaussian::new(
+    ///     Point3::new(0.0, 0.0, 2.0),
+    ///     Vector3::new(0.2, 0.2, 0.001),
+    ///     upright,
+    ///     Vector3::repeat(0.5),
+    /// );
+    /// let cloud = GaussianCloud::from_gaussians(vec![disc.with_opacity(0.9)]);
+    /// let camera = Camera::new(Point3::origin(), upright, 32.0, 33, 33);
+    /// let depth = GaussianRasterizer::new(camera, 16, 16).render_surface_depth(&cloud);
+    /// assert!((depth[16 * 33 + 16] - 2.0).abs() < 1e-4);
+    /// assert_eq!(depth[0], 0.0);
+    /// ```
+    pub fn render_surface_depth(&self, cloud: &GaussianCloud) -> Vec<f32> {
+        let prep = self.prepare(cloud);
+        // Change of depth per pixel along the splat, `S_pp^-1 S_pz`. The third
+        // coordinate of `ProjectedGaussian::covariance` is depth / centre depth.
+        let slopes: Vec<Vector2<f32>> = prep
+            .projected
+            .iter()
+            .zip(&prep.conics)
+            .map(|(pg, conic)| {
+                let [a, b, c] = conic.unwrap_or_default();
+                let (u, v) = (pg.covariance[(0, 2)], pg.covariance[(1, 2)]);
+                Vector2::new(a * u + b * v, b * u + c * v) * pg.depth
+            })
+            .collect();
+
+        let mut depth = vec![0.0f32; self.camera.width as usize * self.camera.height as usize];
+        depth
+            .par_iter_mut()
+            .enumerate()
+            .with_min_len(PIXELS_PER_TASK)
+            .for_each(|(i, out)| {
+                let (px, py) = self.pixel(i);
+                self.composite_pixel(&prep, px, py, |c| {
+                    if c.transmittance >= 0.5 && c.transmittance * (1.0 - c.alpha) < 0.5 {
+                        let slope = slopes[c.idx];
+                        let z = prep.projected[c.idx].depth + slope.x * c.dx + slope.y * c.dy;
+                        *out = z.max(0.0);
+                    }
+                });
+            });
+        depth
     }
 }
 
@@ -641,6 +733,8 @@ impl BinnedSplat {
 /// One splat's contribution to one pixel during compositing.
 struct Contribution {
     idx: usize,
+    /// Position in the tile's list.
+    slot: usize,
     /// Pixel minus projected centre.
     dx: f32,
     dy: f32,
@@ -766,37 +860,148 @@ impl DifferentiableRasterizer {
         rendered: &RasterizationResult,
         target: &[Vector3<f32>],
     ) -> Vec<GaussianGradient> {
-        let r = &self.rasterizer;
-        let prep = r.prepare(cloud);
-        let n = cloud.gaussians.len();
-
-        // dL/dC per pixel for the masked MSE.
         let count = rendered
             .color
             .iter()
             .zip(target)
             .filter(|(_, t)| !is_masked(t))
             .count();
-        let mut acc = vec![Accum::default(); n];
-        if count == 0 {
-            return finish(cloud, &prep, r, &acc);
-        }
-        let norm = 2.0 / count as f32;
+        let norm = 2.0 / count.max(1) as f32;
+        let prep = self.rasterizer.prepare(cloud);
+        self.backpropagate(cloud, &prep, |pixel| {
+            let t = target.get(pixel).filter(|t| !is_masked(t))?;
+            Some((rendered.color[pixel] - t) * norm)
+        })
+    }
 
+    /// Gradient of any loss of the rendered image, given `image_gradient`, the
+    /// derivative of the loss with respect to each pixel's colour.
+    ///
+    /// [`backward`](Self::backward) is this for the mean squared error; what it
+    /// says about the parameters holds here too.
+    ///
+    /// ```
+    /// use cv_rendering::gaussian_splatting::{
+    ///     Camera, DifferentiableRasterizer, Gaussian, GaussianCloud,
+    /// };
+    /// use nalgebra::{Point3, Vector3, Vector4};
+    ///
+    /// let upright = Vector4::new(0.0, 0.0, 0.0, 1.0);
+    /// let ball = Gaussian::new(
+    ///     Point3::new(0.0, 0.0, 2.0),
+    ///     Vector3::repeat(0.2),
+    ///     upright,
+    ///     Vector3::repeat(0.5),
+    /// );
+    /// let cloud = GaussianCloud::from_gaussians(vec![ball]);
+    /// let camera = Camera::new(Point3::origin(), upright, 32.0, 33, 33);
+    /// let rasterizer = DifferentiableRasterizer::new(camera, Vector3::zeros());
+    ///
+    /// // The loss is the sum of the red channel. More opacity makes it brighter.
+    /// let gradient = vec![Vector3::x(); 33 * 33];
+    /// let splats = rasterizer.backward_image(&cloud, &gradient)?;
+    /// assert!(splats[0].opacity_grad > 0.0 && splats[0].color_grad.y == 0.0);
+    /// # Ok::<(), cv_core::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    /// If `image_gradient` does not have one entry per pixel.
+    pub fn backward_image(
+        &self,
+        cloud: &GaussianCloud,
+        image_gradient: &[Vector3<f32>],
+    ) -> cv_core::Result<Vec<GaussianGradient>> {
+        self.check_size("image gradient", image_gradient.len())?;
+        let prep = self.rasterizer.prepare(cloud);
+        Ok(self.backpropagate(cloud, &prep, |pixel| Some(image_gradient[pixel])))
+    }
+
+    /// One training step: render, evaluate `loss` on the image, and return its
+    /// value with the gradient of the splats. `loss` returns the value and its
+    /// derivative with respect to each pixel's colour.
+    pub(super) fn loss_and_gradient<F>(
+        &self,
+        cloud: &GaussianCloud,
+        loss: F,
+    ) -> cv_core::Result<(f32, Vec<GaussianGradient>)>
+    where
+        F: FnOnce(&RasterizationResult) -> cv_core::Result<(f32, Vec<Vector3<f32>>)>,
+    {
+        let prep = self.rasterizer.prepare(cloud);
+        let (value, gradient) = loss(&self.rasterizer.composite(&prep, self.background))?;
+        self.check_size("image gradient", gradient.len())?;
+        let splats = self.backpropagate(cloud, &prep, |pixel| Some(gradient[pixel]));
+        Ok((value, splats))
+    }
+
+    fn check_size(&self, what: &str, len: usize) -> cv_core::Result<()> {
+        let camera = &self.rasterizer.camera;
+        if len == camera.width as usize * camera.height as usize {
+            return Ok(());
+        }
+        Err(cv_core::Error::DimensionMismatch(format!(
+            "the {what} has {len} pixels, the camera {}x{}",
+            camera.width, camera.height
+        )))
+    }
+
+    /// `dl_dc` is the derivative of the loss with respect to a pixel's colour, or
+    /// `None` for a pixel that is not part of the loss.
+    ///
+    /// The tiles are independent and each sums into its own list, in the order
+    /// of its splats, so the result does not depend on the number of threads.
+    fn backpropagate<F>(
+        &self,
+        cloud: &GaussianCloud,
+        prep: &Prepared,
+        dl_dc: F,
+    ) -> Vec<GaussianGradient>
+    where
+        F: Fn(usize) -> Option<Vector3<f32>> + Sync,
+    {
+        let r = &self.rasterizer;
+        let per_tile: Vec<Vec<Accum>> = prep
+            .tiles
+            .par_iter()
+            .enumerate()
+            .map(|(tile, list)| {
+                let mut acc = vec![Accum::default(); list.len()];
+                if !list.is_empty() {
+                    self.backpropagate_tile(prep, tile as u32, &dl_dc, &mut acc);
+                }
+                acc
+            })
+            .collect();
+
+        let mut acc = vec![Accum::default(); cloud.gaussians.len()];
+        for (list, sums) in prep.tiles.iter().zip(&per_tile) {
+            for (splat, sum) in list.iter().zip(sums) {
+                acc[splat.idx].add(sum);
+            }
+        }
+        finish(cloud, prep, r, &acc)
+    }
+
+    /// Back to front through the pixels of one tile. `acc` has one entry per
+    /// splat of the tile's list.
+    fn backpropagate_tile<F>(&self, prep: &Prepared, tile: u32, dl_dc: &F, acc: &mut [Accum])
+    where
+        F: Fn(usize) -> Option<Vector3<f32>>,
+    {
+        let r = &self.rasterizer;
+        let (x0, y0) = (
+            tile % prep.tiles_x * r.tile_width,
+            tile / prep.tiles_x * r.tile_height,
+        );
         let mut stack: Vec<Contribution> = Vec::new();
-        for py in 0..r.camera.height {
-            for px in 0..r.camera.width {
-                let pixel = (py * r.camera.width + px) as usize;
-                let Some(t) = target.get(pixel) else {
+        for py in y0..(y0 + r.tile_height).min(r.camera.height) {
+            for px in x0..(x0 + r.tile_width).min(r.camera.width) {
+                let Some(dl_dc) = dl_dc((py * r.camera.width + px) as usize) else {
                     continue;
                 };
-                if is_masked(t) {
-                    continue;
-                }
-                let dl_dc = (rendered.color[pixel] - t) * norm;
 
                 stack.clear();
-                let t_final = r.composite_pixel(&prep, px, py, |c| {
+                let t_final = r.composite_pixel(prep, px, py, |c| {
                     stack.push(Contribution { ..*c });
                 });
 
@@ -807,7 +1012,7 @@ impl DifferentiableRasterizer {
                 let mut behind = self.background * t_final;
                 for c in stack.iter().rev() {
                     let pg = &prep.projected[c.idx];
-                    let a = &mut acc[c.idx];
+                    let a = &mut acc[c.slot];
                     let w = c.alpha * c.transmittance;
                     a.visible = true;
                     a.color += dl_dc * w;
@@ -831,8 +1036,6 @@ impl DifferentiableRasterizer {
                 }
             }
         }
-
-        finish(cloud, &prep, r, &acc)
     }
 }
 
@@ -851,6 +1054,18 @@ struct Accum {
     /// dL/dQ for the symmetric conic `Q = [[a, b], [b, c]]`, as the full-matrix
     /// gradient `(g00, g01 = g10, g11)`.
     conic: [f32; 3],
+}
+
+impl Accum {
+    fn add(&mut self, other: &Self) {
+        self.visible |= other.visible;
+        self.color += other.color;
+        self.opacity += other.opacity;
+        self.center += other.center;
+        for (sum, v) in self.conic.iter_mut().zip(other.conic) {
+            *sum += v;
+        }
+    }
 }
 
 /// Chain the screen-space sums back to the 3-D parameters.
