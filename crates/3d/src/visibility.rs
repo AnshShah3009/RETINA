@@ -28,8 +28,9 @@ use rayon::prelude::*;
 /// A `Vec<bool>` aligned with `points`: `true` = visible.
 ///
 /// # Errors
-/// Returns `Err` if the viewpoint and look-at point coincide, or if the
-/// resolution is zero in either dimension.
+/// Returns `Err` if the viewpoint and look-at point coincide, if `up` is
+/// parallel to the direction between them, or if the resolution is zero in
+/// either dimension.
 ///
 /// # How a point covers the buffer
 ///
@@ -43,9 +44,13 @@ use rayon::prelude::*;
 ///
 /// where `J` is the Jacobian of the perspective projection, so the same point
 /// covers more pixels when it is close to the camera (and in pixels-per-world
-/// units that is exactly `f / (depth * aspect)`).  A point is visible when it
-/// owns at least one pixel of its own footprint, i.e. when the buffer value
-/// somewhere under it was written by the point itself.
+/// units that is exactly `f / (depth * aspect)`).  A point is visible when no
+/// other point is nearer to the eye at one pixel or more of its footprint.
+///
+/// `radius_world` is the distance to the eighth nearest neighbour, or what is
+/// usual for the neighbours if that is less, so that a stray point is no
+/// screen.  The discs close the surface where the points are spread at random
+/// or unevenly, and the answer does not depend on the unit of length.
 ///
 /// Without that footprint the answer degenerates into "does another point happen
 /// to round to the same pixel?", which is a statement about sampling density
@@ -65,65 +70,102 @@ pub fn depth_buffer_visibility(
     }
 
     let dir = look_at - viewpoint;
-    if dir.norm() < 1e-12 {
+    let distance = dir.norm();
+    if distance.is_nan() || distance <= 0.0 {
         return Err("Viewpoint and look_at must not coincide".into());
+    }
+    let sine = (dir / distance).cross(&up.normalize()).norm();
+    if sine.is_nan() || sine <= 1e-9 {
+        return Err("The up direction must not be parallel to the viewing direction".into());
     }
 
     // Build view matrix (look-at).
     let view = look_at_matrix(viewpoint, look_at, up);
 
-    // Build perspective projection matrix.
+    // Build perspective projection matrix.  Only x, y and w are used, so the
+    // near and far planes do not matter: fixed ones cut off clouds in very small
+    // or large units.
     let aspect = w as f64 / h as f64;
     let fov_rad = fov_degrees.to_radians();
-    let near = 0.01;
-    let far = 1e6;
-    let proj = perspective_matrix(fov_rad, aspect, near, far);
+    let proj = perspective_matrix(fov_rad, aspect, 1.0, 2.0);
 
     let vp = proj * view;
+    let world_radii = footprint_radii(points);
 
     // Project all points to screen space (parallel).
-    let n = points.len();
     let splats: Vec<Option<ProjectedPoint>> = points
         .par_iter()
-        .map(|p| project_point(*p, viewpoint, &vp, w, h, fov_rad, aspect))
+        .zip(&world_radii)
+        .map(|(p, &radius)| project_point(*p, viewpoint, &vp, w, h, fov_rad, aspect, radius))
         .collect();
 
-    // Rasterize: every pixel under a point's footprint keeps the nearest point
-    // that reached it.  `index_buffer` records *which* point wrote each pixel,
-    // which is what turns the visibility test into a real occlusion test rather
-    // than a depth comparison against an unrelated neighbour.
-    let buf_size = w * h;
-    let mut z_buffer = vec![f64::INFINITY; buf_size];
-    let mut owner_dist = vec![f64::INFINITY; buf_size];
-    let mut index_buffer = vec![usize::MAX; buf_size];
-
-    for (i, sp) in splats.iter().enumerate() {
-        if let Some(p) = sp {
-            rasterize(
-                i,
-                p,
-                w,
-                h,
-                &mut z_buffer,
-                &mut owner_dist,
-                &mut index_buffer,
-            );
-        }
+    // Rasterize: every pixel keeps the depth of the nearest point whose
+    // footprint reaches it.
+    let mut z_buffer = vec![f64::INFINITY; w * h];
+    for p in splats.iter().flatten() {
+        p.for_each_pixel(w, h, |i| {
+            z_buffer[i] = z_buffer[i].min(p.depth);
+            false
+        });
     }
 
-    // A point is visible when it is the nearest point to *some* pixel of its own
-    // footprint.  No depth tolerance is applied: the old `tolerance_factor =
-    // 1.005` resurrected points that were genuinely behind the surface in front
-    // of them, and it is no longer needed now that the buffer records the
-    // identity of the nearest writer rather than only its depth.
-    let mut visible = vec![false; n];
-    for &writer in &index_buffer {
-        if writer != usize::MAX {
-            visible[writer] = true;
-        }
-    }
+    // A point is visible when it is the nearest point at *some* pixel of its own
+    // footprint.  Points at the same depth are equally in front and all count;
+    // the 1e-9 only takes up rounding.  There is no depth tolerance beyond that:
+    // the old `tolerance_factor = 1.005` resurrected points that were genuinely
+    // behind the surface in front of them.
+    Ok(splats
+        .par_iter()
+        .map(|p| {
+            p.as_ref()
+                .is_some_and(|p| p.for_each_pixel(w, h, |i| p.depth <= z_buffer[i] * (1.0 + 1e-9)))
+        })
+        .collect())
+}
 
-    Ok(visible)
+/// The radius of the disc that stands for each point: 0 for a point that is not
+/// finite or has no neighbour.
+fn footprint_radii(points: &[Point3<f64>]) -> Vec<f64> {
+    const NEIGHBORS: usize = 8;
+
+    // About the middle and in units of the size, for the f32 of the tree.
+    let finite = || points.iter().map(|p| p.coords).filter(is_finite);
+    let lo = finite().fold(Vector3::repeat(f64::INFINITY), |a, b| a.inf(&b));
+    let hi = finite().fold(Vector3::repeat(f64::NEG_INFINITY), |a, b| a.sup(&b));
+    let (middle, size) = ((lo + hi) * 0.5, (hi - lo).max());
+    if !(size > 0.0 && size.is_finite()) {
+        return vec![0.0; points.len()];
+    }
+    let unit: Vec<Point3<f32>> = points
+        .iter()
+        .map(|p| Point3::from(((p.coords - middle) / size).cast::<f32>()))
+        .collect();
+    let mut items: Vec<_> = unit.iter().copied().zip(0usize..).collect();
+    let tree = crate::spatial::KDTree::build(&mut items);
+    // The nearest neighbours of each point, itself or a copy of it first.
+    let neighbors: Vec<Vec<(usize, f32)>> = unit
+        .par_iter()
+        .map(|p| {
+            tree.k_nearest_neighbors(p, NEIGHBORS + 1)
+                .into_iter()
+                .map(|(_, i, squared)| (i, squared.sqrt()))
+                .collect()
+        })
+        .collect();
+    let farthest = |i: usize| neighbors[i].last().map_or(0.0, |&(_, distance)| distance);
+    (0..points.len())
+        .into_par_iter()
+        .map(|i| {
+            let mut around: Vec<f32> = neighbors[i].iter().map(|&(j, _)| farthest(j)).collect();
+            around.sort_by(f32::total_cmp);
+            let usual = around.get(around.len() / 2).copied().unwrap_or(0.0);
+            f64::from(farthest(i).min(usual)) * size
+        })
+        .collect()
+}
+
+fn is_finite(v: &Vector3<f64>) -> bool {
+    v.iter().all(|c| c.is_finite())
 }
 
 /// A point after projection: where it lands, how far away it is, and how many
@@ -140,7 +182,8 @@ struct ProjectedPoint {
     radius: f64,
 }
 
-/// Project one point, or `None` if it lies outside the view volume.
+/// Project one point, or `None` if it is behind the eye, outside the image or
+/// not finite.
 ///
 /// The footprint radius is
 ///
@@ -148,11 +191,12 @@ struct ProjectedPoint {
 /// r_px = max(1, world_radius * |J(p)|)
 /// ```
 ///
-/// with `J` the Jacobian of the perspective projection.  A world radius of one
-/// pixel is used as the floor, so a point always covers at least the pixel it
+/// with `J` the Jacobian of the perspective projection.  One pixel is used as
+/// the floor, so a point always covers at least the pixel it
 /// lands in, and points near the camera — or under a narrow field of view —
 /// cover proportionally more, which is the behaviour the depth test needs in
 /// order to compare like with like.
+#[allow(clippy::too_many_arguments)]
 fn project_point(
     p: Point3<f64>,
     viewpoint: &Point3<f64>,
@@ -161,18 +205,15 @@ fn project_point(
     h: usize,
     fov_rad: f64,
     aspect: f64,
+    world_radius: f64,
 ) -> Option<ProjectedPoint> {
     let clip = vp * Vector4::new(p.x, p.y, p.z, 1.0);
-    if clip.w.abs() < 1e-15 {
+    // `w` is the distance along the viewing direction.
+    if !(clip.w > 0.0 && clip.iter().all(|c| c.is_finite())) {
         return None;
     }
     let ndc_x = clip.x / clip.w;
     let ndc_y = clip.y / clip.w;
-    let ndc_z = clip.z / clip.w;
-
-    if !(-1.0..=1.0).contains(&ndc_z) {
-        return None;
-    }
 
     let cx = (ndc_x + 1.0) * 0.5 * w as f64;
     let cy = (1.0 - ndc_y) * 0.5 * h as f64;
@@ -208,8 +249,8 @@ fn project_point(
     // The footprint radius is still `max(1, world_radius * |J|)` with the
     // 1-pixel floor; only the Jacobian is corrected.
     let px_per_unit_depth = w as f64 / (2.0 * aspect * (fov_rad / 2.0).tan());
-    let jacobian = px_per_unit_depth / depth.max(1e-12);
-    let radius = jacobian.max(1.0);
+    let jacobian = px_per_unit_depth / depth;
+    let radius = (world_radius * jacobian).max(1.0);
 
     // Reject only what is *entirely* off-screen: a point centred just outside
     // the viewport still contributes the part of its footprint that overlaps,
@@ -226,57 +267,26 @@ fn project_point(
     })
 }
 
-/// Splat one point over its footprint, keeping the nearest writer per pixel.
-///
-/// Two splats compete for a pixel when they overlap.  Depth decides first: the
-/// nearer point occludes.  When the depths are *equal* — every sample of a
-/// surface at constant distance from the eye, for instance — the tie is broken
-/// by whichever splat centre the pixel lies nearest to, i.e. by the usual
-/// "this sample is the representative of this pixel" rule.  Without that
-/// tie-break the first point to reach a pixel kept it for good, so a run of
-/// coplanar samples all at the same depth collapsed to whichever one happened to
-/// be rasterized first and the rest were reported as occluded by it — which is
-/// not occlusion at all, they are equally in front.
-fn rasterize(
-    point_index: usize,
-    p: &ProjectedPoint,
-    w: usize,
-    h: usize,
-    z_buffer: &mut [f64],
-    owner_dist: &mut [f64],
-    index_buffer: &mut [usize],
-) {
-    let x0 = ((p.cx - p.radius).floor() as isize).max(0);
-    let x1 = ((p.cx + p.radius).ceil() as isize).min(w as isize);
-    let y0 = ((p.cy - p.radius).floor() as isize).max(0);
-    let y1 = ((p.cy + p.radius).ceil() as isize).min(h as isize);
-    let r2 = p.radius * p.radius;
-
-    for py in y0..y1 {
-        let dy = (py as f64 + 0.5) - p.cy;
-        for px in x0..x1 {
-            let dx = (px as f64 + 0.5) - p.cx;
-            let d2 = dx * dx + dy * dy;
-            if d2 > r2 {
-                continue;
-            }
-            let idx = py as usize * w + px as usize;
-
-            // Depth tolerance is relative to the depth *range* the buffer
-            // actually spans, not to each individual entry, and it exists only
-            // to make the tie-break above total. It is far too small to
-            // resurrect an occluded point: an occluder on a unit sphere is at a
-            // different depth by O(1), whereas the noise floor here is O(1e-9).
-            let closer = p.depth < z_buffer[idx] * (1.0 - 1e-9);
-            let tied = (p.depth - z_buffer[idx]).abs() <= 1e-9 * z_buffer[idx].max(1.0)
-                && index_buffer[idx] != usize::MAX;
-
-            if closer || (tied && d2 < owner_dist[idx]) {
-                z_buffer[idx] = p.depth;
-                owner_dist[idx] = d2;
-                index_buffer[idx] = point_index;
+impl ProjectedPoint {
+    /// Calls `f` with the index of each pixel whose centre is in the footprint,
+    /// until it returns true, and says whether it did.
+    fn for_each_pixel(&self, w: usize, h: usize, mut f: impl FnMut(usize) -> bool) -> bool {
+        let range = |centre: f64, size: usize| {
+            let from = (centre - self.radius).floor().max(0.0) as usize;
+            let to = (centre + self.radius).ceil().clamp(0.0, size as f64) as usize;
+            from..to
+        };
+        let r2 = self.radius * self.radius;
+        for py in range(self.cy, h) {
+            let dy = (py as f64 + 0.5) - self.cy;
+            for px in range(self.cx, w) {
+                let dx = (px as f64 + 0.5) - self.cx;
+                if dx * dx + dy * dy <= r2 && f(py * w + px) {
+                    return true;
+                }
             }
         }
+        false
     }
 }
 
@@ -369,7 +379,7 @@ mod tests {
             // Exactly what `depth_buffer_visibility` builds. The view matrix must
             // come from `look_at_matrix` and not `identity` — an identity view
             // leaves the camera at the origin looking down -z, so a point on the
-            // world origin is *behind* it and the near/far clip test rejects it.
+            // world origin is *at* it and is rejected.
             // That is the failure I hit first, and it is why the construction here
             // mirrors the caller rather than improvising.
             let viewpoint = Point3::new(0.0, 0.0, 5.0);
@@ -380,7 +390,7 @@ mod tests {
             let vp = proj * view;
             let point = Point3::new(0.0, 0.0, 0.0);
 
-            let projected = project_point(point, &viewpoint, &vp, w, h, fov, aspect)
+            let projected = project_point(point, &viewpoint, &vp, w, h, fov, aspect, 1.0)
                 .expect("a point straight ahead must project");
             let depth = (point - viewpoint).norm();
 
@@ -389,8 +399,7 @@ mod tests {
             //
             // `nalgebra::Matrix4` is **column-major**, so `P00` is `m[(0, 0)]` on the
             // `proj` matrix. Reading `vp[(0, 0)]` picks a different entry and the
-            // point then fails the near/far clip test below - which is how I found
-            // the indexing convention rather than assuming it.
+            // comparison below fails.
             let p00 = proj[(0, 0)];
             let placement_scale = 0.5 * w as f64 * p00;
 

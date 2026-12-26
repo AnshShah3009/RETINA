@@ -294,8 +294,9 @@ impl<P: Problem> Search<'_, P> {
     }
 }
 
-/// Samples needed to draw one free of outliers with the given confidence.
-fn samples_needed(inliers: usize, n: usize, sample: usize, confidence: f64) -> f64 {
+/// Samples needed to draw one free of outliers with the given confidence. As
+/// many as there are for a model without inliers.
+pub(crate) fn samples_needed(inliers: usize, n: usize, sample: usize, confidence: f64) -> f64 {
     let clean = (inliers as f64 / n as f64).powi(sample as i32);
     if clean >= 1.0 {
         return 1.0;

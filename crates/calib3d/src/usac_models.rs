@@ -254,8 +254,7 @@ struct HomographyProblem(Images);
 /// three of the points are on a line.
 fn projective_basis(p: [Vector3<f64>; 4]) -> Option<(Matrix3<f64>, Vector3<f64>)> {
     let m = Matrix3::from_columns(&p[..3]);
-    // The coordinates are about 1. For points on a line only rounding is left of
-    // this, and the weights are random.
+    // Twice the area of the triangle. Rounding leaves about 1e-16 for a line.
     if m.determinant().abs() < 1e-12 {
         return None;
     }

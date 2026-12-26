@@ -1,24 +1,11 @@
-//! The part of `cv_native.calib` for rigs of cameras, poses with a prior, and the kind of
-//! an image pair (cv-calib3d).
+//! Rigs of cameras, poses with a prior, and the kind of an image pair.
 
 use cv_calib3d::image_pair::ImagePairConfig;
 use cv_calib3d::{ImagePairClass, PosePrior, PoseRefineOptions, RefinedPose, RigCamera};
-use cv_core::{CameraIntrinsics, ExtendedDistortion, FisheyeDistortion, Pose};
-use cv_slam::Lens;
-use nalgebra::{Point2, Point3};
-use numpy::{PyArray1, PyArray2, PyArrayMethods};
-use pyo3::prelude::*;
+use numpy::PyArrayMethods;
 
-use crate::calib::{lens as read_lens_or_none, read_camera, read_pairs, robust};
-use crate::errors::Error;
-use crate::functions;
-use crate::helpers::{
-    array1, fisheye_lens, indices, lens as read_lens, matrix, matrix_to_py, points_f64,
-    pose as read_pose, positive, read, run, same_length, value_error,
-};
-
-type Matrix<'py> = Bound<'py, PyArray2<f64>>;
-type Mask<'py> = Bound<'py, PyArray1<bool>>;
+use super::*;
+use crate::helpers::{indices, read};
 
 /// The cameras of a rig, all with the same kind of lens.
 enum Rig {
@@ -431,7 +418,7 @@ fn refine_pnp<'py>(
     let image = points_f64::<2>("image_points", image_points)?;
     same_length("image_points", image.len(), object.len())?;
     let camera = read_camera("camera_matrix", camera_matrix, (0, 0))?;
-    let lens = read_lens_or_none(dist_coeffs, fisheye)?;
+    let lens = lens(dist_coeffs, fisheye)?;
     let refinement = Refinement::read(weights, cauchy_scale, prior_pose, prior_information)?;
     let fit = run(py, "refine_pnp", || {
         let options = refinement.options();
@@ -652,7 +639,7 @@ fn classify_image_pair<'py>(
     })
 }
 
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ImagePair>()?;
     functions!(
         m,

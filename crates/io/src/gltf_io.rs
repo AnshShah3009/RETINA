@@ -12,6 +12,8 @@
 //! ```
 
 use cv_core::{Error, Result};
+use gltf::Semantic;
+use gltf::accessor::{Accessor, DataType, Dimensions};
 use nalgebra::{Matrix3, Matrix4, Point3, Vector3};
 use std::collections::HashMap;
 use std::path::Path;
@@ -37,9 +39,11 @@ pub struct GltfMesh {
 /// in world coordinates. A mesh referenced by several nodes is returned once
 /// per node, so none of those transforms is dropped. A mesh that no node
 /// references is returned once, in mesh-local coordinates.
+///
+/// Textures are not loaded, so missing or unknown images do not matter. A
+/// vertex or index accessor that does not fit its data is an error.
 pub fn read_gltf<P: AsRef<Path>>(path: P) -> Result<Vec<GltfMesh>> {
-    let (document, buffers, _images) = gltf::import(path.as_ref())
-        .map_err(|e| cv_core::Error::IoError(format!("Failed to load glTF: {}", e)))?;
+    let (document, buffers) = load(path.as_ref())?;
 
     let placements = mesh_world_transforms(&document);
     let mut meshes = Vec::new();
@@ -89,17 +93,20 @@ pub fn read_gltf<P: AsRef<Path>>(path: P) -> Result<Vec<GltfMesh>> {
                     )));
                 }
 
+                let position = primitive.get(&Semantic::Positions).ok_or_else(|| {
+                    Error::ParseError(format!("glTF: mesh {mesh_name:?} has no POSITION"))
+                })?;
+                check_accessors(&primitive, &position, &buffers)?;
                 let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
 
                 // Positions (required). `world` is the node's transform in the
                 // scene; a mesh left at the origin with the translation on the
                 // node is the usual export, and the bytes alone are mesh-local.
-                let positions: Vec<Point3<f32>> = match reader.read_positions() {
-                    Some(iter) => iter
-                        .map(|p| transform_position(world, Point3::new(p[0], p[1], p[2])))
-                        .collect(),
-                    None => continue,
-                };
+                let positions: Vec<Point3<f32>> = reader
+                    .read_positions()
+                    .ok_or_else(|| accessor_error(&position, "cannot be read"))?
+                    .map(|p| transform_position(world, Point3::new(p[0], p[1], p[2])))
+                    .collect();
 
                 // Normals (optional). The linear part of the same node transform,
                 // so a rotated node does not leave them in mesh-local space.
@@ -124,7 +131,11 @@ pub fn read_gltf<P: AsRef<Path>>(path: P) -> Result<Vec<GltfMesh>> {
                 // panic surfaced much later in `cv_3d`, at
                 // `TriangleMesh::compute_face_normals`'s `self.vertices[face[0]]`.
                 // `read_obj` already rejects out-of-range face indices; do the same.
-                let sequence: Vec<usize> = if let Some(indices) = reader.read_indices() {
+                let sequence: Vec<usize> = if let Some(accessor) = primitive.indices() {
+                    // `None` here means damaged data, not a mesh without indices.
+                    let indices = reader
+                        .read_indices()
+                        .ok_or_else(|| accessor_error(&accessor, "cannot be read"))?;
                     let idx: Vec<usize> = indices.into_u32().map(|i| i as usize).collect();
                     for &i in &idx {
                         if i >= positions.len() {
@@ -168,6 +179,227 @@ pub fn read_gltf<P: AsRef<Path>>(path: P) -> Result<Vec<GltfMesh>> {
     }
 
     Ok(meshes)
+}
+
+/// Load the document and its buffers, but no images.
+fn load(path: &Path) -> Result<(gltf::Document, Vec<gltf::buffer::Data>)> {
+    let failed = |e: &dyn std::fmt::Display| Error::IoError(format!("Failed to load glTF: {e}"));
+    let mut bytes = std::fs::read(path).map_err(|e| failed(&e))?;
+    // The length field of a GLB container counts its own header of 12 bytes.
+    // The `gltf` crate subtracts them unchecked, and takes what follows the
+    // container for another chunk.
+    if bytes.starts_with(b"glTF")
+        && let Some(field) = bytes.get(8..12)
+    {
+        let length = u32::from_le_bytes([field[0], field[1], field[2], field[3]]) as usize;
+        if length < 12 || length > bytes.len() {
+            return Err(Error::ParseError(format!(
+                "glTF: the GLB header states {length} bytes, but the file has {}",
+                bytes.len()
+            )));
+        }
+        bytes.truncate(length);
+    }
+    let gltf = gltf::Gltf::from_slice_without_validation(&bytes).map_err(|e| failed(&e))?;
+    drop(bytes);
+    let mut json = gltf.document.into_json();
+    remove_appearance(&mut json);
+    // The validation itself looks up the positions without checking their index.
+    let primitives = json.meshes.iter().flat_map(|mesh| &mesh.primitives);
+    if let Some(index) = primitives
+        .flat_map(|primitive| primitive.attributes.values())
+        .find(|index| index.value() >= json.accessors.len())
+    {
+        return Err(Error::ParseError(format!(
+            "glTF: accessor {} does not exist, there are only {}",
+            index.value(),
+            json.accessors.len()
+        )));
+    }
+    let document = gltf::Document::from_json(json).map_err(|e| failed(&e))?;
+    let folder = path.parent().unwrap_or_else(|| Path::new("./"));
+    for buffer in document.buffers() {
+        if let gltf::buffer::Source::Uri(uri) = buffer.source() {
+            check_buffer_uri(uri, folder)?;
+        }
+    }
+    let buffers =
+        gltf::import_buffers(&document, Some(folder), gltf.blob).map_err(|e| failed(&e))?;
+    Ok((document, buffers))
+}
+
+/// Take out the textures and materials, so that nothing about them can make the
+/// geometry unreadable, not even an extension that the file requires for them.
+fn remove_appearance(json: &mut gltf::json::Root) {
+    json.images.clear();
+    json.samplers.clear();
+    json.textures.clear();
+    json.materials.clear();
+    for primitive in json.meshes.iter_mut().flat_map(|mesh| &mut mesh.primitives) {
+        primitive.material = None;
+    }
+    json.extensions_required
+        .retain(|name| !name.contains("_texture_") && !name.contains("_materials_"));
+}
+
+/// Refuse a buffer link that the `gltf` crate panics on (an escape sequence that
+/// is not UTF-8) or would read forever (a device or pipe).
+fn check_buffer_uri(uri: &str, folder: &Path) -> Result<()> {
+    let target = if let Some(rest) = uri.strip_prefix("file:") {
+        std::path::PathBuf::from(rest.strip_prefix("//").unwrap_or(rest))
+    } else if uri.contains(':') {
+        return Ok(()); // `data:`, or a scheme that `gltf` reports as unsupported
+    } else {
+        let name = percent_decode(uri).ok_or_else(|| {
+            Error::ParseError(format!("glTF: the buffer link {uri:?} is not UTF-8"))
+        })?;
+        folder.join(name)
+    };
+    match std::fs::metadata(&target) {
+        Ok(m) if !m.is_file() => Err(Error::IoError(format!(
+            "glTF: the buffer {target:?} is not a regular file"
+        ))),
+        _ => Ok(()), // a missing file is reported by `gltf`
+    }
+}
+
+/// Replace `%41` by `A`. An incomplete sequence stays as it is.
+fn percent_decode(text: &str) -> Option<String> {
+    let digit = |b: Option<&u8>| b.and_then(|&b| (b as char).to_digit(16));
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], digit(bytes.get(i + 1)), digit(bytes.get(i + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (byte, ..) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn accessor_error(accessor: &Accessor, problem: &str) -> Error {
+    Error::ParseError(format!("glTF: accessor {} {problem}", accessor.index()))
+}
+
+/// Check every accessor that is read from a primitive.
+///
+/// The `gltf` crate validates only the JSON. It panics on an unexpected
+/// component type or stride, and returns `None` for data that does not fit,
+/// just as if the primitive had no such accessor.
+fn check_accessors(
+    primitive: &gltf::Primitive,
+    position: &Accessor,
+    buffers: &[gltf::buffer::Data],
+) -> Result<()> {
+    use DataType::{F32, U8, U16, U32};
+    check_accessor(position, Dimensions::Vec3, &[F32], buffers)?;
+    let normal = primitive.get(&Semantic::Normals);
+    let tex_coord = primitive.get(&Semantic::TexCoords(0));
+    for (attribute, dimensions, types) in [
+        (normal, Dimensions::Vec3, &[F32][..]),
+        (tex_coord, Dimensions::Vec2, &[U8, U16, F32]),
+    ] {
+        if let Some(accessor) = attribute {
+            if accessor.count() != position.count() {
+                let problem = format!(
+                    "has {} values for {} vertices",
+                    accessor.count(),
+                    position.count()
+                );
+                return Err(accessor_error(&accessor, &problem));
+            }
+            check_accessor(&accessor, dimensions, types, buffers)?;
+        }
+    }
+    if let Some(indices) = primitive.indices() {
+        check_accessor(&indices, Dimensions::Scalar, &[U8, U16, U32], buffers)?;
+    }
+    Ok(())
+}
+
+/// Check the type of one accessor and that all its values are in the file.
+fn check_accessor(
+    accessor: &Accessor,
+    dimensions: Dimensions,
+    types: &[DataType],
+    buffers: &[gltf::buffer::Data],
+) -> Result<()> {
+    let error = |problem: &str| accessor_error(accessor, problem);
+    if accessor.dimensions() != dimensions || !types.contains(&accessor.data_type()) {
+        return Err(error(&format!(
+            "holds {:?} of {:?}, which does not suit its use",
+            accessor.dimensions(),
+            accessor.data_type()
+        )));
+    }
+    let (count, size) = (accessor.count(), accessor.size());
+    let outside = || error("reaches outside its data");
+    if let Some(view) = accessor.view() {
+        strided(&view, accessor.offset(), count, size, buffers).ok_or_else(outside)?;
+    }
+    let Some(sparse) = accessor.sparse() else {
+        return Ok(());
+    };
+    // Without a view all other values are zero, so nothing in the file limits
+    // their number.
+    let limit = buffers.iter().map(|b| b.len()).sum::<usize>().max(1 << 16);
+    if accessor.view().is_none() && count > limit {
+        return Err(error("declares more zeros than the file has bytes"));
+    }
+    let entries = sparse.count();
+    if entries == 0 || entries > count {
+        return Err(error("has a wrong number of sparse entries"));
+    }
+    let values = sparse.values();
+    strided(&values.view(), values.offset(), entries, size, buffers).ok_or_else(outside)?;
+    let indices = sparse.indices();
+    let size = indices.index_type().size();
+    let (data, stride) =
+        strided(&indices.view(), indices.offset(), entries, size, buffers).ok_or_else(outside)?;
+    // The crate walks through both lists once, so an index out of order would
+    // hide all later ones.
+    let mut smallest = 0;
+    for entry in data.chunks(stride) {
+        let index = entry[..size]
+            .iter()
+            .rev()
+            .fold(0, |value, &byte| value << 8 | byte as usize);
+        if index < smallest || index >= count {
+            return Err(error(
+                "has sparse indices that do not increase or are too large",
+            ));
+        }
+        smallest = index + 1;
+    }
+    Ok(())
+}
+
+/// The bytes from the first to the last of `count` elements in a view, and the
+/// distance between two elements. `None` if they overlap or are not all there.
+fn strided<'a>(
+    view: &gltf::buffer::View,
+    offset: usize,
+    count: usize,
+    size: usize,
+    buffers: &'a [gltf::buffer::Data],
+) -> Option<(&'a [u8], usize)> {
+    let buffer: &[u8] = buffers.get(view.buffer().index())?;
+    let end = view.offset().checked_add(view.length())?;
+    let data = buffer.get(view.offset()..end)?;
+    let stride = view.stride().unwrap_or(size);
+    if stride < size {
+        return None;
+    }
+    let last = count.checked_sub(1)?.checked_mul(stride)?;
+    let end = offset.checked_add(last)?.checked_add(size)?;
+    Some((data.get(offset..end)?, stride))
 }
 
 /// Triangles of a triangle-topology primitive whose vertex sequence (its
@@ -332,6 +564,17 @@ pub fn write_glb<P: AsRef<Path>>(
             "glTF: mesh is too large to write: {} vertices / {} faces exceed the u32 index and \
              accessor-count range of glTF 2.0",
             n_verts, n_faces
+        )));
+    }
+
+    // JSON has no NaN or infinity, and glTF forbids both in the buffers.
+    if let Some(i) = vertices
+        .iter()
+        .position(|v| !v.coords.iter().all(|c| c.is_finite()))
+    {
+        return Err(Error::InvalidInput(format!(
+            "glTF cannot store the non-finite coordinate of vertex {i}: {}",
+            vertices[i]
         )));
     }
 
