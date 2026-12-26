@@ -1,45 +1,13 @@
 //! `recover_pose_from_essential` must return a rotation and the true baseline.
 //!
-//! **This file records two wrong claims of mine, both corrected by measurement,
-//! because the corrections are the actual content.**
+//! With `E = U diag(s, s, 0) V^T` and a quarter turn `W` about the third axis,
+//! the four motions of an essential matrix are `U W V^T` and `U W^T V^T`, each
+//! with `u3` and `-u3`. Both products are rotations, up to a common sign, and
+//! they differ by half a turn about the baseline. An earlier version replaced
+//! `W^T` by `diag(1, -1, -1)`, which gives no solution at all, and refused every
+//! second scene.
 //!
-//! *Claim 1:* `U·Wᵀ·Vᵀ` is "not a rotation at all". Wrong. `Wᵀ ≠ ±W`, but the two
-//! permutations involved sit symmetrically in `U Wᵀ Vᵀ = (U P)(W)(Pᵀ Vᵀ)` and
-//! cancel, leaving a proper rotation: `max ||R Rᵀ − I|| = 1.6e-15`, `min det = 1.0`.
-//!
-//! *Claim 2:* it is a duplicate of `U·W·Vᵀ`. Also wrong, and this one mattered.
-//! The two are complementary:
-//!
-//! ```text
-//! r1 = U·W·V^T    matches R or R^T : 203/400
-//! r2 = U·W^T·V^T  matches R or R^T : 197/400
-//! ```
-//!
-//! Together they cover essentially every input, which is why the original code
-//! worked. Replacing `Wᵀ` with `diag(1,-1,-1)` on the reasoning that the two were
-//! related by negation gives **0/400** recoveries, and cost real answers: three
-//! valid scenes in six were refused with "no valid pose candidate" while the true
-//! pose scored 12/12 on cheirality when substituted by hand.
-//!
-//! (The 203/400 rather than 400/400 is not error: `E` is rank 2 with two *equal*
-//! singular values, so its SVD is degenerate and the rotation is recovered only up
-//! to the `R <-> R^T` ambiguity. Cheirality resolves it.)
-//!
-//! What is genuinely wrong here, and what these tests pin:
-//!
-//! - The candidate set was never checked against `E = [t]_× R`. It now is, each
-//!   candidate verified directly — the property that actually matters.
-//! - That check must accept **both signs**: `E` and `-E` describe the same
-//!   epipolar geometry, and measured over 400 random `(R, t)` the relative
-//!   residual of `|[t]_×R − E|` reaches 2.0 — exactly `|−E − E|/|E|`. Checking one
-//!   sign rejects every candidate.
-//! - Non-rotation and non-unit-translation candidates are dropped before the
-//!   cheirality test, because `Pose::new` converts its rotation through
-//!   `from_matrix_unchecked`, which accepts a reflection and mis-scales anything
-//!   non-orthonormal — so a bad candidate would score looking entirely plausible.
-//!
-//! Why the original suite missed even the duplication: `recover_pose_from_essential_*`
-//! assert only `dir_dot > 0.9` against a synthetic `t` they supply themselves.
+//! The scale of the matrix is tested in `recover_pose_scale.rs`.
 
 use cv_calib3d::{essential_from_extrinsics, recover_pose_from_essential};
 use cv_core::{CameraIntrinsics, Pose};
@@ -122,18 +90,12 @@ fn correspondences(
     (p1, p2)
 }
 
-/// Angular distance to `want`, folding the `R -> R^T` ambiguity that a single
-/// view pair genuinely cannot resolve.
+/// Angle in degrees of the rotation from `want` to `m`.
 fn angle_to(m: &Matrix3<f64>, want: &Matrix3<f64>) -> f64 {
-    let mut a = (want.transpose() * m)
-        .trace()
-        .clamp(-1.0, 1.0)
-        .acos()
-        .to_degrees();
-    if a > 90.0 {
-        a = 180.0 - a;
-    }
-    a
+    let turn = nalgebra::Rotation3::from_matrix_unchecked(want.transpose() * m);
+    nalgebra::UnitQuaternion::from_rotation_matrix(&turn)
+        .angle()
+        .to_degrees()
 }
 
 /// The returned rotation must be a proper rotation, and the translation must
@@ -252,8 +214,7 @@ fn control_projecting_with_the_true_pose_lands_on_the_observed_pixels() {
     );
 }
 
-/// Both baseline signs must be *rigid* transforms. The old code's four
-/// candidates included two that were not rotations at all.
+/// The rotation must be a rigid transform.
 #[test]
 fn both_baseline_signs_are_rigid_transforms() {
     let k = intrinsics();

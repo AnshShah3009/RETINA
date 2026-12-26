@@ -1089,7 +1089,7 @@ fn find_essential_matrix<'py>(
 /// Find the motion between two images from their essential matrix, `cv2.recoverPose`.
 ///
 /// Args:
-///     essential: (3, 3) float64 from `find_essential_matrix`.
+///     essential: (3, 3) float64 from `find_essential_matrix`. Its scale does not matter.
 ///     points1, points2: (N, 2) float32 or float64 matching pixels, at least 5: the inliers.
 ///         They decide which of the four possible motions puts the scene before both cameras.
 ///     camera_matrix: (3, 3) float64 pinhole matrix [[fx, 0, cx], [0, fy, cy], [0, 0, 1]].
