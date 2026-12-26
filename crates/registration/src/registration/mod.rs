@@ -62,6 +62,12 @@ impl SimpleNN {
         (d2.sqrt() < distance).then_some((index, d2))
     }
 
+    /// The points within `radius`, with their indices.
+    pub(crate) fn within(&self, query: &Point3<f32>, radius: f32) -> Vec<(Point3<f32>, usize)> {
+        let found = self.tree.search_radius(query, radius);
+        found.into_iter().map(|(p, i, _)| (p, i)).collect()
+    }
+
     /// Up to `k` nearest neighbours, closest first, as `(point, index, dist_sq)`.
     pub(crate) fn k_nearest(
         &self,
