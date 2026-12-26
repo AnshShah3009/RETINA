@@ -30,12 +30,12 @@ use crate::aruco::{
     payload_distance_to_id, tensor_to_gray,
 };
 use cv_calib3d::{
-    SubpixCriteria, corner_subpix_with, project_points_with_distortion, solve_dlt_homography,
-    solve_pnp_refine, undistort_points,
+    SubpixCriteria, corner_subpix_with, hartley_normalize, project_points_with_distortion,
+    solve_dlt_homography, solve_pnp_refine, undistort_points,
 };
 use cv_core::{CameraIntrinsics, CpuTensor, Distortion, Error, Float, Pose, Result};
 use image::GrayImage;
-use nalgebra::{Matrix3, Point2, Point3, Vector3};
+use nalgebra::{Matrix3, Point2, Point3, SMatrix, SVector, Vector3};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -846,117 +846,207 @@ fn consistent_markers(
         return markers.to_vec();
     }
     let marker_obj = board.marker_object_points();
-    // Image corners, undistorted (still in pixels) when a camera is known
-    // so the board-to-image map is a homography.
-    let image_pts: Vec<[[f64; 2]; 4]> = markers
-        .iter()
-        .map(|m| {
-            let raw = m.corners.map(|(x, y)| [x, y]);
-            let Some(cam) = camera else { return raw };
-            let pts = m.corners.map(|(x, y)| Point2::new(x, y));
-            match undistort_points(&pts, &cam.intrinsics, &cam.distortion) {
-                Ok(u) => [0, 1, 2, 3].map(|k| [u[k].x, u[k].y]),
-                Err(_) => raw,
-            }
-        })
-        .collect();
-    let obj_pts: Vec<[[f64; 2]; 4]> = markers
-        .iter()
-        .map(|m| marker_obj[m.id].map(|p| [p.x, p.y]))
-        .collect();
+    let corners = MarkerCorners {
+        ids: markers.iter().map(|m| m.id).collect(),
+        board: markers
+            .iter()
+            .map(|m| marker_obj[m.id].map(|p| [p.x, p.y]))
+            .collect(),
+        // Undistorted (still in pixels) when a camera is known, so the
+        // board-to-image map is a homography.
+        image: markers
+            .iter()
+            .map(|m| {
+                let raw = m.corners.map(|(x, y)| [x, y]);
+                let Some(cam) = camera else { return raw };
+                let pts = m.corners.map(|(x, y)| Point2::new(x, y));
+                match undistort_points(&pts, &cam.intrinsics, &cam.distortion) {
+                    Ok(u) => [0, 1, 2, 3].map(|k| [u[k].x, u[k].y]),
+                    Err(_) => raw,
+                }
+            })
+            .collect(),
+    };
     // Half the smallest centre distance between two marker cells, as a
     // fraction of the marker side.
     let tolerance = std::f64::consts::FRAC_1_SQRT_2 * board.square_length / board.marker_length;
 
+    let equations = BoardEquations::new(&corners);
+    let judge = |i: usize, alive: &[usize]| {
+        let near = corners.nearest(i, alive);
+        let miss = corners.miss_from_neighbours(i, &near, tolerance);
+        (near, miss)
+    };
     let mut alive: Vec<usize> = (0..markers.len()).collect();
+    let mut judged: Vec<_> = alive.par_iter().map(|&i| judge(i, &alive)).collect();
     while alive.len() >= CONSISTENCY_MIN_MARKERS {
+        let of_all = equations.as_ref().map(|all| all.sum(alive.iter().copied()));
+        // A neighbour may be the culprit, and far extrapolation from a few
+        // noisy markers is poor, so the homography of all others has a say.
         let errors: Vec<f64> = alive
             .par_iter()
-            .map(|&i| {
-                let mut others: Vec<usize> = alive
-                    .iter()
-                    .copied()
-                    .filter(|&j| markers[j].id != markers[i].id)
-                    .collect();
-                others.sort_by(|&a, &b| {
-                    let distance = |j: usize| {
-                        let (p, q) = (obj_pts[i][0], obj_pts[j][0]);
-                        (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)
-                    };
-                    distance(a).total_cmp(&distance(b))
-                });
-                contradiction(i, &others, &obj_pts, &image_pts, tolerance)
+            .map(|&i| match judged[i].1 {
+                Some(miss) if miss <= tolerance => miss,
+                miss => {
+                    let copies = alive
+                        .iter()
+                        .copied()
+                        .filter(|&j| corners.ids[j] == corners.ids[i]);
+                    let from_all = equations
+                        .as_ref()
+                        .zip(of_all)
+                        .map(|(e, of_all)| corners.miss(i, &e.homography(of_all - e.sum(copies))));
+                    miss.into_iter()
+                        .chain(from_all)
+                        .reduce(f64::min)
+                        .unwrap_or(0.0)
+                }
             })
             .collect();
         let worst = (0..alive.len()).fold(0, |w, k| if errors[k] > errors[w] { k } else { w });
         if errors[worst] <= tolerance {
             break;
         }
-        alive.remove(worst);
+        let dropped = alive.remove(worst);
+        let bereft: Vec<usize> = alive
+            .iter()
+            .copied()
+            .filter(|&i| judged[i].0.contains(&dropped))
+            .collect();
+        let again: Vec<_> = bereft.par_iter().map(|&i| judge(i, &alive)).collect();
+        for (i, judgement) in bereft.into_iter().zip(again) {
+            judged[i] = judgement;
+        }
     }
     alive.iter().map(|&i| markers[i].clone()).collect()
 }
 
-/// How far marker `i` lies from where the `others`, nearest first on the
-/// board, predict it: the mean corner error as a fraction of the marker's
-/// side. 0 when nothing can be said.
-///
-/// The prediction is the homography of the nearest few. When that contradicts
-/// the marker, the culprit may be one of them, so each is left out in turn, and
-/// the homography of all others is tried as well (far extrapolation from a few
-/// noisy markers is poor); the smallest error counts.
-fn contradiction(
-    i: usize,
-    others: &[usize],
-    obj_pts: &[[[f64; 2]; 4]],
-    image_pts: &[[[f64; 2]; 4]],
-    tolerance: f64,
-) -> f64 {
-    if others.len() + 1 < CONSISTENCY_MIN_MARKERS {
-        return 0.0;
+/// The corners of detected markers on the board and in the image.
+struct MarkerCorners {
+    /// Position of each marker in the board's marker list.
+    ids: Vec<usize>,
+    board: Vec<[[f64; 2]; 4]>,
+    image: Vec<[[f64; 2]; 4]>,
+}
+
+impl MarkerCorners {
+    /// The few of the `alive` markers nearest to marker `i` on the board,
+    /// without the copies of itself.
+    fn nearest(&self, i: usize, alive: &[usize]) -> Vec<usize> {
+        let distance = |j: usize| {
+            let (p, q) = (self.board[i][0], self.board[j][0]);
+            (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)
+        };
+        let mut others: Vec<usize> = alive
+            .iter()
+            .copied()
+            .filter(|&j| self.ids[j] != self.ids[i])
+            .collect();
+        others.sort_by(|&a, &b| distance(a).total_cmp(&distance(b)));
+        others.truncate(CONSISTENCY_NEIGHBOURS);
+        others
     }
-    let seen = &image_pts[i];
-    let side = (0..4)
-        .map(|k| {
-            let (a, b) = (seen[k], seen[(k + 1) % 4]);
-            (a[0] - b[0]).hypot(a[1] - b[1])
-        })
-        .sum::<f64>()
-        / 4.0;
-    if !side.is_finite() || side <= 0.0 {
-        return 0.0;
-    }
-    let error = |from: &mut dyn Iterator<Item = usize>| -> Option<f64> {
-        let (src, dst): (Vec<[f64; 2]>, Vec<[f64; 2]>) = from
-            .flat_map(|j| obj_pts[j].into_iter().zip(image_pts[j]))
-            .unzip();
-        let h = solve_dlt_homography(&src, &dst)?;
-        let miss = (0..4)
-            .map(|k| match apply_homography(&h, obj_pts[i][k]) {
+
+    /// How far marker `i` lies from where a homography from the board to the
+    /// image puts it: the mean corner error as a fraction of the marker's
+    /// side. 0 for a marker without a size.
+    fn miss(&self, i: usize, h: &Matrix3<f64>) -> f64 {
+        let seen = &self.image[i];
+        let perimeter: f64 = (0..4)
+            .map(|k| {
+                let (a, b) = (seen[k], seen[(k + 1) % 4]);
+                (a[0] - b[0]).hypot(a[1] - b[1])
+            })
+            .sum();
+        if !perimeter.is_finite() || perimeter <= 0.0 {
+            return 0.0;
+        }
+        let miss: f64 = (0..4)
+            .map(|k| match apply_homography(h, self.board[i][k]) {
                 Some(p) => (p[0] - seen[k][0]).hypot(p[1] - seen[k][1]),
                 None => f64::INFINITY,
             })
-            .sum::<f64>();
-        Some(miss / 4.0 / side)
-    };
-    let near = &others[..others.len().min(CONSISTENCY_NEIGHBOURS)];
-    let mut best = error(&mut near.iter().copied());
-    let accepted = |e: Option<f64>| e.is_some_and(|e| e <= tolerance);
-    for skip in 0..=near.len() {
-        if accepted(best) {
-            break;
-        }
-        let next = match near.get(skip) {
-            Some(&left_out) => error(&mut near.iter().copied().filter(|&j| j != left_out)),
-            None if others.len() > near.len() => error(&mut others.iter().copied()),
-            None => None,
-        };
-        best = match (best, next) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+            .sum();
+        miss / perimeter
     }
-    best.unwrap_or(0.0)
+
+    /// [`miss`](Self::miss) of marker `i` from the homography of its
+    /// neighbours. When that is above the tolerance, the culprit may be one of
+    /// them, so each is left out in turn and the smallest miss counts. `None`
+    /// when they determine no homography, 0 when there are too few of them.
+    fn miss_from_neighbours(&self, i: usize, near: &[usize], tolerance: f64) -> Option<f64> {
+        if near.len() + 1 < CONSISTENCY_MIN_MARKERS {
+            return Some(0.0);
+        }
+        let miss = |left_out: Option<usize>| {
+            let (src, dst): (Vec<[f64; 2]>, Vec<[f64; 2]>) = near
+                .iter()
+                .filter(|&&j| Some(j) != left_out)
+                .flat_map(|&j| self.board[j].into_iter().zip(self.image[j]))
+                .unzip();
+            Some(self.miss(i, &solve_dlt_homography(&src, &dst)?))
+        };
+        let mut best = miss(None);
+        for &j in near {
+            if best.is_some_and(|best| best <= tolerance) {
+                break;
+            }
+            best = best.into_iter().chain(miss(Some(j))).reduce(f64::min);
+        }
+        best
+    }
+}
+
+/// The normal equations of the homography from the board to the image, one
+/// 9x9 matrix per marker. Leaving a marker out of the homography of all takes
+/// a subtraction and an eigenvector then, whatever the size of the board.
+struct BoardEquations {
+    of_marker: Vec<Matrix9>,
+    normalize_board: Matrix3<f64>,
+    denormalize_image: Matrix3<f64>,
+}
+
+type Matrix9 = SMatrix<f64, 9, 9>;
+
+impl BoardEquations {
+    fn new(corners: &MarkerCorners) -> Option<Self> {
+        let (normalize_board, board) = hartley_normalize(corners.board.as_flattened())?;
+        let (normalize_image, image) = hartley_normalize(corners.image.as_flattened())?;
+        let of_marker = board
+            .chunks_exact(4)
+            .zip(image.chunks_exact(4))
+            .map(|(board, image)| {
+                board
+                    .iter()
+                    .zip(image)
+                    .map(|(&[x, y], &[u, v])| {
+                        let of_u = SVector::from([-x, -y, -1.0, 0.0, 0.0, 0.0, u * x, u * y, u]);
+                        let of_v = SVector::from([0.0, 0.0, 0.0, -x, -y, -1.0, v * x, v * y, v]);
+                        of_u * of_u.transpose() + of_v * of_v.transpose()
+                    })
+                    .sum()
+            })
+            .collect();
+        Some(Self {
+            of_marker,
+            normalize_board,
+            denormalize_image: normalize_image.try_inverse()?,
+        })
+    }
+
+    /// The equations of several markers together.
+    fn sum(&self, markers: impl IntoIterator<Item = usize>) -> Matrix9 {
+        markers.into_iter().map(|j| self.of_marker[j]).sum()
+    }
+
+    /// The least-squares solution of summed equations: the eigenvector of the
+    /// smallest eigenvalue.
+    fn homography(&self, equations: Matrix9) -> Matrix3<f64> {
+        let eigen = equations.symmetric_eigen();
+        let h = eigen.eigenvectors.column(eigen.eigenvalues.imin());
+        let h = Matrix3::from_row_slice(h.clone_owned().as_slice());
+        self.denormalize_image * h * self.normalize_board
+    }
 }
 
 /// Homography mapping a marker's four board-plane corners to its image
@@ -1539,6 +1629,50 @@ mod tests {
             let ids: Vec<usize> = kept.iter().map(|m| m.id).collect();
             let expected: Vec<usize> = (0..62).filter(|id| ![0, 7].contains(id)).collect();
             assert_eq!(ids, expected, "f {f}");
+        }
+    }
+
+    /// Under a pure homography, a marker moved by `d` is missed by exactly `d`,
+    /// from its neighbours and from the equations of all other markers.
+    #[test]
+    fn a_shifted_marker_is_missed_by_its_shift() {
+        let board = CharucoBoard::new(10, 7, 0.03, 0.02, ArucoDictionary::Dict5x5_250);
+        let project = |p: Point3<f64>| {
+            let w = 1.0 + 0.9 * p.x - 0.6 * p.y;
+            [
+                (900.0 * p.x + 150.0 * p.y + 300.0) / w,
+                (1100.0 * p.y - 80.0 * p.x + 200.0) / w,
+            ]
+        };
+        let objects = board.marker_object_points();
+        let mut corners = MarkerCorners {
+            ids: (0..objects.len()).collect(),
+            board: objects.iter().map(|m| m.map(|p| [p.x, p.y])).collect(),
+            image: objects.iter().map(|m| m.map(project)).collect(),
+        };
+        let all: Vec<usize> = (0..objects.len()).collect();
+        for i in [0, 17, 34] {
+            let exact = corners.image[i];
+            let side = (0..4)
+                .map(|k| nalgebra::distance(&exact[k].into(), &exact[(k + 1) % 4].into()))
+                .sum::<f64>()
+                / 4.0;
+            for (dx, dy) in [(0.0, 0.0), (3.0, -4.0), (300.0, 400.0)] {
+                corners.image[i] = exact.map(|[x, y]| [x + dx, y + dy]);
+                let shift = f64::hypot(dx, dy) / side;
+                let near = corners.nearest(i, &all);
+                assert_eq!(near.len(), CONSISTENCY_NEIGHBOURS);
+                let local = corners.miss_from_neighbours(i, &near, 0.0).unwrap();
+                assert!((local - shift).abs() < 1e-8, "marker {i}: {local}, {shift}");
+                let equations = BoardEquations::new(&corners).unwrap();
+                let others = equations.sum(all.iter().copied().filter(|&j| j != i));
+                let global = corners.miss(i, &equations.homography(others));
+                assert!(
+                    (global - shift).abs() < 1e-8,
+                    "marker {i}: {global}, {shift}"
+                );
+            }
+            corners.image[i] = exact;
         }
     }
 
