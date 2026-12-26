@@ -10,7 +10,9 @@
 pub mod alpha_shapes;
 pub mod ball_pivoting;
 pub mod delaunay;
+mod grid;
 pub mod marching_cubes;
+mod multigrid;
 pub mod poisson;
 
 pub use alpha_shapes::*;
@@ -52,15 +54,13 @@ pub fn create_sphere_point_cloud(
     radius: f32,
     num_points: usize,
 ) -> PointCloud {
-    let _rng = rand::rng();
-
     let mut points = Vec::with_capacity(num_points);
     let mut normals = Vec::with_capacity(num_points);
 
     let phi = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
 
     for i in 0..num_points {
-        let y = 1.0 - (i as f32 / (num_points - 1).max(1) as f32) * 2.0;
+        let y = 1.0 - (i as f32 / num_points.saturating_sub(1).max(1) as f32) * 2.0;
         let radius_at_y = (1.0 - y * y).max(0.0).sqrt();
         let theta = phi * i as f32;
 
@@ -82,14 +82,16 @@ pub fn create_sphere_point_cloud(
 }
 
 /// Create a simple plane point cloud for testing
+///
+/// The points are random but the same in every call.
 pub fn create_plane_point_cloud(
     origin: Point3<f32>,
     normal: Vector3<f32>,
     size: f32,
     num_points: usize,
 ) -> PointCloud {
-    use rand::RngExt;
-    let mut rng = rand::rng();
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    let mut rng = StdRng::seed_from_u64(0);
 
     let up = if normal.z.abs() < 0.9 {
         Vector3::new(0.0, 0.0, 1.0)
@@ -103,8 +105,8 @@ pub fn create_plane_point_cloud(
     let mut normals = Vec::with_capacity(num_points);
 
     for _ in 0..num_points {
-        let u = rng.random_range(-size..size);
-        let v = rng.random_range(-size..size);
+        let u = size * (2.0 * rng.random::<f32>() - 1.0);
+        let v = size * (2.0 * rng.random::<f32>() - 1.0);
 
         let point = origin + right * u + up * v;
         points.push(point);
@@ -154,6 +156,8 @@ mod tests {
         let normal = Vector3::new(0.0, 0.0, 1.0);
         let cloud = create_plane_point_cloud(Point3::origin(), normal, 1.0, 50);
         assert_eq!(cloud.points.len(), 50);
+        let again = create_plane_point_cloud(Point3::origin(), normal, 1.0, 50);
+        assert_eq!(cloud.points, again.points);
     }
 
     #[test]

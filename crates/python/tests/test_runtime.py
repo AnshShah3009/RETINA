@@ -133,3 +133,44 @@ def test_processes_share_the_memory_coordinator():
         for leftover in (f"/dev/shm/{name}", f"/dev/shm/{name}.lock"):
             if os.path.exists(leftover):
                 os.unlink(leftover)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses POSIX shared memory")
+def test_a_process_that_ends_gives_its_memory_back():
+    name = f"cv_native_test_{uuid.uuid4().hex[:12]}"
+    region = f"/dev/shm/{name}"
+    script = (
+        "from cv_native import runtime\n"
+        "runtime.mock_init_device(3, {total})\n"
+        "runtime.reserve_device(3, 900)\n"
+        "print(runtime.device_memory()[-1].total_mb)\n"
+    )
+    try:
+        for total in (1000, 2000):
+            done = subprocess.run(
+                [sys.executable, "-c", script.format(total=total)],
+                env={**os.environ, "CV_RUNTIME_SHM": name},
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert done.returncode == 0, done.stderr
+            assert done.stdout.split() == [str(total)]
+            assert not os.path.exists(region)
+    finally:
+        if os.path.exists(region):
+            os.unlink(region)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses POSIX shared memory")
+def test_the_reason_for_a_missing_coordinator_is_named():
+    script = "from cv_native import runtime; runtime.reserve_device(3, 10)"
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "CV_RUNTIME_SHM": "no/such/dir"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert "RuntimeError" in done.stderr
+    assert "no/such/dir" in done.stderr

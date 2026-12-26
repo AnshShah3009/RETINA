@@ -7,6 +7,7 @@ use cv_core::Result;
 use cv_core::{CameraIntrinsics, Pose};
 use image::GrayImage;
 use nalgebra::{Matrix3, Vector3};
+use rayon::prelude::*;
 
 /// Stereo rectification result
 #[derive(Debug, Clone)]
@@ -257,96 +258,113 @@ fn sample_constant_border(img: &GrayImage, x: i64, y: i64) -> f32 {
     }
 }
 
-/// Check if stereo pair is properly rectified
+/// By how many rows a stereo pair misses being rectified: the median over the image.
+///
+/// Compares blocks of the left image, at eight places in each of `num_checks`
+/// rows, with the right image at up to 8 rows above and below and 64 columns to
+/// either side. 0 means that matches lie on the same row; the horizontal
+/// distance is the disparity and does not matter. Errors of more than 8 rows
+/// come out wrong.
+///
+/// Infinite if nothing can be compared: blocks in which the rows look alike and
+/// blocks without a good match do not count.
+///
+/// ```
+/// use cv_calib3d::stereo_matching::check_rectification_quality;
+/// use image::{GrayImage, Luma};
+///
+/// let view = |dx: u32, dy: u32| GrayImage::from_fn(200, 100, |x, y| {
+///     let (x, y) = (f64::from(x + dx), f64::from(y + dy));
+///     Luma([(128.0 + 60.0 * (0.3 * x + 0.2 * y).sin() + 60.0 * (0.4 * y).cos()) as u8])
+/// });
+/// assert_eq!(check_rectification_quality(&view(0, 0), &view(5, 0), 6), 0.0);
+/// assert_eq!(check_rectification_quality(&view(0, 0), &view(5, 2), 6), 2.0);
+/// ```
 pub fn check_rectification_quality(left: &GrayImage, right: &GrayImage, num_checks: usize) -> f64 {
-    let height = left.height();
-    let mut total_offset = 0.0;
-    let mut valid_checks = 0;
-
-    // Sample horizontal lines and check vertical alignment
-    for i in 0..num_checks {
-        let y = ((i as f64 / num_checks as f64) * height as f64) as u32;
-
-        // Find best horizontal alignment using correlation
-        let offset = find_best_horizontal_offset(left, right, y);
-
-        if let Some(off) = offset {
-            total_offset += off.abs();
-            valid_checks += 1;
-        }
+    const PLACES: usize = 8;
+    let (width, height) = (left.width() as usize, left.height() as usize);
+    if num_checks == 0 || width < BLOCK || height < BLOCK {
+        return f64::INFINITY;
     }
-
-    if valid_checks > 0 {
-        total_offset / valid_checks as f64
-    } else {
-        f64::INFINITY
+    let num_checks = num_checks.min(height - BLOCK + 1);
+    // The first and the last block touch the border.
+    let spread = |i: usize, n: usize, length: usize| i * (length - BLOCK) / (n - 1).max(1);
+    let mut errors: Vec<f64> = (0..num_checks * PLACES)
+        .into_par_iter()
+        .filter_map(|i| {
+            let x = spread(i % PLACES, PLACES, width);
+            let y = spread(i / PLACES, num_checks, height);
+            row_error(left, right, x, y)
+        })
+        .collect();
+    if errors.is_empty() {
+        return f64::INFINITY;
     }
+    // Not the mean: a block whose counterpart the right camera does not see may
+    // resemble another one anywhere.
+    errors.sort_by(f64::total_cmp);
+    0.5 * (errors[(errors.len() - 1) / 2] + errors[errors.len() / 2])
 }
 
-/// Find best horizontal offset between left and right scanlines
-fn find_best_horizontal_offset(left: &GrayImage, right: &GrayImage, y: u32) -> Option<f64> {
-    let width = left.width();
-    let max_offset = 50i32;
+/// Side of the blocks that [`check_rectification_quality`] compares.
+const BLOCK: usize = 15;
 
-    let mut best_offset = 0;
-    let mut best_correlation = f64::NEG_INFINITY;
-
-    for offset in -max_offset..=max_offset {
-        let mut correlation = 0.0;
-        let mut count = 0;
-
-        for x in max_offset..(width as i32 - max_offset) {
-            let lx = x as u32;
-            let rx = (x + offset) as u32;
-
-            if rx < right.width() && y < right.height() {
-                let left_val = left.get_pixel(lx, y)[0] as f64 / 255.0;
-                let right_val = right.get_pixel(rx, y)[0] as f64 / 255.0;
-
-                correlation += left_val * right_val;
-                count += 1;
-            }
+/// The grey levels of a block less their mean, and the root of the sum of their squares.
+fn centered_block(img: &GrayImage, x: usize, y: usize) -> ([f64; BLOCK * BLOCK], f64) {
+    let (width, data) = (img.width() as usize, img.as_raw());
+    let mut block = [0.0; BLOCK * BLOCK];
+    for (row, out) in block.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
+        let start = (y + row) * width + x;
+        for (out, &v) in out.iter_mut().zip(&data[start..start + BLOCK]) {
+            *out = f64::from(v);
         }
+    }
+    let mean = block.iter().sum::<f64>() / block.len() as f64;
+    block.iter_mut().for_each(|v| *v -= mean);
+    let norm = block.iter().map(|v| v * v).sum::<f64>().sqrt();
+    (block, norm)
+}
 
-        if count > 0 {
-            let avg_correlation = correlation / count as f64;
-            if avg_correlation > best_correlation {
-                best_correlation = avg_correlation;
-                best_offset = offset;
+/// How many rows the best match of the block at (`x`, `y`) of the left image is away in the
+/// right one.
+fn row_error(left: &GrayImage, right: &GrayImage, x: usize, y: usize) -> Option<f64> {
+    /// Least standard deviation of a block, and least mean difference between its rows.
+    const TEXTURE: f64 = 2.0;
+    const GOOD: f64 = 0.8;
+    let (block, norm) = centered_block(left, x, y);
+    let below = block[BLOCK..].iter().zip(&block);
+    let differ = below.map(|(a, b)| (a - b).abs()).sum::<f64>() / (BLOCK * (BLOCK - 1)) as f64;
+    if norm < TEXTURE * BLOCK as f64 || differ < TEXTURE {
+        return None;
+    }
+    let inside = |at: i64, length: u32| (0..=i64::from(length) - BLOCK as i64).contains(&at);
+    let mut best = (GOOD, None);
+    // Near rows first, which win a tie.
+    for distance in 0..=8i64 {
+        for v in [y as i64 - distance, y as i64 + distance] {
+            for u in x as i64 - 64..=x as i64 + 64 {
+                if !inside(u, right.width()) || !inside(v, right.height()) {
+                    continue;
+                }
+                let (other, other_norm) = centered_block(right, u as usize, v as usize);
+                if other_norm < TEXTURE * BLOCK as f64 {
+                    continue;
+                }
+                let product: f64 = block.iter().zip(&other).map(|(a, b)| a * b).sum();
+                let correlation = product / (norm * other_norm);
+                if correlation > best.0 {
+                    best = (correlation, Some(distance as f64));
+                }
             }
         }
     }
-
-    if best_correlation > 0.5 {
-        Some(best_offset as f64)
-    } else {
-        None
-    }
+    best.1
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::Luma;
-
-    fn create_test_images() -> (GrayImage, GrayImage) {
-        let width = 100u32;
-        let height = 100u32;
-
-        let mut left = GrayImage::new(width, height);
-        let mut right = GrayImage::new(width, height);
-
-        // Create identical images
-        for y in 0..height {
-            for x in 0..width {
-                let val = ((x + y) % 256) as u8;
-                left.put_pixel(x, y, Luma([val]));
-                right.put_pixel(x, y, Luma([val]));
-            }
-        }
-
-        (left, right)
-    }
 
     #[test]
     fn remap_linear_half_up_and_negative_sample_uses_border() {
@@ -378,16 +396,42 @@ mod tests {
         assert!(val > 120 && val < 140, "Center should be around 127");
     }
 
+    /// A texture of waves, moved right by `dx` and down by `dy`.
+    fn waves(dx: f64, dy: f64) -> GrayImage {
+        GrayImage::from_fn(300, 120, |x, y| {
+            let (x, y) = (f64::from(x) - dx, f64::from(y) - dy);
+            let sum = 40.0 * (0.23 * x + 0.31 * y).sin()
+                + 40.0 * (0.17 * x - 0.39 * y + 1.0).sin()
+                + 30.0 * (0.41 * x + 0.12 * y + 2.0).sin();
+            Luma([(128.5 + sum) as u8])
+        })
+    }
+
     #[test]
-    fn test_rectification_quality() {
-        let (left, right) = create_test_images();
+    fn rectification_quality_is_the_error_between_the_rows() {
+        let left = waves(0.0, 0.0);
+        let quality = |right: &GrayImage| check_rectification_quality(&left, right, 10);
+        assert_eq!(quality(&left), 0.0);
+        // A disparity is no error.
+        assert_eq!(quality(&waves(-20.0, 0.0)), 0.0);
+        assert_eq!(quality(&waves(-20.0, 3.0)), 3.0);
+        assert_eq!(quality(&waves(12.0, -5.0)), 5.0);
+        // Neither is another exposure.
+        let darker = GrayImage::from_fn(300, 120, |x, y| Luma([left.get_pixel(x, y)[0] / 2 + 20]));
+        assert_eq!(quality(&darker), 0.0);
+    }
 
-        // Identical images should have 0 offset
-        let quality = check_rectification_quality(&left, &right, 10);
-
-        println!("Rectification quality (avg offset): {}", quality);
-        // If no good matches found, quality is inf - this is ok for gradient pattern
-        // Just verify the function runs without panicking
+    #[test]
+    fn rectification_quality_needs_rows_that_differ() {
+        let flat = GrayImage::from_pixel(300, 50, Luma([200]));
+        let ramp = GrayImage::from_fn(300, 50, |x, _| Luma([(140.0 + 0.35 * f64::from(x)) as u8]));
+        for image in [&flat, &ramp, &GrayImage::new(5, 5), &GrayImage::new(0, 0)] {
+            assert_eq!(check_rectification_quality(image, image, 10), f64::INFINITY);
+        }
+        assert_eq!(
+            check_rectification_quality(&waves(0.0, 0.0), &waves(0.0, 0.0), 0),
+            f64::INFINITY
+        );
     }
 
     #[test]

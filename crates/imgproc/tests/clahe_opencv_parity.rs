@@ -80,6 +80,40 @@ fn random_non_divisible_matches_opencv() {
     );
 }
 
+/// OpenCV pads both sides as soon as one of them is not a multiple of the
+/// grid, so a divisible side grows by a whole grid count. Every other case
+/// here has two divisible sides or none.
+#[test]
+fn one_divisible_side_matches_opencv() {
+    // cv2 5.1, createCLAHE(2, (2, 2)).apply(a) with a[y][x] = (7x + 13y) % 256.
+    let ramp = |w, h| GrayImage::from_fn(w, h, |x, y| image::Luma([(7 * x + 13 * y) as u8]));
+    let wide = clahe(&ramp(9, 8), 2.0, (2, 2));
+    assert_eq!(wide.as_raw()[..9], [10, 20, 41, 56, 67, 66, 65, 62, 82]);
+    assert_eq!(
+        wide.as_raw()[63..],
+        [126, 154, 181, 190, 184, 185, 191, 200, 207]
+    );
+    let tall = clahe(&ramp(8, 9), 2.0, (2, 2));
+    assert_eq!(tall.as_raw()[..8], [10, 20, 41, 56, 70, 72, 72, 71]);
+    assert_eq!(
+        tall.as_raw()[64..],
+        [153, 184, 204, 214, 207, 204, 206, 217]
+    );
+
+    // A KITTI frame: 376 is a multiple of 8, 1241 is not. FNV-1a digest of
+    // createCLAHE(2, (8, 8)).apply(a).
+    let kitti = GrayImage::from_fn(1241, 376, |x, y| {
+        image::Luma([(x * x / 97 + y * y / 53 + 3 * x) as u8])
+    });
+    let digest = clahe(&kitti, 2.0, (8, 8))
+        .as_raw()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, &v| {
+            (hash ^ u64::from(v)).wrapping_mul(0x100_0000_01b3)
+        });
+    assert_eq!(digest, 0x400e_1a97_e56c_982f);
+}
+
 #[test]
 fn clipped_ramp_matches_opencv() {
     check(

@@ -13,7 +13,7 @@ use crate::channels::{Image8, border_value, map_coord};
 use crate::kernels::lanczos_kernel;
 use crate::{BorderMode, Interpolation};
 use fearless_simd::{Level, Simd, dispatch, f32x8, i32x8, prelude::*, u32x8};
-use image::Pixel;
+use image::{Luma, Pixel};
 use rayon::prelude::*;
 
 /// Pixels computed together.
@@ -530,7 +530,19 @@ fn sample_image_at<P: Pixel<Subpixel = u8>>(
         2 => fill::<2, P>(level, src, &mut dst, sampling, coordinates),
         3 => fill::<3, P>(level, src, &mut dst, sampling, coordinates),
         4 => fill::<4, P>(level, src, &mut dst, sampling, coordinates),
-        n => unimplemented!("warping images of {n} channels"),
+        // No type of the `image` crate has more: such pixels are sampled one
+        // channel at a time.
+        n => {
+            for c in 0..usize::from(n) {
+                let plane = src.iter().skip(c).step_by(n.into()).copied().collect();
+                let plane = Image8::<Luma<u8>>::from_raw(src.width(), src.height(), plane)
+                    .expect("one byte per pixel");
+                let plane = sample_image_at(level, &plane, width, height, sampling, coordinates);
+                for (out, &v) in dst.iter_mut().skip(c).step_by(n.into()).zip(plane.iter()) {
+                    *out = v;
+                }
+            }
+        }
     }
     dst
 }
@@ -561,7 +573,7 @@ mod tests {
     use super::*;
     use crate::channels::round_to_u8;
     use crate::kernels::cubic_kernel;
-    use image::{Luma, LumaA, Rgb, Rgba};
+    use image::{LumaA, Rgb, Rgba};
 
     /// One pixel, computed on its own.
     fn reference<const C: usize>(
@@ -716,5 +728,75 @@ mod tests {
             check::<Rgb<u8>, 3>(width, height);
             check::<Rgba<u8>, 4>(width, height);
         }
+    }
+
+    /// `image` has no type of five channels, but its trait is open.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[repr(transparent)]
+    struct Five([u8; 5]);
+
+    impl Pixel for Five {
+        type Subpixel = u8;
+        const CHANNEL_COUNT: u8 = 5;
+        const COLOR_MODEL: &'static str = "FIVE";
+        fn channels(&self) -> &[u8] {
+            &self.0
+        }
+        fn channels_mut(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+        fn channels4(&self) -> (u8, u8, u8, u8) {
+            unreachable!()
+        }
+        fn from_channels(_: u8, _: u8, _: u8, _: u8) -> Self {
+            unreachable!()
+        }
+        fn from_slice(_: &[u8]) -> &Self {
+            unreachable!()
+        }
+        fn from_slice_mut(_: &mut [u8]) -> &mut Self {
+            unreachable!()
+        }
+        fn to_rgb(&self) -> Rgb<u8> {
+            unreachable!()
+        }
+        fn to_rgba(&self) -> Rgba<u8> {
+            unreachable!()
+        }
+        fn to_luma(&self) -> Luma<u8> {
+            unreachable!()
+        }
+        fn to_luma_alpha(&self) -> LumaA<u8> {
+            unreachable!()
+        }
+        fn map<F: FnMut(u8) -> u8>(&self, f: F) -> Self {
+            Five(self.0.map(f))
+        }
+        fn apply<F: FnMut(u8) -> u8>(&mut self, _: F) {
+            unreachable!()
+        }
+        fn map_with_alpha<F: FnMut(u8) -> u8, G: FnMut(u8) -> u8>(&self, _: F, _: G) -> Self {
+            unreachable!()
+        }
+        fn apply_with_alpha<F: FnMut(u8) -> u8, G: FnMut(u8) -> u8>(&mut self, _: F, _: G) {
+            unreachable!()
+        }
+        fn map2<F: FnMut(u8, u8) -> u8>(&self, _: &Self, _: F) -> Self {
+            unreachable!()
+        }
+        fn apply2<F: FnMut(u8, u8) -> u8>(&mut self, _: &Self, _: F) {
+            unreachable!()
+        }
+        fn invert(&mut self) {
+            unreachable!()
+        }
+        fn blend(&mut self, _: &Self) {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn any_number_of_channels() {
+        check::<Five, 5>(37, 29);
     }
 }

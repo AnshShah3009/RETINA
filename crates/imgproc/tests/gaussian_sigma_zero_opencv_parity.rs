@@ -122,6 +122,18 @@ fn zero_sigma_without_a_size_returns_the_image() {
     }
 }
 
+/// `sigma^2` underflows to 0. The taps were NaN and the image black, where
+/// `cv2.GaussianBlur(img, (3, 3), 1e-25)` returns the image.
+#[test]
+fn tiny_sigma_is_the_identity() {
+    for sigma in [1e-25f32, 1e-20, f32::MIN_POSITIVE] {
+        assert_eq!(gaussian_kernel_1d(sigma, 3), [0.0, 1.0, 0.0], "{sigma}");
+        let kernel = gaussian_kernel(sigma, 3).data;
+        assert_eq!(kernel, [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(gaussian_blur(&input(), sigma), input(), "{sigma}");
+    }
+}
+
 const BLUR_5: [[u8; W]; H] = [
     [115, 128, 152, 161, 163, 167, 150, 111, 90],
     [117, 128, 145, 148, 149, 153, 141, 114, 100],

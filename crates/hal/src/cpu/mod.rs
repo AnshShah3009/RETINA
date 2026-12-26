@@ -5,7 +5,6 @@ use crate::context::{
 use crate::{BackendType, Capability, ComputeBackend, DeviceId, QueueId, QueueType, Result};
 use cv_core::{Float, Tensor, TensorShape, storage::Storage};
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicU32, Ordering};
 use wide::*;
 
 pub(crate) mod bilinear;
@@ -22,7 +21,9 @@ pub mod stereo_sad;
 pub mod template_match;
 pub mod utils;
 
-static NEXT_CPU_ID: AtomicU32 = AtomicU32::new(0);
+/// There is one CPU, whatever number of [`CpuBackend`]s a program makes. GPUs
+/// have the ids from 1.
+const CPU_ID: DeviceId = DeviceId(0);
 
 #[derive(Clone, Debug)]
 pub struct CpuBackend {
@@ -49,10 +50,8 @@ impl CpuBackend {
             })
             .unwrap_or_else(rayon::current_num_threads);
 
-        let device_id = DeviceId(NEXT_CPU_ID.fetch_add(1, Ordering::Relaxed));
-
         Some(Self {
-            device_id,
+            device_id: CPU_ID,
             num_threads,
             simd_available: true,
         })

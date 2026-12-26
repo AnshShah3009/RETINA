@@ -10,6 +10,7 @@
 
 use crate::Result;
 use crate::essential::EssentialSolver;
+use crate::robust_fit::samples_needed;
 use cv_core::{CameraIntrinsics, Pose, skew_symmetric};
 use nalgebra::{Matrix3, Point2, Rotation3, SMatrix, SVector, Vector2, Vector3};
 
@@ -154,6 +155,47 @@ pub fn decompose_homography(
     decompose_normalized(&(k_inv * homography * intrinsics.matrix())).ok_or_else(|| {
         cv_core::Error::InvalidInput("decompose_homography: singular or non-finite matrix".into())
     })
+}
+
+/// The motions that put a plane with these points in front of the camera, as
+/// `cv2.filterHomographyDecompByVisibleRefpoints` finds them.
+///
+/// `points` are pixels of the first view that belong to the plane. Of the four
+/// solutions of [`decompose_homography`] one or two remain; they are kept if
+/// every point agrees, so the points must not contain outliers. A motion without
+/// a plane, a pure rotation, stays.
+///
+/// # Errors
+///
+/// `InvalidInput` when the intrinsics are singular.
+///
+/// # Example
+///
+/// ```
+/// use cv_calib3d::two_view::{decompose_homography, visible_homography_motions};
+/// use cv_core::CameraIntrinsics;
+/// use nalgebra::{Matrix3, Point2, Vector3};
+///
+/// let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+/// let motion = Vector3::new(-0.2, 0.0, 0.0) * Vector3::new(0.0, 0.0, 1.0).transpose();
+/// let h = k.matrix() * (Matrix3::identity() + motion) * k.matrix().try_inverse().unwrap();
+/// let corners = [[0.0, 0.0], [639.0, 0.0], [0.0, 479.0], [639.0, 479.0]].map(Point2::from);
+/// let visible = visible_homography_motions(&decompose_homography(&h, &k)?, &corners, &k)?;
+/// assert!(visible.iter().all(|m| m.normal.z > 0.0));
+/// # Ok::<(), cv_core::Error>(())
+/// ```
+pub fn visible_homography_motions(
+    motions: &[HomographyMotion],
+    points: &[Point2<f64>],
+    intrinsics: &CameraIntrinsics,
+) -> Result<Vec<HomographyMotion>> {
+    let to_ray = inverse_intrinsics(intrinsics)?;
+    let sees = |m: &&HomographyMotion| {
+        // The depth of a point is the distance of the plane over `n . ray`.
+        let normal = to_ray.tr_mul(&m.normal);
+        m.normal == Vector3::zeros() || points.iter().all(|p| normal.dot(&p.to_homogeneous()) > 0.0)
+    };
+    Ok(motions.iter().filter(sees).copied().collect())
 }
 
 /// [`decompose_homography`] in normalised coordinates.
@@ -479,7 +521,9 @@ impl Motion {
             for (a, b) in pairs {
                 let (x1, x2) = (a.push(1.0), b.push(1.0));
                 let (value, weight) = epipolar_residual(&e, &x1, &x2);
-                if value * value * weight > threshold {
+                // Also skips the NaN of a match far outside every image.
+                let error = value * value * weight;
+                if error.is_nan() || error > threshold {
                     continue;
                 }
                 // d(x2' [t] R x1).
@@ -599,15 +643,6 @@ fn transfer_inliers(h: &Matrix3<f64>, pairs: &[Pair], threshold: f64) -> Vec<boo
         .collect()
 }
 
-/// Samples needed to draw one free of outliers with the given confidence.
-fn samples_needed(inliers: usize, total: usize, sample: i32, confidence: f64) -> f64 {
-    let clean = (inliers as f64 / total as f64).powi(sample);
-    if clean >= 1.0 {
-        return 1.0;
-    }
-    ((1.0 - confidence.clamp(0.0, 1.0 - 1e-12)).ln() / (1.0 - clean).ln()).max(1.0)
-}
-
 /// Deterministic sampler of distinct indices.
 struct Sampler(u64);
 
@@ -696,7 +731,7 @@ fn ransac_motion(pairs: &[Pair], threshold: f64, config: &TwoViewConfig) -> Opti
             .iter()
             .filter(|&&m| m)
             .count();
-        needed = samples_needed(inliers, n, 5, config.confidence);
+        needed = samples_needed(inliers as f64 / n as f64, 5, config.confidence);
     }
     for (_, e) in &finalists {
         try_model(e);
@@ -745,7 +780,7 @@ fn ransac_homography(
     let mut sampler = Sampler(config.seed ^ 0xd1b5_4a32_d192_ed03);
     let mut best: Option<Matrix3<f64>> = None;
     let mut best_cost = f64::INFINITY;
-    let mut needed = samples_needed(wanted_inliers, n, 4, config.confidence);
+    let mut needed = samples_needed(wanted_inliers as f64 / n as f64, 4, config.confidence);
     let mut iteration = 0usize;
     while (iteration as f64) < needed.min(config.homography_iterations as f64) {
         iteration += 1;
@@ -779,7 +814,11 @@ fn ransac_homography(
             .iter()
             .filter(|&&m| m)
             .count();
-        needed = needed.min(samples_needed(inliers, n, 4, config.confidence));
+        needed = needed.min(samples_needed(
+            inliers as f64 / n as f64,
+            4,
+            config.confidence,
+        ));
     }
     best
 }

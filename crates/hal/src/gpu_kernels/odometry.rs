@@ -1,9 +1,9 @@
 //! GPU RGBD Odometry — iterative Gauss-Newton with analytical Jacobians and SE(3) exp map.
 //!
 //! Each iteration:
-//!   1. Dispatch per-pixel shader to compute 27-element linear system (21 JTJ + 6 JTr)
+//!   1. Dispatch per-pixel shader to compute 29 numbers (21 JTJ + 6 JTr + r² + match count)
 //!   2. GPU parallel reduction to sum across all pixels
-//!   3. Read back 27 floats, assemble 6x6 A and 6-vec b on CPU
+//!   3. Read back the 29 sums, assemble 6x6 A and 6-vec b on CPU
 //!   4. Solve A*delta = -b, apply SE(3) exponential map to update pose
 //!
 //! The Jacobian matches the CPU reference:
@@ -65,6 +65,21 @@ fn exponential_map_se3(delta: &Vector6<f32>) -> Matrix4<f32> {
     transform
 }
 
+/// What the shader writes for every pixel: the upper triangle of `J^T J` (21),
+/// `J^T r` (6), `r²`, and 1 if the pixel has a partner.
+const SUMS: usize = 29;
+
+/// With fewer pairs than this the CPU implementation gives up as well.
+const MIN_PAIRS: f32 = 100.0;
+
+/// Point-to-plane odometry from `source_depth` to `target_depth`.
+///
+/// Returns the pose, the fraction of the source points that have a partner in the
+/// target, and the RMS distance of these points to the plane of their partner.
+///
+/// # Errors
+///
+/// If fewer than 100 points have a partner, or if the GPU fails.
 pub fn compute_odometry(
     ctx: &GpuContext,
     source_depth: &[f32],
@@ -170,8 +185,7 @@ pub fn compute_odometry(
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-    // Per-pixel scratch: 27 floats (21 JTJ upper-tri + 6 JTr)
-    let scratch_size = (num_pixels as u64) * 27 * 4;
+    let scratch_size = (num_pixels * SUMS * 4) as u64;
     let scratch_buf = ctx.get_buffer(
         scratch_size,
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
@@ -184,14 +198,11 @@ pub fn compute_odometry(
     let reduce_shader = include_str!("odometry_reduce.wgsl");
     let reduce_pipeline = ctx.create_compute_pipeline(reduce_shader, "main");
 
-    // ── Step 3: Iterative Gauss-Newton loop ─────────────────────────────
-    let mut transformation = *init_transform;
-    let mut prev_rmse = f32::MAX;
-
-    for _ in 0..max_iterations {
+    // ── Step 3: The sums over all pixels at a pose ──────────────────────
+    let sums_at = |pose: &Matrix4<f32>| -> Result<Vec<f32>> {
         // Upload current pose
         let mut pose_flat = [0.0f32; 16];
-        pose_flat.copy_from_slice(transformation.as_slice());
+        pose_flat.copy_from_slice(pose.as_slice());
         let pose_buf = ctx
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -218,7 +229,7 @@ pub fn compute_odometry(
                 usage: wgpu::BufferUsages::UNIFORM,
             });
 
-        // ── 3a. Per-pixel Jacobian + residual → 27-element linear system ──
+        // ── 3a. Per-pixel Jacobian + residual ──────────────────────────
         let bg0 = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Odom BG0"),
             layout: &odometry_pipeline.get_bind_group_layout(0),
@@ -268,14 +279,14 @@ pub fn compute_odometry(
             1,
         );
 
-        // ── 3b. Parallel reduction to sum the 27-element vectors ──────────
+        // ── 3b. Parallel reduction ──────────────────────────────────────
         let mut current_elements = num_pixels as u32;
         let mut current_input = &scratch_buf;
         let mut owned_buffers: Vec<wgpu::Buffer> = Vec::new();
 
         while current_elements > 1 {
             let workgroups = current_elements.div_ceil(128);
-            let out_size = (workgroups as u64) * 27 * 4;
+            let out_size = (workgroups as usize * SUMS * 4) as u64;
             let out_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Odom Reduction Step"),
                 size: out_size,
@@ -324,229 +335,60 @@ pub fn compute_odometry(
             current_elements = workgroups;
         }
 
-        // ── 3c. Read back final 27 floats ────────────────────────────────
-        let final_data: Vec<f32> =
-            pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
-                ctx.device.clone(),
-                &ctx.queue,
-                current_input,
-                0,
-                27 * 4,
-            ))?;
+        // ── 3c. Read back the sums ──────────────────────────────────────
+        let sums: Vec<f32> = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
+            ctx.device.clone(),
+            &ctx.queue,
+            current_input,
+            0,
+            SUMS * 4,
+        ))?;
+        if sums[28] < MIN_PAIRS {
+            return Err(crate::Error::RuntimeError(format!(
+                "odometry: only {} points have a partner",
+                sums[28]
+            )));
+        }
+        Ok(sums)
+    };
+    let rmse = |sums: &[f32]| (sums[27] / sums[28]).sqrt();
 
-        // ── 3d. Assemble 6x6 A and 6-vec b ───────────────────────────────
+    // ── Step 4: Gauss-Newton ────────────────────────────────────────────
+    let mut transformation = *init_transform;
+    let mut prev_rmse = f32::MAX;
+
+    for _ in 0..max_iterations {
+        let sums = sums_at(&transformation)?;
+
         let mut ata = Matrix6::<f32>::zeros();
-        let mut atb = Vector6::<f32>::zeros();
-
         let mut idx = 0;
         for i in 0..6 {
             for j in i..6 {
-                ata[(i, j)] = final_data[idx];
-                ata[(j, i)] = final_data[idx]; // symmetric
+                ata[(i, j)] = sums[idx];
+                ata[(j, i)] = sums[idx]; // symmetric
                 idx += 1;
             }
         }
-        for i in 0..6 {
-            atb[i] = final_data[idx];
-            idx += 1;
-        }
-
-        // Compute RMSE approximation from the Gauss-Newton JTr residual
-        // Note: this is |J^T r|² not the true RMSE, but it serves as a
-        // valid convergence criterion since both converge together
-        let jtr_norm_sq: f32 = final_data[21..27].iter().map(|&x| x * x).sum::<f32>();
-        let rmse_approx = (jtr_norm_sq / num_pixels as f32).sqrt();
+        let atb = Vector6::from_column_slice(&sums[21..27]);
 
         // Convergence check
-        if (prev_rmse - rmse_approx).abs() < 1e-6 {
+        let rmse = rmse(&sums);
+        if (prev_rmse - rmse).abs() < 1e-6 {
             break;
         }
-        prev_rmse = rmse_approx;
+        prev_rmse = rmse;
 
-        // ── 3e. Solve A * delta = -b ──────────────────────────────────────
-        if let Some(ata_inv) = ata.try_inverse() {
-            let delta = -(ata_inv * atb);
-            let update = exponential_map_se3(&delta);
-            transformation = update * transformation;
-        } else {
+        // Solve A * delta = -b
+        let Some(ata_inv) = ata.try_inverse() else {
             break;
-        }
+        };
+        transformation = exponential_map_se3(&-(ata_inv * atb)) * transformation;
     }
 
-    // ── Step 4: Final fitness / RMSE evaluation ─────────────────────────
-    // Re-run per-pixel shader one more time to get residuals for metrics
-    let mut pose_flat = [0.0f32; 16];
-    pose_flat.copy_from_slice(transformation.as_slice());
-    let pose_buf = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Odom Final Pose"),
-            contents: bytemuck::cast_slice(&pose_flat),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-
-    let params = OdometryParams {
-        width,
-        height,
-        max_iterations: 1,
-        min_depth: 0.1,
-        max_depth: 10.0,
-        _pad1: 0,
-        _pad2: 0,
-        _pad3: 0,
-    };
-    let params_buf = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Odom Final Params"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-
-    let bg0 = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Odom Final BG0"),
-        layout: &odometry_pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: source_depth_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: vertex_map_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: normal_map_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: scratch_buf.as_entire_binding(),
-            },
-        ],
-    });
-
-    let bg1 = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Odom Final BG1"),
-        layout: &odometry_pipeline.get_bind_group_layout(1),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: pose_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: intrinsics_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: params_buf.as_entire_binding(),
-            },
-        ],
-    });
-
-    ctx.run_kernel(
-        &odometry_pipeline,
-        &[&bg0, &bg1],
-        (width.div_ceil(16), height.div_ceil(16), 1),
-        1,
-    );
-
-    // Reduce one last time for final metrics
-    let mut current_elements = num_pixels as u32;
-    let mut current_input_ref = &scratch_buf;
-    let mut owned_buffers: Vec<wgpu::Buffer> = Vec::new();
-
-    while current_elements > 1 {
-        let workgroups = current_elements.div_ceil(128);
-        let out_size = (workgroups as u64) * 27 * 4;
-        let out_buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Odom Final Reduction"),
-            size: out_size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let reduce_params = ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::bytes_of(&current_elements),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-
-        let reduce_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Odom Final Reduce BG"),
-            layout: &reduce_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: current_input_ref.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: out_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: reduce_params.as_entire_binding(),
-                },
-            ],
-        });
-
-        ctx.run_kernel(
-            &reduce_pipeline,
-            &[&reduce_bg],
-            crate::gpu_kernels::dispatch_groups_1d(workgroups),
-            1,
-        );
-
-        owned_buffers.push(out_buffer);
-        current_input_ref = owned_buffers.last().unwrap();
-        current_elements = workgroups;
-    }
-
-    let final_data: Vec<f32> = pollster::block_on(crate::gpu_kernels::buffer_utils::read_buffer(
-        ctx.device.clone(),
-        &ctx.queue,
-        current_input_ref,
-        0,
-        27 * 4,
-    ))?;
-
-    // Compute approximate RMSE from final JTr residual norm
-    // (true RMSE would require sum(r²) which is available only in the shader)
-    let sum_jtr_sq: f32 = (0..6)
-        .map(|i| final_data[21 + i] * final_data[21 + i])
-        .sum();
-    let jtj_trace = final_data[0]
-        + final_data[6]
-        + final_data[11]
-        + final_data[15]
-        + final_data[18]
-        + final_data[20];
-    let valid_approx = if jtj_trace > 0.0 {
-        // Rough estimate: trace(JTJ)/average_J2 ~ num_valid
-        (jtj_trace / 3.0).max(1.0)
-    } else {
-        0.0
-    };
-
-    let fitness = if num_pixels > 0 {
-        (valid_approx / num_pixels as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    let rmse = if valid_approx > 0.0 {
-        (sum_jtr_sq / valid_approx).sqrt()
-    } else {
-        0.0
-    };
-
-    Ok((transformation, fitness, rmse))
+    // ── Step 5: Fitness and RMSE of the final pose ──────────────────────
+    let sums = sums_at(&transformation)?;
+    let source_points = source_depth.iter().filter(|&&d| d > 0.0).count();
+    Ok((transformation, sums[28] / source_points as f32, rmse(&sums)))
 }
 
 #[cfg(test)]
