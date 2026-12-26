@@ -7,6 +7,7 @@
 use nalgebra::Point2;
 use rand::rngs::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
+use rayon::prelude::*;
 use std::collections::HashSet;
 
 /// Sampling method for RANSAC
@@ -239,45 +240,155 @@ where
     })
 }
 
-/// Compute k-nearest neighbors for NAPSAC sampling
+/// The `k` nearest neighbours of every point, nearest first; ties keep the lower
+/// index. Points that are not finite come last.
 pub(crate) fn compute_neighbors(points: &[Point2<f64>], k: usize) -> Vec<Vec<usize>> {
     let n = points.len();
-    if n <= 1 {
+    let k = k.min(n.saturating_sub(1));
+    if k == 0 {
         return vec![Vec::new(); n];
     }
-    let k = k.min(n - 1);
-    let mut neighbors = Vec::with_capacity(n);
+    let tree = PointTree::new(points);
+    (0..n)
+        .into_par_iter()
+        .with_min_len(256)
+        .map(|i| tree.nearest(i, k).0)
+        .collect()
+}
 
-    // The k nearest so far, nearest first; ties keep the lower index. A point
-    // further away than the last of them along either axis alone is skipped
-    // before its distance is computed.
-    let mut nearest: Vec<(f64, usize)> = Vec::with_capacity(k + 1);
-    for i in 0..n {
-        nearest.clear();
-        for (j, p) in points.iter().enumerate() {
-            if j == i {
+/// Points per leaf of a [`PointTree`].
+const LEAF: usize = 8;
+
+/// A k-d tree over points in the plane.
+struct PointTree<'a> {
+    points: &'a [Point2<f64>],
+    /// The finite points, those of a node next to each other.
+    order: Vec<usize>,
+    nodes: Vec<TreeNode>,
+    /// The other points, ascending.
+    unordered: Vec<usize>,
+}
+
+/// The points `order[start..end]`.
+struct TreeNode {
+    low: Point2<f64>,
+    high: Point2<f64>,
+    /// The lowest index among them, which decides ties. Without it a search
+    /// among many equal points would visit all of them.
+    first: usize,
+    start: usize,
+    end: usize,
+    /// The second child; the first one follows its parent. 0 for a leaf.
+    second: usize,
+}
+
+impl<'a> PointTree<'a> {
+    fn new(points: &'a [Point2<f64>]) -> Self {
+        let finite = |i: &usize| points[*i].x.is_finite() && points[*i].y.is_finite();
+        let (order, unordered) = (0..points.len()).partition(finite);
+        let mut tree = Self {
+            points,
+            order,
+            nodes: Vec::new(),
+            unordered,
+        };
+        if !tree.order.is_empty() {
+            tree.split(0, tree.order.len());
+        }
+        tree
+    }
+
+    /// Adds the node of `order[start..end]` and those below it. Halving keeps
+    /// the depth logarithmic.
+    fn split(&mut self, start: usize, end: usize) {
+        let points = self.points;
+        let indices = &mut self.order[start..end];
+        let mut low = points[indices[0]];
+        let mut high = low;
+        let mut first = indices[0];
+        for &i in indices.iter() {
+            low = low.inf(&points[i]);
+            high = high.sup(&points[i]);
+            first = first.min(i);
+        }
+        let node = self.nodes.len();
+        self.nodes.push(TreeNode {
+            low,
+            high,
+            first,
+            start,
+            end,
+            second: 0,
+        });
+        if indices.len() <= LEAF {
+            return;
+        }
+        let axis = usize::from(high.y - low.y > high.x - low.x);
+        let half = indices.len() / 2;
+        indices.select_nth_unstable_by(half, |&a, &b| {
+            points[a][axis].total_cmp(&points[b][axis]).then(a.cmp(&b))
+        });
+        self.split(start, start + half);
+        self.nodes[node].second = self.nodes.len();
+        self.split(start + half, end);
+    }
+
+    /// The `k` nearest neighbours of point `i`, and the number of points
+    /// compared to find them.
+    fn nearest(&self, i: usize, k: usize) -> (Vec<usize>, usize) {
+        let p = self.points[i];
+        // Squared distance and index, ascending.
+        let mut found: Vec<(f64, usize)> = Vec::with_capacity(k + 1);
+        let mut visited = 0;
+        let before =
+            |a: (f64, usize), b: (f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).is_lt();
+        // No point of a node comes before this.
+        let bound = |node: &TreeNode| {
+            let outside = |axis: usize| {
+                (node.low[axis] - p[axis])
+                    .max(p[axis] - node.high[axis])
+                    .max(0.0)
+            };
+            (outside(0).powi(2) + outside(1).powi(2), node.first)
+        };
+        let mut open = Vec::new();
+        if p.x.is_finite() && p.y.is_finite() {
+            open.push((bound(&self.nodes[0]), 0));
+        }
+        while let Some((least, at)) = open.pop() {
+            if found.len() == k && !before(least, found[k - 1]) {
                 continue;
             }
-            let (dx, dy) = (p.x - points[i].x, p.y - points[i].y);
-            let full = nearest.len() == k;
-            if full
-                && nearest
-                    .last()
-                    .is_none_or(|last| dx.abs() > last.0 || dy.abs() > last.0)
-            {
+            let node = &self.nodes[at];
+            if node.second > 0 {
+                let [a, b] = [at + 1, node.second].map(|child| (bound(&self.nodes[child]), child));
+                // The nearer child goes last and is searched first.
+                open.extend(if before(a.0, b.0) { [b, a] } else { [a, b] });
                 continue;
             }
-            // `abs` clears the sign of a NaN, which then orders last.
-            let d = dx.hypot(dy).abs();
-            let at = nearest.partition_point(|e| e.0.total_cmp(&d).is_le());
-            if at < k {
-                nearest.insert(at, (d, j));
-                nearest.truncate(k);
+            for &j in self.order[node.start..node.end].iter().filter(|j| **j != i) {
+                visited += 1;
+                let entry = ((self.points[j] - p).norm_squared(), j);
+                if found.len() < k || before(entry, found[k - 1]) {
+                    let place = found.partition_point(|e| before(*e, entry));
+                    found.insert(place, entry);
+                    found.truncate(k);
+                }
             }
         }
-        neighbors.push(nearest.iter().map(|&(_, j)| j).collect());
+        let mut nearest: Vec<usize> = found.into_iter().map(|(_, j)| j).collect();
+        if nearest.len() < k {
+            // Every finite point is in the list already, or `p` is not finite.
+            let rest: Vec<usize> = if nearest.is_empty() {
+                (0..self.points.len()).collect()
+            } else {
+                self.unordered.clone()
+            };
+            let missing = k - nearest.len();
+            nearest.extend(rest.into_iter().filter(|j| *j != i).take(missing));
+        }
+        (nearest, visited)
     }
-    neighbors
 }
 
 /// Uniform random sampling
@@ -537,6 +648,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The work per point does not grow with the number of points, wherever they
+    /// lie: comparing every pair of 100,000 matches took minutes.
+    #[test]
+    fn neighbors_are_found_without_comparing_every_pair() {
+        let mut s: u64 = 9;
+        let mut rnd = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let n = 20_000;
+        let scattered: Vec<_> = (0..n)
+            .map(|_| Point2::new(rnd() * 4000.0, rnd() * 3000.0))
+            .collect();
+        // Half of the points in one spot, one of the others very far away.
+        let mut clusters: Vec<_> = (0..n)
+            .map(|i| Point2::new(rnd(), rnd()) * if i % 2 == 0 { 1e-6 } else { 4000.0 })
+            .collect();
+        clusters[1] = Point2::new(3.4e38, 3.4e38);
+        let same = vec![Point2::new(3.0, 4.0); n];
+        let line: Vec<_> = (0..n).map(|i| Point2::new(5.0, (i % 100) as f64)).collect();
+        for (what, points) in [
+            ("scattered", scattered),
+            ("clusters", clusters),
+            ("same", same),
+            ("line", line),
+        ] {
+            let tree = PointTree::new(&points);
+            let visited: usize = (0..n).map(|i| tree.nearest(i, 12).1).sum();
+            assert!(visited < 100 * n, "{what}: {} per point", visited / n);
+        }
+    }
+
+    /// Points without a position are nobody's neighbours while others are left.
+    #[test]
+    fn neighbors_of_points_that_are_not_finite() {
+        let mut points: Vec<_> = (0..12).map(|i| Point2::new(i as f64, 0.0)).collect();
+        points[4].x = f64::NAN;
+        points[7].y = f64::INFINITY;
+        let all = compute_neighbors(&points, 11);
+        assert_eq!(all[3], [2, 1, 5, 0, 6, 8, 9, 10, 11, 4, 7]);
+        assert_eq!(compute_neighbors(&points, 3)[4], [0, 1, 2]);
+        assert!(compute_neighbors(&points[..1], 3)[0].is_empty());
+        assert!(compute_neighbors(&[], 3).is_empty());
     }
 
     /// The scorers are real functions now, so they are tested like any other:
