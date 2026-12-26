@@ -108,10 +108,13 @@ pub(super) struct Placement {
 }
 
 impl Placement {
+    /// `None` for a matrix that has no inverse or is not finite.
     pub fn new(to_world: Matrix3<f64>, size: (u32, u32)) -> Option<Self> {
-        Some(Self {
-            to_image: to_world.try_inverse()?,
+        let to_image = to_world.try_inverse()?;
+        let finite = to_world.iter().chain(&to_image).all(|v| v.is_finite());
+        finite.then_some(Self {
             to_world,
+            to_image,
             size,
         })
     }

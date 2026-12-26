@@ -211,7 +211,7 @@ impl Blend {
                 .zip(weights.data.par_chunks(1024))
                 .for_each(|(sums, weights)| {
                     for (sum, weight) in sums.as_chunks_mut::<3>().0.iter_mut().zip(weights) {
-                        let scale = if *weight > 1e-6 { 1.0 / weight } else { 0.0 };
+                        let scale = if *weight > 0.0 { 1.0 / weight } else { 0.0 };
                         sum.iter_mut().for_each(|v| *v *= scale);
                     }
                 });

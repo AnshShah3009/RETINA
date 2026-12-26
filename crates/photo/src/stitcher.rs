@@ -431,11 +431,17 @@ impl Stitcher {
         let mut positive = vec![
             ("registration_megapixels", self.registration_megapixels),
             ("seam_megapixels", self.seam_megapixels),
-            ("confidence", self.confidence),
         ];
         positive.extend(self.output_megapixels.map(|v| ("output_megapixels", v)));
+        if let Some((name, value)) = positive.iter().find(|(_, v)| *v < 1e-6) {
+            return invalid(format!("{name} must be at least one pixel, got {value}"));
+        }
+        positive.push(("confidence", self.confidence));
         if let FocalLength::Known(focal) = self.focal {
             positive.push(("the focal length", focal));
+        }
+        if self.features == 0 || self.match_window == Some(0) {
+            return invalid("features and match_window must be positive".into());
         }
         match positive.iter().find(|(_, v)| !(*v > 0.0 && v.is_finite())) {
             Some((name, value)) => invalid(format!("{name} must be positive, got {value}")),
@@ -648,7 +654,11 @@ impl Stitcher {
 
         let (bands, radius) = match self.blender {
             Blender::Hard => (0, 0),
-            Blender::Feather { radius } => (0, i64::from(radius.div_ceil(2))),
+            // Wider than the panorama is the same everywhere in it.
+            Blender::Feather { radius } => (
+                0,
+                i64::from(radius.div_ceil(2)).min(rect.w.max(rect.h) as i64),
+            ),
             Blender::MultiBand { bands } => (bands.min(16), 0),
         };
         let mut blend = Blend::new(rect, bands);
@@ -678,11 +688,16 @@ impl Stitcher {
                 }
             }
             if radius > 0 {
+                let own = weights.clone();
                 blend::soften(&mut weights, needed.w, needed.h, radius as usize);
-                for (weight, inside) in weights.iter_mut().zip(&inside) {
-                    if *inside == 0.0 {
-                        *weight = 0.0;
-                    }
+                for ((weight, own), inside) in weights.iter_mut().zip(own).zip(&inside) {
+                    // Little may be left of a narrow part, but its owner can be
+                    // the only one that shows it.
+                    *weight = if *inside > 0.0 {
+                        weight.max(1e-3 * own)
+                    } else {
+                        0.0
+                    };
                 }
             }
             blend.add(&needed, rgb, weights);

@@ -619,3 +619,41 @@ fn settings_and_cameras_that_make_no_sense_are_errors() {
     let error = Stitcher::scans().compose(&images, &alignment).unwrap_err();
     assert!(matches!(error, Error::InvalidInput(_)), "{error}");
 }
+
+#[test]
+fn wide_lenses_that_see_behind_each_other_fit_together() {
+    // 100 degrees wide and 50 apart: the outer border of each image is behind
+    // the other camera.
+    let wide = |yaw, pitch| View {
+        focal: 170.0,
+        ..view(yaw, pitch, 0.0)
+    };
+    let turn = 50f64.to_radians();
+    for views in [
+        [wide(0.0, 0.0), wide(turn, 0.0)],
+        [wide(turn, 0.0), wide(0.0, 0.0)],
+    ] {
+        let panorama = Stitcher::new().stitch(&photos(&views)).unwrap();
+        assert_eq!(panorama.alignment.cameras.len(), 2);
+        let (turn, focal) = errors(&panorama, &views);
+        assert!(turn < 0.2, "{turn} degrees");
+        assert!(focal < 0.01, "{focal}");
+    }
+}
+
+#[test]
+fn the_same_image_twice_is_that_image() {
+    // Nothing says how long the focal length is, which must not lead astray.
+    let photo = view(0.0, 0.0, 0.0).photo();
+    let stitcher = Stitcher {
+        projection: Projection::Plane,
+        ..Stitcher::new()
+    };
+    let panorama = stitcher.stitch(&[photo.clone(), photo.clone()]).unwrap();
+    let (w, h) = panorama.image.dimensions();
+    assert!(
+        w.abs_diff(SIZE.0) <= 1 && h.abs_diff(SIZE.1) <= 1,
+        "{w} x {h}"
+    );
+    assert!(panorama.alignment.rms_error < 0.01);
+}

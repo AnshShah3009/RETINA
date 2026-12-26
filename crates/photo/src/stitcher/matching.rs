@@ -109,11 +109,10 @@ pub(super) fn link(
     window: Option<usize>,
     confidence: f64,
 ) -> Vec<Link> {
-    let window = window.unwrap_or(features.len());
-    let pairs: Vec<(usize, usize)> = (0..features.len())
-        .flat_map(|i| {
-            (i + 1..features.len().min(i.saturating_add(window + 1))).map(move |j| (i, j))
-        })
+    let count = features.len();
+    let window = window.unwrap_or(count).min(count);
+    let pairs: Vec<(usize, usize)> = (0..count)
+        .flat_map(|i| (i + 1..count.min(i + window + 1)).map(move |j| (i, j)))
         .collect();
     let link = |&(i, j): &(usize, usize)| link_pair(features, (i, j), motion, confidence);
     pairs.par_iter().filter_map(link).collect()
@@ -135,15 +134,17 @@ fn link_pair(
         return None;
     }
     let (src, dst): (Vec<_>, Vec<_>) = points.iter().copied().unzip();
-    if points.len() < FEWEST {
-        return None;
-    }
     let options = UsacOptions::new(THRESHOLD);
     let (transform, mask) = match motion {
         StitchMotion::Rotation => {
             let fit = find_homography_usac(&src, &dst, &options).ok()?;
+            let agrees = fit.mask.iter().position(|&agrees| agrees)?;
+            // What both cameras see is in front of both, which tells the sign
+            // of the matrix. The first pixel can be behind the other camera.
+            let depth = (fit.model * src[agrees].to_homogeneous()).z;
+            let transform = fit.model * depth.signum();
             // Seen from the same place, no picture is a mirror image.
-            (fit.model.determinant() > 0.0).then_some((fit.model, fit.mask))?
+            (transform.determinant() > 0.0).then_some((transform, fit.mask))?
         }
         StitchMotion::Similarity => {
             let fit = estimate_affine_partial_2d(&src, &dst, &options).ok()?;

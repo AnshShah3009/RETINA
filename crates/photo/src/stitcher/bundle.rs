@@ -257,14 +257,14 @@ pub(super) fn median_error(link: &Link, cameras: &[Camera], motion: StitchMotion
     *errors.select_nth_unstable_by(middle, f64::total_cmp).1
 }
 
-/// The root of the mean squared distance of the matches that agree.
+/// The root of the mean squared distance of the matches, but for outliers.
 pub(super) fn rms_error(links: &[Link], cameras: &[Camera], motion: StitchMotion) -> f64 {
     let (mut sum, mut count) = (0.0, 0);
-    for link in links {
+    for link in &without_outliers(links, cameras, motion, THRESHOLD) {
         let Some(maps) = maps(link, cameras, motion) else {
             continue;
         };
-        for error in misses(link, &maps).filter(|&e| e <= THRESHOLD) {
+        for error in misses(link, &maps) {
             sum += error * error;
             count += 1;
         }
@@ -418,5 +418,27 @@ mod tests {
         for (found, truth) in found.iter().zip(&truth) {
             assert!((found.matrix - truth.matrix).norm() < 1e-6);
         }
+    }
+
+    #[test]
+    fn the_rms_error_counts_large_errors_too() {
+        let motion = StitchMotion::Similarity;
+        let cameras = vec![camera(1.0, Matrix3::identity()); 2];
+        // Each match is off by 5 pixels, in another direction every time, and
+        // one in ten is wrong.
+        let points = (0..100).map(|i| {
+            let (sin, cos) = f64::from(i).sin_cos();
+            let size = if i % 10 == 0 { 200.0 } else { 5.0 };
+            let p = Point2::new(f64::from(i % 7) * 20.0, f64::from(i));
+            (p, Point2::new(p.x + size * cos, p.y + size * sin))
+        });
+        let link = Link {
+            from: 0,
+            to: 1,
+            points: points.collect(),
+            transform: Matrix3::identity(),
+        };
+        let error = rms_error(&[link], &cameras, motion);
+        assert!((error - 5.0).abs() < 1e-9, "{error}");
     }
 }
