@@ -310,7 +310,19 @@ pub fn matrix<const R: usize, const C: usize>(
 
 /// A `(4, 4)` float64 rigid transform.
 pub fn pose(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Pose> {
-    let m = matrix::<4, 4>(name, obj)?;
+    rigid(name, &matrix::<4, 4>(name, obj)?)
+}
+
+/// An `(N, 4, 4)` float64 array of rigid transforms.
+pub fn poses(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<Pose>> {
+    let all = read::<f64>(name, obj, "(N, 4, 4)")?.data;
+    let matrices = all.as_chunks::<16>().0.iter().enumerate();
+    matrices
+        .map(|(i, m)| rigid(&format!("{name}[{i}]"), &Matrix4::from_row_slice(m)))
+        .collect()
+}
+
+fn rigid(name: &str, m: &Matrix4<f64>) -> PyResult<Pose> {
     if m.row(3) != nalgebra::RowVector4::new(0.0, 0.0, 0.0, 1.0) {
         return Err(value_error(name, "expected [0, 0, 0, 1] as the last row"));
     }
