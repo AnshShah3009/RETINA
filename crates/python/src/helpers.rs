@@ -22,6 +22,7 @@
 //! functions take an owned `GrayImage` in any case.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Mutex, PoisonError};
 
 use cv_core::tensor::{CpuTensor, TensorShape};
 use cv_core::{ExtendedDistortion, FisheyeDistortion, Pose};
@@ -32,10 +33,11 @@ use numpy::{
     Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayDyn,
     PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods, dtype,
 };
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::errors::Result;
+use crate::fork::on_live_threads;
 
 // ── Running Rust code ────────────────────────────────────────────────────────
 
@@ -46,6 +48,33 @@ use crate::errors::Result;
 /// `RuntimeError("<what>: internal error: ...")` and never as `PanicException`,
 /// which `except Exception` does not catch.
 pub fn run<T: Send>(
+    py: Python<'_>,
+    what: &str,
+    f: impl FnOnce() -> Result<T> + Send,
+) -> PyResult<T> {
+    detached(py, what, || on_live_threads(f))
+}
+
+/// Like [`run`], with the state of an object that several Python threads may use.
+///
+/// Its class is `frozen` and keeps the state in a [`Mutex`]: a second thread then
+/// waits for its turn. With `&mut self` it would get `RuntimeError: Already borrowed`,
+/// because the borrow of PyO3 lasts as long as `f`, while other threads run.
+/// The lock is taken without the GIL, so the two cannot block each other.
+pub fn run_locked<S: Send, T: Send>(
+    py: Python<'_>,
+    what: &str,
+    state: &Mutex<S>,
+    f: impl FnOnce(&mut S) -> Result<T> + Send,
+) -> PyResult<T> {
+    detached(py, what, || {
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *state;
+        on_live_threads(|| f(state))
+    })
+}
+
+fn detached<T: Send>(
     py: Python<'_>,
     what: &str,
     f: impl FnOnce() -> Result<T> + Send,
@@ -129,6 +158,23 @@ pub fn size(name: &str, (width, height): (u32, u32)) -> PyResult<(u32, u32)> {
     Ok((width, height))
 }
 
+/// Check that `count` items of `item_bytes` each can be allocated.
+///
+/// For results whose size the caller chooses. An allocation that fails inside a
+/// Rust function is not a panic: it ends the process.
+pub fn fits_in_memory(name: &str, count: usize, item_bytes: usize) -> PyResult<()> {
+    let bytes = count.saturating_mul(item_bytes);
+    let mut probe = Vec::<u8>::new();
+    let reserved = probe.try_reserve_exact(bytes);
+    // Without this the compiler may leave out an allocation that nobody uses.
+    std::hint::black_box(&mut probe);
+    reserved.map_err(|_| {
+        PyMemoryError::new_err(format!(
+            "{name}: the result does not fit into memory, it needs {bytes} bytes"
+        ))
+    })
+}
+
 // ── Reading arrays ───────────────────────────────────────────────────────────
 
 /// An input array, copied out of Python in row-major order.
@@ -201,21 +247,29 @@ pub fn read<T: Element + Copy>(
     }
 
     let mut array = obj.cast::<PyArrayDyn<T>>()?.clone();
-    if !array.is_aligned() {
-        // Rust may not even form a reference to unaligned elements; let NumPy
-        // make the aligned copy.
+    if !(array.is_aligned() && array.is_c_contiguous()) {
+        // Rust may not even form a reference to unaligned elements, and it walks
+        // strided ones far slower than NumPy, which makes an ordered copy here.
         array = array.call_method1("copy", ("C",))?.cast_into()?;
     }
     let shape = array.shape().to_vec();
     let view = array
         .try_readonly()
         .map_err(|e| PyRuntimeError::new_err(format!("{name}: {e}")))?;
-    let data = if array.is_c_contiguous() {
-        view.as_slice()?.to_vec()
-    } else {
-        view.as_array().iter().copied().collect()
-    };
+    let data = view.as_slice()?.to_vec();
     Ok(Input { data, shape })
+}
+
+/// Like [`read`], for values that must be finite.
+pub fn read_finite(name: &str, obj: &Bound<'_, PyAny>, shape: &str) -> PyResult<Input<f64>> {
+    let input = read::<f64>(name, obj, shape)?;
+    match input.data.iter().find(|v| !v.is_finite()) {
+        Some(bad) => Err(value_error(
+            name,
+            format!("expected finite values, got {bad}"),
+        )),
+        None => Ok(input),
+    }
 }
 
 /// Whether `obj` is an array of exactly this dtype, for functions that accept
@@ -298,13 +352,7 @@ pub fn matrix<const R: usize, const C: usize>(
     name: &str,
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<SMatrix<f64, R, C>> {
-    let input = read::<f64>(name, obj, &format!("({R}, {C})"))?;
-    if let Some(bad) = input.data.iter().find(|v| !v.is_finite()) {
-        return Err(value_error(
-            name,
-            format!("expected finite values, got {bad}"),
-        ));
-    }
+    let input = read_finite(name, obj, &format!("({R}, {C})"))?;
     Ok(SMatrix::from_row_slice(&input.data))
 }
 

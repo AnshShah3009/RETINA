@@ -170,3 +170,38 @@ def test_linear_regression():
     for bad in ((x[:2], y[:2]), (x, y[:49]), (np.ones(5), np.arange(5.0))):
         with pytest.raises(ValueError):
             optimize.linear_regression(*bad)
+
+
+def test_values_that_are_not_finite_are_refused():
+    # "lm" returned the start as the solution: every step had a NaN error and was rejected.
+    start = {0: np.array([7.0, 7.0]), 1: np.zeros(2)}
+    graph = optimize.FactorGraph()
+    graph.add_prior(1, np.zeros(2), 0.1)
+    for bad in (np.nan, np.inf, -np.inf):
+        with pytest.raises(ValueError, match="^measurement: expected finite values, got"):
+            graph.add_between(1, 0, np.array([bad, 1.0]), 0.1)
+        with pytest.raises(ValueError, match="^value: expected finite values, got"):
+            graph.add_prior(0, np.array([bad, 1.0]), 0.1)
+    graph.add_between(1, 0, np.array([3.0, 1.0]), 0.1)
+    assert graph.num_factors == 2  # nothing of the refused ones stays
+    np.testing.assert_allclose(graph.optimize(start)[0], [3.0, 1.0], atol=1e-9)
+    broken = {**start, 0: np.array([np.nan, 7.0])}
+    with pytest.raises(ValueError, match=r"^initial\[0\]: expected finite values, got NaN"):
+        graph.optimize(broken)
+    with pytest.raises(ValueError, match=r"^values\[0\]: expected finite values, got NaN"):
+        graph.total_error(broken)
+
+    isam = optimize.Isam2()
+    isam.add_pose(0, np.zeros(3))
+    with pytest.raises(ValueError, match="^position: expected finite values, got NaN"):
+        isam.add_pose(1, np.array([1.0, np.nan, 0.0]))
+    isam.add_pose(1, np.ones(3))
+    with pytest.raises(ValueError, match="^measurement: expected finite values, got inf"):
+        isam.add_factor(0, 1, np.array([np.inf, 0.0, 0.0]), 0.1)
+
+    with pytest.raises(ValueError, match="^x0: expected finite values, got NaN"):
+        optimize.minimize_nelder_mead(lambda x: x[0] ** 2, np.array([np.nan]))
+    index, one = np.arange(2), np.ones(2)
+    for name, data, b in [("data", one * np.nan, one), ("b", one, np.array([1.0, np.inf]))]:
+        with pytest.raises(ValueError, match=f"^{name}: expected finite values, got"):
+            optimize.solve_cg(index, index, data, b)

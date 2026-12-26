@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
 
 use cv_math::sparse::{CsrMatrix, cg_solve};
 use cv_optimize::factor_graph::{
@@ -16,7 +17,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::errors::Error;
-use crate::helpers::{array1, index_array, indices, read, require, rows, run, value_error};
+use crate::helpers::{
+    array1, index_array, indices, read, read_finite, require, rows, run, run_locked, value_error,
+};
 
 fn sigma_ok(sigma: f64) -> PyResult<f64> {
     require(
@@ -27,9 +30,9 @@ fn sigma_ok(sigma: f64) -> PyResult<f64> {
     )
 }
 
-/// A `(D,)` float64 array with at least one element.
+/// A `(D,)` float64 array of finite values, at least one.
 fn vector(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
-    let v = read::<f64>(name, obj, "(D,)")?.data;
+    let v = read_finite(name, obj, "(D,)")?.data;
     if v.is_empty() {
         return Err(value_error(name, "expected at least one element"));
     }
@@ -61,8 +64,10 @@ fn variable(v: Vec<f64>) -> Variable {
 ///     >>> isam.update()
 ///     >>> isam.num_nodes, isam.num_factors
 ///     (2, 1)
-#[pyclass(module = "cv_native.optimize")]
-pub struct Isam2 {
+#[pyclass(module = "cv_native.optimize", frozen)]
+pub struct Isam2(Mutex<Smoother>);
+
+struct Smoother {
     inner: cv_optimize::isam2::Isam2,
     /// Ids that a factor may name; the Rust solver panics on an unknown one.
     poses: BTreeSet<usize>,
@@ -75,10 +80,10 @@ const MAX_POSE_ID: usize = 1_000_000;
 impl Isam2 {
     #[new]
     fn new() -> Self {
-        Self {
+        Self(Mutex::new(Smoother {
             inner: cv_optimize::isam2::Isam2::new(),
             poses: BTreeSet::new(),
-        }
+        }))
     }
 
     /// Add a pose variable.
@@ -86,12 +91,14 @@ impl Isam2 {
     /// Args:
     ///     id: number of the pose, below 1 000 000.
     ///     position: first estimate, (3,) float64.
-    fn add_pose(&mut self, id: usize, position: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn add_pose(&self, py: Python<'_>, id: usize, position: &Bound<'_, PyAny>) -> PyResult<()> {
         require("id", id, id < MAX_POSE_ID, "a number below 1000000")?;
-        let p = read::<f64>("position", position, "(3,)")?.data;
-        self.inner.add_pose(id, Vector3::new(p[0], p[1], p[2]));
-        self.poses.insert(id);
-        Ok(())
+        let p = read_finite("position", position, "(3,)")?.data;
+        run_locked(py, "Isam2.add_pose", &self.0, |isam| {
+            isam.inner.add_pose(id, Vector3::new(p[0], p[1], p[2]));
+            isam.poses.insert(id);
+            Ok(())
+        })
     }
 
     /// Add a measurement of the offset between two poses.
@@ -102,43 +109,51 @@ impl Isam2 {
     ///     sigma: standard deviation of the measurement.
     fn add_factor(
         &self,
+        py: Python<'_>,
         from_id: usize,
         to_id: usize,
         measurement: &Bound<'_, PyAny>,
         sigma: f64,
     ) -> PyResult<()> {
-        for (name, id) in [("from_id", from_id), ("to_id", to_id)] {
-            require(
-                name,
-                id,
-                self.poses.contains(&id),
-                "a pose added with add_pose",
-            )?;
+        let known = run_locked(py, "Isam2.add_factor", &self.0, |isam| {
+            Ok([from_id, to_id].map(|id| isam.poses.contains(&id)))
+        })?;
+        for (name, id, known) in [("from_id", from_id, known[0]), ("to_id", to_id, known[1])] {
+            require(name, id, known, "a pose added with add_pose")?;
         }
-        let m = read::<f64>("measurement", measurement, "(3,)")?.data;
-        self.inner
-            .add_factor(from_id, to_id, DVector::from_vec(m), sigma_ok(sigma)?);
-        Ok(())
+        let m = read_finite("measurement", measurement, "(3,)")?.data;
+        let sigma = sigma_ok(sigma)?;
+        run_locked(py, "Isam2.add_factor", &self.0, |isam| {
+            isam.inner
+                .add_factor(from_id, to_id, DVector::from_vec(m), sigma);
+            Ok(())
+        })
     }
 
     /// Take in everything added since the last call and update the estimate.
     fn update(&self, py: Python<'_>) -> PyResult<()> {
-        run(py, "Isam2.update", || {
-            self.inner.update().map_err(Error::Runtime)
+        run_locked(py, "Isam2.update", &self.0, |isam| {
+            isam.inner.update().map_err(Error::Runtime)
         })
     }
 
     /// Solve the whole problem again from the current estimate.
     fn optimize(&self, py: Python<'_>) -> PyResult<()> {
-        run(py, "Isam2.optimize", || {
-            self.inner.optimize().map_err(Error::Runtime)
+        run_locked(py, "Isam2.optimize", &self.0, |isam| {
+            isam.inner.optimize().map_err(Error::Runtime)
         })
     }
 
     /// Return the estimate of a pose, (3,) float64, or None before it was updated.
-    fn get_pose<'py>(&self, py: Python<'py>, id: usize) -> Option<Bound<'py, PyArray1<f64>>> {
-        let p = self.inner.get_pose(id)?;
-        Some(array1(py, vec![p.x, p.y, p.z]))
+    fn get_pose<'py>(
+        &self,
+        py: Python<'py>,
+        id: usize,
+    ) -> PyResult<Option<Bound<'py, PyArray1<f64>>>> {
+        let pose = run_locked(py, "Isam2.get_pose", &self.0, |isam| {
+            Ok(isam.inner.get_pose(id))
+        })?;
+        Ok(pose.map(|p| array1(py, vec![p.x, p.y, p.z])))
     }
 
     /// Return (ids, positions) of all poses, (N,) int64 and (N, 3) float64, by rising id.
@@ -147,7 +162,9 @@ impl Isam2 {
         &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray2<f64>>)> {
-        let poses = self.inner.get_all_poses();
+        let poses = run_locked(py, "Isam2.get_all_poses", &self.0, |isam| {
+            Ok(isam.inner.get_all_poses())
+        })?;
         let ids = index_array(py, poses.iter().map(|(id, _)| *id));
         let positions = rows(py, poses.iter().map(|(_, p)| [p.x, p.y, p.z]))?;
         Ok((ids, positions))
@@ -155,14 +172,18 @@ impl Isam2 {
 
     /// Number of variables after the last update.
     #[getter]
-    fn num_nodes(&self) -> usize {
-        self.inner.num_nodes()
+    fn num_nodes(&self, py: Python<'_>) -> PyResult<usize> {
+        run_locked(py, "Isam2.num_nodes", &self.0, |isam| {
+            Ok(isam.inner.num_nodes())
+        })
     }
 
     /// Number of factors after the last update.
     #[getter]
-    fn num_factors(&self) -> usize {
-        self.inner.num_factors()
+    fn num_factors(&self, py: Python<'_>) -> PyResult<usize> {
+        run_locked(py, "Isam2.num_factors", &self.0, |isam| {
+            Ok(isam.inner.num_factors())
+        })
     }
 }
 
@@ -490,7 +511,7 @@ fn solve_cg<'py>(
     max_iters: usize,
     tolerance: f64,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let data = read::<f64>("data", data, "(K,)")?.data;
+    let data = read_finite("data", data, "(K,)")?.data;
     let b = vector("b", b)?;
     let n = b.len();
     let index = |name: &str, obj| {

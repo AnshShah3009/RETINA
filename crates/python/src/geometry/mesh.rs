@@ -10,7 +10,9 @@ use super::cloud::{
     read_colors,
 };
 use crate::errors::Error;
-use crate::helpers::{finite, indices, points, positive, require, rows, run, value_error, vectors};
+use crate::helpers::{
+    finite, fits_in_memory, indices, points, positive, require, rows, run, value_error, vectors,
+};
 
 /// Triangles over shared vertices, with optional vertex normals and colors.
 ///
@@ -123,6 +125,7 @@ impl PyTriangleMesh {
 
     /// Draw random points from the surface, uniformly by area; other ones at every call.
     fn sample_points(&self, py: Python<'_>, num_points: usize) -> PyResult<PyPointCloud> {
+        fits_in_memory("num_points", num_points, size_of::<[f32; 3]>())?;
         run(py, "TriangleMesh.sample_points", || {
             Ok(PyPointCloud(self.0.sample_points(num_points)))
         })
@@ -168,14 +171,23 @@ impl PyTriangleMesh {
 ///     >>> bool(np.allclose(np.linalg.norm(cloud.points, axis=1), 2.0, atol=1e-5))
 ///     True
 #[pyfunction]
-fn create_sphere(center: [f32; 3], radius: f32, num_points: usize) -> PyResult<PyPointCloud> {
+fn create_sphere(
+    py: Python<'_>,
+    center: [f32; 3],
+    radius: f32,
+    num_points: usize,
+) -> PyResult<PyPointCloud> {
     positive("radius", radius)?;
     require("num_points", num_points, num_points > 1, "at least 2")?;
-    Ok(PyPointCloud(reconstruction::create_sphere_point_cloud(
-        center.into(),
-        radius,
-        num_points,
-    )))
+    // A point and a normal each.
+    fits_in_memory("num_points", num_points, 2 * size_of::<[f32; 3]>())?;
+    run(py, "create_sphere", || {
+        Ok(PyPointCloud(reconstruction::create_sphere_point_cloud(
+            center.into(),
+            radius,
+            num_points,
+        )))
+    })
 }
 
 /// Reconstruct a surface by rolling a ball over the points.
