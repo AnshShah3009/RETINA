@@ -3,7 +3,7 @@
 
 use cv_calib3d::two_view::{
     HomographyMotion, TwoViewConfig, TwoViewGeometry, TwoViewModel, decompose_homography,
-    estimate_two_view_geometry,
+    estimate_two_view_geometry, visible_homography_motions,
 };
 use cv_core::CameraIntrinsics;
 use nalgebra::{Matrix3, Point2, Rotation3, Vector3};
@@ -300,6 +300,21 @@ fn homography_decomposition_matches_opencv() {
             .fold(f64::INFINITY, f64::min);
         assert!(best < 1e-9, "{e:?}: {best}");
     }
+
+    // cv2.filterHomographyDecompByVisibleRefpoints of OpenCV 5.1 keeps solutions
+    // 0 and 2 for points near the centre, and only 0 for those of the whole image.
+    let normals = |[left, top, right, bottom]: [f64; 4]| -> Vec<Vector3<f64>> {
+        let points = [[left, top], [right, top], [left, bottom], [right, bottom]].map(Point2::from);
+        let visible = visible_homography_motions(&found, &points, &k).unwrap();
+        visible.iter().map(|m| m.normal).collect()
+    };
+    let expected = [0, 2].map(|i: usize| Vector3::from_column_slice(&expected[i][6..]));
+    let near = |a: &Vector3<f64>, b: &Vector3<f64>| (a - b).norm() < 1e-9;
+    let centre = normals([300.0, 200.0, 400.0, 300.0]);
+    assert_eq!(centre.len(), 2);
+    assert!(expected.iter().all(|e| centre.iter().any(|n| near(n, e))));
+    let whole = normals([0.0, 0.0, 639.0, 479.0]);
+    assert!(whole.len() == 1 && near(&whole[0], &expected[0]));
 }
 
 /// The determinant of a large one overflows, that of a small one underflows.

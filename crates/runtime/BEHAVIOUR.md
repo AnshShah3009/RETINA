@@ -42,7 +42,8 @@ immediately falling back to CPU. GPU work stays on GPU as long as possible.
 2. Checks the coordinator: is this device over memory budget?
 3. If over budget, **blocks** until VRAM becomes available or the timeout expires.
 4. VRAM freed in time → returns GPU group with `is_gpu=true`.
-5. Timeout expired → falls back to CPU group with `is_gpu=false`.
+5. Timeout expired → falls back to CPU group with `is_gpu=false`. The same happens
+   at once if the device is smaller than the request.
 
 The caller gets `is_gpu` so it knows which path was taken and can adjust
 (e.g. use a CPU-optimized kernel instead of the GPU shader).
@@ -94,14 +95,17 @@ Activated by environment variables:
 | `CV_RUNTIME_SHM=name` | Shared memory | `ShmCoordinator` |
 | Neither | Local only | No inter-process awareness |
 
-### ShmCoordinator (v2 layout)
+If the shared memory cannot be used, a warning is logged, the scheduler works
+locally, and the calls that need a coordinator name the reason in their error.
 
-18KB POSIX shared memory region with lock-free CAS operations:
+### ShmCoordinator (v6 layout)
+
+40KB POSIX shared memory region with lock-free CAS operations:
 
 ```
-Header (64B)         magic=0x52455449, version=2, 64 slots, 8 devices
-DeviceState[8]       per-device: total_mb, used_mb, owner_mask, affinity_group
-ProcessSlot[64]      per-process: state machine, heartbeat, device reservations
+Header (64B)         magic=0x52455449, version=6, 128 slots, 16 devices
+DeviceState[16]      per-device: total_mb, used_mb, owner_mask, affinity_group
+ProcessSlot[128]     per-process: state machine, heartbeat, device reservations
 ```
 
 #### Slot state machine
@@ -146,8 +150,11 @@ calling `release_device`, because the release bumps the epoch counter.
 #### Heartbeat and reaping
 
 - Background thread sends heartbeats every 1s (monotonic timestamp).
-- `reap_dead()` scans all slots: if heartbeat > 5s old AND `/proc/{pid}` is gone, CAS to RELEASING, subtract device budgets, zero slot, CAS to EMPTY.
-- Reaping runs on every heartbeat cycle.
+- `reap_dead()` scans all slots: if heartbeat > 5s old AND the process has ended, CAS to RELEASING, subtract device budgets, zero slot, CAS to EMPTY.
+- A process has ended if its PID is gone, if it is a zombie, or if the process with that PID started at another time. PIDs of another PID namespace (container) cannot be looked up, so there the heartbeat alone decides.
+- Reaping runs on every heartbeat cycle, and when a process attaches; then it does not wait for the heartbeat to go stale.
+- A process releases its slot when it exits, also if its coordinator is in a static. Only a killed process has to be reaped.
+- The last process removes the region. A region that only crashed processes have used starts afresh when somebody attaches.
 - Reaping also bumps the epoch, so any waiters blocked on a dead process's VRAM get woken.
 
 #### Affinity groups
@@ -240,15 +247,15 @@ Exposed via `PyRuntime`:
 
 `UnifiedBuffer<T>` provides CPU+GPU coherent storage with:
 - Lazy device upload (only when GPU needs it)
-- Version tracking for staleness detection
-- Submission-indexed garbage collection
+- Version tracking for staleness detection: each write takes a version above those of both sides
 
-`MemoryManager` per device handles buffer pooling and deferred destruction tied to GPU submission completion.
+Dropping it drops the `wgpu::Buffer`; wgpu frees the memory once the submissions that use it have finished.
 
 ## Thread Model
 
 Each `ResourceGroup` owns a `rayon`-based thread pool (`Executor`). Supports:
-- Core affinity pinning
+- Core affinity pinning (a core that does not exist is an error)
+- Jobs that panic: the panic is logged and the pool goes on
 - Dynamic resizing (if `allow_dynamic_scaling`)
 - Work stealing (if `allow_work_stealing`)
 - Backpressure via bounded task queue

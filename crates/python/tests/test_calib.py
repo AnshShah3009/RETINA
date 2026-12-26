@@ -147,6 +147,34 @@ def test_calibration_options():
         assert calib.undistort_points(points[0], CAMERA, lens).shape == points[0].shape
 
 
+def test_calibration_from_a_guess_is_opencvs(cv2):
+    # Two views with a fixed centre, and most of a rational lens kept as given.
+    points = [np.float32(p) for p in views(noise=0.1)[:2]]
+    start = CAMERA + np.diag([30.0, -20, 0])
+    lens = np.array([-0.1, 0.02, 1e-3, -1e-3, 0.0, 0.05, 0.01, 0.0])
+    kept = ("k2", "p1", "p2", "k3", "k5", "k6")
+    got = calib.calibrate_camera(
+        BOARD, points, SIZE, rational=True, fix_principal_point=(330, 235),
+        camera_matrix=start, dist_coeffs=lens, fix_coefficients=kept,
+    )  # fmt: skip
+    flags = cv2.CALIB_USE_INTRINSIC_GUESS | cv2.CALIB_FIX_PRINCIPAL_POINT | cv2.CALIB_RATIONAL_MODEL
+    flags |= cv2.CALIB_FIX_K2 | cv2.CALIB_FIX_K3 | cv2.CALIB_FIX_K5 | cv2.CALIB_FIX_K6
+    flags |= cv2.CALIB_FIX_TANGENT_DIST
+    error, camera, coefficients, *_ = cv2.calibrateCamera(
+        [BOARD] * 2, points, SIZE, start.copy(), lens.copy(), flags=flags, criteria=(3, 2000, 1e-15)
+    )
+    assert got[3] == pytest.approx(error, rel=1e-5)
+    np.testing.assert_allclose(got[0], camera, rtol=1e-3)
+    np.testing.assert_array_equal(got[1][[1, 2, 3, 4, 6, 7]], lens[[1, 2, 3, 4, 6, 7]])
+    assert got[1].shape == (8,)
+    # A model that is not asked for keeps its coefficients.
+    tight = calib.calibrate_camera(
+        BOARD, points, SIZE, camera_matrix=start, dist_coeffs=lens, fix_focal_length=True
+    )
+    np.testing.assert_array_equal(np.diag(tight[0]), np.diag(start))
+    np.testing.assert_array_equal(tight[1][5:], lens[5:])
+
+
 def test_fisheye_calibration_finds_the_camera():
     points = views(FISHEYE_CAMERA, FISHEYE, fisheye=True)
     camera, lens, poses, error = calib.calibrate_fisheye_camera(BOARD, points, SIZE)
@@ -180,6 +208,26 @@ def test_undistorting_points_undoes_the_lens(fisheye):
     assert np.abs(seen - ideal).max() > 1
     got = calib.undistort_points(seen, camera, lens, fisheye=fisheye)
     np.testing.assert_allclose(got, ideal, atol=1e-6)
+
+
+@pytest.mark.parametrize("n", [4, 5, 8, 12, 14])
+def test_every_perspective_lens_is_opencvs(cv2, n):
+    full = [0.9, 0.3, 1e-3, -2e-3, 0.02, 1.2, 0.5, 0.08, 2e-3, -1e-3, -3e-3, 5e-4, 0.03, -0.05]
+    lens = np.array(full[:n]) if n > 5 else LENS[:n]
+    turn, shift = np.array([0.1, -0.2, 0.05]), np.array([0.1, 0.2, 0.3])
+    pose = make_pose(turn, shift)
+    pixels = calib.project_points(SCENE, pose, CAMERA, lens)
+    want, _ = cv2.projectPoints(SCENE, turn, shift, CAMERA, lens)
+    np.testing.assert_allclose(pixels, want.reshape(-1, 2), atol=1e-9)
+    ideal = calib.project_points(SCENE, pose, CAMERA)
+    np.testing.assert_allclose(calib.undistort_points(pixels, CAMERA, lens), ideal, atol=1e-9)
+    assert pose_error(calib.solve_pnp(SCENE, pixels, CAMERA, lens), pose) < 1e-9
+    maps = calib.undistort_maps(CAMERA, lens, SIZE)
+    want = cv2.initUndistortRectifyMap(CAMERA, lens, None, CAMERA, SIZE, cv2.CV_32FC1)
+    np.testing.assert_allclose(maps, want, atol=1e-3)
+    image = draw_board(POSES[0])
+    got = calib.undistort_image(image, CAMERA, lens)
+    np.testing.assert_array_equal(got, imgproc.remap(image, *maps))
 
 
 def test_a_point_that_no_ray_reaches_is_nan():
@@ -332,6 +380,9 @@ def test_bad_arguments_are_named():
         (r"object_points\[0\]", lambda: calib.calibrate_camera([BOARD + 1] * 5, points, SIZE)),
         ("object_points", lambda: calib.calibrate_camera(BOARD + 1, points, SIZE)),
         ("size", lambda: calib.calibrate_camera(BOARD, points, (0, 0))),
+        ("camera_matrix", lambda: calib.calibrate_camera(BOARD, points, SIZE, fix_focal_length=True)),
+        ("camera_matrix", lambda: calib.calibrate_camera(BOARD, points, SIZE, dist_coeffs=LENS)),
+        ("fix_coefficients", lambda: calib.calibrate_camera(BOARD, points, SIZE, fix_coefficients=["k7"])),
         ("camera_matrix", lambda: calib.undistort_points(first, np.eye(3) * 2, LENS)),
         ("dist_coeffs", lambda: calib.undistort_points(first, CAMERA, np.zeros(3))),
         ("dist_coeffs", lambda: calib.undistort_points(first, CAMERA, LENS, fisheye=True)),

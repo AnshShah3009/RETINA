@@ -1,4 +1,5 @@
 mod file;
+mod process;
 mod shared_memory;
 
 pub use file::FileCoordinator;

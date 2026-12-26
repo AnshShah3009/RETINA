@@ -2,14 +2,17 @@
 pub mod block_cholesky;
 pub mod bundle_adjustment;
 mod damping;
+mod differences;
 pub mod factor_graph;
 pub mod factors;
 pub mod general;
 pub mod gpu_solver;
+pub mod imu;
 pub mod isam2;
 pub mod pose_graph;
 pub mod robust_kernel;
 pub mod sparse;
+mod variable_cholesky;
 
 // Note: isam2 has its own inline factor graph types that predate the
 // canonical types in factor_graph.rs / factors.rs.  To avoid name

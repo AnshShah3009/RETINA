@@ -52,8 +52,6 @@ def test_the_package_has_no_other_public_modules():
 def test_objects_know_their_public_module():
     # Tracebacks, pickle and doctest all read __module__.
     for name, obj in public_functions():
-        if name.startswith("dnn."):
-            continue  # dnn.rs does not follow the conventions yet
         assert obj.__module__ == f"cv_native.{name.split('.')[0]}", name
 
 
@@ -94,8 +92,6 @@ def test_docstring_examples(name):
 
 def test_everything_public_is_documented():
     for name, obj in public_functions():
-        if name.startswith("dnn."):
-            continue  # dnn.rs does not follow the conventions yet
         doc = inspect.getdoc(obj) or ""
         assert doc, f"{name} has no docstring"
         if inspect.isbuiltin(obj):

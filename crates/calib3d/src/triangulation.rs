@@ -94,14 +94,16 @@ pub fn triangulate_points(
 /// positive depth in both camera frames.
 ///
 /// # Arguments
-/// * `essential` - Essential matrix (3x3)
+/// * `essential` - Essential matrix (3x3), of any scale and sign
 /// * `pts1` - Corresponding 2D points in first view
 /// * `pts2` - Corresponding 2D points in second view
 /// * `intrinsics` - Camera intrinsics for normalization
 ///
 /// # Returns
-/// Camera extrinsics (rotation and translation) of the second camera relative to the first,
-/// or error if fewer than 5 points are provided or all candidates fail
+/// Camera extrinsics (rotation and translation) of the second camera relative to the first.
+/// The translation has length 1, since an essential matrix does not tell the baseline.
+/// An error if there are fewer than 5 points, the matrix is zero or not finite, or all
+/// candidates fail
 pub fn recover_pose_from_essential(
     essential: &Matrix3<f64>,
     pts1: &[Point2<f64>],
@@ -114,7 +116,31 @@ pub fn recover_pose_from_essential(
         ));
     }
 
+    // A zero focal length makes the intrinsic matrix singular; the identity
+    // fallback would leave every pixel un-normalised and quietly change what
+    // "positive depth" means.
+    let k_inv = intrinsics.try_inverse_matrix().ok_or_else(|| {
+        cv_core::Error::InvalidInput(format!(
+            "recover_pose_from_essential: intrinsics are singular (fx={}, fy={})",
+            intrinsics.fx, intrinsics.fy
+        ))
+    })?;
+
+    if !essential.iter().all(|v| v.is_finite()) || essential.amax() == 0.0 {
+        return Err(cv_core::Error::InvalidInput(
+            "recover_pose_from_essential: the essential matrix must be finite and not zero"
+                .to_string(),
+        ));
+    }
+    // An essential matrix has no scale: that of `[t]_x R` is the length of the
+    // baseline, and other estimators choose their own. Give it the two singular
+    // values of 1 that it has for a unit baseline. The largest element goes
+    // first, so that no square overflows or vanishes.
+    let essential = essential / essential.amax();
     let svd = essential.svd(true, true);
+    let mut values = svd.singular_values;
+    values.as_mut_slice().sort_by(|a, b| b.total_cmp(a));
+    let essential = essential * (2.0 / (values[0] + values[1]));
     let mut u = svd.u.ok_or_else(|| {
         cv_core::Error::AlgorithmError("SVD U missing in recover_pose_from_essential".to_string())
     })?;
@@ -279,23 +305,13 @@ pub fn recover_pose_from_essential(
             // pairing that recovers the pose in 0/400 random cases. What it lets
             // through is an `E` that is merely noisy, which the cheirality test
             // then judges on its own merits.
-            let scale = essential.norm().max(1e-12);
+            let scale = essential.norm();
             if residual.min(residual_flipped) / scale > 0.5 {
                 continue;
             }
             candidates.push(p);
         }
     }
-
-    // A zero focal length makes the intrinsic matrix singular; the identity
-    // fallback would leave every pixel un-normalised and quietly change what
-    // "positive depth" means.
-    let k_inv = intrinsics.try_inverse_matrix().ok_or_else(|| {
-        cv_core::Error::InvalidInput(format!(
-            "recover_pose_from_essential: intrinsics are singular (fx={}, fy={})",
-            intrinsics.fx, intrinsics.fy
-        ))
-    })?;
 
     if candidates.is_empty() {
         return Err(cv_core::Error::AlgorithmError(

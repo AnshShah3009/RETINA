@@ -7,16 +7,16 @@ use cv_calib3d::{
 use cv_core::{CameraIntrinsics, ExtendedDistortion, FisheyeDistortion, LensModel, Pose};
 use cv_imgproc::{BorderMode, Interpolation};
 use cv_slam::Lens;
-use nalgebra::{Matrix3, Point2, Point3};
+use nalgebra::{Matrix3, Point, Point2, Point3};
 use numpy::{PyArray1, PyArray2, PyArray3, PyArrayDyn, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
 use crate::errors::Error;
 use crate::functions;
 use crate::helpers::{
-    Gray, array1, array2, choice, fisheye_lens, lens as read_lens, matrix, matrix_to_py, pinhole,
-    points_f64, pose as read_pose, poses_to_py, positive, require, rows, run, same_length,
-    size as checked_size, value_error,
+    Gray, array1, array2, choice, fisheye_lens, lens as read_lens, matrix, matrix_to_py,
+    perspective_lens, pinhole, points_f64, pose as read_pose, poses_to_py, positive, require, rows,
+    run, same_length, size as checked_size, value_error,
 };
 use crate::runtime::runner;
 
@@ -42,6 +42,13 @@ macro_rules! with_lens {
     };
 }
 
+// After the macro, which `pose` needs.
+mod epipolar;
+mod hand_eye;
+mod pose;
+mod rig;
+mod transforms;
+
 fn camera(obj: &Bound<'_, PyAny>, size: (u32, u32)) -> PyResult<CameraIntrinsics> {
     read_camera("camera_matrix", obj, size)
 }
@@ -55,7 +62,7 @@ pub fn read_camera(
     Ok(CameraIntrinsics::new(fx, fy, cx, cy, width, height))
 }
 
-fn lens(coefficients: Option<&Bound<'_, PyAny>>, fisheye: bool) -> PyResult<Lens> {
+pub fn lens(coefficients: Option<&Bound<'_, PyAny>>, fisheye: bool) -> PyResult<Lens> {
     match coefficients {
         Some(c) => read_lens("dist_coeffs", c, fisheye),
         None if fisheye => Ok(FisheyeDistortion::new(0.0, 0.0, 0.0, 0.0).into()),
@@ -251,8 +258,9 @@ pub fn same_points(name: &str, images: &Views<2>, boards: &Views<3>) -> PyResult
 fn read_views(
     object_points: &Bound<'_, PyAny>,
     image_points: &Bound<'_, PyAny>,
+    least: usize,
 ) -> PyResult<(Views<3>, Views<2>)> {
-    let image = read_images("image_points", image_points, 3)?;
+    let image = read_images("image_points", image_points, least)?;
     let object = read_boards(object_points, image.len())?;
     same_points("image_points", &image, &object)?;
     Ok((object, image))
@@ -286,27 +294,64 @@ fn calibration_to_py<'py, L: LensModel>(
     ))
 }
 
+const COEFFICIENTS: [&str; 14] = [
+    "k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6", "s1", "s2", "s3", "s4", "tau_x", "tau_y",
+];
+
+/// Which of the 14 coefficients are named.
+pub fn read_coefficients(names: &[String]) -> PyResult<[bool; 14]> {
+    let options: Vec<(&str, usize)> = COEFFICIENTS.into_iter().zip(0..).collect();
+    let mut found = [false; 14];
+    for name in names {
+        found[choice("fix_coefficients", name, &options)?] = true;
+    }
+    Ok(found)
+}
+
+/// How many coefficients OpenCV returns for a lens model.
+pub fn coefficient_count(rational: bool, thin_prism: bool, tilted: bool) -> usize {
+    match (rational, thin_prism, tilted) {
+        (_, _, true) => 14,
+        (_, true, _) => 12,
+        (true, ..) => 8,
+        _ => 5,
+    }
+}
+
 /// Find the camera matrix and the lens from views of a flat pattern, `cv2.calibrateCamera`.
 ///
 /// Args:
 ///     object_points: the pattern in its own frame, (N, 3) float32 or float64 with z = 0: one
 ///         array for all views, or a sequence with one for each view.
 ///     image_points: for each view, where the camera saw them, (N, 2) float32 or float64. At
-///         least 3 views that differ in tilt, better 10 or more that fill the image.
+///         least 3 views that differ in tilt, better 10 or more that fill the image. One is
+///         enough with `camera_matrix`, if what it cannot tell is fixed.
 ///     size: (width, height) of the images.
 ///     rational: also fit k4, k5 and k6, for wide lenses. `CALIB_RATIONAL_MODEL`.
 ///     thin_prism: also fit s1 to s4. `CALIB_THIN_PRISM_MODEL`.
 ///     tilted: also fit the tilt of the sensor. `CALIB_TILTED_MODEL`.
 ///     zero_tangential: keep p1 and p2 at 0. `CALIB_ZERO_TANGENT_DIST`.
-///     fix_k3: keep k3 at 0, which is safer with few views. `CALIB_FIX_K3`.
-///     fix_aspect_ratio: keep fx / fy at this value.
+///     fix_k3: keep k3 at 0, or at its value in `dist_coeffs`, which is safer with few views.
+///         `CALIB_FIX_K3`.
+///     fix_aspect_ratio: keep fx / fy at this value. With `camera_matrix`, fy is what counts.
 ///     fix_principal_point: keep (cx, cy) at this place.
+///     camera_matrix: (3, 3) float64 to start from, instead of an estimate.
+///         `CALIB_USE_INTRINSIC_GUESS`.
+///     dist_coeffs: the coefficients to start from, with `camera_matrix`. Those of a model that
+///         is not fitted stay as they are.
+///     fix_focal_length: keep fx and fy of `camera_matrix`. `CALIB_FIX_FOCAL_LENGTH`.
+///     fix_coefficients: names of coefficients to keep at the values of `dist_coeffs`, or else
+///         at 0: k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4, tau_x, tau_y. `CALIB_FIX_K1`
+///         and so on.
 ///
 /// Returns:
 ///     (camera_matrix, dist_coeffs, poses, error): (3, 3) float64; float64 in OpenCV's order,
-///     5 of them, or 8, 12 or 14 with the rational, thin-prism or tilted model; the
+///     5 of them, or 8, 12 or 14 with the rational, thin-prism or tilted model or if
+///     `dist_coeffs` has more; the
 ///     pattern-to-camera transform of each view, (V, 4, 4) float64; and the root mean square
-///     of the distances between seen and projected points, in pixels.
+///     of the distances between seen and projected points, in pixels. The error can be larger
+///     than OpenCV's, which also accepts lenses with a pole or a fold between the points, beyond
+///     which no pixel can be undistorted.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -327,8 +372,12 @@ fn calibration_to_py<'py, L: LensModel>(
 #[pyfunction]
 #[pyo3(signature = (
     object_points, image_points, size, rational=false, thin_prism=false, tilted=false,
-    zero_tangential=false, fix_k3=false, fix_aspect_ratio=None, fix_principal_point=None
-))]
+    zero_tangential=false, fix_k3=false, fix_aspect_ratio=None, fix_principal_point=None,
+    camera_matrix=None, dist_coeffs=None, fix_focal_length=false, fix_coefficients=vec![]
+), text_signature = "(object_points, image_points, size, rational=False, thin_prism=False, \
+    tilted=False, zero_tangential=False, fix_k3=False, fix_aspect_ratio=None, \
+    fix_principal_point=None, camera_matrix=None, dist_coeffs=None, fix_focal_length=False, \
+    fix_coefficients=())")]
 #[allow(clippy::too_many_arguments)]
 fn calibrate_camera<'py>(
     py: Python<'py>,
@@ -342,6 +391,10 @@ fn calibrate_camera<'py>(
     fix_k3: bool,
     fix_aspect_ratio: Option<f64>,
     fix_principal_point: Option<(f64, f64)>,
+    camera_matrix: Option<&Bound<'py, PyAny>>,
+    dist_coeffs: Option<&Bound<'py, PyAny>>,
+    fix_focal_length: bool,
+    fix_coefficients: Vec<String>,
 ) -> PyResult<Calibration<'py>> {
     let size = checked_size("size", size)?;
     if let Some(ratio) = fix_aspect_ratio {
@@ -355,37 +408,46 @@ fn calibrate_camera<'py>(
             "expected finite numbers",
         ));
     }
-    let (object, image) = read_views(object_points, image_points)?;
-    let base = CameraCalibrationOptions {
-        fix_aspect_ratio,
-        fix_principal_point,
-        zero_tangent_dist: zero_tangential,
-        fix_k3,
-        ..Default::default()
+    let fix_coefficients = read_coefficients(&fix_coefficients)?;
+    let initial = match (camera_matrix, dist_coeffs) {
+        (Some(k), c) => {
+            let lens = match c {
+                Some(c) => perspective_lens("dist_coeffs", c)?,
+                None => ExtendedDistortion::none(),
+            };
+            Some((camera(k, size)?, lens))
+        }
+        (None, None) if !fix_focal_length => None,
+        _ => {
+            return Err(value_error(
+                "camera_matrix",
+                "dist_coeffs and fix_focal_length need one to start from",
+            ));
+        }
     };
-    if !(rational || thin_prism || tilted) {
-        let result = run(py, "calibrate_camera", || {
-            let result =
-                cv_calib3d::calibrate_camera_planar_with_options(&object, &image, size, base)?;
-            Ok::<_, Error>(result)
-        })?;
-        return calibration_to_py(py, &result, 5);
-    }
+    let least = if initial.is_some() { 1 } else { 3 };
+    let (object, image) = read_views(object_points, image_points, least)?;
     let options = ExtendedCalibrationOptions {
-        base,
+        base: CameraCalibrationOptions {
+            fix_aspect_ratio,
+            fix_principal_point,
+            zero_tangent_dist: zero_tangential,
+            fix_k3,
+            fix_focal_length,
+            ..Default::default()
+        },
         rational,
         thin_prism,
         tilted,
+        initial,
+        fix_coefficients,
     };
+    let given = dist_coeffs.map_or(Ok(0), |c| c.len())?;
+    let coefficients = coefficient_count(rational, thin_prism, tilted).max(given);
     let result = run(py, "calibrate_camera", || {
         let result = cv_calib3d::calibrate_camera_extended(&object, &image, size, options)?;
         Ok::<_, Error>(result)
     })?;
-    let coefficients = match (thin_prism, tilted) {
-        (_, true) => 14,
-        (true, _) => 12,
-        _ => 8,
-    };
     calibration_to_py(py, &result, coefficients)
 }
 
@@ -424,7 +486,7 @@ fn calibrate_fisheye_camera<'py>(
     size: (u32, u32),
 ) -> PyResult<Calibration<'py>> {
     let size = checked_size("size", size)?;
-    let (object, image) = read_views(object_points, image_points)?;
+    let (object, image) = read_views(object_points, image_points, 3)?;
     let options = FisheyeCalibrationOptions::default();
     let result = run(py, "calibrate_fisheye_camera", || {
         let result = cv_calib3d::calibrate_camera_fisheye(&object, &image, size, options)?;
@@ -913,19 +975,28 @@ fn solve_pnp_ransac<'py>(
 
 // ── Two views ────────────────────────────────────────────────────────────────
 
-type Pairs = (Vec<Point2<f64>>, Vec<Point2<f64>>);
+type Pairs<const D: usize = 2> = (Vec<Point<f64, D>>, Vec<Point<f64, D>>);
 
 /// Matching points of two images.
 fn read_pairs(
+    first: (&str, &Bound<'_, PyAny>),
+    second: (&str, &Bound<'_, PyAny>),
+    least: usize,
+) -> PyResult<Pairs> {
+    read_matches::<2>(first, second, least)
+}
+
+/// As many points of the first list as of the second, and at least `least`.
+fn read_matches<const D: usize>(
     (name1, points1): (&str, &Bound<'_, PyAny>),
     (name2, points2): (&str, &Bound<'_, PyAny>),
     least: usize,
-) -> PyResult<Pairs> {
-    let first = points_f64::<2>(name1, points1)?;
+) -> PyResult<Pairs<D>> {
+    let first = points_f64::<D>(name1, points1)?;
     let count = first.len();
     let expected = format!("at least {least} points");
     require(name1, count, count >= least, &expected)?;
-    let second = points_f64::<2>(name2, points2)?;
+    let second = points_f64::<D>(name2, points2)?;
     same_length(name2, second.len(), count)?;
     Ok((first, second))
 }
@@ -1186,6 +1257,24 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         find_essential_matrix,
         recover_pose,
         triangulate_points,
+        pose::refine_pose,
+        pose::solve_p3p,
+        pose::rotation_matrix,
+        pose::rotation_vector,
+        hand_eye::calibrate_hand_eye,
+        hand_eye::calibrate_robot_world_hand_eye,
+        transforms::estimate_affine_2d,
+        transforms::estimate_similarity_2d,
+        transforms::estimate_affine_3d,
+        transforms::estimate_similarity_3d,
+        transforms::fit_similarity_3d,
+        epipolar::decompose_homography,
+        epipolar::two_view_geometry,
+        epipolar::epipolar_lines,
+        epipolar::sampson_distances,
+        epipolar::correct_matches,
+        epipolar::triangulate_tracks,
+        epipolar::decompose_projection,
     );
-    Ok(())
+    rig::register(m)
 }

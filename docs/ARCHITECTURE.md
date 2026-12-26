@@ -27,7 +27,6 @@ layer 1  cv-hal        ->  core                       CPU / GPU / MLX / CubeCL b
          cv-io         ->  core                       file formats and datasets
          cv-math       ->  core                       math primitives, special functions, k-d tree
          cv-eval       ->  core                       trajectory, reconstruction, retrieval metrics
-         cv-rendering  ->  core                       Gaussian splatting, mesh rendering
          cv-videoio    ->  core                       video in and out (FFmpeg, V4L2)
          cv-viewer     ->  core                       egui/wgpu 3-D viewer
 
@@ -46,9 +45,10 @@ layer 5  cv-calib3d    ->  core, hal, imgproc, math, runtime      calibration, P
          cv-features   ->  core, hal, imgproc, runtime            detectors, descriptors, matching
          cv-registration -> 3d, core, hal, pointcloud             ICP, global registration
          cv-dnn        ->  core, imgproc, runtime                 DNN pre/post-processing
-         cv-photo      ->  core, imgproc                          computational photography
+         cv-rendering  ->  core, eval, io, math (3d, hal, runtime with `tsdf`)   Gaussian splatting, mesh rendering
 
 layer 6  cv-objdetect  ->  calib3d, core, hal, imgproc            ArUco, ChArUco, AprilTag, QR, HOG, cascades
+         cv-photo      ->  calib3d, core, features, hal, imgproc  denoising, HDR, panorama stitching
          cv-cli        ->  core, eval, io                         cv-bench evaluation CLI
 
 layer 7  cv-sfm        ->  calib3d, core, features, hal, optimize, runtime   structure from motion

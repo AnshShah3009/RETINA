@@ -49,7 +49,8 @@ USAGE: tum_slam <sequence folder>... [options]
     --undistort-images   resample the images without the distortion of the lens
                          instead of telling the tracker about it
     --ignore-lens        do neither
-    --save <folder>      write <sequence>.txt files in the TUM format
+    --save <folder>      write the trajectories in the TUM format: <sequence>.txt as it is
+                         in the end, <sequence>.live.txt as returned at the time
     --verbose            report every lost frame
 ";
 
@@ -428,15 +429,22 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
 
     if let Some(folder) = &options.save {
         std::fs::create_dir_all(folder).map_err(|e| text(&e))?;
-        let mut out = String::new();
-        for t in &tracked {
-            let (p, q) = (t.last.translation, t.last.rotation.coords);
-            out += &format!(
-                "{:.6} {} {} {} {} {} {} {}\n",
-                t.time, p.x, p.y, p.z, q.x, q.y, q.z, q.w
-            );
-        }
-        std::fs::write(folder.join(format!("{name}.txt")), out).map_err(|e| text(&e))?;
+        let write = |file: String, pose: &dyn Fn(&Tracked) -> Pose| {
+            let line = |t: &Tracked| {
+                let Pose {
+                    rotation: q,
+                    translation: p,
+                } = pose(t);
+                format!(
+                    "{:.6} {} {} {} {} {} {} {}\n",
+                    t.time, p.x, p.y, p.z, q.i, q.j, q.k, q.w
+                )
+            };
+            let lines: String = tracked.iter().map(line).collect();
+            std::fs::write(folder.join(file), lines).map_err(|e| text(&e))
+        };
+        write(format!("{name}.txt"), &|t| t.last)?;
+        write(format!("{name}.live.txt"), &|t| t.live)?;
     }
     Ok(())
 }

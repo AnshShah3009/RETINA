@@ -163,14 +163,15 @@ mod device_tests {
     use super::*;
 
     #[test]
-    fn test_cpu_device_id_unique() {
-        let cpu1 = CpuBackend::new().unwrap();
-        let cpu2 = CpuBackend::new().unwrap();
-
-        let id1 = cpu1.device_id();
-        let id2 = cpu2.device_id();
-
-        assert_ne!(id1, id2, "Multiple CPU backends should have unique IDs");
+    fn test_every_cpu_backend_is_the_same_device() {
+        // There is one CPU. The backends used to count up from 0 and so took
+        // the ids of the GPUs, which count up from 1.
+        for _ in 0..3 {
+            let cpu = CpuBackend::new().unwrap();
+            assert_eq!(cpu.device_id(), cv_hal::DeviceId(0));
+        }
+        let global = cv_hal::compute::global_cpu().unwrap();
+        assert_eq!(global.device_id(), cv_hal::DeviceId(0));
     }
 
     #[test]

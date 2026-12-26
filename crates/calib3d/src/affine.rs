@@ -313,6 +313,10 @@ impl Similar {
             return None;
         }
         let m = self.points.moments(chosen);
+        // The SVD does not return on sums that overflowed.
+        if !m.cross.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         let svd = m.cross.svd(true, true);
         let (u, v_t, s) = (svd.u?, svd.v_t?, svd.singular_values);
         let order = s.imax();

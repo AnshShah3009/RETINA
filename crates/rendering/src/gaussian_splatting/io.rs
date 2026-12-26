@@ -442,8 +442,8 @@ fn gaussian_record(g: &Gaussian, rest: usize) -> Vec<f32> {
     row
 }
 
-fn ply_header(count: usize, rest: usize) -> String {
-    let mut h = format!("ply\nformat ascii 1.0\nelement vertex {count}\n");
+fn ply_header(format: &str, count: usize, rest: usize) -> String {
+    let mut h = format!("ply\nformat {format} 1.0\nelement vertex {count}\n");
     let mut prop = |n: &str| h.push_str(&format!("property float {n}\n"));
     for n in [
         "x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2",
@@ -474,7 +474,7 @@ pub fn write_ply_gaussian_cloud<P: AsRef<Path>>(
 /// The ASCII PLY text that [`write_ply_gaussian_cloud`] writes.
 pub fn gaussian_cloud_to_ply_string(cloud: &GaussianCloud) -> String {
     let rest = rest_per_channel(cloud);
-    let mut output = ply_header(cloud.num_gaussians(), rest);
+    let mut output = ply_header("ascii", cloud.num_gaussians(), rest);
     for g in &cloud.gaussians {
         let row: Vec<String> = gaussian_record(g, rest)
             .iter()
@@ -484,6 +484,41 @@ pub fn gaussian_cloud_to_ply_string(cloud: &GaussianCloud) -> String {
         output.push('\n');
     }
     output
+}
+
+/// `cloud` as a binary PLY in the INRIA 3DGS layout.
+///
+/// This is the form that trainers write and that web viewers expect. It is
+/// smaller than the text of [`gaussian_cloud_to_ply_string`] and holds the same
+/// values.
+///
+/// ```
+/// use cv_rendering::gaussian_splatting::io::{
+///     gaussian_cloud_to_ply_bytes, parse_ply_gaussian_cloud,
+/// };
+/// use cv_rendering::gaussian_splatting::{Gaussian, GaussianCloud};
+/// use nalgebra::{Point3, Vector3, Vector4};
+///
+/// let ball = Gaussian::new(
+///     Point3::new(0.0, 1.0, 5.0),
+///     Vector3::repeat(0.1),
+///     Vector4::new(0.0, 0.0, 0.0, 1.0),
+///     Vector3::new(1.0, 0.0, 0.0),
+/// );
+/// let file = gaussian_cloud_to_ply_bytes(&GaussianCloud::from_gaussians(vec![ball]));
+/// let read = parse_ply_gaussian_cloud(&file)?;
+/// assert_eq!(read.gaussians[0].position, Point3::new(0.0, 1.0, 5.0));
+/// # Ok::<(), String>(())
+/// ```
+pub fn gaussian_cloud_to_ply_bytes(cloud: &GaussianCloud) -> Vec<u8> {
+    let rest = rest_per_channel(cloud);
+    let mut file = ply_header("binary_little_endian", cloud.num_gaussians(), rest).into_bytes();
+    file.reserve(cloud.num_gaussians() * 4 * (17 + 3 * rest));
+    for g in &cloud.gaussians {
+        let row = gaussian_record(g, rest);
+        file.extend(row.iter().flat_map(|v| v.to_le_bytes()));
+    }
+    file
 }
 
 #[cfg(test)]
@@ -557,6 +592,19 @@ mod tests {
         assert!((g1_read.position.x - g1_orig.position.x).abs() < 1e-5);
         assert!((g1_read.position.y - g1_orig.position.y).abs() < 1e-5);
         assert!((g1_read.position.z - g1_orig.position.z).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_binary_file_holds_the_floats_of_the_text() {
+        let cloud = create_test_cloud();
+        let text = gaussian_cloud_to_ply_string(&cloud);
+        let (header, body) = text.split_once("end_header\n").unwrap();
+        let mut expected = header.replace("ascii", "binary_little_endian").into_bytes();
+        expected.extend(b"end_header\n");
+        for value in body.split_whitespace() {
+            expected.extend(value.parse::<f32>().unwrap().to_le_bytes());
+        }
+        assert_eq!(gaussian_cloud_to_ply_bytes(&cloud), expected);
     }
 
     #[test]
