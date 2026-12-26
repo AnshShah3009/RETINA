@@ -78,7 +78,7 @@ stateless_operator!(BilinearSample, "BilinearSample");
 
 impl BilinearSample {
     /// Where the four pixels around a position are in a plane, and their
-    /// weights. A pixel outside gets weight zero.
+    /// weights. A pixel outside gets a place that no plane has.
     fn corners(&self, x: f32, y: f32, width: usize, height: usize) -> [(usize, f32); 4] {
         let (w, h) = (width as f32, height as f32);
         let pixel = |v: f32, size: f32| match self.align_corners {
@@ -92,7 +92,7 @@ impl BilinearSample {
             // False for NaN too.
             let inside = column >= 0.0 && column < w && row >= 0.0 && row < h;
             if !inside {
-                return (0, 0.0);
+                return (usize::MAX, 0.0);
             }
             let wx = if right == 0.0 {
                 left + 1.0 - x
@@ -106,10 +106,11 @@ impl BilinearSample {
 
     fn compute(&self, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
         let (images, grid) = args_2!(inputs);
-        let (&[batch, channels, height, width], &[_, rows, columns, 2]) =
-            (images.shape(), grid.shape())
-        else {
-            bail!("cannot sample {:?} at {:?}", images.shape(), grid.shape());
+        let (batch, channels, height, width, rows, columns) = match (images.shape(), grid.shape()) {
+            (&[n, c, h, w], &[grids, rows, columns, 2]) if grids == n => {
+                (n, c, h, w, rows, columns)
+            }
+            (images, grid) => bail!("cannot sample {images:?} at {grid:?}"),
         };
         let grid = grid.cast_to::<f32>()?;
         let grid = grid.try_as_plain_ram()?;
@@ -130,7 +131,10 @@ impl BilinearSample {
                     let image = &images[i * plane..][..plane];
                     let samples = &samples[i / channels * count..][..count];
                     for (out, corners) in out.iter_mut().zip(samples) {
-                        *out = corners.iter().map(|&(at, weight)| weight * image[at]).sum();
+                        *out = corners
+                            .iter()
+                            .filter_map(|&(at, weight)| Some(weight * image.get(at)?))
+                            .sum();
                     }
                 }
                 Ok(())
@@ -305,6 +309,28 @@ mod tests {
             let plain = out[0].try_as_plain_ram().unwrap();
             assert_eq!(plain.as_slice::<f32>().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn a_bad_first_pixel_does_not_reach_samples_outside() {
+        let image = Tensor::from_shape(&[1, 1, 1, 2], &[f32::NAN, 4.0]).unwrap();
+        let grid = Tensor::from_shape(&[1, 1, 2, 2], &[9.0f32, 0.0, 1.0, 0.0]).unwrap();
+        let sample = BilinearSample {
+            align_corners: false,
+        };
+        let out = sample.compute(tvec![image.into(), grid.into()]).unwrap();
+        // Far away, and halfway between the last pixel and the outside.
+        let plain = out[0].try_as_plain_ram().unwrap();
+        assert_eq!(plain.as_slice::<f32>().unwrap(), [0.0, 2.0]);
+    }
+
+    #[test]
+    fn a_grid_for_another_number_of_images_is_an_error() {
+        let (images, grid) = (noise(&[2, 1, 3, 3], 1.0), noise(&[1, 4, 4, 2], 1.0));
+        let sample = BilinearSample {
+            align_corners: true,
+        };
+        assert!(sample.compute(tvec![images.into(), grid.into()]).is_err());
     }
 
     #[test]

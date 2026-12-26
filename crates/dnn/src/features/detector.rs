@@ -71,7 +71,8 @@ impl DetectorOptions {
     /// DISK needs multiples of 16, and XFeat of 32.
     ///
     /// tract cannot load `disk.onnx` without it. An engine that can takes every
-    /// image in its own size when this is not set.
+    /// image in its own size when this is not set, and then the images need
+    /// such a size.
     pub fn input_size(mut self, width: u32, height: u32) -> Self {
         self.input_size = Some((width, height));
         self
@@ -299,7 +300,7 @@ impl FeatureDetector {
         };
         let blob = blob_from_images(std::slice::from_ref(image), &params)?;
         let placement = params.placement(image_size.0, image_size.1)?;
-        let outputs = self.network.run(&self.inputs(blob)?)?;
+        let outputs = self.network.run(&self.inputs(blob, mask.is_some())?)?;
         let output = |i: usize| {
             outputs
                 .get(i)
@@ -341,8 +342,15 @@ impl FeatureDetector {
         }
     }
 
-    /// The network's inputs for an image.
-    fn inputs(&self, blob: NamedTensor) -> Result<Vec<NamedTensor>> {
+    /// The network's inputs for an image. The network does not know the mask, so
+    /// it has to give more keypoints than wanted if there is one.
+    fn inputs(&self, blob: NamedTensor, masked: bool) -> Result<Vec<NamedTensor>> {
+        let limit = match self.options.max_keypoints {
+            Some(n) if masked => n.max(MANY),
+            Some(n) => n,
+            None => MANY,
+        };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut blob = Some(blob);
         let inputs = self.network.inputs().iter().enumerate();
         let inputs = inputs.map(|(i, spec)| {
@@ -351,7 +359,6 @@ impl FeatureDetector {
                 return Ok(blob.with_name(&spec.name));
             }
             let one: Vec<usize> = spec.shape.iter().map(|d| d.unwrap_or(1)).collect();
-            let limit = self.options.max_keypoints.unwrap_or(MANY) as i64;
             match spec.element_type {
                 ElementType::I64 => NamedTensor::new(&spec.name, one, vec![limit]),
                 ElementType::F32 => {
@@ -439,8 +446,8 @@ impl FeatureDetector {
     }
 }
 
-/// How many keypoints to ask a network for that wants a limit when the options
-/// have none.
+/// How many keypoints to ask a network for that wants a limit, when the options
+/// have none or a mask will remove some.
 const MANY: usize = 4096;
 
 impl DetectorOptions {
@@ -458,12 +465,19 @@ impl DetectorOptions {
         let model = read(&tract_onnx::onnx())
             .map_err(|e| Error::RuntimeError(format!("Failed to read ONNX model: {e:#}")))?;
         let load = self.load.clone();
-        Ok(match free_image_input(&model) {
-            Some((name, channels)) => {
-                load.input_shape(name, [1, channels, height as usize, width as usize])
-            }
-            None => load,
-        })
+        let Some(image) = free_image_input(&model) else {
+            return Ok(load);
+        };
+        let wanted = [height as usize, width as usize];
+        let fits = |(fixed, wanted): (&Option<usize>, &usize)| fixed.is_none_or(|f| f == *wanted);
+        if !image.size.iter().zip(&wanted).all(fits) {
+            return Err(Error::InvalidInput(format!(
+                "the options ask for an input of {width}x{height}, but the network fixes one side \
+                 of {:?}: height and width are {:?}",
+                image.name, image.size
+            )));
+        }
+        Ok(load.input_shape(image.name, [1, image.channels, wanted[0], wanted[1]]))
     }
 
     /// Say what to do when a network that did not load may lack an input size.
@@ -478,8 +492,16 @@ impl DetectorOptions {
     }
 }
 
-/// Name and channels of the first input with four axes, if its size is open.
-fn free_image_input(model: &tract_onnx::pb::ModelProto) -> Option<(String, usize)> {
+/// An image input of a file.
+struct ImageInput {
+    name: String,
+    channels: usize,
+    /// Height and width, where the file fixes them.
+    size: [Option<usize>; 2],
+}
+
+/// The first input with four axes, if its size is open.
+fn free_image_input(model: &tract_onnx::pb::ModelProto) -> Option<ImageInput> {
     let graph = model.graph.as_ref()?;
     let is_constant = |name: &str| graph.initializer.iter().any(|t| t.name == name);
     graph.input.iter().find_map(|input| {
@@ -492,7 +514,11 @@ fn free_image_input(model: &tract_onnx::pb::ModelProto) -> Option<(String, usize
             Some(dimension::Value::DimValue(size)) => usize::try_from(size).ok(),
             _ => None,
         };
-        let open = size(2).is_none() || size(3).is_none();
-        open.then(|| (input.name.clone(), size(1).unwrap_or(3)))
+        let image = ImageInput {
+            name: input.name.clone(),
+            channels: size(1).unwrap_or(3),
+            size: [size(2), size(3)],
+        };
+        image.size.contains(&None).then_some(image)
     })
 }

@@ -178,6 +178,15 @@ fn the_options_fix_an_open_input_size() -> Result<()> {
     let options = DetectorOptions::new().input_size(16, 8);
     let fixed = FeatureDetector::from_bytes(&brightest("8,8", false), &options);
     assert!(matches!(fixed, Err(Error::InvalidInput(_))));
+
+    // Nor can the one side that it fixes.
+    let model = brightest("8,width", false);
+    let options = DetectorOptions::new().input_size(8, 8);
+    let detector = FeatureDetector::from_bytes(&model, &options)?;
+    assert_eq!(detector.network().inputs()[0].shape, shape);
+    let options = DetectorOptions::new().input_size(4, 16);
+    let other = FeatureDetector::from_bytes(&model, &options);
+    assert!(matches!(other, Err(Error::InvalidInput(_))));
     Ok(())
 }
 
@@ -318,6 +327,55 @@ fn another_engine_gets_the_image_and_the_limits_by_name() -> Result<()> {
     Ok(())
 }
 
+/// A network with a limit applies it before the mask, so the limit has to be
+/// larger with a mask, or the best keypoints outside the mask use it up.
+#[test]
+fn a_network_with_a_limit_is_asked_for_enough_keypoints() -> Result<()> {
+    let limit = |max_keypoints: usize, masked: bool| -> Result<i64> {
+        let network = Scripted::new(
+            vec![
+                TensorSpec::new("image", ElementType::F32, [Some(1), Some(3), None, None]),
+                TensorSpec::new("top_k", ElementType::I64, [Some(1)]),
+            ],
+            vec![
+                NamedTensor::new("keypoints", [2, 2], vec![0i64, 0, 3, 2])?,
+                NamedTensor::new("scores", [2], vec![0.9f32, 0.8])?,
+                NamedTensor::new("descriptors", [2, 1], vec![1.0f32; 2])?,
+            ],
+        );
+        let seen = network.seen.clone();
+        let options = DetectorOptions::new().max_keypoints(max_keypoints);
+        let detector = FeatureDetector::with_network(Box::new(network), &options)?;
+        let image = dots(5, 4, &[]);
+        let mut mask = GrayImage::from_pixel(5, 4, Luma([1]));
+        mask.put_pixel(0, 0, Luma([0]));
+        let found = if masked {
+            detector.detect_masked(&image, &mask)?
+        } else {
+            detector.detect(&image)?
+        };
+        let best = if masked { (3.0, 2.0) } else { (0.0, 0.0) };
+        assert_eq!(positions(&found)[0], best);
+        let seen = seen.lock().unwrap();
+        Ok(seen[1].as_slice::<i64>().unwrap()[0])
+    };
+    assert_eq!(limit(1, false)?, 1);
+    assert!(limit(1, true)? >= 1000);
+    assert_eq!(limit(9000, true)?, 9000);
+    assert_eq!(limit(usize::MAX, false)?, i64::MAX);
+    Ok(())
+}
+
+#[test]
+fn an_image_without_pixels_is_an_error() -> Result<()> {
+    let detector = FeatureDetector::from_bytes(&brightest("8,8", false), &DetectorOptions::new())?;
+    for (width, height) in [(0, 0), (0, 5), (5, 0)] {
+        let found = detector.detect(&dots(width, height, &[]));
+        assert!(matches!(found, Err(Error::InvalidInput(_))));
+    }
+    Ok(())
+}
+
 #[test]
 fn networks_of_another_kind_are_refused() {
     let identity = common::onnx::identity("1,3,8,8");
@@ -410,6 +468,13 @@ fn lightglue_with_a_partner_per_keypoint() -> Result<()> {
     let short = ImageFeatures::new(keypoints, vec![1.0; 6], 2, (64, 48))?;
     let error = glue.match_features(&short, &right);
     assert!(matches!(error, Err(Error::DimensionMismatch(_))));
+
+    // Scaling by the size of an image needs one; pixels do not.
+    let sizeless = features(&points[..2], &[[1.0, 0.0, 0.0]; 2], (0, 0));
+    let error = glue.match_features(&left, &sizeless);
+    assert!(matches!(error, Err(Error::InvalidInput(_))));
+    let glue = glue.with_normalization(KeypointNormalization::None);
+    assert_eq!(found(&glue, &left, &sizeless)?, [(0, 0, 0.0)]);
     Ok(())
 }
 
@@ -479,6 +544,28 @@ fn lightglue_with_pairs_and_scaled_keypoints() -> Result<()> {
         }
         assert_eq!(named("desc1").shape(), [1, 1, 3]);
     }
+    Ok(())
+}
+
+/// A 1 minus a cosine near 1 has no digits left for a small distance.
+#[test]
+fn distances_of_almost_equal_descriptors_are_exact() -> Result<()> {
+    let same = unit_vectors(50, 128, 3);
+    let matches = match_mutual_nearest(&same, &same, 0.9)?.matches;
+    assert_eq!(matches.len(), 50);
+    assert!(matches.iter().all(|m| m.distance == 0.0));
+
+    // Turned by 1/1024: the chord is 2 sin(1/2048).
+    let angle = 1.0f64 / 1024.0;
+    let row = |angle: f64| [angle.cos() as f32, angle.sin() as f32, 0.0];
+    let a = features(&[(0.0, 0.0)], &[row(0.0)], (9, 9));
+    let b = features(&[(0.0, 0.0)], &[row(angle)], (9, 9));
+    let distance = match_mutual_nearest(&a, &b, 0.9)?.matches[0].distance;
+    let expected = 2.0 * (angle / 2.0).sin();
+    assert!(
+        (f64::from(distance) - expected).abs() < 1e-7,
+        "{distance} {expected}"
+    );
     Ok(())
 }
 

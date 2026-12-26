@@ -10,9 +10,9 @@ use rayon::prelude::*;
 /// Similarity is the dot product, which for the unit descriptors of
 /// [`super::FeatureDetector`] is the cosine of the angle between them. Pairs
 /// below `min_similarity` are dropped; XFeat's authors use 0.82, and -1 keeps
-/// all. `distance` of a match is the Euclidean distance between the two unit
-/// vectors, and matches are ordered by query keypoint. This is what OpenCV's
-/// `BFMatcher(NORM_L2, crossCheck=True)` finds.
+/// all. `distance` of a match is the Euclidean distance between the two
+/// descriptors, and matches are ordered by query keypoint. For unit descriptors
+/// this is what OpenCV's `BFMatcher(NORM_L2, crossCheck=True)` finds.
 ///
 /// ```
 /// use cv_core::{KeyPoint, KeyPoints};
@@ -81,8 +81,10 @@ pub fn match_mutual_nearest(
         let &Best(similarity, t) = best;
         let mutual = backward.get(t)?.1 == q;
         (mutual && similarity >= min_similarity).then(|| {
-            let distance = (2.0 - 2.0 * similarity).max(0.0).sqrt();
-            FeatureMatch::new(q as i32, t as i32, distance)
+            // Not from the similarity: near 1 that has too few digits left.
+            let pairs = query.descriptor(q).iter().zip(train.descriptor(t));
+            let squares: f32 = pairs.map(|(a, b)| (a - b) * (a - b)).sum();
+            FeatureMatch::new(q as i32, t as i32, squares.sqrt())
         })
     });
     Ok(Matches {

@@ -237,6 +237,57 @@ mod tests {
         }
     }
 
+    /// With two axes behind the window, the order of the axes and its inverse
+    /// differ.
+    #[test]
+    fn a_window_moves_past_several_axes() {
+        let mut graph = Graph::default()
+            .input("x", FLOAT, "2,6,3,5")
+            .ints("axis", &[1], &[1]);
+        for (i, start) in [0, 2, 4].into_iter().enumerate() {
+            let n = |s: &str| format!("{s}{i}");
+            graph = graph
+                .ints(&n("start"), &[1], &[start])
+                .ints(&n("end"), &[1], &[start + 2])
+                .node(
+                    "Slice",
+                    &["x", &n("start"), &n("end"), "axis"],
+                    &[&n("slice")],
+                    &[],
+                )
+                .node(
+                    "Transpose",
+                    &[&n("slice")],
+                    &[&n("turned")],
+                    &[Attr::Ints("perm", &[0, 2, 3, 1])],
+                )
+                .node("Unsqueeze", &[&n("turned"), "axis"], &[&n("window")], &[]);
+        }
+        let bytes = graph
+            .node(
+                "Concat",
+                &["window0", "window1", "window2"],
+                &["y"],
+                &[Attr::Int("axis", 1)],
+            )
+            .output("y", FLOAT, "2,3,3,5,2")
+            .build();
+        let mut model = tract_onnx::onnx()
+            .model_for_read(&mut &*bytes)
+            .and_then(|m| m.into_typed())
+            .unwrap();
+        fold_windows(&mut model).unwrap();
+        assert_eq!(slices(&model), 0);
+
+        let x: Vec<f32> = (0..180).map(|v| v as f32).collect();
+        let y = run(model, &Tensor::from_shape(&[2, 6, 3, 5], &x).unwrap());
+        for (i, y) in y.into_iter().enumerate() {
+            let (b, w, r, c, k) = (i / 90, i / 30 % 3, i / 10 % 3, i / 2 % 5, i % 2);
+            let from = ((b * 6 + 2 * w + k) * 3 + r) * 5 + c;
+            assert_eq!(y, from as f32, "y[{b}, {w}, {r}, {c}, {k}]");
+        }
+    }
+
     #[test]
     fn windows_that_do_not_tile_the_axis_are_left_alone() {
         // Out of order, overlapping, and not reaching the end.

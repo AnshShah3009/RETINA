@@ -26,8 +26,13 @@ pub enum KeypointNormalization {
 }
 
 impl KeypointNormalization {
-    fn apply(self, features: &ImageFeatures) -> Vec<f32> {
+    fn apply(self, features: &ImageFeatures) -> Result<Vec<f32>> {
         let (w, h) = features.image_size();
+        if self != Self::None && (w == 0 || h == 0) {
+            return Err(Error::InvalidInput(format!(
+                "scaling keypoints needs the size of their image, which is {w}x{h}"
+            )));
+        }
         let (w, h) = (f64::from(w), f64::from(h));
         let half = w.max(h) / 2.0;
         let scale = |x: f64, y: f64| match self {
@@ -37,9 +42,9 @@ impl KeypointNormalization {
             Self::None => [x, y],
         };
         let keypoints = features.keypoints().iter();
-        keypoints
+        Ok(keypoints
             .flat_map(|k| scale(k.x, k.y).map(|v| v as f32))
-            .collect()
+            .collect())
     }
 }
 
@@ -157,8 +162,9 @@ impl LightGlue {
     /// # Errors
     ///
     /// `DimensionMismatch` when the descriptors are not of the length that the
-    /// network takes, and `RuntimeError` when it fails or gives something else
-    /// than matches.
+    /// network takes, `InvalidInput` when the keypoints are to be scaled by an
+    /// image size of zero, and `RuntimeError` when the network fails or gives
+    /// something else than matches.
     pub fn match_features(&self, query: &ImageFeatures, train: &ImageFeatures) -> Result<Matches> {
         let sides = [query, train];
         for (features, &input) in sides.iter().zip(&self.descriptors) {
@@ -185,7 +191,7 @@ impl LightGlue {
                 let shape = [1, features.len(), width];
                 NamedTensor::new(name, shape, values).map(|t| inputs.push(t))
             };
-            add(self.keypoints[i], 2, self.normalization.apply(features))?;
+            add(self.keypoints[i], 2, self.normalization.apply(features)?)?;
             let descriptors = features.descriptors().to_vec();
             add(self.descriptors[i], features.descriptor_len(), descriptors)?;
         }

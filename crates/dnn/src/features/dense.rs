@@ -39,6 +39,9 @@ impl<'a> Map<'a> {
             (false, true) => (c, true),
             (false, false) => return Err(wrong_output(t)),
         };
+        if t.data().is_empty() {
+            return Err(wrong_output(t));
+        }
         Ok(Self {
             values: t.as_slice::<f32>().ok_or_else(|| wrong_output(t))?,
             channels,
@@ -387,5 +390,16 @@ mod tests {
         assert!(DenseMaps::new(&outputs, (32, 24)).is_err());
         outputs.pop();
         assert!(DenseMaps::new(&outputs, (16, 24)).is_err());
+
+        // No channels, and an input that is narrower than one cell.
+        for (cells, channels) in [([2, 3], 0), ([2, 0], 2)] {
+            let empty = |c: usize| {
+                let shape = [1, c, cells[0], cells[1]];
+                tensor(shape, vec![0.0; shape.iter().product()])
+            };
+            let outputs = [empty(channels), empty(65), empty(1)];
+            let size = (cells[0] * 8 + 4, cells[1] * 8 + 4);
+            assert!(DenseMaps::new(&outputs, size).is_err(), "{cells:?}");
+        }
     }
 }
