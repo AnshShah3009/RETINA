@@ -323,3 +323,45 @@ fn gpu_and_cpu_track_the_same_points() {
         }
     }
 }
+
+/// Along an edge nothing tells how far a point moved, whatever the contrast. Its normal
+/// matrix has a large and a zero eigenvalue, and rounding must not pass for texture.
+fn check_edges(track: impl Fn(&[T32], &[T32], &[[f32; 2]]) -> Vec<[f32; 2]>) {
+    let (w, h) = (120usize, 90usize);
+    let pts: Vec<[f32; 2]> = (0..80)
+        .map(|i| [12.3 + (i % 10) as f32 * 10.1, 12.7 + (i / 10) as f32 * 9.3])
+        .collect();
+    for slope in [0.0, 0.3, 0.7, 3.0] {
+        for faint in [0.0, 1.0] {
+            let image = |dx: f64| {
+                let value = |i: usize| {
+                    let (x, y) = ((i % w) as f64 - dx, (i / w) as f64);
+                    let edge = 100.0 + 100.0 * ((x + slope * y) * 0.13).sin();
+                    (edge + faint * (x * 0.4).cos() * (y * 0.5).sin()) as f32
+                };
+                Tensor::from_vec((0..w * h).map(value).collect(), TensorShape::new(1, h, w))
+                    .unwrap()
+            };
+            let flows = track(&[image(0.0)], &[image(0.4)], &pts);
+            let lost = flows.iter().filter(|f| f[0].is_nan()).count();
+            let want = if faint == 0.0 { pts.len() } else { 0 };
+            assert_eq!(lost, want, "slope {slope}, faint texture {faint}");
+        }
+    }
+}
+
+#[test]
+fn an_edge_is_no_texture() {
+    let cpu = CpuBackend::new().unwrap();
+    check_edges(|prev, next, pts| {
+        let out = cpu.optical_flow_lk(prev, next, pts, 15, 10).unwrap();
+        let moves = out.iter().zip(pts);
+        moves.map(|(o, p)| [o[0] - p[0], o[1] - p[1]]).collect()
+    });
+}
+
+#[test]
+fn gpu_an_edge_is_no_texture() {
+    let Some(gpu) = require_gpu() else { return };
+    check_edges(|prev, next, pts| gpu_flows(gpu, prev, next, pts, 15, 10));
+}
