@@ -643,10 +643,10 @@ mod dense_icp {
     const INFINITE: u32 = 0x7f80_0000;
 
     /// Three coordinates and a 0.
-    type Vec3 = Vector<f32, Const<4>>;
+    pub type Vec3 = Vector<f32, Const<4>>;
 
     #[cube]
-    fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
+    pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
         let mut v = Vec3::new(0.0f32);
         v.insert(0usize, x);
         v.insert(1usize, y);
@@ -655,14 +655,14 @@ mod dense_icp {
     }
 
     #[cube]
-    fn dot(a: Vec3, b: Vec3) -> f32 {
+    pub fn dot(a: Vec3, b: Vec3) -> f32 {
         a.extract(0usize) * b.extract(0usize)
             + a.extract(1usize) * b.extract(1usize)
             + a.extract(2usize) * b.extract(2usize)
     }
 
     #[cube]
-    fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    pub fn cross(a: Vec3, b: Vec3) -> Vec3 {
         let (ax, ay, az) = (a.extract(0usize), a.extract(1usize), a.extract(2usize));
         let (bx, by, bz) = (b.extract(0usize), b.extract(1usize), b.extract(2usize));
         vec3(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
@@ -670,7 +670,7 @@ mod dense_icp {
 
     /// The rotation of `v`.
     #[cube]
-    fn rotate(pose: &Rigid, v: Vec3) -> Vec3 {
+    pub fn rotate(pose: &Rigid, v: Vec3) -> Vec3 {
         let (x, y, z) = (v.extract(0usize), v.extract(1usize), v.extract(2usize));
         vec3(
             pose.r00 * x + pose.r01 * y + pose.r02 * z,
@@ -682,7 +682,7 @@ mod dense_icp {
     /// Whether a value is positive and finite. On the bits, because a float
     /// comparison may assume that there is no NaN.
     #[cube]
-    fn is_positive(v: f32) -> bool {
+    pub fn is_positive(v: f32) -> bool {
         let bits = u32::reinterpret(v);
         bits > 0u32 && bits < INFINITE
     }
@@ -700,7 +700,7 @@ mod dense_icp {
 
     /// The point that pixel `(x, y)` sees at depth `z`.
     #[cube]
-    fn unproject(camera: &Pinhole, x: u32, y: u32, z: f32) -> Vec3 {
+    pub fn unproject(camera: &Pinhole, x: u32, y: u32, z: f32) -> Vec3 {
         vec3(
             (x as f32 - camera.cx) / camera.fx * z,
             (y as f32 - camera.cy) / camera.fy * z,
@@ -711,7 +711,7 @@ mod dense_icp {
     /// The central-difference normal of a depth image, or zero at its border and
     /// next to a missing depth.
     #[cube]
-    fn normal(
+    pub fn normal(
         depth: &Tensor<f32>,
         camera: &Pinhole,
         x: u32,
@@ -979,6 +979,214 @@ pub fn dense_icp_step(
     let sums = proto::tensor_to_slice(client, &partials)?;
     let partials = sums.as_chunks::<DENSE_PARTIAL_LEN>().0;
     Ok(sum_partials(partials.iter().map(|p| p.map(f64::from))))
+}
+
+// ============================================================================
+// RGB-D odometry
+// ============================================================================
+
+mod odometry {
+    use super::dense_icp::{cross, dot, is_positive, normal, rotate, unproject, vec3};
+    use super::*;
+
+    /// The products of the upper triangle of `u u^T` with `u = [n, p x n, r]`, the
+    /// pairs, the points that fall on the target surface, and the source points.
+    pub const SUMS: usize = 31;
+    const UNITS: usize = proto::CUBE_DIM as usize;
+    const SHARED: usize = SUMS * UNITS;
+
+    /// The sums over an equal share of the pixels, as row `cube` of `partials`;
+    /// the same distribution as in `dense_icp::sums_kernel`.
+    #[cube(launch_unchecked)]
+    pub fn sums_kernel(
+        grid: Grid,
+        source: &Tensor<f32>,
+        target: &Tensor<f32>,
+        partials: &mut Tensor<f32>,
+        pose: Rigid,
+        camera: Pinhole,
+        width: u32,
+        height: u32,
+        max_distance: f32,
+        units: u32,
+    ) {
+        let mut sums = Array::<f32>::new(SUMS);
+        #[unroll]
+        for c in 0..SUMS {
+            sums[c] = 0.0f32;
+        }
+        let mut row = Array::<f32>::new(7usize);
+        let mut i = grid.unit() as u32;
+        while i < width * height {
+            let depth = source[i as usize];
+            if is_positive(depth) {
+                sums[30] += 1.0f32;
+                let q = unproject(&camera, i % width, i / width, depth);
+                let p = rotate(&pose, q) + vec3(pose.t0, pose.t1, pose.t2);
+                let pz = p.extract(2usize);
+                // Points behind the camera have a projection too, but no partner.
+                if pz > 0.0f32 {
+                    // The nearest pixel. Compared as floats: the conversion of a
+                    // negative position gives column or row 0.
+                    let u = p.extract(0usize) * camera.fx / pz + camera.cx + 0.5f32;
+                    let v = p.extract(1usize) * camera.fy / pz + camera.cy + 0.5f32;
+                    if u >= 0.0f32 && v >= 0.0f32 && u < width as f32 && v < height as f32 {
+                        let tx = u as u32;
+                        let ty = v as u32;
+                        let target_depth = target[(ty * width + tx) as usize];
+                        if is_positive(target_depth) {
+                            let n = normal(target, &camera, tx, ty, width, height);
+                            // A missing normal is zero.
+                            if dot(n, n) > 0.0f32 {
+                                sums[29] += 1.0f32;
+                                let gap = p - unproject(&camera, tx, ty, target_depth);
+                                let residual = dot(gap, n);
+                                if residual.abs() <= max_distance {
+                                    let lever = cross(p, n);
+                                    row[0] = n.extract(0usize);
+                                    row[1] = n.extract(1usize);
+                                    row[2] = n.extract(2usize);
+                                    row[3] = lever.extract(0usize);
+                                    row[4] = lever.extract(1usize);
+                                    row[5] = lever.extract(2usize);
+                                    row[6] = residual;
+                                    #[unroll]
+                                    for a in 0usize..7 {
+                                        #[unroll]
+                                        for b in a..7 {
+                                            sums[a * 7 - a * (a + 1) / 2 + b] += row[a] * row[b];
+                                        }
+                                    }
+                                    sums[28] += 1.0f32;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += units;
+        }
+
+        let mut shared = Shared::<[f32]>::new_slice(SHARED);
+        let unit = UNIT_POS as usize;
+        #[unroll]
+        for c in 0..SUMS {
+            shared[c * UNITS + unit] = sums[c];
+        }
+        sync_cube();
+        // One unit per column.
+        if unit < SUMS {
+            let mut total = 0.0f32;
+            for u in 0..UNITS {
+                total += shared[unit * UNITS + u];
+            }
+            partials[grid.cube() * SUMS + unit] = total;
+        }
+    }
+}
+
+/// Point-to-plane odometry between two depth images `[height, width]` in metres:
+/// the pose that takes points of the source camera to the target camera, the share
+/// of the source points that have a partner, and the RMS distance of these to the
+/// plane of their partner. The same method as the WGSL
+/// [`compute_odometry`](crate::gpu_kernels::odometry::compute_odometry).
+///
+/// * `intrinsics`: `[fx, fy, cx, cy]` of both images
+/// * `max_distance`: a source point has a partner if the target surface it falls on
+///   is not further away than this
+///
+/// Missing depths are 0, negative or not finite.
+///
+/// # Errors
+///
+/// If the images have other shapes or no pixels, if a number is not finite or a
+/// focal length is 0, or if fewer than 100 points have a partner.
+pub fn rgbd_odometry(
+    ctx: &AdvancedContext,
+    source_depth: &TensorHandle,
+    target_depth: &TensorHandle,
+    intrinsics: &[f32; 4],
+    init_transform: &nalgebra::Matrix4<f32>,
+    max_distance: f32,
+) -> crate::Result<(nalgebra::Matrix4<f32>, f32, f32)> {
+    use crate::gpu_kernels::odometry::{SUMS, align, enough_pairs};
+
+    let client = ctx.client();
+    let (height, width) = match (&source_depth.shape()[..], &target_depth.shape()[..]) {
+        (&[h, w], &[th, tw]) if (h, w) == (th, tw) && h * w > 0 => (h, w),
+        (a, b) => return invalid(format!("rgbd_odometry: images of shapes {a:?} and {b:?}")),
+    };
+    if source_depth.dtype != f32_storage() || target_depth.dtype != f32_storage() {
+        return invalid("rgbd_odometry: the depths must be f32".into());
+    }
+    let numbers = intrinsics.iter().chain(init_transform.iter());
+    if !numbers.chain([&max_distance]).all(|v| v.is_finite())
+        || intrinsics[0] == 0.0
+        || intrinsics[1] == 0.0
+    {
+        return invalid("rgbd_odometry: the intrinsics, the pose or the limit".into());
+    }
+    let pixels = width * height;
+    let units = proto::CUBE_DIM as usize;
+    let cubes = pixels.div_ceil(units).min(DENSE_ICP_CUBES);
+    if pixels + cubes * units > u32::MAX as usize {
+        return invalid("rgbd_odometry: the images are too large".into());
+    }
+
+    let source = proto::packed(client, source_depth);
+    let target = proto::packed(client, target_depth);
+    let all_sums = |pose: &nalgebra::Matrix4<f32>| -> crate::Result<[f64; odometry::SUMS]> {
+        let partials = proto::empty(client, vec![cubes, odometry::SUMS], f32_storage());
+        let rows = std::array::from_fn(|r| std::array::from_fn(|c| pose[(r, c)]));
+        launch::run(
+            client,
+            Kernel::new("odometry::sums_kernel"),
+            pixels.div_ceil(cubes * units),
+            CubeCount::new_1d(cubes as u32),
+            |count, grid| unsafe {
+                odometry::sums_kernel::launch_unchecked(
+                    client,
+                    count,
+                    CubeDim::new_1d(proto::CUBE_DIM),
+                    grid,
+                    source.clone().into_arg(),
+                    target.clone().into_arg(),
+                    partials.clone().into_arg(),
+                    rigid_arg(&rows),
+                    pinhole_arg(*intrinsics),
+                    width as u32,
+                    height as u32,
+                    max_distance,
+                    (cubes * units) as u32,
+                )
+            },
+        );
+        let partials = proto::tensor_to_slice(client, &partials)?;
+        let mut sums = [0.0; odometry::SUMS];
+        for (i, v) in partials.into_iter().enumerate() {
+            sums[i % odometry::SUMS] += f64::from(v);
+        }
+        Ok(sums)
+    };
+    // In the order of the shader, where a point beyond the limit costs as much as
+    // one at the limit.
+    let sums_at = |pose: &nalgebra::Matrix4<f32>| {
+        let all = all_sums(pose)?;
+        let mut sums = [0.0; SUMS];
+        let (mut square, mut product) = (0, 21);
+        for a in 0..6 {
+            for b in a..7 {
+                let to = if b < 6 { &mut square } else { &mut product };
+                sums[*to] = all[a * 7 - a * (a + 1) / 2 + b];
+                *to += 1;
+            }
+        }
+        sums[27] = all[27] + (all[29] - all[28]) * f64::from(max_distance).powi(2);
+        sums[28..].copy_from_slice(&all[28..30]);
+        enough_pairs(sums)
+    };
+    let source_points = all_sums(init_transform)?[30];
+    align(init_transform, max_distance, source_points, sums_at)
 }
 
 // ============================================================================

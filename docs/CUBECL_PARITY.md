@@ -36,6 +36,8 @@ GPU kernel is added or changed on either side.
 | `match_descriptors` | `match_descriptors`, `match_descriptors_l2` | same results, CubeCL faster. WGSL has no matcher for float descriptors |
 | `sift_extrema`, `compute_sift_descriptors` | `sift_extrema`, `sift_descriptors` | same results, CubeCL faster, 80 times for large scales |
 | `stereo_match` | `stereo_match` | block matching only on the CubeCL side, 9 times faster there |
+| `stereo_sgm` | `cubecl_stereo_sgm::stereo_sgm` | same bits as WGSL and the CPU; 7.3 ms on CUDA and 10.8 ms on wgpu against 10.0 ms for 1280x720 with 128 disparities |
+| RGB-D odometry (`odometry::compute_odometry`) | `cubecl_volume::rgbd_odometry` | same results; 4.1 ms on CUDA and 4.5 ms on wgpu against 7.1 ms for 640x480. `cv-3d` calls the WGSL one |
 | `akaze_*` | none | missing |
 | Farneback flow | `cubecl_volume::farneback` | CubeCL within 2e-5 px of OpenCV, WGSL within 9e-3; CubeCL 2 to 4 times faster |
 | TV-L1 flow | `cubecl_volume::tvl1_optical_flow` | CubeCL has OpenCV's border and pyramid steps, WGSL does not; CubeCL 2 to 3 times faster |

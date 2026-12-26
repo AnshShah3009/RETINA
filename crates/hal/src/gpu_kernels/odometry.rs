@@ -64,10 +64,22 @@ fn exponential_map_se3(delta: &Vector6<f32>) -> Matrix4<f32> {
 /// What the shader writes for every pixel: the upper triangle of `J^T J` (21),
 /// `J^T r` (6), `r²` or at most the square of the limit, 1 if the pixel has a partner
 /// within the limit, and 1 if it falls on the target surface.
-const SUMS: usize = 30;
+pub(crate) const SUMS: usize = 30;
+
+const MAX_ITERATIONS: usize = 10;
 
 /// With fewer pairs than this the CPU implementation gives up as well.
-const MIN_PAIRS: f32 = 100.0;
+const MIN_PAIRS: f64 = 100.0;
+
+pub(crate) fn enough_pairs(sums: [f64; SUMS]) -> Result<[f64; SUMS]> {
+    if sums[28] < MIN_PAIRS {
+        return Err(crate::Error::RuntimeError(format!(
+            "odometry: only {} points have a partner",
+            sums[28]
+        )));
+    }
+    Ok(sums)
+}
 
 /// Point-to-plane odometry from `source_depth` to `target_depth`.
 ///
@@ -89,7 +101,6 @@ pub fn compute_odometry(
     max_distance: f32,
 ) -> Result<(Matrix4<f32>, f32, f32)> {
     let num_pixels = (width * height) as usize;
-    let max_iterations = 10u32;
 
     // ── Step 1: Preprocess target depth → vertex + normal maps ──────────
     let target_depth_buf = ctx
@@ -198,7 +209,7 @@ pub fn compute_odometry(
     let reduce_pipeline = ctx.create_compute_pipeline(reduce_shader, "main");
 
     // ── Step 3: The sums over all pixels at a pose ──────────────────────
-    let sums_at = |pose: &Matrix4<f32>| -> Result<Vec<f32>> {
+    let sums_at = |pose: &Matrix4<f32>| -> Result<[f64; SUMS]> {
         // Upload current pose
         let mut pose_flat = [0.0f32; 16];
         pose_flat.copy_from_slice(pose.as_slice());
@@ -338,34 +349,40 @@ pub fn compute_odometry(
             0,
             SUMS * 4,
         ))?;
-        if sums[28] < MIN_PAIRS {
-            return Err(crate::Error::RuntimeError(format!(
-                "odometry: only {} points have a partner",
-                sums[28]
-            )));
-        }
-        Ok(sums)
+        enough_pairs(std::array::from_fn(|i| f64::from(sums[i])))
     };
-    let mean_cost = |sums: &[f32]| sums[27] / sums[29];
+    let source_points = source_depth.iter().filter(|&&d| d > 0.0).count();
+    align(init_transform, max_distance, source_points as f64, sums_at)
+}
 
-    // ── Step 4: Levenberg-Marquardt, as on the CPU ──────────────────────
+/// The pose with the smallest mean cost, by Levenberg-Marquardt as on the CPU,
+/// with the fitness and the RMSE that [`compute_odometry`] returns.
+///
+/// `sums_at` gives the [`SUMS`] at a pose, or an error if there are too few pairs.
+pub(crate) fn align(
+    init_transform: &Matrix4<f32>,
+    max_distance: f32,
+    source_points: f64,
+    sums_at: impl Fn(&Matrix4<f32>) -> Result<[f64; SUMS]>,
+) -> Result<(Matrix4<f32>, f32, f32)> {
+    let mean_cost = |sums: &[f64; SUMS]| sums[27] / sums[29];
     let mut transformation = *init_transform;
     let mut sums = sums_at(&transformation)?;
     let mut lambda = 1e-3;
-    for _ in 0..max_iterations {
+    for _ in 0..MAX_ITERATIONS {
         let mut ata = Matrix6::<f64>::zeros();
         let mut idx = 0;
         for i in 0..6 {
             for j in i..6 {
-                ata[(i, j)] = f64::from(sums[idx]);
-                ata[(j, i)] = f64::from(sums[idx]); // symmetric
+                ata[(i, j)] = sums[idx];
+                ata[(j, i)] = sums[idx]; // symmetric
                 idx += 1;
             }
         }
         for i in 0..6 {
             ata[(i, i)] += lambda * ata[(i, i)].max(1e-12);
         }
-        let atb = Vector6::from_iterator(sums[21..27].iter().map(|&v| f64::from(v)));
+        let atb = Vector6::from_column_slice(&sums[21..27]);
         let Some(step) = ata.cholesky().map(|c| -c.solve(&atb)) else {
             break;
         };
@@ -389,11 +406,10 @@ pub fn compute_odometry(
         }
     }
 
-    // ── Step 5: Fitness and RMSE of the final pose ──────────────────────
-    let source_points = source_depth.iter().filter(|&&d| d > 0.0).count();
-    let beyond = (sums[29] - sums[28]) * max_distance * max_distance;
+    let beyond = (sums[29] - sums[28]) * f64::from(max_distance).powi(2);
     let rmse = ((sums[27] - beyond).max(0.0) / sums[28]).sqrt();
-    Ok((transformation, sums[28] / source_points as f32, rmse))
+    let fitness = sums[28] / source_points;
+    Ok((transformation, fitness as f32, rmse as f32))
 }
 
 #[cfg(test)]
