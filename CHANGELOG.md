@@ -895,8 +895,9 @@ through the entries marked **Breaking** before an update.
 - `cv-sfm` notices when a map is folded at a fast turn. If two parts of a map are linked
   only by image pairs that contradict it, it keeps the larger part, builds the rest from
   another seed, and joins the two or returns them as separate maps.
-- `cv_video::LucasKanade` lost large motions within 40 pixels of the border and every
-  point at the border itself.
+- `cv_video::LucasKanade` and `ComputeContext::optical_flow_lk` (CPU and GPU) lost large
+  motions within 40 pixels of the border and every point at the border itself. A point
+  that is lost or leaves the frame is now NaN on every device.
 - `cv_video::KcfTracker` did not follow its object: the box stayed up to 88 pixels behind.
 - `cv_video::MosseTracker` gave up on objects that it saw well.
 - `cv_video::Farneback` was 1.4 pixels off within 20 pixels of the border on frames that
@@ -1566,6 +1567,7 @@ through the entries marked **Breaking** before an update.
   OpenCV takes 63 ms.
 - `cv_video::LucasKanade` takes 6.5 ms for 4,800 points on 640x480 on four threads
   instead of 66 ms, and 0.6 ms for 200 points; OpenCV takes 6.2 and 0.7 ms.
+  `ComputeContext::optical_flow_lk` on the CPU uses the same code.
 - The KCF and MOSSE trackers use a fast Fourier transform for boxes of any size.
 - `box_blur` (Python `imgproc.blur` with a square kernel) no longer gets slower
   with the size of the box on the CPU and returns the exact rounded mean. A 255x255 box

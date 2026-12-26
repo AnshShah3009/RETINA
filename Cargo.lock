@@ -1926,6 +1926,7 @@ dependencies = [
  "cubecl-environment",
  "cubecl-wgpu",
  "cv-core",
+ "fearless_simd",
  "futures",
  "half",
  "hashbrown 0.17.2",

@@ -358,6 +358,16 @@ pub trait ComputeContext: Send + Sync {
         max_triangles: u32,
     ) -> Result<Vec<crate::gpu_kernels::marching_cubes::Vertex>>;
 
+    /// Follow points from one frame to the next with pyramidal Lucas-Kanade, OpenCV's
+    /// `calcOpticalFlowPyrLK`.
+    ///
+    /// Level 0 of a pyramid is the frame, and every other level is half as large as the
+    /// one before ([`Self::pyramid_down`]). `points` are pixels of level 0. At most
+    /// `max_iters` steps are made on each level.
+    ///
+    /// Returns the place of every point in the next frame. A point is NaN if it lies
+    /// outside of a frame, if the image has no texture around it, or if less than a fifth
+    /// of its window is visible in both frames.
     fn optical_flow_lk<
         T: Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,

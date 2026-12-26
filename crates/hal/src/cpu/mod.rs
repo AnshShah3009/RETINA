@@ -13,6 +13,7 @@ pub mod canny_opencv;
 pub(crate) mod dense_icp;
 pub mod hough_gradient;
 pub mod hough_standard;
+pub mod lucas_kanade;
 pub mod morph_rect;
 mod separable;
 pub(crate) mod sift_descriptor;

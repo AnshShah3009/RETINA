@@ -162,11 +162,18 @@ pub fn lucas_kanade(
         num_points * 8,
     ))?;
 
-    Ok(points
-        .iter()
-        .zip(&flows)
-        .map(|(p, f)| [p[0] + f.x, p[1] + f.y])
-        .collect())
+    let (h, w) = prev_pyramid[0].shape.hw();
+    // Also false for NaN.
+    let inside = |[x, y]: [f32; 2]| x >= 0.0 && x < w as f32 && y >= 0.0 && y < h as f32;
+    let track = |(p, f): (&[f32; 2], &Point)| {
+        let to = [p[0] + f.x, p[1] + f.y];
+        if inside(*p) && inside(to) {
+            to
+        } else {
+            [f32::NAN; 2]
+        }
+    };
+    Ok(points.iter().zip(&flows).map(track).collect())
 }
 
 // ---------------------------------------------------------------------------

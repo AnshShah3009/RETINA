@@ -3127,245 +3127,31 @@ impl ComputeContext for CpuBackend {
 
         use std::any::TypeId;
         if TypeId::of::<T>() == TypeId::of::<f32>() {
-            // Pyramidal Lucas-Kanade in Bouguet's formulation, the algorithm
-            // behind OpenCV's `calcOpticalFlowPyrLK`:
-            //
-            // * at level L the feature sits at `p / 2^L`; the template window of
-            //   `prev` (intensity and gradients) is sampled bilinearly around that
-            //   point - the feature itself, never the running estimate;
-            // * `next` is sampled bilinearly at `p / 2^L + g + v`, where `g` is the
-            //   guess carried down from the coarser level and `v` the in-level
-            //   residual flow; each solve updates `v` only;
-            // * the guess is propagated as `g = 2 (g + v)`.
-            //
-            // The previous version anchored an integer window at `round(u)` and
-            // sampled `next` at an *integer* offset `round(u) - anchor` while
-            // adding the solve to the fractional `u`, so the sub-pixel part was
-            // counted twice. A smooth image shifted by 2.3 px (window 21) came
-            // back as dx 2.155, 2.459, 2.763, 2.362, 1.864, 1.877 after 1, 2, 3,
-            // 5, 10, 20 iterations. At finer levels it also centred the template
-            // on the doubled tracked position rather than on the feature.
-            let levels = prev_pyramid.len();
-
-            struct Level<'a> {
-                w: usize,
-                h: usize,
-                prev: &'a [f32],
-                next: &'a [f32],
-                gx: Vec<f32>,
-                gy: Vec<f32>,
-            }
-
-            let mut pyr: Vec<Level<'_>> = Vec::with_capacity(levels);
-            for level in 0..levels {
-                let prev = &prev_pyramid[level];
-                let next = &next_pyramid[level];
-                let (h, w) = prev.shape.hw();
-                if next.shape.hw() != (h, w) || w == 0 || h == 0 {
+            use super::lucas_kanade::{Tracking, track};
+            for (level, (prev, next)) in prev_pyramid.iter().zip(next_pyramid).enumerate() {
+                let ((h, w), (next_h, next_w)) = (prev.shape.hw(), next.shape.hw());
+                if (h, w) != (next_h, next_w) {
                     return Err(crate::Error::InvalidInput(format!(
-                        "optical_flow_lk: level {level} has prev {}x{} but next {}x{}",
-                        w,
-                        h,
-                        next.shape.hw().1,
-                        next.shape.hw().0
+                        "optical_flow_lk: level {level} has prev {w}x{h} but next {next_w}x{next_h}"
                     )));
                 }
-                let prev_data: &[f32] = bytemuck::cast_slice(
-                    prev.storage
-                        .as_slice()
-                        .ok_or_else(|| crate::Error::MemoryError("Prev not on CPU".into()))?,
-                );
-                let next_data: &[f32] = bytemuck::cast_slice(
-                    next.storage
-                        .as_slice()
-                        .ok_or_else(|| crate::Error::MemoryError("Next not on CPU".into()))?,
-                );
-                if prev_data.len() < w * h || next_data.len() < w * h {
-                    return Err(crate::Error::InvalidInput(format!(
-                        "optical_flow_lk: level {level} storage is smaller than {w}x{h}"
-                    )));
-                }
-
-                // Central-difference gradients of `prev`, computed once per level
-                // and sampled bilinearly at the template's sub-pixel positions.
-                let mut gx = vec![0.0f32; w * h];
-                let mut gy = vec![0.0f32; w * h];
-                gx.par_chunks_mut(w)
-                    .zip(gy.par_chunks_mut(w))
-                    .enumerate()
-                    .for_each(|(y, (rx, ry))| {
-                        let y = y as i32;
-                        for x in 0..w as i32 {
-                            rx[x as usize] = (utils::get_pixel_cpu(prev_data, w, h, x + 1, y)
-                                - utils::get_pixel_cpu(prev_data, w, h, x - 1, y))
-                                * 0.5;
-                            ry[x as usize] = (utils::get_pixel_cpu(prev_data, w, h, x, y + 1)
-                                - utils::get_pixel_cpu(prev_data, w, h, x, y - 1))
-                                * 0.5;
-                        }
-                    });
-                pyr.push(Level {
-                    w,
-                    h,
-                    prev: prev_data,
-                    next: next_data,
-                    gx,
-                    gy,
-                });
             }
 
-            // Bilinear sample with replicated border.
-            fn bilinear(img: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
-                let x = x.clamp(0.0, (w - 1) as f32);
-                let y = y.clamp(0.0, (h - 1) as f32);
-                let x0 = (x.floor() as usize).min(w - 1);
-                let y0 = (y.floor() as usize).min(h - 1);
-                let x1 = (x0 + 1).min(w - 1);
-                let y1 = (y0 + 1).min(h - 1);
-                let ax = x - x0 as f32;
-                let ay = y - y0 as f32;
-                let top = img[y0 * w + x0] * (1.0 - ax) + img[y0 * w + x1] * ax;
-                let bot = img[y1 * w + x0] * (1.0 - ax) + img[y1 * w + x1] * ax;
-                top * (1.0 - ay) + bot * ay
-            }
-
-            let half_win = (window_size / 2) as i32;
-            // OpenCV's default termination: 0.01 px step.
-            const EPS2: f64 = 1e-4;
-
-            // Residual flow `v` at one level for the feature at `(px, py)` with the
-            // carried guess `g`. Zero when the template does not fit or is
-            // untextured, so the guess passes through unchanged.
-            let track_level = |lv: &Level<'_>, px: f32, py: f32, g: [f32; 2]| -> Option<[f32; 2]> {
-                let (w, h) = (lv.w, lv.h);
-                let hw = half_win as f32;
-                if !(px - hw >= 0.0
-                    && px + hw <= (w - 1) as f32
-                    && py - hw >= 0.0
-                    && py + hw <= (h - 1) as f32)
-                {
-                    return None;
-                }
-
-                let n = (2 * half_win + 1) as usize;
-                let mut tmpl = Vec::with_capacity(n * n);
-                let (mut a11, mut a12, mut a22) = (0.0f64, 0.0f64, 0.0f64);
-                for dy in -half_win..=half_win {
-                    for dx in -half_win..=half_win {
-                        let sx = px + dx as f32;
-                        let sy = py + dy as f32;
-                        let i0 = bilinear(lv.prev, w, h, sx, sy);
-                        let ix = bilinear(&lv.gx, w, h, sx, sy) as f64;
-                        let iy = bilinear(&lv.gy, w, h, sx, sy) as f64;
-                        a11 += ix * ix;
-                        a12 += ix * iy;
-                        a22 += iy * iy;
-                        tmpl.push((i0, ix, iy));
-                    }
-                }
-                let det = a11 * a22 - a12 * a12;
-                let tr = a11 + a22;
-                let min_eig = 0.5 * (tr - ((a11 - a22).powi(2) + 4.0 * a12 * a12).sqrt());
-                // Video's pyramidal LK drops the track when the window does not
-                // fit or `min_eig < 1e-4`. A relative `1e-6 * trace` floor keeps
-                // an aperture-limited window, and returning a zero residual
-                // reports the original point as a successful stationary track.
-                if !det.is_finite() || !min_eig.is_finite() || det <= 0.0 || min_eig < 1e-4 {
-                    return None;
-                }
-                let inv_det = 1.0 / det;
-
-                let mut v = [0.0f64; 2];
-                let mut prev_delta = [0.0f64; 2];
-                for j in 0..max_iters {
-                    let cx = px as f64 + g[0] as f64 + v[0];
-                    let cy = py as f64 + g[1] as f64 + v[1];
-                    // Stop once the window centre leaves the frame.
-                    if !(cx.is_finite()
-                        && cy.is_finite()
-                        && cx >= 0.0
-                        && cx <= (w - 1) as f64
-                        && cy >= 0.0
-                        && cy <= (h - 1) as f64)
-                    {
-                        break;
-                    }
-                    let (mut b1, mut b2) = (0.0f64, 0.0f64);
-                    let mut k = 0;
-                    for dy in -half_win..=half_win {
-                        for dx in -half_win..=half_win {
-                            let j1 = bilinear(
-                                lv.next,
-                                w,
-                                h,
-                                (cx + dx as f64) as f32,
-                                (cy + dy as f64) as f32,
-                            );
-                            let (i0, ix, iy) = tmpl[k];
-                            let it = (j1 - i0) as f64;
-                            b1 += it * ix;
-                            b2 += it * iy;
-                            k += 1;
-                        }
-                    }
-                    // delta = -G^{-1} b
-                    let delta = [
-                        (a12 * b2 - a22 * b1) * inv_det,
-                        (a12 * b1 - a11 * b2) * inv_det,
-                    ];
-                    if !(delta[0].is_finite() && delta[1].is_finite()) {
-                        break;
-                    }
-                    v[0] += delta[0];
-                    v[1] += delta[1];
-                    if delta[0] * delta[0] + delta[1] * delta[1] <= EPS2 {
-                        break;
-                    }
-                    // OpenCV's oscillation guard: a step that undoes the previous
-                    // one means the minimum lies between them.
-                    if j > 0
-                        && (delta[0] + prev_delta[0]).abs() < 0.01
-                        && (delta[1] + prev_delta[1]).abs() < 0.01
-                    {
-                        v[0] -= 0.5 * delta[0];
-                        v[1] -= 0.5 * delta[1];
-                        break;
-                    }
-                    prev_delta = delta;
-                }
-                Some([v[0] as f32, v[1] as f32])
+            let tracking = Tracking {
+                window_size,
+                max_iterations: max_iters as usize,
+                epsilon: 0.01,
             };
-
-            let results: Vec<[T; 2]> = points
-                .par_iter()
-                .map(|&pt| {
-                    let p0: [f32; 2] = bytemuck::cast_slice(&[pt])[0];
-                    let mut g = [0.0f32; 2];
-                    let mut rejected = false;
-                    for level in (0..levels).rev() {
-                        let s = 1.0 / (1u32 << level) as f32;
-                        match track_level(&pyr[level], p0[0] * s, p0[1] * s, g) {
-                            Some(v) => {
-                                g = [g[0] + v[0], g[1] + v[1]];
-                            }
-                            None if level == 0 => rejected = true,
-                            None => {}
-                        }
-                        if level > 0 {
-                            g = [2.0 * g[0], 2.0 * g[1]];
-                        }
-                    }
-                    // NaN is the "no track" status this `Vec<[T; 2]>` API can
-                    // carry. A finite copy of the input point is a success.
-                    let out = if rejected {
-                        [f32::NAN, f32::NAN]
-                    } else {
-                        [p0[0] + g[0], p0[1] + g[1]]
-                    };
-                    bytemuck::cast_slice(&[out])[0]
-                })
-                .collect();
-
+            let tracks = track(
+                &lucas_kanade_planes(prev_pyramid)?,
+                &lucas_kanade_planes(next_pyramid)?,
+                bytemuck::cast_slice(points),
+                &tracking,
+            );
+            // NaN is the "no track" status that `Vec<[T; 2]>` can carry. A finite copy
+            // of the point is a success.
+            let to = |track: Option<[f32; 2]>| track.unwrap_or([f32::NAN; 2]).map(T::from_f32);
+            let results = tracks.into_iter().map(to).collect();
             Ok(results)
         } else {
             Err(crate::Error::NotSupported(
@@ -5002,4 +4788,24 @@ impl ComputeContext for CpuBackend {
             });
         Ok(())
     }
+}
+
+/// The levels of a pyramid for `lucas_kanade::track`.
+fn lucas_kanade_planes<T: Float + bytemuck::Pod, S: Storage<T>>(
+    pyramid: &[Tensor<T, S>],
+) -> Result<Vec<super::lucas_kanade::Plane<'_>>> {
+    let levels = pyramid.iter().enumerate();
+    levels
+        .map(|(level, tensor)| {
+            let (h, w) = tensor.shape.hw();
+            let data = tensor.storage.as_slice().ok_or_else(|| {
+                crate::Error::MemoryError("optical_flow_lk: not on the CPU".into())
+            })?;
+            super::lucas_kanade::Plane::new(w, h, bytemuck::cast_slice(data)).ok_or_else(|| {
+                crate::Error::InvalidInput(format!(
+                    "optical_flow_lk: level {level} is empty or its storage is smaller than {w}x{h}"
+                ))
+            })
+        })
+        .collect()
 }

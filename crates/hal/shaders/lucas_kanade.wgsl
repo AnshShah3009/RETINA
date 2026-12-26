@@ -6,6 +6,7 @@
 // estimate); `next` is sampled bilinearly at p / 2^L + g + v, where g is the
 // guess carried from the coarser level and v the in-level residual flow. On
 // exit the guess for the next finer level is 2 (g + v) (or g + v at level 0).
+// The same steps as `cpu::lucas_kanade`.
 
 struct Params {
     num_points: u32,
@@ -30,70 +31,93 @@ struct Point {
 @group(0) @binding(4) var<uniform> params: Params;
 @group(0) @binding(5) var<uniform> level_params: vec4<u32>; // w, h, level, unused
 
-// Bilinear sample with replicated border.
-fn sample_prev(x: f32, y: f32) -> f32 {
-    let w = level_params.x;
-    let h = level_params.y;
-    let cx = clamp(x, 0.0, f32(w - 1u));
-    let cy = clamp(y, 0.0, f32(h - 1u));
-    let x0 = min(u32(floor(cx)), w - 1u);
-    let y0 = min(u32(floor(cy)), h - 1u);
-    let x1 = min(x0 + 1u, w - 1u);
-    let y1 = min(y0 + 1u, h - 1u);
-    let ax = cx - f32(x0);
-    let ay = cy - f32(y0);
-    let top = mix(prev_img[y0 * w + x0], prev_img[y0 * w + x1], ax);
-    let bot = mix(prev_img[y1 * w + x0], prev_img[y1 * w + x1], ax);
-    return mix(top, bot, ay);
+// Offsets from a point, ends included, of the pixels of its window that count.
+struct Window {
+    low: vec2<i32>,
+    high: vec2<i32>,
 }
 
-fn sample_next(x: f32, y: f32) -> f32 {
-    let w = level_params.x;
-    let h = level_params.y;
-    let cx = clamp(x, 0.0, f32(w - 1u));
-    let cy = clamp(y, 0.0, f32(h - 1u));
-    let x0 = min(u32(floor(cx)), w - 1u);
-    let y0 = min(u32(floor(cy)), h - 1u);
-    let x1 = min(x0 + 1u, w - 1u);
-    let y1 = min(y0 + 1u, h - 1u);
-    let ax = cx - f32(x0);
-    let ay = cy - f32(y0);
-    let top = mix(next_img[y0 * w + x0], next_img[y0 * w + x1], ax);
-    let bot = mix(next_img[y1 * w + x0], next_img[y1 * w + x1], ax);
-    return mix(top, bot, ay);
+// The pixels whose samples need nothing but pixels that are `margin` or more
+// away from the border.
+fn window_around(at: vec2<f32>, margin: i32) -> Window {
+    let first = vec2<i32>(floor(at));
+    let last = vec2<i32>(level_params.xy) - 2 - margin;
+    let r = vec2<i32>(params.window_radius);
+    return Window(max(vec2<i32>(margin) - first, -r), min(last - first, r));
 }
 
-// Central-difference gradient of prev at an integer pixel (replicated border),
-// matching the CPU path.
-fn grad_at(x: i32, y: i32) -> vec2<f32> {
-    let w = i32(level_params.x);
-    let h = i32(level_params.y);
-    let xm = u32(clamp(x - 1, 0, w - 1));
-    let xp = u32(clamp(x + 1, 0, w - 1));
-    let ym = u32(clamp(y - 1, 0, h - 1));
-    let yp = u32(clamp(y + 1, 0, h - 1));
-    let xc = u32(clamp(x, 0, w - 1));
-    let yc = u32(clamp(y, 0, h - 1));
-    let uw = u32(w);
-    return vec2<f32>(
-        (prev_img[yc * uw + xp] - prev_img[yc * uw + xm]) * 0.5,
-        (prev_img[yp * uw + xc] - prev_img[ym * uw + xc]) * 0.5,
+fn area(window: Window) -> i32 {
+    let size = max(window.high - window.low + 1, vec2<i32>(0));
+    return size.x * size.y;
+}
+
+fn prev_row(y: i32, x: i32) -> vec4<f32> {
+    let i = u32(y) * level_params.x + u32(x);
+    return vec4<f32>(prev_img[i], prev_img[i + 1u], prev_img[i + 2u], prev_img[i + 3u]);
+}
+
+// The previous image at (x + t.x, y + t.y), then its gradient with Scharr's
+// filter as in OpenCV: a central difference, smoothed across.
+fn sample_prev(x: i32, y: i32, t: vec2<f32>) -> vec3<f32> {
+    let r0 = prev_row(y - 1, x - 1);
+    let r1 = prev_row(y, x - 1);
+    let r2 = prev_row(y + 1, x - 1);
+    let r3 = prev_row(y + 2, x - 1);
+    let above = mix(r0, r1, t.y);
+    let middle = mix(r1, r2, t.y);
+    let below = mix(r2, r3, t.y);
+    let u = mix(above.xyz, above.yzw, t.x);
+    let m = mix(middle.xyz, middle.yzw, t.x);
+    let d = mix(below.xyz, below.yzw, t.x);
+    let falling = d.z - u.x;
+    let rising = u.z - d.x;
+    return vec3<f32>(
+        m.y,
+        (m.z - m.x) * (10.0 / 32.0) + (falling + rising) * (3.0 / 32.0),
+        (d.y - u.y) * (10.0 / 32.0) + (falling - rising) * (3.0 / 32.0),
     );
 }
 
-// Bilinear interpolation of the central-difference gradient image.
-fn sample_grad(x: f32, y: f32) -> vec2<f32> {
+fn sample_next(x: i32, y: i32, t: vec2<f32>) -> f32 {
     let w = level_params.x;
-    let h = level_params.y;
-    let cx = clamp(x, 0.0, f32(w - 1u));
-    let cy = clamp(y, 0.0, f32(h - 1u));
-    let x0 = i32(floor(cx));
-    let y0 = i32(floor(cy));
-    let ax = cx - f32(x0);
-    let ay = cy - f32(y0);
-    let top = mix(grad_at(x0, y0), grad_at(x0 + 1, y0), ax);
-    let bot = mix(grad_at(x0, y0 + 1), grad_at(x0 + 1, y0 + 1), ax);
-    return mix(top, bot, ay);
+    let i = u32(y) * w + u32(x);
+    let above = mix(next_img[i], next_img[i + 1u], t.x);
+    let below = mix(next_img[i + w], next_img[i + w + 1u], t.x);
+    return mix(above, below, t.y);
+}
+
+// Structure tensor and right-hand side over a window, for a point that is at
+// `at` in the previous and at `there` in the next image.
+struct Equations {
+    xx: f32,
+    xy: f32,
+    yy: f32,
+    b: vec2<f32>,
+}
+
+fn equations(at: vec2<f32>, there: vec2<f32>, window: Window) -> Equations {
+    let from_first = vec2<i32>(floor(at));
+    let to_first = vec2<i32>(floor(there));
+    let from_part = at - floor(at);
+    let to_part = there - floor(there);
+    var e = Equations(0.0, 0.0, 0.0, vec2<f32>(0.0));
+    for (var dy = window.low.y; dy <= window.high.y; dy++) {
+        for (var dx = window.low.x; dx <= window.high.x; dx++) {
+            let old = sample_prev(from_first.x + dx, from_first.y + dy, from_part);
+            let less = old.x - sample_next(to_first.x + dx, to_first.y + dy, to_part);
+            e.xx += old.y * old.y;
+            e.xy += old.y * old.z;
+            e.yy += old.z * old.z;
+            e.b += old.yz * less;
+        }
+    }
+    return e;
+}
+
+fn textured(e: Equations) -> bool {
+    let gap = e.xx - e.yy;
+    let min_eig = 0.5 * (e.xx + e.yy - sqrt(gap * gap + 4.0 * e.xy * e.xy));
+    return e.xx * e.yy - e.xy * e.xy > 0.0 && min_eig >= params.min_eigenvalue;
 }
 
 @compute @workgroup_size(64)
@@ -107,83 +131,63 @@ fn main(
     let idx = global_id.x + global_id.y * num_wg.x * 64u;
     if (idx >= params.num_points) { return; }
 
-    let w = f32(level_params.x);
-    let h = f32(level_params.y);
     let level = level_params.z;
     let s = 1.0 / f32(1u << level);
-    let p = vec2<f32>(points[idx].x * s, points[idx].y * s);
+    // Far outside is outside; the window calculation needs numbers that fit.
+    let far = vec2<f32>(1e6);
+    let p = clamp(vec2<f32>(points[idx].x, points[idx].y) * s, -far, far);
     let g = vec2<f32>(guess[idx].x, guess[idx].y);
-    let r = params.window_radius;
-    let rf = f32(r);
 
-    var v = vec2<f32>(0.0, 0.0);
-    var tracked = false;
+    // Only the pixels of the window that lie in both images count, at least a
+    // fifth of them: in a corner of the image a quarter is left.
+    let side = 2 * params.window_radius + 1;
+    let least = max(side * side / 5, 1);
+    // The outermost pixels have no central difference.
+    let window = window_around(p, 1);
 
-    let fits = p.x - rf >= 0.0 && p.x + rf <= w - 1.0 && p.y - rf >= 0.0 && p.y + rf <= h - 1.0;
-    if (fits) {
-        var G00 = 0.0;
-        var G01 = 0.0;
-        var G11 = 0.0;
-        for (var dy = -r; dy <= r; dy++) {
-            for (var dx = -r; dx <= r; dx++) {
-                let gr = sample_grad(p.x + f32(dx), p.y + f32(dy));
-                G00 += gr.x * gr.x;
-                G01 += gr.x * gr.y;
-                G11 += gr.y * gr.y;
-            }
+    var motion = g;
+    var tracked = area(window) >= least;
+    if (tracked && params.max_iters == 0u) {
+        tracked = textured(equations(p, p, window));
+    }
+    var last = vec2<f32>(0.0, 0.0);
+    for (var iter = 0u; tracked && iter < params.max_iters; iter++) {
+        let there = clamp(p + motion, -far, far);
+        let around = window_around(there, 0);
+        let seen = Window(max(window.low, around.low), min(window.high, around.high));
+        if (area(seen) < least) {
+            tracked = false;
+            break;
         }
-        let det = G00 * G11 - G01 * G01;
-        let tr = G00 + G11;
-        let min_eig = 0.5 * (tr - sqrt((G00 - G11) * (G00 - G11) + 4.0 * G01 * G01));
-        if (det > 0.0 && min_eig >= params.min_eigenvalue) {
-            tracked = true;
-            let inv_det = 1.0 / det;
-            var prev_delta = vec2<f32>(0.0, 0.0);
-            for (var iter = 0u; iter < params.max_iters; iter++) {
-                let c = p + g + v;
-                if (!(c.x >= 0.0 && c.x <= w - 1.0 && c.y >= 0.0 && c.y <= h - 1.0)) {
-                    break;
-                }
-                var b0 = 0.0;
-                var b1 = 0.0;
-                for (var dy = -r; dy <= r; dy++) {
-                    for (var dx = -r; dx <= r; dx++) {
-                        let tx = p.x + f32(dx);
-                        let ty = p.y + f32(dy);
-                        let gr = sample_grad(tx, ty);
-                        let it = sample_next(c.x + f32(dx), c.y + f32(dy)) - sample_prev(tx, ty);
-                        b0 += it * gr.x;
-                        b1 += it * gr.y;
-                    }
-                }
-                // delta = -G^{-1} b
-                let delta = vec2<f32>(
-                    (G01 * b1 - G11 * b0) * inv_det,
-                    (G01 * b0 - G00 * b1) * inv_det,
-                );
-                v += delta;
-                if (dot(delta, delta) <= 1e-4) { break; }
-                // OpenCV's oscillation guard.
-                if (iter > 0u && abs(delta.x + prev_delta.x) < 0.01 && abs(delta.y + prev_delta.y) < 0.01) {
-                    v -= 0.5 * delta;
-                    break;
-                }
-                prev_delta = delta;
-            }
+        let e = equations(p, there, seen);
+        if (!textured(e)) {
+            tracked = false;
+            break;
         }
+        let delta = vec2<f32>(e.yy * e.b.x - e.xy * e.b.y, e.xx * e.b.y - e.xy * e.b.x)
+            / (e.xx * e.yy - e.xy * e.xy);
+        motion += delta;
+        if (dot(delta, delta) < 1e-4) { break; }
+        // OpenCV's oscillation guard: a step that undoes the previous one means
+        // the minimum lies between them.
+        if (iter > 0u && all(abs(delta + last) < vec2<f32>(0.01))) {
+            motion -= 0.5 * delta;
+            break;
+        }
+        last = delta;
     }
 
-    // The finest level failing (window off the image, or min eigenvalue below
-    // 1e-4) is "no track". A zero residual would report the original point.
-    if (!tracked && level == 0u) {
-        let nan = bitcast<f32>(0x7fc00000u);
-        guess[idx] = Point(nan, nan);
-        return;
+    if (!tracked) {
+        // A coarse level that cannot help leaves the guess as it is. Without
+        // the finest one there is no track, and a zero residual would report
+        // the original point.
+        motion = g;
+        if (level == 0u) {
+            motion = vec2<f32>(bitcast<f32>(0x7fc00000u));
+        }
     }
-
-    var out = g + v;
     if (level > 0u) {
-        out = out * 2.0;
+        motion *= 2.0;
     }
-    guess[idx] = Point(out.x, out.y);
+    guess[idx] = Point(motion.x, motion.y);
 }
