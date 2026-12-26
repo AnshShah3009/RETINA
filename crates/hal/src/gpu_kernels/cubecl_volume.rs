@@ -3846,112 +3846,108 @@ mod lk {
     /// Smallest eigenvalue of the normal matrix that counts as texture.
     const MIN_EIGENVALUE: f32 = 1.0e-4;
 
-    /// Bilinear sample of an image, or of its central difference along x or y,
-    /// with replicated borders.
+    /// Coordinates beyond are far outside of every image, and fit an `i32`.
+    const FAR: f32 = 1.0e6;
+
+    /// The offsets from a point, ends included, of the pixels of its window
+    /// that count along one axis.
     #[derive(CubeType, Clone, Copy)]
-    struct At {
-        i00: u32,
-        i10: u32,
-        i01: u32,
-        i11: u32,
-        ax: f32,
-        ay: f32,
+    struct Span {
+        low: i32,
+        high: i32,
     }
 
+    /// The pixels whose samples need nothing but pixels that are `margin` or
+    /// more away from the border of an axis of `n` pixels.
     #[cube]
-    fn at(x: f32, y: f32, w: u32, h: u32) -> At {
-        let x = clamp(x, 0.0f32, (w - 1u32) as f32);
-        let y = clamp(y, 0.0f32, (h - 1u32) as f32);
-        let x0 = x as u32;
-        let y0 = y as u32;
-        let x1 = min(x0 + 1u32, w - 1u32);
-        let y1 = min(y0 + 1u32, h - 1u32);
-        At {
-            i00: y0 * w + x0,
-            i10: y0 * w + x1,
-            i01: y1 * w + x0,
-            i11: y1 * w + x1,
-            ax: x - x0 as f32,
-            ay: y - y0 as f32,
+    fn span(first: i32, n: u32, margin: i32, radius: i32) -> Span {
+        Span {
+            low: max(margin - first, -radius),
+            high: min(n as i32 - 2i32 - margin - first, radius),
         }
     }
 
     #[cube]
-    fn blend(a: f32, b: f32, c: f32, d: f32, ax: f32, ay: f32) -> f32 {
-        let top = a * (1.0f32 - ax) + b * ax;
-        let bottom = c * (1.0f32 - ax) + d * ax;
-        top * (1.0f32 - ay) + bottom * ay
+    fn area(low_x: i32, high_x: i32, low_y: i32, high_y: i32) -> i32 {
+        max(high_x - low_x + 1i32, 0i32) * max(high_y - low_y + 1i32, 0i32)
     }
 
     #[cube]
-    fn sample(image: &Tensor<f32>, x: f32, y: f32, w: u32, h: u32) -> f32 {
-        let p = at(x, y, w, h);
-        blend(
-            image[p.i00 as usize],
-            image[p.i10 as usize],
-            image[p.i01 as usize],
-            image[p.i11 as usize],
-            p.ax,
-            p.ay,
-        )
+    fn mix(a: f32, b: f32, t: f32) -> f32 {
+        a * (1.0f32 - t) + b * t
     }
 
-    /// Half the difference of the right and the left neighbour of pixel `i`.
+    /// The image `tx`, `ty` to the right of and below the pixel `i`.
     #[cube]
-    fn slope_x(image: &Tensor<f32>, i: u32, w: u32) -> f32 {
-        let x = i % w;
-        let right = select(x + 1u32 < w, i + 1u32, i);
-        let left = select(x > 0u32, i, i + 1u32) - 1u32;
-        (image[right as usize] - image[left as usize]) * 0.5f32
+    fn sample(image: &Tensor<f32>, i: u32, w: u32, tx: f32, ty: f32) -> f32 {
+        let above = mix(image[i as usize], image[(i + 1u32) as usize], tx);
+        let below = mix(image[(i + w) as usize], image[(i + w + 1u32) as usize], tx);
+        mix(above, below, ty)
     }
 
-    /// Half the difference of the lower and the upper neighbour of pixel `i`.
-    #[cube]
-    fn slope_y(image: &Tensor<f32>, i: u32, w: u32, h: u32) -> f32 {
-        let down = select(i + w < w * h, i + w, i);
-        let up = select(i >= w, i, i + w) - w;
-        (image[down as usize] - image[up as usize]) * 0.5f32
+    /// Sums over a window: the normal matrix and the right-hand side.
+    #[derive(CubeType, Clone, Copy)]
+    struct Sums {
+        aa: f32,
+        ab: f32,
+        bb: f32,
+        a: f32,
+        b: f32,
     }
 
-    /// Sum `a` and `b` over the units of the cube, for all of them. Every unit
-    /// has to call this.
+    /// Sum over the units of the cube, for all of them. Every unit has to call
+    /// this.
     #[cube]
-    fn sum(shared: &mut Shared<[f32]>, a: f32, b: f32) -> Pair {
+    fn sum(shared: &mut Shared<[f32]>, aa: f32, ab: f32, bb: f32, a: f32, b: f32) -> Sums {
         let unit = UNIT_POS as usize;
-        shared[unit] = a;
-        shared[LK_CUBE + unit] = b;
+        shared[unit] = aa;
+        shared[LK_CUBE + unit] = ab;
+        shared[2 * LK_CUBE + unit] = bb;
+        shared[3 * LK_CUBE + unit] = a;
+        shared[4 * LK_CUBE + unit] = b;
         sync_cube();
-        let mut sum_a = 0.0f32;
-        let mut sum_b = 0.0f32;
-        if unit < 8 {
+        // 5 sums of 8 parts of 8 values each, one for each of 40 units.
+        let mut eight = 0.0f32;
+        if unit < 40 {
+            let first = unit / 8 * LK_CUBE + unit % 8 * 8;
             #[unroll]
             for i in 0usize..8 {
-                sum_a += shared[unit * 8 + i];
-                sum_b += shared[LK_CUBE + unit * 8 + i];
+                eight += shared[first + i];
             }
         }
         sync_cube();
-        if unit < 8 {
-            shared[unit] = sum_a;
-            shared[LK_CUBE + unit] = sum_b;
+        if unit < 40 {
+            shared[unit] = eight;
         }
         sync_cube();
-        sum_a = 0.0f32;
-        sum_b = 0.0f32;
+        let mut sums = Sums {
+            aa: 0.0f32,
+            ab: 0.0f32,
+            bb: 0.0f32,
+            a: 0.0f32,
+            b: 0.0f32,
+        };
         #[unroll]
         for i in 0usize..8 {
-            sum_a += shared[i];
-            sum_b += shared[LK_CUBE + i];
+            sums.aa += shared[i];
+            sums.ab += shared[8 + i];
+            sums.bb += shared[16 + i];
+            sums.a += shared[24 + i];
+            sums.b += shared[32 + i];
         }
         // The next call writes again.
         sync_cube();
-        Pair { a: sum_a, b: sum_b }
+        sums
     }
 
-    #[derive(CubeType, Clone, Copy)]
-    struct Pair {
-        a: f32,
-        b: f32,
+    /// Whether the smaller eigenvalue counts as texture. False for NaN.
+    #[cube]
+    fn textured(aa: f32, ab: f32, bb: f32) -> bool {
+        let det = aa * bb - ab * ab;
+        let gap = aa - bb;
+        let root = (gap * gap + 4.0f32 * ab * ab).sqrt();
+        let larger = 0.5f32 * (aa + bb + root);
+        det > 0.0f32 && det < 1.0e37f32 && det >= MIN_EIGENVALUE * larger
     }
 
     /// One pyramid level of Bouguet's Lucas-Kanade tracker, one cube per
@@ -3959,8 +3955,9 @@ mod lk {
     ///
     /// The window of `prev` stays around the feature. The window of `next` lies
     /// at the feature plus the flow in `flow`, the guess of the coarser level,
-    /// plus the residual `v` found here. A level that cannot track the feature
-    /// passes the guess on, except the finest one, which gives NaN.
+    /// plus the residual `v` found here. Only the pixels that lie in both images
+    /// count, at least a fifth of the window. A level that cannot track the
+    /// feature passes the guess on, except the finest one, which gives NaN.
     ///
     /// The gradients are turned to the axes of the normal matrix. That makes
     /// its small eigenvalue a sum of squares: as the difference of two large
@@ -3989,73 +3986,90 @@ mod lk {
         let py = points[2 * point + 1] * scale;
         let gx = flow[2 * point];
         let gy = flow[2 * point + 1];
-        let r = radius as f32;
-        let right = (w - 1u32) as f32;
-        let bottom = (h - 1u32) as f32;
-        let fits = px - r >= 0.0f32 && px + r <= right && py - r >= 0.0f32 && py + r <= bottom;
+        let side = comptime!(2 * radius + 1);
+        let least = comptime!(core::cmp::max(side * side / 5, 1) as i32);
+        let r = radius as i32;
+        // False for NaN.
+        let inside = px >= 0.0f32 && px < FAR && py >= 0.0f32 && py < FAR;
+        let px = select(inside, px, 0.0f32);
+        let py = select(inside, py, 0.0f32);
+        let first_x = px.floor() as i32;
+        let first_y = py.floor() as i32;
+        // The outermost pixels have no central difference.
+        let window_x = span(first_x, w, 1i32, r);
+        let window_y = span(first_y, h, 1i32, r);
+        let low_x = window_x.low;
+        let high_x = window_x.high;
+        let low_y = window_y.low;
+        let high_y = window_y.high;
+        let mut tracked = inside && area(low_x, high_x, low_y, high_y) >= least;
 
         // Every unit takes each 64th pixel of the window.
-        let side = comptime!(2 * radius + 1);
         let unit = UNIT_POS as usize;
         let mut before = Array::<f32>::new(per_unit);
         let mut major = Array::<f32>::new(per_unit);
         let mut minor = Array::<f32>::new(per_unit);
-        let mut shared = Shared::<[f32]>::new_slice(2 * LK_CUBE);
-        let mut xx = 0.0f32;
-        let mut xy = 0.0f32;
-        let mut yy = 0.0f32;
+        let mut shared = Shared::<[f32]>::new_slice(5 * LK_CUBE);
+        let mut aa = 0.0f32;
+        let mut ab = 0.0f32;
+        let mut bb = 0.0f32;
+        let tx = px - px.floor();
+        let ty = py - py.floor();
         for i in 0..per_unit {
             let pixel = i * LK_CUBE + unit;
+            let dx = (pixel % side) as i32 - r;
+            let dy = (pixel / side) as i32 - r;
             before[i] = 0.0f32;
             major[i] = 0.0f32;
             minor[i] = 0.0f32;
-            if fits && pixel < side * side {
-                let x = px - r + (pixel % side) as f32;
-                let y = py - r + (pixel / side) as f32;
-                let p = at(x, y, w, h);
-                let ix = blend(
-                    slope_x(prev, p.i00, w),
-                    slope_x(prev, p.i10, w),
-                    slope_x(prev, p.i01, w),
-                    slope_x(prev, p.i11, w),
-                    p.ax,
-                    p.ay,
-                );
-                let iy = blend(
-                    slope_y(prev, p.i00, w, h),
-                    slope_y(prev, p.i10, w, h),
-                    slope_y(prev, p.i01, w, h),
-                    slope_y(prev, p.i11, w, h),
-                    p.ax,
-                    p.ay,
-                );
-                before[i] = sample(prev, x, y, w, h);
+            if tracked
+                && pixel < side * side
+                && dx >= low_x
+                && dx <= high_x
+                && dy >= low_y
+                && dy <= high_y
+            {
+                // Scharr's filter as in OpenCV: a central difference, smoothed
+                // across.
+                let at = (first_y + dy) as u32 * w + (first_x + dx) as u32;
+                let ul = sample(prev, at - w - 1u32, w, tx, ty);
+                let u = sample(prev, at - w, w, tx, ty);
+                let ur = sample(prev, at - w + 1u32, w, tx, ty);
+                let l = sample(prev, at - 1u32, w, tx, ty);
+                let right = sample(prev, at + 1u32, w, tx, ty);
+                let dl = sample(prev, at + w - 1u32, w, tx, ty);
+                let d = sample(prev, at + w, w, tx, ty);
+                let dr = sample(prev, at + w + 1u32, w, tx, ty);
+                let falling = dr - ul;
+                let rising = ur - dl;
+                let ix = (right - l) * 0.3125f32 + (falling + rising) * 0.09375f32;
+                let iy = (d - u) * 0.3125f32 + (falling - rising) * 0.09375f32;
+                before[i] = sample(prev, at, w, tx, ty);
                 major[i] = ix;
                 minor[i] = iy;
-                xx += ix * ix;
-                xy += ix * iy;
-                yy += iy * iy;
+                aa += ix * ix;
+                ab += ix * iy;
+                bb += iy * iy;
             }
         }
-        let squares = sum(&mut shared, xx, yy);
-        let mixed = sum(&mut shared, xy, 0.0f32).a;
+        let sums = sum(&mut shared, aa, ab, bb, 0.0f32, 0.0f32);
 
         // The axis (c, s) of the larger eigenvalue. Of the two rows that give
         // it, the one without cancellation.
-        let half = 0.5f32 * (squares.a - squares.b);
-        let root = (half * half + mixed * mixed).sqrt();
+        let half = 0.5f32 * (sums.aa - sums.bb);
+        let root = (half * half + sums.ab * sums.ab).sqrt();
         let mut c = half.abs() + root;
-        let mut s = mixed;
+        let mut s = sums.ab;
         if half < 0.0f32 {
             s = c;
-            c = mixed;
+            c = sums.ab;
         }
         let length = (c * c + s * s).sqrt();
         c = select(length > 0.0f32, c / length, 1.0f32);
         s = select(length > 0.0f32, s / length, 0.0f32);
-        let mut aa = 0.0f32;
-        let mut ab = 0.0f32;
-        let mut bb = 0.0f32;
+        aa = 0.0f32;
+        ab = 0.0f32;
+        bb = 0.0f32;
         for i in 0..per_unit {
             let a = c * major[i] + s * minor[i];
             let b = c * minor[i] - s * major[i];
@@ -4065,11 +4079,8 @@ mod lk {
             ab += a * b;
             bb += b * b;
         }
-        let squares = sum(&mut shared, aa, bb);
-        let mixed = sum(&mut shared, ab, 0.0f32).a;
-        let det = squares.a * squares.b - mixed * mixed;
-        // False for NaN.
-        let tracked = fits && squares.b >= MIN_EIGENVALUE && det > 0.0f32 && det < 1.0e37f32;
+        let sums = sum(&mut shared, aa, ab, bb, 0.0f32, 0.0f32);
+        tracked = tracked && textured(sums.aa, sums.ab, sums.bb);
 
         let mut vx = 0.0f32;
         let mut vy = 0.0f32;
@@ -4081,49 +4092,78 @@ mod lk {
         for iteration in 0..max_iters {
             let cx = px + gx + vx;
             let cy = py + gy + vy;
-            live = live && cx >= 0.0f32 && cx <= right && cy >= 0.0f32 && cy <= bottom;
-            let mut a = 0.0f32;
-            let mut b = 0.0f32;
+            // False for NaN.
+            let near = cx.abs() < FAR && cy.abs() < FAR;
+            let cx = select(near, cx, -FAR);
+            let cy = select(near, cy, -FAR);
+            let first_x = cx.floor() as i32;
+            let first_y = cy.floor() as i32;
+            let there_x = span(first_x, w, 0i32, r);
+            let there_y = span(first_y, h, 0i32, r);
+            let left = max(low_x, there_x.low);
+            let right = min(high_x, there_x.high);
+            let top = max(low_y, there_y.low);
+            let bottom = min(high_y, there_y.high);
+            if live && area(left, right, top, bottom) < least {
+                tracked = false;
+                live = false;
+            }
+            aa = 0.0f32;
+            ab = 0.0f32;
+            bb = 0.0f32;
+            let mut rhs_a = 0.0f32;
+            let mut rhs_b = 0.0f32;
             if live {
+                let tx = cx - cx.floor();
+                let ty = cy - cy.floor();
                 for i in 0..per_unit {
                     let pixel = i * LK_CUBE + unit;
-                    if pixel < side * side {
-                        let x = cx - r + (pixel % side) as f32;
-                        let y = cy - r + (pixel / side) as f32;
-                        let change = sample(next, x, y, w, h) - before[i];
-                        a += change * major[i];
-                        b += change * minor[i];
+                    let dx = (pixel % side) as i32 - r;
+                    let dy = (pixel / side) as i32 - r;
+                    if pixel < side * side && dx >= left && dx <= right && dy >= top && dy <= bottom
+                    {
+                        let at = (first_y + dy) as u32 * w + (first_x + dx) as u32;
+                        let less = before[i] - sample(next, at, w, tx, ty);
+                        aa += major[i] * major[i];
+                        ab += major[i] * minor[i];
+                        bb += minor[i] * minor[i];
+                        rhs_a += less * major[i];
+                        rhs_b += less * minor[i];
                     }
                 }
             }
-            let change = sum(&mut shared, a, b);
+            let sums = sum(&mut shared, aa, ab, bb, rhs_a, rhs_b);
+            if live && !textured(sums.aa, sums.ab, sums.bb) {
+                tracked = false;
+                live = false;
+            }
             if live {
-                let da = (mixed * change.b - squares.b * change.a) / det;
-                let db = (mixed * change.a - squares.a * change.b) / det;
+                let det = sums.aa * sums.bb - sums.ab * sums.ab;
+                let da = (sums.bb * sums.a - sums.ab * sums.b) / det;
+                let db = (sums.aa * sums.b - sums.ab * sums.a) / det;
                 let dx = c * da - s * db;
                 let dy = s * da + c * db;
-                let size = dx * dx + dy * dy;
-                if size < 1.0e30f32 {
-                    vx += dx;
-                    vy += dy;
-                    if size <= 1.0e-4f32 {
-                        live = false;
-                    } else if iteration > 0u32
-                        && (dx + last_x).abs() < 0.01f32
-                        && (dy + last_y).abs() < 0.01f32
-                    {
-                        // A step that undoes the one before: the minimum lies
-                        // between them.
-                        vx -= 0.5f32 * dx;
-                        vy -= 0.5f32 * dy;
-                        live = false;
-                    }
-                    last_x = dx;
-                    last_y = dy;
-                } else {
+                vx += dx;
+                vy += dy;
+                if dx * dx + dy * dy < 1.0e-4f32 {
+                    live = false;
+                } else if iteration > 0u32
+                    && (dx + last_x).abs() < 0.01f32
+                    && (dy + last_y).abs() < 0.01f32
+                {
+                    // A step that undoes the one before: the minimum lies
+                    // between them.
+                    vx -= 0.5f32 * dx;
+                    vy -= 0.5f32 * dy;
                     live = false;
                 }
+                last_x = dx;
+                last_y = dy;
             }
+        }
+        if !tracked {
+            vx = 0.0f32;
+            vy = 0.0f32;
         }
 
         if unit == 0 {
@@ -4151,8 +4191,9 @@ mod lk {
 /// * `window_size`: side of the square window, rounded up to an odd number; at
 ///   most 101
 ///
-/// Returns the new position of each point, NaN for one that was lost: where the
-/// window does not fit into the finest level or has too little texture.
+/// Returns the new position of each point, NaN for one that was lost: outside of
+/// one of the images, with too little texture around it, or with less than a
+/// fifth of its window in both images.
 ///
 /// Image values are taken as they are. The texture threshold is absolute, so
 /// images in `0..1` lose more points than the same ones in `0..255`.
@@ -4233,8 +4274,18 @@ pub fn optical_flow_lk(
         );
     }
     let flow = proto::tensor_to_slice(client, &flow)?;
-    let moved = |(p, f): (&[f32; 2], &[f32])| [p[0] + f[0], p[1] + f[1]];
-    Ok(points.iter().zip(flow.chunks_exact(2)).map(moved).collect())
+    let (_, _, w, h) = images[0];
+    // Also false for NaN.
+    let inside = |[x, y]: [f32; 2]| x >= 0.0 && x < w as f32 && y >= 0.0 && y < h as f32;
+    let track = |(p, f): (&[f32; 2], &[f32])| {
+        let to = [p[0] + f[0], p[1] + f[1]];
+        if inside(*p) && inside(to) {
+            to
+        } else {
+            [f32::NAN; 2]
+        }
+    };
+    Ok(points.iter().zip(flow.chunks_exact(2)).map(track).collect())
 }
 
 // ============================================================================

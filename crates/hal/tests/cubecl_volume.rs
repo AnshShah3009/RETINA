@@ -1389,8 +1389,8 @@ fn optical_flow_lk_matches_the_cpu_backend() {
                 wave_pyramid(161, 97, 0.0, 0.0, levels),
                 wave_pyramid(161, 97, 1.9, -1.2, levels),
             );
-            // Over the whole image, so that some windows do not fit at some
-            // levels, and two that are nowhere.
+            // Over the whole image, so that some windows reach beyond the border
+            // at some levels, and two that are nowhere.
             let mut points = scattered_points(300, 161, 97);
             points.extend([[f32::NAN, 5.0], [-1.0e20, 1.0e20]]);
             let want = cpu.optical_flow_lk(&a, &b, &points, window, iters).unwrap();
