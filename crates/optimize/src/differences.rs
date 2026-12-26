@@ -1,0 +1,94 @@
+//! Derivatives by central differences for functions whose scale is not known.
+
+use nalgebra::DVector;
+
+/// The usual step, for a value of about 1.
+pub(crate) const STEP: f64 = 1e-5;
+/// By how much a step is shortened while the derivative still changes, and how often.
+const SHORTER: f64 = 1e-2;
+const TRIES: usize = 6;
+/// Relative change below which two steps are said to agree.
+const AGREE: f64 = 1e-2;
+
+fn central(f: &mut impl FnMut(f64) -> DVector<f64>, step: f64) -> DVector<f64> {
+    (f(step) - f(-step)) / (2.0 * step)
+}
+
+/// Derivative at 0 of `f`, a function of the change of a value of size `size`.
+///
+/// [`STEP`] is right unless the value lives on a much smaller scale, such as a length of a
+/// micrometre in metres. A value that is small beside the step gives reason to suspect
+/// that, but may as well be a zero on a scale of 1, where a tiny step would drown in the
+/// rounding of `f`. So shorter steps are tried, and used only if they agree with each
+/// other where the usual one does not.
+pub(crate) fn derivative(mut f: impl FnMut(f64) -> DVector<f64>, size: f64) -> DVector<f64> {
+    let first = central(&mut f, STEP);
+    if size >= 1e3 * STEP {
+        return first;
+    }
+    let mut step = STEP;
+    let mut current = first.clone();
+    let mut best = (AGREE, first);
+    for _ in 0..TRIES {
+        step *= SHORTER;
+        let next = central(&mut f, step);
+        let change = relative_change(&current, &next);
+        if change < best.0 {
+            best = (change, current);
+        }
+        // Good enough, or the rounding has taken over.
+        if best.0 < 1e-7 || (best.0 < AGREE && change > best.0) {
+            break;
+        }
+        current = next;
+    }
+    best.1
+}
+
+fn relative_change(a: &DVector<f64>, b: &DVector<f64>) -> f64 {
+    if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
+        return f64::INFINITY;
+    }
+    let largest = a.amax().max(b.amax());
+    if largest == 0.0 {
+        return 0.0;
+    }
+    (a - b).amax() / largest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slope(f: impl Fn(f64) -> f64, x: f64) -> f64 {
+        derivative(|d| DVector::from_element(1, f(x + d)), x.abs())[0]
+    }
+
+    #[test]
+    fn finds_the_scale_of_the_function() {
+        for scale in [1.0, 1e-4, 1e-7, 1e-10] {
+            // The slope of atan(x / s) at x = s is 1 / (2 s).
+            let got = slope(|x| (x / scale).atan(), scale) * scale;
+            assert!((got - 0.5).abs() < 1e-6, "scale {scale:e}: {got}");
+        }
+    }
+
+    #[test]
+    fn a_small_value_on_a_large_scale_keeps_the_usual_step() {
+        for x in [0.0, 1e-17, 1e-12, 1e-7, 1e-3] {
+            let got = slope(|x| (x + 1.0).exp() - 1.0, x);
+            assert!(
+                (got / (x + 1.0).exp() - 1.0).abs() < 1e-9,
+                "at {x:e}: {got}"
+            );
+            assert_eq!(slope(|_| 0.7, x), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_step_out_of_the_domain_is_shortened() {
+        // ln is not defined at x - STEP.
+        let got = slope(f64::ln, 1e-6) * 1e-6;
+        assert!((got - 1.0).abs() < 1e-6, "{got}");
+    }
+}
