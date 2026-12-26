@@ -11,6 +11,7 @@ mod features;
 mod geometry;
 pub mod helpers;
 mod imgproc;
+mod localization;
 mod optimize;
 mod photo;
 mod runtime;
@@ -40,6 +41,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     submodule(m, "slam", slam::register)?;
     submodule(m, "stereo", stereo::register)?;
     submodule(m, "sfm", sfm::register)?;
+    submodule(m, "localization", localization::register)?;
     submodule(m, "optimize", optimize::register)?;
     submodule(m, "signal", signal::register)?;
     submodule(m, "photo", photo::register)?;

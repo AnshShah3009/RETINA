@@ -3,6 +3,7 @@ from . import dnn as dnn
 from . import features as features
 from . import geometry as geometry
 from . import imgproc as imgproc
+from . import localization as localization
 from . import optimize as optimize
 from . import photo as photo
 from . import runtime as runtime
@@ -19,6 +20,7 @@ __all__ = [
     "features",
     "geometry",
     "imgproc",
+    "localization",
     "optimize",
     "photo",
     "runtime",

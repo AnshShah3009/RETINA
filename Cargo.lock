@@ -2069,6 +2069,7 @@ dependencies = [
  "cv-geometry2d",
  "cv-hal",
  "cv-imgproc",
+ "cv-localization",
  "cv-math",
  "cv-optimize",
  "cv-photo",
