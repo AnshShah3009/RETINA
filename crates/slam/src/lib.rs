@@ -148,8 +148,14 @@ impl Slam {
 
     /// Correct the map before the next frame if a loop has been closed in the background.
     fn start_frame(&mut self) {
-        if let Some(closer) = &mut self.loop_closer {
+        let Some(closer) = &mut self.loop_closer else {
+            return;
+        };
+        if self.loops_in_background {
             closer.step(&mut self.tracker, &mut self.map);
+        } else {
+            // One that is still there from before the background was turned off.
+            closer.wait(&mut self.tracker, &mut self.map);
         }
     }
 
