@@ -60,7 +60,7 @@
 mod background;
 mod correction;
 
-use crate::local_map::{self, keyframe_world_to_camera};
+use crate::local_map::{self, Refined, keyframe_world_to_camera};
 use crate::tracking::Tracker;
 use crate::types::{KeyFrame, WorldMap};
 use background::Job;
@@ -802,7 +802,7 @@ fn find_near(
     let features = &keyframe.descriptors;
     let pairs = local_map::match_by_projection(k, features, map, Some(points), pose, GUIDED_RADIUS);
     let seen = local_map::sightings(map, features, &keyframe.depths, &pairs);
-    let (pose, inliers) = local_map::refine_pose(k, pose, &seen, INLIER_PX);
+    let Refined { pose, inliers, .. } = local_map::refine_pose(k, pose, None, &seen, INLIER_PX);
     let agree = pairs.into_iter().zip(inliers);
     (pose, agree.filter_map(|(p, ok)| ok.then_some(p)).collect())
 }

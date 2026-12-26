@@ -78,6 +78,9 @@ pub struct KeyFrame {
     /// Depth measured at each keypoint, if any. Empty without a depth image or
     /// a second camera.
     pub depths: Arc<Vec<Option<FeatureDepth>>>,
+    /// How much longer everything around the keyframe has become since it was made: loops
+    /// in a monocular map correct its scale too.
+    pub(crate) scale: f64,
 }
 
 impl KeyFrame {
@@ -97,6 +100,7 @@ impl KeyFrame {
             descriptors,
             map_points: vec![None; num_kps],
             depths: Arc::default(),
+            scale: 1.0,
         }
     }
 }

@@ -149,6 +149,7 @@ impl Correction {
             let mut kf = write(&map.keyframes[i]);
             kf.pose = crate::tracking::keyframe_pose(&pose);
             kf.part = part;
+            kf.scale *= motion.scaling();
             motions.push(motion);
         }
 
@@ -227,6 +228,56 @@ impl Closed {
             correction: motion,
             merged_points: points - map.points.len(),
             joined: self.joined,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tracking::keyframe_pose;
+    use crate::{FramePlace, KeyFrame};
+    use cv_core::{Descriptors, KeyPoints, Pose};
+    use nalgebra::{UnitQuaternion, Vector3};
+    use std::sync::{Arc, RwLock};
+
+    fn pose(turn: [f64; 3], translation: [f64; 3]) -> Pose {
+        Pose::from_quat_translation(
+            UnitQuaternion::from_scaled_axis(Vector3::from(turn)),
+            Vector3::from(translation),
+        )
+    }
+
+    /// Move all of `map`, which has one keyframe.
+    fn correct(map: &mut WorldMap, motion: Similarity3<f64>) {
+        let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+        let before = Before::new(map);
+        Correction::new(before, map, vec![motion], None).apply(&k, map);
+    }
+
+    /// A frame next to a keyframe goes where the similarity takes it, to the last digits
+    /// that a keyframe has, whether it was tracked before an earlier loop or after it.
+    #[test]
+    fn a_frame_between_keyframes_gets_the_change_of_scale() {
+        let mut map = WorldMap::new();
+        let origin = keyframe_pose(&pose([0.2, -0.1, 0.4], [1.0, -2.0, 0.5]));
+        let kf = KeyFrame::new(0, origin, KeyPoints::default(), Descriptors::new());
+        map.keyframes.push(Arc::new(RwLock::new(kf)));
+
+        let mut truth = pose([0.3, -0.15, 0.35], [0.4, -1.5, 0.9]);
+        let mut frames = Vec::new();
+        for scale in [2.5, 0.8] {
+            frames.push(FramePlace::new(&map.keyframes[0], &truth));
+            let turned = UnitQuaternion::from_scaled_axis(Vector3::new(0.0, 0.5, 0.1));
+            let motion =
+                Similarity3::from_parts(Vector3::new(3.0, 1.0, -2.0).into(), turned, scale);
+            truth = moved(&truth, &motion);
+            correct(&mut map, motion);
+            for frame in &frames {
+                let now = frame.now().expect("the keyframe is there").world_to_camera;
+                let off = (now.matrix() - truth.matrix()).abs().max();
+                assert!(off < 1e-5, "{off} off after a change of scale by {scale}");
+            }
         }
     }
 }
