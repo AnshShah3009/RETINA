@@ -46,6 +46,26 @@ fn a_needle_stays_on_its_line() {
     }
 }
 
+/// A splat of 1e-20 pixels, whose variance is among the last numbers of f32. Its
+/// inverse was infinite, and infinity times an offset of 0 painted the row and
+/// the column of the centre, and more for a tilted one, with alpha 0.99.
+#[test]
+fn a_splat_of_almost_no_size_is_one_pixel_at_most() {
+    for size in [1e-12, 1e-17, 1e-19, 1e-20, 3e-21, 1e-21] {
+        for flat in [1.0, 0.3] {
+            let cloud = splat(
+                Point3::new(0.0, 0.0, 100.0),
+                Vector3::new(size, flat * size, size),
+                Vector4::new(0.0, 0.0, 0.3, 0.95),
+            );
+            let image = GaussianRasterizer::new(camera(), 16, 16).rasterize(&cloud);
+            let drawn: Vec<usize> = (0..256 * 256).filter(|&i| image.alpha[i] != 0.0).collect();
+            assert_eq!(drawn, [128 * 256 + 128], "size {size}, {flat}");
+            assert!((image.alpha[drawn[0]] - 0.5).abs() < 1e-6);
+        }
+    }
+}
+
 /// The centre is projected 50000 pixels to the right, but the linearised
 /// footprint is larger still: alpha was 0.497 in every pixel.
 #[test]

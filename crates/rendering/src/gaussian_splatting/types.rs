@@ -499,13 +499,16 @@ impl ProjectedGaussian {
     /// footprint painted the entire tile instead of vanishing.
     ///
     /// A needle thinner than about 1/300 of its length is inverted as one of that
-    /// width. Its true width is lost in the rounding of the covariance, which
+    /// width, and a splat smaller than a millionth of a pixel as one of that size,
+    /// so that the inverse is finite. The true width of a needle is lost in the rounding of the covariance, which
     /// left the inverse with a negative eigenvalue at a third of all angles:
     /// `mahalanobis` was then negative away from the needle, and the splat
     /// painted the whole image.
     pub fn inv_cov_2d(&self) -> Option<Matrix3<f32>> {
         /// Smallest variance kept, as a fraction of the sum of both.
-        const MIN_VARIANCE: f64 = 1e-5;
+        const MIN_SHARE: f64 = 1e-5;
+        /// Smallest variance kept, in square pixels.
+        const MIN_VARIANCE: f64 = 1e-12;
         let entry = |i, j| f64::from(self.covariance[(i, j)]);
         let (a, b, d) = (entry(0, 0), entry(0, 1), entry(1, 1));
         if !(a > 0.0 && d > 0.0) {
@@ -513,7 +516,7 @@ impl ProjectedGaussian {
         }
         let trace = a + d;
         let smallest = (a * d - b * b) / trace;
-        let least = MIN_VARIANCE * trace;
+        let least = (MIN_SHARE * trace).max(MIN_VARIANCE);
         // More than rounding below zero: not a covariance.
         if smallest < -least {
             return None;
