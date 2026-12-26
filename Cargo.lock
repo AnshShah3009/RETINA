@@ -2069,6 +2069,7 @@ dependencies = [
  "cv-hal",
  "cv-imgproc",
  "cv-math",
+ "cv-objdetect",
  "cv-optimize",
  "cv-photo",
  "cv-pointcloud",
