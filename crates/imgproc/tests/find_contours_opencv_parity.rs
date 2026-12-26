@@ -20,7 +20,7 @@
 use cv_core::{CpuTensor, TensorShape};
 use cv_imgproc::{
     ContourApproximation, ContourHierarchy, ContourRetrieval, ContourWithHierarchy, find_contours,
-    find_contours_with,
+    find_contours_of_length, find_contours_with,
 };
 
 const MODES: [(ContourRetrieval, ContourApproximation); 8] = [
@@ -231,6 +231,25 @@ fn hole_flags_follow_the_tree() {
         tree.sort_by(|a, b| a.points.cmp(&b.points));
         assert_eq!(list, tree, "{name}");
     }
+}
+
+/// The contours of a range of lengths are those of the whole list, which
+/// `all_modes_match_opencv` compares with OpenCV, in its order.
+#[test]
+fn contours_of_a_length_are_part_of_the_list() {
+    let mut kept = 0;
+    for (name, g, _) in CASES {
+        let (img, w, h) = build(g);
+        let t = tensor(img, w, h);
+        for lengths in [0..=usize::MAX, 1..=1, 5..=20, 21..=400] {
+            let mut expected = find_contours(&t).unwrap();
+            expected.retain(|c| lengths.contains(&c.points.len()));
+            let found = find_contours_of_length(&t, lengths.clone()).unwrap();
+            assert_eq!(found, expected, "{name} {lengths:?}");
+            kept += usize::from(lengths.end() < &usize::MAX) * found.len();
+        }
+    }
+    assert!(kept > 1000, "only {kept} contours");
 }
 
 /// A ring one pixel thick, written out: cv2.findContours(RETR_TREE,

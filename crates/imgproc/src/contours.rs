@@ -638,6 +638,36 @@ where
         .map(|(contours, _)| contours)
 }
 
+/// The contours of [`find_contours`] whose number of points is in `lengths`,
+/// in the same order. Noise has thousands of borders of a few pixels, and
+/// leaving them out here is much faster than afterwards.
+///
+/// ```
+/// use cv_core::{CpuTensor, TensorShape};
+/// use cv_imgproc::find_contours_of_length;
+///
+/// // A square of 4 x 4 pixels, whose border has 12 points, and a single one.
+/// let mut image = vec![0u8; 10 * 8];
+/// for y in 2..6 {
+///     image[y * 10 + 2..y * 10 + 6].fill(255);
+/// }
+/// image[8] = 255;
+/// let image = CpuTensor::from_vec(image, TensorShape::new(1, 8, 10)).unwrap();
+/// let found = find_contours_of_length(&image, 5..=100).unwrap();
+/// assert_eq!(found.len(), 1);
+/// assert_eq!(found[0].points.len(), 12);
+/// ```
+pub fn find_contours_of_length<T>(
+    binary: &CpuTensor<T>,
+    lengths: std::ops::RangeInclusive<usize>,
+) -> crate::Result<Vec<ContourWithHierarchy>>
+where
+    T: Clone + Copy + Default + PartialEq + std::fmt::Debug + Into<f64> + 'static,
+{
+    let (mode, method) = (ContourRetrieval::List, ContourApproximation::None);
+    find_contours_in(binary, mode, method, lengths).map(|(contours, _)| contours)
+}
+
 /// OpenCV 4.13's `findContours(image, mode, method)` on a single-channel
 /// tensor: Suzuki-Abe border following, returning the contours and their
 /// hierarchy (one [`ContourHierarchy`] entry per contour) in exactly OpenCV's
@@ -660,6 +690,20 @@ pub fn find_contours_with<T>(
 where
     T: Clone + Copy + Default + PartialEq + std::fmt::Debug + Into<f64> + 'static,
 {
+    find_contours_in(binary, mode, method, 0..=usize::MAX)
+}
+
+/// [`find_contours_with`] of the contours whose number of points is in
+/// `lengths`. The hierarchy needs all of them.
+fn find_contours_in<T>(
+    binary: &CpuTensor<T>,
+    mode: ContourRetrieval,
+    method: ContourApproximation,
+    lengths: std::ops::RangeInclusive<usize>,
+) -> crate::Result<(Vec<ContourWithHierarchy>, Vec<ContourHierarchy>)>
+where
+    T: Clone + Copy + Default + PartialEq + std::fmt::Debug + Into<f64> + 'static,
+{
     if binary.shape.channels != 1 {
         return Err(cv_core::Error::InvalidInput(
             "Input must be a single-channel image".into(),
@@ -670,10 +714,17 @@ where
     if w == 0 || h == 0 {
         return Ok((Vec::new(), Vec::new()));
     }
-    let (contours, hierarchy) = suzuki::find(src, w, h, mode, method, |v| {
-        let v: f64 = v.into();
-        v > 0.0
-    });
+    let (contours, hierarchy) = match (binary as &dyn std::any::Any).downcast_ref() {
+        // Bytes need no conversion, which would take as long as the search.
+        Some(bytes) => {
+            let bytes: &CpuTensor<u8> = bytes;
+            suzuki::find(bytes.as_slice()?, w, h, mode, method, |v| v > 0, lengths)
+        }
+        None => {
+            let foreground = |v: T| -> bool { Into::<f64>::into(v) > 0.0 };
+            suzuki::find(src, w, h, mode, method, foreground, lengths)
+        }
+    };
     let contours = contours
         .into_iter()
         .map(|(points, is_hole)| ContourWithHierarchy {
@@ -690,6 +741,7 @@ where
 /// Port of OpenCV 4.13's `contours_new.cpp` (8-bit image path).
 mod suzuki {
     use super::{ContourApproximation, ContourHierarchy, ContourRetrieval};
+    use std::ops::{Range, RangeInclusive};
 
     /// Chain-code steps (OpenCV's `chainCodeDeltas`): 0 east, then
     /// counter-clockwise on screen (`y` down).
@@ -720,7 +772,8 @@ mod suzuki {
         brect: (i32, i32, i32, i32),
         /// Start pixel in padded coordinates.
         origin: (i32, i32),
-        points: Vec<(i32, i32)>,
+        /// Its part of [`Scanner::points`].
+        points: Range<usize>,
     }
 
     impl Node {
@@ -734,7 +787,7 @@ mod suzuki {
                 is_hole,
                 brect: (0, 0, 0, 0),
                 origin: (0, 0),
-                points: Vec::new(),
+                points: 0..0,
             }
         }
     }
@@ -753,27 +806,48 @@ mod suzuki {
         mode: ContourRetrieval,
         direct: bool,
         nodes: Vec<Node>,
+        /// The points of all contours in image coordinates, one after the
+        /// other: noise has too many short ones to allocate each.
+        points: Vec<(i32, i32)>,
+        /// Contours with another number of points are left out.
+        lengths: RangeInclusive<usize>,
         ctable: [i32; 128],
     }
 
+    #[inline]
     fn delta(s: i32, step: i32) -> isize {
         let (dx, dy) = DELTAS[(s & 7) as usize];
         (dx + dy * step) as isize
     }
 
-    fn set_right(img: &mut [i8], i: isize, nbd: i8) {
-        img[i as usize] = (nbd as u8 | RIGHT) as i8;
+    /// The lowest bit of each of eight pixels.
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+
+    /// Which of the eight pixels `here` start a border in the modes without a
+    /// hierarchy, where a pixel is 0, 1, [`NEW`] or [`NEW`] with [`RIGHT`].
+    /// `before` are the pixels to the left of them. The lowest bit of the byte
+    /// is set for an outer border (an unvisited pixel after background), and for
+    /// a hole (background after a pixel without the right flag).
+    #[inline]
+    fn starts(before: u64, here: u64) -> u64 {
+        let set = |pixels: u64| pixels | pixels >> 1;
+        let outer = here & !set(before);
+        let hole = !set(here) & set(before) & !(before >> 7);
+        (outer | hole) & ONES
     }
 
     impl Scanner {
+        #[inline]
         fn at(&self, i: isize) -> i8 {
             self.img[i as usize]
         }
 
+        #[inline]
         fn idx(&self, (x, y): (i32, i32)) -> isize {
             (y * self.step + x) as isize
         }
 
+        #[inline]
         fn is_simple(&self) -> bool {
             matches!(
                 self.mode,
@@ -781,74 +855,86 @@ mod suzuki {
             )
         }
 
+        /// Eight pixels from `i` on, the first one in the lowest byte.
+        #[inline]
+        fn word(&self, i: usize) -> u64 {
+            // `map` on the array would be a function call for every word where
+            // the crate is not compiled in one piece.
+            (self.img[i..].first_chunk::<8>()).map_or(0, |&[a, b, c, d, e, f, g, h]| {
+                let bytes = [
+                    a as u8, b as u8, c as u8, d as u8, e as u8, f as u8, g as u8, h as u8,
+                ];
+                u64::from_le_bytes(bytes)
+            })
+        }
+
+        /// The eight neighbours of an inner pixel in the order of [`DELTAS`],
+        /// the east one in the lowest byte.
+        #[inline]
+        fn around(&self, i: isize) -> u64 {
+            let row = |start: isize| -> [u8; 3] {
+                let row = &self.img[start as usize..start as usize + 3];
+                [row[0] as u8, row[1] as u8, row[2] as u8]
+            };
+            let step = self.step as isize;
+            let ([nw, n, ne], [w, _, e]) = (row(i - step - 1), row(i - 1));
+            let [sw, s, se] = row(i + step - 1);
+            u64::from_le_bytes([e, ne, n, nw, w, sw, s, se])
+        }
+
         /// `icvFetchContourEx`: follow the border starting at `start`,
-        /// labelling it with `nbd`, and return its points (image
-        /// coordinates, starting at `origin`) and its bounding box.
+        /// labelling it with `nbd`, append its points (image coordinates,
+        /// starting at `origin`) and return its bounding box.
         fn fetch(
             &mut self,
             start: (i32, i32),
             nbd: i8,
             is_hole: bool,
             origin: (i32, i32),
-        ) -> (Vec<(i32, i32)>, (i32, i32, i32, i32)) {
+        ) -> (i32, i32, i32, i32) {
             let step = self.step;
             let i0 = self.idx(start);
             let mut pt = origin;
-            let mut points = Vec::new();
             // (min x, min y, max x, max y) until the end.
             let mut rect = (pt.0, pt.1, pt.0, pt.1);
 
-            let mut s_end: i32 = if is_hole { 0 } else { 4 };
-            let mut s = s_end;
-            let mut i1;
-            loop {
-                s = (s - 1) & 7;
-                i1 = i0 + delta(s, step);
-                if self.at(i1) != 0 || s == s_end {
-                    break;
-                }
-            }
+            let right = (nbd as u8 | RIGHT) as i8;
 
-            if s == s_end {
-                set_right(&mut self.img, i0, nbd);
-                points.push(pt);
+            // Clockwise from the background pixel where the scan came from.
+            let mut s_end: i32 = if is_hole { 0 } else { 4 };
+            let around = self.around(i0).rotate_right(8 * s_end as u32);
+            let mut s = (s_end + 7 - around.leading_zeros() as i32 / 8) & 7;
+            let i1 = i0 + delta(s, step);
+
+            if around == 0 {
+                self.img[i0 as usize] = right;
+                self.points.push(pt);
             } else {
                 let mut i3 = i0;
                 let mut i4;
                 let mut prev_s = s ^ 4;
                 loop {
+                    // Counter-clockwise from the pixel before this one.
                     s_end = s;
-                    s = s.min(15);
-                    loop {
-                        s += 1;
-                        i4 = i3 + delta(s, step);
-                        if self.at(i4) != 0 || s >= 15 {
-                            break;
-                        }
-                    }
-                    s &= 7;
+                    let around = self.around(i3).rotate_right(8 * (s_end as u32 + 1));
+                    s = (s_end + 1 + around.trailing_zeros() as i32 / 8) & 7;
+                    i4 = i3 + delta(s, step);
 
-                    if ((s - 1) as u32) < s_end as u32 {
-                        set_right(&mut self.img, i3, nbd);
-                    } else if self.at(i3) == 1 {
-                        self.img[i3 as usize] = nbd;
-                    }
+                    // Without branches, which noise makes hard to predict.
+                    let pixel = self.at(i3);
+                    let label = if pixel == 1 { nbd } else { pixel };
+                    let passes_east = ((s - 1) as u32) < s_end as u32;
+                    self.img[i3 as usize] = if passes_east { right } else { label };
 
                     if s != prev_s || self.direct {
-                        points.push(pt);
+                        self.points.push(pt);
                     }
-                    if s != prev_s {
-                        if pt.0 < rect.0 {
-                            rect.0 = pt.0;
-                        } else if pt.0 > rect.2 {
-                            rect.2 = pt.0;
-                        }
-                        if pt.1 < rect.1 {
-                            rect.1 = pt.1;
-                        } else if pt.1 > rect.3 {
-                            rect.3 = pt.1;
-                        }
-                    }
+                    rect = (
+                        rect.0.min(pt.0),
+                        rect.1.min(pt.1),
+                        rect.2.max(pt.0),
+                        rect.3.max(pt.1),
+                    );
                     prev_s = s;
                     pt.0 += DELTAS[s as usize].0;
                     pt.1 += DELTAS[s as usize].1;
@@ -860,8 +946,7 @@ mod suzuki {
                     s = (s + 4) & 7;
                 }
             }
-            let brect = (rect.0, rect.1, rect.2 - rect.0 + 1, rect.3 - rect.1 + 1);
-            (points, brect)
+            (rect.0, rect.1, rect.2 - rect.0 + 1, rect.3 - rect.1 + 1)
         }
 
         /// `icvTraceContour`: whether following the border that starts at
@@ -929,31 +1014,35 @@ mod suzuki {
             c.prev = -1;
         }
 
-        fn make_contour(&mut self, nbd: &mut i8, is_hole: bool, x: i32, y: i32) -> i32 {
+        /// Follows the border that starts here. `None` if it is not wanted.
+        fn make_contour(&mut self, nbd: &mut i8, is_hole: bool, x: i32, y: i32) -> Option<i32> {
             let start = (x - i32::from(is_hole), y);
             // The padding frame shifts image coordinates by one.
             let origin = (start.0 - 1, start.1 - 1);
             let id = self.nodes.len() as i32;
             let mut node = Node::new(is_hole);
+            let first = self.points.len();
             if self.is_simple() {
-                let (points, brect) = self.fetch(start, NEW, is_hole, origin);
-                node.points = points;
-                node.brect = brect;
+                node.brect = self.fetch(start, NEW, is_hole, origin);
             } else {
                 let lval = *nbd;
                 *nbd = nbd.wrapping_add(1) & LVAL;
                 if *nbd == 0 {
                     *nbd = 3;
                 }
-                let (points, brect) = self.fetch(start, lval, is_hole, origin);
-                node.points = points;
+                let brect = self.fetch(start, lval, is_hole, origin);
                 node.brect = (brect.0 + 1, brect.1 + 1, brect.2, brect.3);
                 node.ctable_next = self.ctable[lval as usize];
                 self.ctable[lval as usize] = id;
             }
+            if !self.lengths.contains(&(self.points.len() - first)) {
+                self.points.truncate(first);
+                return None;
+            }
+            node.points = first..self.points.len();
             node.origin = start;
             self.nodes.push(node);
-            id
+            Some(id)
         }
 
         fn find_first_bounding_contour(&self, last_pos: (i32, i32), y: i32, lval: i32) -> i32 {
@@ -1023,11 +1112,38 @@ mod suzuki {
 
             last_pos.0 = x - i32::from(is_hole);
             let mut nbd = self.nbd;
-            let id = self.make_contour(&mut nbd, is_hole, x, y);
-            self.add_child(main_parent, id);
+            if let Some(id) = self.make_contour(&mut nbd, is_hole, x, y) {
+                self.add_child(main_parent, id);
+            }
             self.pt = (x + 1, y);
             self.nbd = nbd;
             true
+        }
+
+        /// All contours of [`ContourRetrieval::List`], as [`Self::find_next`]
+        /// finds them one by one.
+        fn scan_list(&mut self) {
+            let (width, height) = (self.width as usize, self.height as usize);
+            for y in 1..height {
+                let row = y * self.step as usize;
+                let mut x = 1;
+                while x < width {
+                    let found = starts(self.word(row + x - 1), self.word(row + x));
+                    if found == 0 {
+                        x += 8;
+                        continue;
+                    }
+                    x += found.trailing_zeros() as usize / 8;
+                    if x < width {
+                        let is_hole = self.img[row + x] == 0;
+                        let mut nbd = NEW;
+                        if let Some(id) = self.make_contour(&mut nbd, is_hole, x as i32, y as i32) {
+                            self.add_child(0, id);
+                        }
+                        x += 1;
+                    }
+                }
+            }
         }
 
         fn find_next(&mut self) -> bool {
@@ -1071,8 +1187,27 @@ mod suzuki {
 
     type Contours = Vec<(Vec<(i32, i32)>, bool)>;
 
+    /// The pixels of a row, 0 or 1, without single ones, whose border has 1
+    /// point, and with holes of one pixel filled, whose border has 4. In the
+    /// threshold of a noisy image these are most of the borders. The others
+    /// stay the same: they follow other components, or turn around other
+    /// background. `above`, `row` and `below` have one more pixel on each side.
+    fn without_specks(above: &[i8], row: &[i8], below: &[i8], out: &mut [i8]) {
+        let n = out.len();
+        let [nw, north, ne] = [0, 1, 2].map(|x| &above[x..x + n]);
+        let [west, here, east] = [0, 1, 2].map(|x| &row[x..x + n]);
+        let [sw, south, se] = [0, 1, 2].map(|x| &below[x..x + n]);
+        for i in 0..n {
+            let corners = nw[i] | ne[i] | sw[i] | se[i];
+            let beside = north[i] | south[i] | west[i] | east[i];
+            let enclosed = north[i] & south[i] & west[i] & east[i];
+            out[i] = here[i] & (corners | beside) | enclosed;
+        }
+    }
+
     /// Contours of the `w` x `h` image `src` (row-major), foreground where
-    /// `fg` holds, and their hierarchy.
+    /// `fg` holds, and their hierarchy, without those whose number of points is
+    /// not in `lengths`. The modes with a hierarchy need all of them.
     pub(super) fn find<T: Copy>(
         src: &[T],
         w: usize,
@@ -1080,14 +1215,44 @@ mod suzuki {
         mode: ContourRetrieval,
         method: ContourApproximation,
         fg: impl Fn(T) -> bool,
+        lengths: RangeInclusive<usize>,
     ) -> (Contours, Vec<ContourHierarchy>) {
-        let (pw, ph) = (w + 2, h + 2);
-        let mut img = vec![0i8; pw * ph];
-        for y in 0..h {
-            for x in 0..w {
-                img[(y + 1) * pw + x + 1] = i8::from(fg(src[y * w + x]));
+        let step = w + 2;
+        // Eight more, so that a word can be read at any pixel.
+        let mut img = vec![0i8; step * (h + 2) + 8];
+        let read = |out: &mut [i8], y: usize| match src.chunks_exact(w).nth(y) {
+            Some(src) => {
+                (out[1..].iter_mut().zip(src)).for_each(|(out, &v)| *out = i8::from(fg(v)))
+            }
+            None => out.fill(0),
+        };
+        let list = mode == ContourRetrieval::List && method == ContourApproximation::None;
+        let clean = list && !lengths.contains(&1) && !lengths.contains(&4);
+        let mut rows = [(); 3].map(|()| vec![0i8; step]);
+        read(&mut rows[2], 0);
+        for (y, out) in img[step..].chunks_exact_mut(step).take(h).enumerate() {
+            if clean {
+                rows.rotate_left(1);
+                read(&mut rows[2], y + 1);
+                without_specks(&rows[0], &rows[1], &rows[2], &mut out[1..=w]);
+            } else {
+                read(out, y);
             }
         }
+        follow(img, w, h, mode, method, lengths)
+    }
+
+    /// [`find`] in the padded image. It is not generic, so that it is compiled
+    /// here in one piece.
+    fn follow(
+        img: Vec<i8>,
+        w: usize,
+        h: usize,
+        mode: ContourRetrieval,
+        method: ContourApproximation,
+        lengths: RangeInclusive<usize>,
+    ) -> (Contours, Vec<ContourHierarchy>) {
+        let (pw, ph) = (w + 2, h + 2);
         let mut root = Node::new(true);
         root.brect = (0, 0, pw as i32, ph as i32);
         let mut sc = Scanner {
@@ -1101,9 +1266,15 @@ mod suzuki {
             mode,
             direct: method == ContourApproximation::None,
             nodes: vec![root],
+            points: Vec::new(),
+            lengths,
             ctable: [-1; 128],
         };
-        while sc.find_next() {}
+        if mode == ContourRetrieval::List {
+            sc.scan_list();
+        } else {
+            while sc.find_next() {}
+        }
 
         // `contourTreeToResults`: pre-order, siblings in list order.
         let mut order = Vec::with_capacity(sc.nodes.len() - 1);
@@ -1135,8 +1306,8 @@ mod suzuki {
         let contours = order
             .iter()
             .map(|&idx| {
-                let n = &mut sc.nodes[idx as usize];
-                (std::mem::take(&mut n.points), n.is_hole)
+                let n = &sc.nodes[idx as usize];
+                (sc.points[n.points.clone()].to_vec(), n.is_hole)
             })
             .collect();
         (contours, hierarchy)
