@@ -479,7 +479,9 @@ impl Motion {
             for (a, b) in pairs {
                 let (x1, x2) = (a.push(1.0), b.push(1.0));
                 let (value, weight) = epipolar_residual(&e, &x1, &x2);
-                if value * value * weight > threshold {
+                // Also skips the NaN of a match far outside every image.
+                let error = value * value * weight;
+                if error.is_nan() || error > threshold {
                     continue;
                 }
                 // d(x2' [t] R x1).

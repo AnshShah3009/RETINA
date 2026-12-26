@@ -43,6 +43,14 @@ impl EssentialSolver {
             q[i * 9 + 8] = 1.0;
         }
 
+        // The products of finite coordinates can overflow, and the SVD does not
+        // return then.
+        if q.iter().any(|v| !v.is_finite()) {
+            return Err(cv_core::Error::InvalidInput(
+                "5-point correspondences are too large".into(),
+            ));
+        }
+
         // Null space of Q (dimension 4) from the SVD of Q padded with zero
         // rows to 9x9, so the full V is available. An eigendecomposition of
         // Q^T Q squares the condition number and leaves the basis accurate
@@ -611,6 +619,12 @@ impl EssentialSolver {
             for i in 0..10 {
                 comp[(i, 9)] = -c[i] / c[10];
             }
+            // The eigenvalue iteration does not return either.
+            if comp.iter().any(|v| !v.is_finite()) {
+                return Err(cv_core::Error::AlgorithmError(
+                    "the 5-point polynomial is not finite".into(),
+                ));
+            }
             let eigs = comp.complex_eigenvalues();
             for ev in eigs.iter() {
                 if ev.im.abs() <= 1e-10 {
@@ -637,6 +651,9 @@ impl EssentialSolver {
                 for cc in 0..3 {
                     flat[r * 3 + cc] = bz[r][cc];
                 }
+            }
+            if flat.iter().any(|v| !v.is_finite()) {
+                continue;
             }
             let bzm = DMatrix::from_row_slice(3, 3, &flat);
             let svd2 = bzm.svd(true, true);
