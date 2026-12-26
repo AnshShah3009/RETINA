@@ -102,6 +102,11 @@ fn sizes_and_offsets_need_not_be_multiples_of_four() {
     buffer.sync_to_device(gpu.id).unwrap();
     assert_eq!(on_device(&gpu, &buffer, 25), image);
 
+    // Smaller than one word.
+    let mut small = UnifiedBuffer::with_data(vec![1u8, 2, 3]);
+    small.sync_to_device(gpu.id).unwrap();
+    assert_eq!(on_device(&gpu, &small, 3), [1, 2, 3]);
+
     // The last element shares its word with bytes past the end of the buffer.
     for (offset, size) in [(1, 6), (23, 2), (24, 1), (3, 0)] {
         let slice = buffer.create_slice(offset, size).unwrap();
@@ -123,6 +128,55 @@ fn a_device_result_survives_the_move_to_another_device() {
 
     buffer.sync_to_device(second.id).unwrap();
     assert_eq!(on_device(&second, &buffer, 4), [5; 4]);
+}
+
+/// The CPU is not a device to upload to. Asking for it must not cost the copy
+/// that the GPU has.
+#[test]
+fn a_failed_move_keeps_the_device_copy() {
+    let gpu = noop_gpu::register();
+    let cpu = cv_runtime::registry().unwrap().default_cpu().id();
+    let mut buffer = UnifiedBuffer::with_data(vec![1u8; 4]);
+    buffer.sync_to_device(gpu.id).unwrap();
+    kernel_writes(&gpu, &mut buffer, &[5; 4]);
+
+    assert!(buffer.sync_to_device(cpu).is_err());
+    assert_eq!(buffer.device_id(), Some(gpu.id));
+    buffer.sync_to_device(gpu.id).unwrap();
+    assert_eq!(on_device(&gpu, &buffer, 4), [5; 4]);
+}
+
+/// Uploading a slice to another device moves the buffer there. The slice comes
+/// from the host, the rest from the device that has the current data.
+#[test]
+fn a_slice_uploaded_to_another_device_is_not_lost() {
+    let first = noop_gpu::register();
+    let second = noop_gpu::register();
+    let mut buffer = UnifiedBuffer::with_data(vec![1u8; 8]);
+    buffer.sync_to_device(first.id).unwrap();
+    kernel_writes(&first, &mut buffer, &[5; 8]);
+    buffer.host_view_mut()[2..4].copy_from_slice(&[9, 9]);
+
+    let slice = buffer.create_slice(2, 2).unwrap();
+    buffer.sync_slice_to_device(second.id, slice).unwrap();
+    assert_eq!(on_device(&second, &buffer, 8), [5, 5, 9, 9, 5, 5, 5, 5]);
+}
+
+#[test]
+fn an_empty_buffer_goes_to_the_device_and_back() {
+    let gpu = noop_gpu::register();
+    let mut buffer: UnifiedBuffer<u8> = UnifiedBuffer::new(0);
+    buffer.sync_to_device(gpu.id).unwrap();
+    let slice = buffer.create_slice(0, 0).unwrap();
+    buffer.sync_slice_to_device(gpu.id, slice).unwrap();
+    buffer.mark_device_write(SubmissionIndex(1));
+    buffer.sync_slice_to_device(gpu.id, slice).unwrap();
+    buffer.sync_to_host_blocking().unwrap();
+    assert!(buffer.host_view().is_empty());
+
+    buffer.mark_device_write(SubmissionIndex(2));
+    pollster::block_on(buffer.sync_to_host()).unwrap();
+    assert!(buffer.host_data_valid());
 }
 
 /// `host_view_mut` hands out the `Vec`, so its length can change.

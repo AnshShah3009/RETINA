@@ -185,11 +185,9 @@ impl<T: bytemuck::Pod + Clone + Default + Send + 'static + std::fmt::Debug> Unif
     }
 
     pub fn create_slice(&mut self, offset: usize, size: usize) -> Result<usize> {
-        if offset + size > self.len {
+        if offset.checked_add(size).is_none_or(|end| end > self.len) {
             return Err(crate::Error::MemoryError(format!(
-                "Slice [{}, {}) out of bounds for buffer of length {}",
-                offset,
-                offset + size,
+                "Slice of {size} elements at {offset} out of bounds for buffer of length {}",
                 self.len
             )));
         }
@@ -222,6 +220,14 @@ impl<T: bytemuck::Pod + Clone + Default + Send + 'static + std::fmt::Debug> Unif
             crate::Error::RuntimeError(format!("Device {:?} not found", target_id))
         })?;
 
+        // Before anything changes: a failure leaves the current copy where it is.
+        let crate::device_registry::BackendContext::Gpu(gpu_ctx) = runtime.context() else {
+            return Err(crate::Error::NotSupported(format!(
+                "sync_to_device not implemented for {:?}",
+                runtime.backend()
+            )));
+        };
+
         if !self.host_data_valid() {
             self.sync_to_host_blocking()?;
         }
@@ -232,115 +238,35 @@ impl<T: bytemuck::Pod + Clone + Default + Send + 'static + std::fmt::Debug> Unif
         let size = (self.len * std::mem::size_of::<T>()) as u64;
         let usages = BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC;
 
-        // Auto-reserve logic
-        if self.auto_reserve {
+        if self.auto_reserve && self.target_device_id != Some(target_id) {
+            let s = crate::orchestrator::scheduler()?;
             let needed_mb = size.div_ceil(1024 * 1024) as u32;
-
-            // If we are switching devices or the reservation amount changed, release old one
-            if self.reserved_mb > 0
-                && (self.target_device_id != Some(target_id) || self.reserved_mb != needed_mb)
-                && let Some(old_id) = self.target_device_id
+            // The new device first: if it has no room, the buffer and its
+            // reservation stay where they are.
+            s.reserve_device((target_id.0 & 0xff) as u8, needed_mb)?;
+            if let Some(old_id) = self.target_device_id.replace(target_id)
+                && let Err(e) = s.release_device_memory((old_id.0 & 0xff) as u8, self.reserved_mb)
             {
-                if let Ok(s) = crate::orchestrator::scheduler()
-                    && let Err(e) =
-                        s.release_device_memory((old_id.0 & 0xff) as u8, self.reserved_mb)
-                {
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!("Failed to release device reservation: {}", e);
-                    let _ = e; // suppress unused variable warning when tracing is disabled
-                }
-                self.reserved_mb = 0;
-                self.target_device_id = None;
+                tracing::warn!("Failed to release device reservation: {e}");
             }
-
-            // Reserve on new device if not already reserved
-            if self.reserved_mb == 0
-                && let Ok(s) = crate::orchestrator::scheduler()
-            {
-                s.reserve_device((target_id.0 & 0xff) as u8, needed_mb)?;
-                self.reserved_mb = needed_mb;
-                self.target_device_id = Some(target_id);
-            }
+            self.reserved_mb = needed_mb;
         }
 
-        // Ensure we release the reservation if any operation fails after this point
-        let result = (|| -> Result<()> {
-            let buffer = if let Some(ref b) = self.device_data {
-                if b.size() >= size && self.device_id == Some(target_id) {
-                    b.clone()
-                } else {
-                    self.device_data = None;
-
-                    let device = match runtime.context() {
-                        crate::device_registry::BackendContext::Gpu(ctx) => &ctx.device,
-                        _ => {
-                            return Err(crate::Error::NotSupported(
-                                "sync_to_device only supports GPU".into(),
-                            ));
-                        }
-                    };
-
-                    runtime.memory().get_buffer(device, size, usages)
-                }
-            } else {
-                let device = match runtime.context() {
-                    crate::device_registry::BackendContext::Gpu(ctx) => &ctx.device,
-                    _ => {
-                        return Err(crate::Error::NotSupported(
-                            "sync_to_device only supports GPU".into(),
-                        ));
-                    }
-                };
-
-                runtime.memory().get_buffer(device, size, usages)
-            };
-
-            self.device_data = Some(buffer.clone());
-            self.device_id = Some(target_id);
-
-            match runtime.context() {
-                crate::device_registry::BackendContext::Gpu(gpu_ctx) => {
-                    // The buffer comes from the global pool (created with
-                    // `device.create_buffer`, not host-mapped), so host data
-                    // must always be uploaded — even on unified-memory systems
-                    // where CPU and GPU share physical RAM the buffer contents
-                    // are not automatically shared. Only skip the copy for a
-                    // buffer that is actually host-mapped.
-                    if !buffer.usage().contains(BufferUsages::MAP_WRITE) {
-                        write_words(
-                            &gpu_ctx.queue,
-                            &buffer,
-                            0,
-                            bytemuck::cast_slice(&host_guard),
-                        );
-                    }
-                }
-                _ => {
-                    return Err(crate::Error::NotSupported(format!(
-                        "sync_to_device not implemented for {:?}",
-                        runtime.backend()
-                    )));
-                }
+        let buffer = match &self.device_data {
+            Some(buffer) if buffer.size() >= size && self.device_id == Some(target_id) => buffer,
+            _ => {
+                // The old buffer first, so that there are never two.
+                self.device_data = None;
+                let buffer = runtime.memory().get_buffer(&gpu_ctx.device, size, usages);
+                self.device_data.insert(buffer)
             }
-
-            self.device_version = Some((target_id, self.host_version));
-            Ok(())
-        })();
-
-        // If operation failed and we have a reservation, release it
-        if result.is_err()
-            && self.auto_reserve
-            && self.reserved_mb > 0
-            && self.target_device_id == Some(target_id)
-        {
-            if let Ok(s) = crate::orchestrator::scheduler() {
-                let _ = s.release_device_memory((target_id.0 & 0xff) as u8, self.reserved_mb);
-            }
-            self.reserved_mb = 0;
-            self.target_device_id = None;
-        }
-
-        result
+        };
+        // The buffer is not host-mapped, so the data has to be uploaded even if
+        // the CPU and the GPU share the memory.
+        write_words(&gpu_ctx.queue, buffer, 0, bytemuck::cast_slice(&host_guard));
+        self.device_id = Some(target_id);
+        self.device_version = Some((target_id, self.host_version));
+        Ok(())
     }
 
     /// Upload one slice of the host copy (see [`create_slice`](Self::create_slice)).
@@ -355,6 +281,14 @@ impl<T: bytemuck::Pod + Clone + Default + Send + 'static + std::fmt::Debug> Unif
         let (offset, size) = (slice.offset as usize, slice.size as usize);
 
         if self.device_data.is_none() || self.device_id != Some(target_id) {
+            if let Some(current) = self.device_id
+                && current != target_id
+                && !self.host_data_valid()
+            {
+                // The move takes the data of that device, so the slice has to
+                // be in there.
+                self.sync_slice_to_device(current, slice_id)?;
+            }
             return self.sync_to_device(target_id);
         }
 
@@ -644,6 +578,8 @@ mod tests {
 
         let result = buf.create_slice(5, 10);
         assert!(result.is_err());
+        // The end of the slice does not fit a `usize`.
+        assert!(buf.create_slice(usize::MAX, 2).is_err());
     }
 
     #[test]
