@@ -357,7 +357,7 @@ fn scharr<'py>(
             delta,
             border,
             &runner()?,
-        ))
+        )?)
     })
 }
 
