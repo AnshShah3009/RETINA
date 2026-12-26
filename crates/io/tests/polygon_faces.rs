@@ -8,7 +8,6 @@
 
 use cv_io::{ObjMesh, TriangleMesh, read_ply_mesh};
 use std::fmt::Write;
-use std::time::Instant;
 
 type P = [f64; 2];
 
@@ -358,29 +357,4 @@ fn a_face_with_thousands_of_corners_is_tiled() {
         let face: Vec<usize> = (0..ring.len()).collect();
         assert_eq!(check(&ring, &face, "crescent"), 4 * m as usize - 2);
     }
-}
-
-/// Twice the corners used to take eight times as long. The two sizes are timed
-/// in turn and the fastest of several runs counts, so load from other programs
-/// hits both alike; near-linear work gives about 2.
-#[test]
-fn the_work_does_not_grow_with_the_cube_of_the_corners() {
-    let meshes = [500, 1000].map(|m| {
-        let ring = crescent(m);
-        let face: Vec<usize> = (0..ring.len()).collect();
-        ObjMesh::read(obj_text(&ring, &face).as_bytes()).unwrap()
-    });
-    let mut best = [f64::MAX; 2];
-    for _ in 0..7 {
-        for (mesh, best) in meshes.iter().zip(&mut best) {
-            let start = Instant::now();
-            assert_eq!(mesh.to_triangle_mesh().faces.len(), mesh.vertices.len() - 2);
-            *best = best.min(start.elapsed().as_secs_f64());
-        }
-    }
-    let ratio = best[1] / best[0];
-    assert!(
-        ratio < 5.0,
-        "twice the corners took {ratio:.1} times as long"
-    );
 }

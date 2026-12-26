@@ -225,7 +225,49 @@ impl CornerGrid {
         let ((x0, x1), (y0, y1)) = (range(0), range(1));
         (y0..=y1).any(|y| {
             let row = self.start[y * self.side + x0]..self.start[y * self.side + x1 + 1];
-            self.corners[row].iter().any(|&i| test(i))
+            self.corners[row].iter().any(|&i| {
+                #[cfg(test)]
+                tests::LOOKUPS.set(tests::LOOKUPS.get() + 1);
+                test(i)
+            })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Corners tested against an ear on this thread.
+        pub(super) static LOOKUPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The outline between y = 2x^2 and y = 2x^2 + 1 for |x| <= m. Its convex
+    /// corners are nearly all blocked at first.
+    fn crescent(m: i64) -> Vec<Flat> {
+        let outer = |i: i64| [i as f64, (2 * i * i) as f64];
+        let inner = |i: i64| [i as f64, (2 * i * i + 1) as f64];
+        let mut ring: Vec<Flat> = (0..=m).map(outer).collect();
+        ring.extend((1 - m..m).rev().map(inner));
+        ring.extend((-m..0).map(outer));
+        ring
+    }
+
+    /// Starting over after every ear took 65 600 794 tests for 1600 corners, and
+    /// eight times as many for twice the corners.
+    #[test]
+    fn the_work_does_not_grow_with_the_cube_of_the_corners() {
+        let work = [400, 800, 1600].map(|m| {
+            LOOKUPS.set(0);
+            let triangles = clip_ears(&crescent(m)).unwrap();
+            assert_eq!(triangles.len(), 4 * m as usize - 2);
+            LOOKUPS.get()
+        });
+        assert!(work[0] < 1_000_000, "{work:?}");
+        for pair in work.windows(2) {
+            assert!(pair[1] < 5 * pair[0], "{work:?}");
+        }
     }
 }
