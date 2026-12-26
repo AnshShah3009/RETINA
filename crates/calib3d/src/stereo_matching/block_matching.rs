@@ -33,6 +33,43 @@ pub enum MatchingMetric {
     NCC, // Normalized Cross-Correlation
 }
 
+/// The best match of a pixel, whose disparities are added from low to high.
+#[derive(Clone, Copy)]
+struct Best<T> {
+    cost: T,
+    disparity: i32,
+    /// The lowest cost of the disparities that are not next to the best one.
+    rival: T,
+    /// The lowest cost without the disparity added last.
+    before: T,
+}
+
+impl<T: Copy + PartialOrd> Best<T> {
+    /// No match yet; `none` is above every cost.
+    fn new(none: T) -> Self {
+        Self {
+            cost: none,
+            disparity: 0,
+            rival: none,
+            before: none,
+        }
+    }
+
+    /// The first of equal costs stays the best.
+    #[inline]
+    fn add(&mut self, cost: T, disparity: i32) {
+        let before = self.cost;
+        if cost < self.cost {
+            self.rival = self.before;
+            self.cost = cost;
+            self.disparity = disparity;
+        } else if disparity - self.disparity > 1 && cost < self.rival {
+            self.rival = cost;
+        }
+        self.before = before;
+    }
+}
+
 impl Default for BlockMatcher {
     fn default() -> Self {
         Self {
@@ -139,10 +176,8 @@ impl StereoMatcherCtx for BlockMatcher {
                     if y < half_block || y >= height - half_block {
                         return;
                     }
-                    let mut costs = Vec::new();
                     for x in half_block..width - half_block {
                         row[x as usize] = self.find_best_disparity(
-                            &mut costs,
                             left_data,
                             right_data,
                             width_usize,
@@ -278,7 +313,6 @@ impl BlockMatcher {
     #[allow(clippy::too_many_arguments)]
     fn find_best_disparity(
         &self,
-        costs: &mut Vec<f32>,
         left_data: &[u8],
         right_data: &[u8],
         width: usize,
@@ -295,24 +329,15 @@ impl BlockMatcher {
             return f32::NAN;
         }
 
-        costs.clear();
-        costs.extend((min_valid..=max_valid).map(|d| {
-            self.compute_matching_cost(
+        let mut best = Best::new(f32::INFINITY);
+        for d in min_valid..=max_valid {
+            let cost = self.compute_matching_cost(
                 left_data, right_data, width, x, y, d, half_block, sat_l, sat_r,
-            )
-        }));
-        let mut best = 0;
-        for (i, &cost) in costs.iter().enumerate() {
-            if cost < costs[best] {
-                best = i;
-            }
+            );
+            best.add(cost, d);
         }
-        let rivals = costs[..best.saturating_sub(1)]
-            .iter()
-            .chain(costs.iter().skip(best + 2));
-        let second = rivals.copied().fold(f32::INFINITY, f32::min);
-        if self.is_unique(costs[best], second) {
-            (min_valid + best as i32) as f32
+        if self.is_unique(best.cost, best.rival) {
+            best.disparity as f32
         } else {
             f32::NAN
         }
@@ -328,11 +353,9 @@ impl BlockMatcher {
             MatchingMetric::SAD | MatchingMetric::SSD => 0.0,
         };
         let (best, second) = (best + offset, second + offset);
-        !self.tests_uniqueness() || second > best * (1.0 + self.uniqueness_ratio)
-    }
-
-    fn tests_uniqueness(&self) -> bool {
-        self.uniqueness_ratio > 0.0
+        let ambiguous =
+            self.uniqueness_ratio > 0.0 && second <= best * (1.0 + self.uniqueness_ratio);
+        !ambiguous
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -558,7 +581,6 @@ impl BlockMatcher {
         let squared = matches!(self.metric, MatchingMetric::SSD);
         let min_d = self.min_disparity;
         let max_d = self.max_disparity;
-        let unique = self.tests_uniqueness();
         if h < window || w < window {
             return;
         }
@@ -579,16 +601,11 @@ impl BlockMatcher {
                 let rows = out_band.len() / w;
                 // The caller has checked that a block sum fits in 24 bits.
                 let mut colsum = vec![0u32; nd * w];
-                let mut best = vec![u32::MAX; w];
-                let mut second = vec![u32::MAX; w];
-                let mut best_i = vec![0i32; w];
-                // The costs of a row, which only the uniqueness test needs. The
-                // pixels that a disparity can test are the same in every row.
-                let mut costs = vec![u32::MAX; if unique { nd * w } else { 0 }];
+                let mut best = vec![Best::new(u32::MAX); w];
                 for dy in 0..rows {
                     let y = y0 + dy;
                     let out_row = &mut out_band[dy * w..(dy + 1) * w];
-                    best.fill(u32::MAX);
+                    best.fill(Best::new(u32::MAX));
                     for di in 0..nd {
                         let disp = min_d as i64 + di as i64;
                         // Columns where both c and c - disp lie inside the image.
@@ -635,25 +652,7 @@ impl BlockMatcher {
                                 s += cs[x - half + window - 1];
                                 s -= cs[x - half - 1];
                             }
-                            if s < best[x] {
-                                best[x] = s;
-                                best_i[x] = di as i32;
-                            }
-                            if unique {
-                                costs[di * w + x] = s;
-                            }
-                        }
-                    }
-                    second.fill(u32::MAX);
-                    for (di, row) in costs.chunks_exact(w).enumerate() {
-                        let di = di as i32;
-                        for ((second, &cost), &best) in second.iter_mut().zip(row).zip(&best_i) {
-                            let cost = if (di - best).abs() > 1 {
-                                cost
-                            } else {
-                                u32::MAX
-                            };
-                            *second = cost.min(*second);
+                            best[x].add(s, disp as i32);
                         }
                     }
                     let mean = |sum: u32| match sum {
@@ -661,10 +660,11 @@ impl BlockMatcher {
                         sum => sum as f32 / count,
                     };
                     for x in half..w - half {
-                        let matched =
-                            best[x] != u32::MAX && self.is_unique(mean(best[x]), mean(second[x]));
+                        let best = &best[x];
+                        let matched = best.cost != u32::MAX
+                            && self.is_unique(mean(best.cost), mean(best.rival));
                         out_row[x] = if matched {
-                            (min_d + best_i[x]) as f32
+                            best.disparity as f32
                         } else {
                             f32::NAN
                         };
@@ -806,11 +806,12 @@ mod tests {
                 let (best_d, best_cost) = costs.iter().copied().reduce(lower).unwrap();
                 let rivals = costs.iter().filter(|(d, _)| (d - best_d).abs() > 1);
                 let second = rivals.map(|&(_, cost)| cost).fold(f32::INFINITY, f32::min);
-                out[idx] = if second <= best_cost * (1.0 + uniqueness_ratio) {
-                    f32::NAN
-                } else {
-                    best_d as f32
-                };
+                out[idx] =
+                    if uniqueness_ratio > 0.0 && second <= best_cost * (1.0 + uniqueness_ratio) {
+                        f32::NAN
+                    } else {
+                        best_d as f32
+                    };
             }
         }
         out
@@ -872,6 +873,35 @@ mod tests {
     fn on_cpu(matcher: &BlockMatcher, left: &GrayImage, right: &GrayImage) -> DisparityMap {
         let cpu = RuntimeRunner::Sync(cv_hal::DeviceId(0));
         matcher.compute_ctx(left, right, &cpu).unwrap()
+    }
+
+    /// Few grey levels, so that equal costs, new best ones and rivals come in every order.
+    #[test]
+    fn rivals_are_those_of_the_naive_search() {
+        let noise = |salt: u32| {
+            GrayImage::from_fn(40, 14, |x, y| {
+                let mut h = x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663) ^ salt;
+                h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+                Luma([((h ^ (h >> 16)) % 4) as u8 * 20])
+            })
+        };
+        let (left, right) = (noise(1), noise(2));
+        for (low, high) in [(0, 12), (-9, 5), (-7, -7), (3, 4), (-60, 60)] {
+            for ratio in [0.0, 0.01, 0.1, 0.4] {
+                let mut matcher = BlockMatcher::new()
+                    .with_block_size(3)
+                    .with_disparity_range(low, high);
+                matcher.uniqueness_ratio = ratio;
+                let got = on_cpu(&matcher, &left, &right).data;
+                let expect = naive_sad(&left, &right, 3, low, high, ratio);
+                for (i, (a, b)) in got.iter().zip(&expect).enumerate() {
+                    assert!(
+                        a == b || (a.is_nan() && b.is_nan()),
+                        "{low}..={high}, ratio {ratio}, pixel {i}: {a}, not {b}"
+                    );
+                }
+            }
+        }
     }
 
     /// Halfway between two disparities both fit equally well, which says nothing against
