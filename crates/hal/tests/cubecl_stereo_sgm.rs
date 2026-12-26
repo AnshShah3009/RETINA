@@ -37,7 +37,8 @@ const PLAIN: StereoSgmParams = StereoSgmParams {
     max_left_right_difference: Some(1),
 };
 
-/// The slice budget belongs to the device, which the tests share.
+/// Held by the tests that change the slice budget, which belongs to the device
+/// and so to all of them.
 static BUDGET: Mutex<()> = Mutex::new(());
 
 /// Wgpu always, a missing adapter being a failure, and CUDA when it is linked
@@ -330,6 +331,7 @@ fn full_hd_takes_little_memory() {
 #[test]
 #[ignore = "prints timings, asserts nothing"]
 fn timings() {
+    let _alone = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
     let wgsl = shader();
     let runtimes = runtimes();
     println!("WGSL on {}", wgsl.device.adapter_info().name);
