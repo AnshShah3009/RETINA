@@ -403,6 +403,72 @@ fn initialization_with_known_scale() {
     }
 }
 
+/// The bias that the measurements were integrated with is the first estimate of the
+/// initialisation: a large one that is known is not pulled towards zero, and measurements
+/// integrated with different ones give the same result as with one.
+#[test]
+fn initialization_starts_from_the_bias_of_the_measurements() {
+    let n = 10;
+    let camera = Camera {
+        noise: 0.0,
+        scale: 0.37,
+    };
+    let known = ImuBias::new(Vector3::new(0.4, -0.3, 0.5), Vector3::new(0.9, -0.7, 0.8));
+    let (readings, _) = log(3.0, 1000.0, known, &ImuNoise::default(), None);
+    let with = |bias: &dyn Fn(usize) -> ImuBias| -> Vec<PreintegratedImu> {
+        (0..n - 1)
+            .map(|k| (k, k as f64 * STEP))
+            .map(|(k, t)| {
+                let noise = ImuNoise::default();
+                PreintegratedImu::between(noise, bias(k), &readings, t, t + STEP).unwrap()
+            })
+            .collect()
+    };
+    let config = ImuInitConfig {
+        body_from_camera: camera.mounting(),
+        ..ImuInitConfig::default()
+    };
+    let cameras = camera.poses(n, &mut Gauss(0));
+    let same = initialize_imu(&cameras, &with(&|_| known), &config).unwrap();
+    assert!((same.scale / camera.scale - 1.0).abs() < 1e-3, "{same:?}");
+    assert!((same.bias.gyro - known.gyro).norm() < 1e-3, "{same:?}");
+    assert!((same.bias.accel - known.accel).norm() < 0.02, "{same:?}");
+
+    let mixed = |k| match k % 3 {
+        0 => known,
+        1 => ImuBias::default(),
+        _ => ImuBias::new(known.gyro * 1.5, known.accel * -1.0),
+    };
+    let other = initialize_imu(&cameras, &with(&mixed), &config).unwrap();
+    assert!((other.scale / same.scale - 1.0).abs() < 1e-6, "{other:?}");
+    assert!((other.bias.gyro - same.bias.gyro).norm() < 1e-6);
+    assert!((other.bias.accel - same.bias.accel).norm() < 1e-6);
+}
+
+/// The unit of the camera positions may be very small or very large.
+#[test]
+fn initialization_does_not_depend_on_the_unit() {
+    let (imu, _) = measurements(10, 200.0, Some(&mut Gauss(5)));
+    let found = [1.0, 1e-6, 1e6].map(|scale| {
+        let camera = Camera {
+            noise: 0.005,
+            scale,
+        };
+        let config = ImuInitConfig {
+            body_from_camera: camera.mounting(),
+            ..ImuInitConfig::default()
+        };
+        let cameras = camera.poses(10, &mut Gauss(6));
+        let found = initialize_imu(&cameras, &imu, &config).unwrap();
+        (found.scale / scale, found.scale_sigma, found.velocities[4])
+    });
+    for other in &found[1..] {
+        assert!((other.0 - found[0].0).abs() < 1e-6, "{found:?}");
+        assert!((other.1 - found[0].1).abs() < 1e-6, "{found:?}");
+        assert!((other.2 - found[0].2).norm() < 1e-6, "{found:?}");
+    }
+}
+
 #[test]
 fn initialization_reports_bad_input_and_motion_without_scale() {
     let (imu, _) = measurements(6, 200.0, None);

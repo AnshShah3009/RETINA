@@ -39,9 +39,10 @@ pub struct ImuInitConfig {
     /// Standard deviation of the camera positions in their own unit, per axis.
     /// `None` takes 1 % of the median distance between two keyframes, which must not be 0.
     pub position_sigma: Option<f64>,
-    /// How large the gyroscope bias may be, as a standard deviation in rad/s.
+    /// How far the gyroscope bias may be from the one that the measurements were
+    /// integrated with, as a standard deviation in rad/s.
     pub gyro_bias_sigma: f64,
-    /// How large the accelerometer bias may be, as a standard deviation in m/s².
+    /// The same for the accelerometer bias in m/s².
     /// A short trajectory hardly tells it from a tilt of gravity.
     pub accel_bias_sigma: f64,
 }
@@ -83,7 +84,8 @@ pub struct ImuInitialization {
 /// `cameras` are the world-from-camera poses of the keyframes, with positions in any
 /// unit when [`ImuInitConfig::estimate_scale`] is set, and `imu[k]` are the
 /// measurements from keyframe `k` to `k + 1`. It takes 3 keyframes, or 4 with an
-/// unknown scale; 10 over some seconds make a good estimate. One bias holds for all.
+/// unknown scale; 10 over some seconds make a good estimate. One bias holds for all; the
+/// one that `imu[0]` was integrated with is its first estimate.
 ///
 /// An error when the motion does not determine the result, for example at a constant
 /// velocity. Noise can hide that, so look at [`ImuInitialization::scale_sigma`] too.
@@ -119,9 +121,10 @@ pub fn initialize_imu(
     config: &ImuInitConfig,
 ) -> Result<ImuInitialization> {
     let position_sigma = validate(cameras, imu, config)?;
+    let first = imu[0].bias;
     let imu = without_gyro_bias(cameras, imu, config)?;
     let start = closed_form(cameras, &imu, config)?;
-    refine(cameras, &imu, config, position_sigma, &start)
+    refine(cameras, &imu, config, position_sigma, &first, &start)
 }
 
 /// Checks the input and returns the standard deviation of the positions.
@@ -184,14 +187,20 @@ fn body(camera: &Isometry3<f64>, config: &ImuInitConfig, scale: f64) -> Isometry
     scaled * config.body_from_camera.inverse()
 }
 
-/// Integrates the measurements again with the gyroscope bias that makes them agree
-/// best with the rotations of the cameras.
+/// Integrates the measurements again with one bias for all: the accelerometer bias of
+/// the first, and the gyroscope bias that makes them agree best with the rotations of
+/// the cameras.
 fn without_gyro_bias(
     cameras: &[Isometry3<f64>],
     imu: &[PreintegratedImu],
     config: &ImuInitConfig,
 ) -> Result<Vec<PreintegratedImu>> {
-    let mut imu = imu.to_vec();
+    let mut bias = imu[0].bias;
+    let one_bias = |m: &PreintegratedImu| match m.bias == bias {
+        true => m.clone(),
+        false => m.with_bias(bias),
+    };
+    let mut imu: Vec<_> = imu.iter().map(one_bias).collect();
     for _ in 0..5 {
         let mut h = Matrix3::zeros();
         let mut b = Vector3::zeros();
@@ -210,9 +219,8 @@ fn without_gyro_bias(
             .cholesky()
             .ok_or_else(|| Error::AlgorithmError("the gyroscope bias is not determined".into()))?
             .solve(&b);
+        bias.gyro -= step;
         for m in &mut imu {
-            let mut bias = m.bias;
-            bias.gyro -= step;
             *m = m.with_bias(bias);
         }
         if step.norm() < 1e-9 {
@@ -353,12 +361,14 @@ fn key(kind: char, k: usize) -> Key {
 
 const BIAS: usize = 0;
 
-/// Step 3: everything at once, from the closed-form estimate.
+/// Step 3: everything at once, from the closed-form estimate. `bias` is the one that
+/// the measurements came with.
 fn refine(
     cameras: &[Isometry3<f64>],
     imu: &[PreintegratedImu],
     config: &ImuInitConfig,
     position_sigma: f64,
+    bias: &ImuBias,
     start: &Start,
 ) -> Result<ImuInitialization> {
     let mut graph = FactorGraph::new();
@@ -377,7 +387,7 @@ fn refine(
     let (g, a) = (config.gyro_bias_sigma, config.accel_bias_sigma);
     graph.add(PriorFactor::new(
         key('b', BIAS),
-        ImuBias::default().to_variable(),
+        bias.to_variable(),
         NoiseModel::Diagonal(DVector::from_vec(vec![g, g, g, a, a, a])),
     ));
     values.insert(key('b', BIAS), imu[0].bias.to_variable());
