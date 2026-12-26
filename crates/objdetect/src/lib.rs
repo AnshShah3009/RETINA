@@ -7,7 +7,7 @@
 //!   pipeline), drawing and pose estimation
 //! - **ChArUco** boards: interpolated chessboard corners and board pose
 //! - **AprilTag** and image-based board helpers (`markers`)
-//! - **QR codes** (`qr`)
+//! - **QR codes** (`qr`) and one-dimensional **barcodes** (`barcode`)
 //! - **HOG** descriptors and **Haar cascades** (Viola-Jones)
 //!
 //! These lived in `cv-features` before; they moved here because marker pose
@@ -17,6 +17,8 @@
 pub mod aruco;
 /// OpenCV's predefined ArUco dictionaries as packed bytes
 pub mod aruco_tables;
+/// One-dimensional barcodes: EAN, UPC-A, Code 128, Code 39
+pub mod barcode;
 /// ChArUco board detection — fiducial marker board with chessboard corners
 pub mod charuco;
 /// Haar cascade classifier for object detection (Viola-Jones)
