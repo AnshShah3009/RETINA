@@ -173,6 +173,9 @@ pub fn calibrate_cameras(
 
     let alone = (cameras.par_iter().zip(&seen).enumerate())
         .map(|(i, (camera, seen))| calibrate_alone(i, camera, seen))
+        .collect::<Vec<_>>()
+        // The error of the first camera, not of the fastest thread.
+        .into_iter()
         .collect::<Result<Vec<Alone>>>()?;
     let poses = chain(&alone, &seen)?;
     let boards: Vec<Option<Pose>> = (0..object_points.len())
