@@ -1632,6 +1632,38 @@ mod tests {
         }
     }
 
+    /// The left part of a board and one marker at its far right, with corners
+    /// on whole pixels as without refinement. The nearest four markers miss it
+    /// by 1.3 to 4.4 marker sides, with and without any one of them; all 18 or
+    /// 22 by less than 0.1 (values of a separate NumPy computation).
+    #[test]
+    fn check_markers_keeps_a_marker_far_from_the_others() {
+        let board = CharucoBoard::new(14, 9, 1.0, 0.75, ArucoDictionary::Dict5x5_250);
+        for (scale, skew, tilt, columns) in [
+            (14.0, 1.0, 0.0, 4),
+            (18.0, 1.0, 0.01, 4),
+            (18.0, 3.0, 0.002, 5),
+        ] {
+            let project = |p: Point3<f64>| {
+                let w = 1.0 + tilt * p.x - 0.006 * p.y;
+                let (x, y) = (scale * p.x + skew * p.y + 20.0, scale * p.y - p.x + 30.0);
+                ((x / w).round_ties_even(), (y / w).round_ties_even())
+            };
+            let markers: Vec<DetectedMarker> = board
+                .marker_object_points()
+                .iter()
+                .enumerate()
+                .filter(|(id, obj)| *id == 6 || obj[0].x < f64::from(columns))
+                .map(|(id, obj)| DetectedMarker {
+                    id,
+                    corners: obj.map(project),
+                })
+                .collect();
+            let kept = consistent_markers(&markers, &board, None);
+            assert_eq!(kept.len(), markers.len(), "{scale} {skew} {tilt}");
+        }
+    }
+
     /// Under a pure homography, a marker moved by `d` is missed by exactly `d`,
     /// from its neighbours and from the equations of all other markers.
     #[test]
