@@ -45,7 +45,7 @@ fn samples_needed(num_inliers: usize, n: usize, k: usize, config: &RobustConfig)
         // No later sample can do better, and the formula would take `ln(0)`.
         0.0
     } else if clean > 0.0 {
-        let needed = (1.0 - config.confidence).ln() / (1.0 - clean).ln();
+        let needed = (1.0 - config.confidence).ln() / (-clean).ln_1p();
         needed.min(config.max_iterations as f64)
     } else {
         config.max_iterations as f64
@@ -738,6 +738,34 @@ mod tests {
 
             assert!(result.model.is_some());
         }
+    }
+
+    /// Eight inliers of 1000 make a clean sample less likely than the rounding
+    /// error of one. The logarithm was 0 then and the search over at once.
+    #[test]
+    fn a_first_model_without_support_does_not_end_the_search() {
+        use std::cell::Cell;
+        /// The first model fits the first eight points, all later ones fit all.
+        struct SecondIsRight(Cell<usize>);
+        impl RobustModel<usize> for SecondIsRight {
+            type Model = usize;
+            fn min_sample_size(&self) -> usize {
+                8
+            }
+            fn estimate(&self, _: &[&usize]) -> Option<usize> {
+                self.0.set(self.0.get() + 1);
+                Some(self.0.get())
+            }
+            fn compute_error(&self, model: &usize, data: &usize) -> f64 {
+                if *model > 1 || *data < 8 { 0.0 } else { 1e3 }
+            }
+        }
+        let data: Vec<usize> = (0..1000).collect();
+        let config = RobustConfig::default();
+        let model = || SecondIsRight(Cell::new(0));
+        let uniform = Ransac::new(config.clone()).run(&model(), &data);
+        let progressive = Prosac::new(config).run(&model(), &data);
+        assert_eq!((uniform.num_inliers, progressive.num_inliers), (1000, 1000));
     }
 
     /// Points that a model cannot be measured against count against it.
