@@ -131,7 +131,9 @@ impl BowDatabase {
     /// repeated structure says less than many different ones, times
     /// `ln(1 + images / images with the word)`.
     ///
-    /// Only images that share a word with the query are returned. The result is
+    /// Only images that share a word with the query are returned. An id that was
+    /// added more than once stands for as many images here, whereas
+    /// [`BowDatabase::query`] adds up their scores. The result is
     /// empty when the index has not been built, `k == 0`, or the query is empty.
     pub fn search(&self, query: &BowVector, k: usize) -> Vec<(usize, f32)> {
         if !self.built || k == 0 {
@@ -313,10 +315,16 @@ mod tests {
     }
 
     /// The similarity by hand. Word 0 is in all three images, word 1 in two and
-    /// words 2 and 3 in one: weights ln 2, ln 2.5 and ln 4.
+    /// words 2 and 3 in one: weights ln 2, ln 2.5 and ln 4. That the training saw
+    /// word 1 nine times must not matter.
     #[test]
     fn search_is_the_cosine_of_damped_counts() {
-        let mut db = BowDatabase::new(bit_vocabulary());
+        let training = word_image(&[0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3]);
+        let vocabulary = Vocabulary::train(&training, 4, 0, 0);
+        assert_eq!(vocabulary.k(), 4);
+        assert!(vocabulary.idf(vocabulary.nearest_word(&[2]).0) < 1.3);
+        assert!(vocabulary.idf(vocabulary.nearest_word(&[1]).0) > 2.8);
+        let mut db = BowDatabase::new(vocabulary);
         db.add(5, &word_image(&[0, 1, 1, 1, 1]));
         db.add(6, &word_image(&[0, 2]));
         db.add(7, &word_image(&[0, 1, 3]));
@@ -382,6 +390,11 @@ mod tests {
         assert!(found.iter().all(|f| (f.1 - 1.0).abs() < 1e-6));
         assert!(db.search(&query, 0).is_empty());
         assert!(db.search(&BowVector::default(), 3).is_empty());
+        // Two images under one id are two images.
+        db.add(3, &image);
+        db.build();
+        let found = db.search(&query, 9);
+        assert_eq!(found.iter().map(|f| f.0).collect::<Vec<_>>(), [3, 3, 8, 9]);
     }
 
     #[test]

@@ -99,6 +99,12 @@ pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
     sums.iter().sum::<f32>() + tail
 }
 
+/// Cosine of the angle between two vectors of length one. Rounding may lift their
+/// inner product a little above 1.
+fn similarity(a: &[f32], b: &[f32]) -> f32 {
+    dot(a, b).clamp(-1.0, 1.0)
+}
+
 /// Scales a vector to length one. A vector of zeros stays as it is.
 pub(super) fn normalize(values: &mut [f32]) {
     // In f64, where the square of no f32 overflows.
@@ -154,7 +160,14 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 /// # Ok::<(), cv_core::Error>(())
 /// ```
 pub fn mean_pool<T: DescriptorValue, D: AsRef<[T]>>(descriptors: &[D]) -> Result<Vec<f32>> {
-    pool(descriptors, |v| v, |v| v)
+    let (values, dim) = rows(descriptors)?;
+    let mut sums = vec![0.0f64; dim];
+    for row in values.chunks_exact(dim.max(1)) {
+        for (sum, &v) in sums.iter_mut().zip(row) {
+            *sum += f64::from(v);
+        }
+    }
+    Ok(unit(&sums))
 }
 
 /// Generalised-mean pooling (GeM, Radenović et al. 2018), scaled to length one:
@@ -182,30 +195,35 @@ pub fn gem_pool<T: DescriptorValue, D: AsRef<[T]>>(descriptors: &[D], p: f32) ->
         )));
     }
     let p = f64::from(p);
-    pool(descriptors, |v| v.max(1e-6).powf(p), |v| v.powf(1.0 / p))
-}
-
-/// `after` of the mean of `before`, per component, scaled to length one.
-fn pool<T: DescriptorValue, D: AsRef<[T]>>(
-    descriptors: &[D],
-    before: impl Fn(f64) -> f64,
-    after: impl Fn(f64) -> f64,
-) -> Result<Vec<f32>> {
     let (values, dim) = rows(descriptors)?;
+    let positive = |v: f32| f64::from(v).max(1e-6);
+    let mut largest = vec![0.0f64; dim];
+    for row in values.chunks_exact(dim.max(1)) {
+        for (m, &v) in largest.iter_mut().zip(row) {
+            *m = m.max(positive(v));
+        }
+    }
+    // Relative to the largest value and less one, since a power itself may leave
+    // the range of f64 or, for a small p, round to one.
     let mut sums = vec![0.0f64; dim];
     for row in values.chunks_exact(dim.max(1)) {
-        for (sum, &v) in sums.iter_mut().zip(row) {
-            *sum += before(f64::from(v));
+        for ((sum, &v), m) in sums.iter_mut().zip(row).zip(&largest) {
+            *sum += (p * (positive(v) / m).ln()).exp_m1();
         }
     }
     let count = descriptors.len() as f64;
-    let pooled: Vec<f64> = sums.into_iter().map(|sum| after(sum / count)).collect();
-    // Scaled before the conversion, since a power may leave the range of f32.
-    let norm = pooled.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let scale = if norm > 0.0 { 1.0 / norm } else { 0.0 };
-    let pooled: Vec<f32> = pooled.into_iter().map(|v| (v * scale) as f32).collect();
-    check_finite(&pooled)?;
-    Ok(pooled)
+    let means = sums.iter().zip(&largest);
+    let means: Vec<f64> = means
+        .map(|(sum, m)| m * ((sum / count).ln_1p() / p).exp())
+        .collect();
+    Ok(unit(&means))
+}
+
+/// A vector scaled to length one. Zeros stay zeros.
+fn unit(values: &[f64]) -> Vec<f32> {
+    let norm = values.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let scale = if norm > 0.0 { norm } else { 1.0 };
+    values.iter().map(|v| (v / scale) as f32).collect()
 }
 
 /// Two images that are each other's most similar one, see
@@ -256,7 +274,9 @@ impl GlobalIndex {
         }
     }
 
-    /// Adds an image. Its descriptor need not have length one.
+    /// Adds an image. Its descriptor need not have length one. An id may be used
+    /// for several images, such as the views of one place; the search returns it
+    /// once for each of them.
     pub fn add(&mut self, id: usize, descriptor: &[f32]) -> Result<()> {
         let row = self.unit(descriptor)?;
         self.rows.extend_from_slice(&row);
@@ -294,7 +314,7 @@ impl GlobalIndex {
         let mut found: Vec<(usize, f32)> = (0..self.len())
             .into_par_iter()
             .with_min_len(ROWS_PER_THREAD)
-            .map(|i| (self.ids[i], dot(&query, self.row(i))))
+            .map(|i| (self.ids[i], similarity(&query, self.row(i))))
             .collect();
         found.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         found.truncate(k);
@@ -348,7 +368,7 @@ impl GlobalIndex {
                 |(mut rows, mut columns): (Vec<(usize, Best)>, Vec<Best>), i| {
                     let mut best = NONE;
                     for (j, column) in columns.iter_mut().enumerate() {
-                        let similarity = dot(self.row(i), other.row(j));
+                        let similarity = similarity(self.row(i), other.row(j));
                         best = better(best, (similarity, j));
                         *column = better(*column, (similarity, i));
                     }
@@ -556,5 +576,43 @@ mod tests {
         for (a, b) in gem_pool(&features, 80.0).unwrap().iter().zip(&maximum) {
             assert!((a - b).abs() < 1e-5);
         }
+    }
+
+    /// Powers of 400 leave the range of `f64`: 0.1^400 is 0 and 10^400 infinite.
+    /// By hand, the mean of two powers is the maximum over 2^(1/p), the same factor
+    /// for each component.
+    #[test]
+    fn gem_works_with_a_large_exponent() {
+        for unit in [0.01f32, 1.0, 100.0] {
+            let pooled = gem_pool(&[[0.3 * unit, 0.0], [0.0, 0.4 * unit]], 400.0).unwrap();
+            assert!((pooled[0] - 0.6).abs() < 1e-6, "{pooled:?}");
+            assert!((pooled[1] - 0.8).abs() < 1e-6, "{pooled:?}");
+        }
+    }
+
+    /// Towards an exponent of 0 the generalised mean becomes the geometric one:
+    /// 3 from 1 and 9, and 4 from 2 and 8.
+    #[test]
+    fn gem_works_with_a_tiny_exponent() {
+        for p in [1e-9f32, 1e-30] {
+            let pooled = gem_pool(&[[1.0f32, 2.0], [9.0, 8.0]], p).unwrap();
+            assert!((pooled[0] - 0.6).abs() < 1e-6, "{pooled:?}");
+            assert!((pooled[1] - 0.8).abs() < 1e-6, "{pooled:?}");
+        }
+    }
+
+    /// The inner product of a vector of length one with itself may round to a
+    /// little more than one, for which `acos` is not a number.
+    #[test]
+    fn a_similarity_is_never_above_one() {
+        let (index, images) = random_index(7, 37, 300);
+        for (i, image) in images.iter().enumerate() {
+            let best = index.search(image, 1).unwrap()[0];
+            assert_eq!(best.0, 100 + i);
+            assert!(best.1 <= 1.0 && best.1 > 1.0 - 1e-6, "{best:?}");
+        }
+        let pairs = index.mutual_nearest(&index, 0.9).unwrap();
+        assert_eq!(pairs.len(), 300);
+        assert!(pairs.iter().all(|m| m.id == m.other && m.similarity <= 1.0));
     }
 }

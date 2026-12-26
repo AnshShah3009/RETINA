@@ -60,8 +60,8 @@ impl Vlad {
     /// descriptors per centre an evenly spaced part is used. `seed` fixes the
     /// result. There are fewer centres if there are fewer different descriptors.
     ///
-    /// The descriptors have to be finite and of one length, and there has to be
-    /// at least one.
+    /// The descriptors have to be finite and of one length, less than about 1e19
+    /// as vectors, and there has to be at least one.
     pub fn train<T: DescriptorValue, D: AsRef<[T]>>(
         descriptors: &[D],
         centres: usize,
@@ -81,6 +81,7 @@ impl Vlad {
             .map(AsRef::as_ref)
             .collect();
         let (values, dim) = rows(&sample)?;
+        check_squares(&values, dim)?;
         let mut rng = StdRng::seed_from_u64(seed);
         let mut found = Self::from_centres(spread(&values, dim, centres, &mut rng), dim)?;
         for _ in 0..iterations {
@@ -100,6 +101,7 @@ impl Vlad {
             )));
         }
         check_finite(&centres)?;
+        check_squares(&centres, local_dim)?;
         let offsets = centres
             .chunks_exact(local_dim)
             .map(|c| 0.5 * dot(c, c))
@@ -131,8 +133,8 @@ impl Vlad {
     /// The global descriptor of an image, of length one.
     ///
     /// An image without local descriptors gets a vector of zeros, which resembles
-    /// nothing. Descriptors of another length than those of the training are an
-    /// error.
+    /// nothing. So does one whose descriptors add up to nothing around each centre.
+    /// Descriptors of another length than those of the training are an error.
     pub fn describe<T: DescriptorValue, D: AsRef<[T]>>(
         &self,
         descriptors: &[D],
@@ -144,6 +146,7 @@ impl Vlad {
                 self.local_dim
             )));
         }
+        check_squares(&values, self.local_dim)?;
         let mut global = vec![0.0f32; self.dim()];
         let mut counts = vec![0usize; self.offsets.len()];
         for (row, centre) in values
@@ -218,6 +221,20 @@ impl Vlad {
     }
 }
 
+/// An error if the squared distance of two such rows may be infinite in `f32`.
+fn check_squares(values: &[f32], dim: usize) -> Result<()> {
+    // The distance is at most twice the length of the longer one.
+    if values
+        .chunks_exact(dim)
+        .all(|row| (4.0 * dot(row, row)).is_finite())
+    {
+        return Ok(());
+    }
+    Err(Error::InvalidInput(
+        "the numbers of a descriptor are too large".into(),
+    ))
+}
+
 /// k-means++: up to `count` different rows, each picked with a probability
 /// proportional to its squared distance from those before it.
 fn spread(values: &[f32], dim: usize, count: usize, rng: &mut StdRng) -> Vec<f32> {
@@ -225,7 +242,7 @@ fn spread(values: &[f32], dim: usize, count: usize, rng: &mut StdRng) -> Vec<f32
     let n = values.len() / dim;
     let mut picked = row(rng.random_range(0..n)).to_vec();
     let mut distance = vec![f64::INFINITY; n];
-    while picked.len() < count * dim {
+    while picked.len() < count.saturating_mul(dim) {
         let last = &picked[picked.len() - dim..];
         distance
             .par_iter_mut()
@@ -387,6 +404,8 @@ mod tests {
         let mut centres = vlad.centres().to_vec();
         centres.sort_by(f32::total_cmp);
         assert_eq!(centres, [1.0, 2.0, 3.0, 4.0]);
+        let most = Vlad::train(&descriptors, usize::MAX, 3, 0).unwrap();
+        assert_eq!(most.dim(), 4);
     }
 
     #[test]
@@ -401,5 +420,15 @@ mod tests {
         assert!(vlad.describe(&[[0u8; 2]]).is_err());
         assert!(vlad.describe(&[[f32::NAN; 8]]).is_err());
         assert_eq!(vlad.describe::<u8, Vec<u8>>(&[]).unwrap(), vec![0.0f32; 16]);
+        // Finite numbers whose squares or sums are not.
+        assert!(Vlad::from_centres(vec![1e20, 0.0], 2).is_err());
+        assert!(Vlad::train(&[[1e20f32], [3e20]], 1, 5, 0).is_err());
+        assert!(vlad.describe(&[[3e38f32; 8]; 2]).is_err());
+        // The largest ones that work: opposite ends, 1.8e19 apart.
+        let ends = [[9e18f32, 0.0], [-9e18, 0.0]];
+        let vlad = Vlad::train(&ends, 2, 5, 0).unwrap();
+        let mut centres: Vec<f32> = vlad.centres().iter().copied().step_by(2).collect();
+        centres.sort_by(f32::total_cmp);
+        assert_eq!(centres, [-9e18, 9e18]);
     }
 }

@@ -248,6 +248,9 @@ impl Tree {
         };
         let mut parts: Vec<Part> = vec![(0, descs.to_vec())];
         for _ in 0..levels {
+            if parts.is_empty() {
+                break;
+            }
             // The random numbers of a node depend on nothing but its place.
             let split: Vec<Vec<Cluster>> = parts
                 .par_iter()
@@ -636,6 +639,9 @@ mod tests {
         assert_eq!(vocab.k(), 1);
         assert_eq!(vocab.nearest_word(&[1, 3]), (0, 1));
         assert_eq!(vocab.nearest_word(&[1, 2, 3]), (0, u32::MAX));
+        // It is done when nothing is left to split, not after all the levels.
+        let vocab = Vocabulary::train_tree(&[[1u8], [2], [4]], usize::MAX, usize::MAX, 5, 1);
+        assert_eq!(vocab.k(), 3);
     }
 
     #[test]
