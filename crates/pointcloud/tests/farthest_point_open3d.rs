@@ -92,7 +92,11 @@ fn handles_empty_single_and_non_finite_input() {
 
     let mut cloud = PointCloud::new(vec![Point3::origin()]);
     assert_eq!(farthest_point_sampling(&cloud, 3, 0, 0.0).unwrap(), [0]);
-    assert_eq!(farthest_point_sampling(&cloud, 0, 0, 0.0).unwrap(), []);
+    assert!(
+        farthest_point_sampling(&cloud, 0, 0, 0.0)
+            .unwrap()
+            .is_empty()
+    );
     assert!(farthest_point_sampling(&cloud, 1, 1, 0.0).is_err());
     assert!(farthest_point_sampling(&cloud, 1, 0, -1.0).is_err());
     assert!(farthest_point_sampling(&cloud, 1, 0, f32::NAN).is_err());
