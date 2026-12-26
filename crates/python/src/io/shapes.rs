@@ -12,7 +12,7 @@ use pyo3::prelude::*;
 use super::{format_of, offset_to_py, read_file, read_offset, read_path, write_file, write_path};
 use crate::functions;
 use crate::geometry::{PyPointCloud, PyTriangleMesh, read_cloud};
-use crate::helpers::value_error;
+use crate::helpers::{finite, value_error};
 
 #[derive(Clone, Copy, PartialEq)]
 enum CloudFormat {
@@ -130,7 +130,8 @@ fn las_cloud(data: cv_io::LasData) -> PointCloud {
 ///     offset: (x, y, z) to add to the points, as `read_point_cloud_with_offset` returns it, for
 ///         .ply, .las and .laz.
 ///
-/// Colors are stored in 8 bits per channel, in .las and .laz files in 16.
+/// Colors are stored in 8 bits per channel, in .las and .laz files in 16. Give finite points:
+/// .las and .laz files cannot hold others, and `read_point_cloud` refuses a file with them.
 ///
 /// Example:
 ///     >>> import os, tempfile
@@ -360,6 +361,9 @@ fn join(parts: Vec<cv_io::GltfMesh>) -> TriangleMesh {
 ///     offset: (x, y, z) to add to the vertices, as `read_triangle_mesh_with_offset` returns it,
 ///         for .ply.
 ///
+/// Give finite vertices: a .glb file cannot hold others, and `read_triangle_mesh` refuses a file
+/// with them.
+///
 /// Example:
 ///     >>> import os, tempfile
 ///     >>> import numpy as np
@@ -395,6 +399,9 @@ fn write_triangle_mesh(
     )?;
     let offset = read_offset(offset)?;
     let mesh = &mesh.0;
+    if format == MeshFormat::Gltf {
+        finite("mesh.vertices", &mesh.vertices)?; // glTF allows no others
+    }
     match format {
         MeshFormat::Ply => write_file(py, WHAT, &path, |f| {
             Ok(cv_io::write_ply_mesh(f, mesh, &ply_options(ascii, offset))?)

@@ -334,11 +334,21 @@ def test_open3d_reads_the_same_splats(tmp_path):
     assert np.allclose(theirs["f_rest"].numpy().reshape(20, 15, 3), scene.sh)
 
 
+def test_rotations_of_any_length_are_normalized():
+    at = np.zeros((4, 3), np.float32)
+    ones = np.ones(4, np.float32)
+    # the squares of 1e30 and 1e-30 do not fit into float32
+    turns = np.array([[3, 0, 0, 4], [3e30, 0, 0, 4e30], [3e-30, 0, 0, 4e-30], [0] * 4], np.float32)
+    rotations = io.Splats(at, at, turns, ones, at).rotations
+    assert np.allclose(rotations, [[0.6, 0, 0, 0.8]] * 3 + [[1, 0, 0, 0]], atol=1e-7)
+
+
 def test_splat_errors(tmp_path):
     at = np.zeros((2, 3), np.float32)
     turn = np.ones((2, 4), np.float32)
     full = np.ones(2, np.float32)
     for name, arguments in [
+        ("positions: expected finite coordinates, but row 0 is not", (at + np.nan, at, turn, full, at)),
         ("scales", (at, at - 1, turn, full, at)),
         ("rotations", (at, at, turn[:1], full, at)),
         ("opacities", (at, at, turn, 2 * full, at)),
@@ -447,6 +457,14 @@ def test_what_a_writer_refuses_changes_no_file(tmp_path):
     with pytest.raises(ValueError, match="point 3"):
         io.write_point_cloud(path, bad)
     assert path.read_bytes() == b"old"
+
+
+def test_a_glb_file_gets_no_nan(tmp_path):
+    vertices = np.eye(3, dtype=np.float32)
+    vertices[1, 1] = np.nan
+    with pytest.raises(ValueError, match=r"mesh\.vertices: expected finite"):
+        io.write_triangle_mesh(tmp_path / "a.glb", geometry.TriangleMesh(vertices, np.array([[0, 1, 2]])))
+    assert not (tmp_path / "a.glb").exists()
 
 
 def test_wrong_arguments(tmp_path):
@@ -627,6 +645,18 @@ def test_colmap_models_come_back_as_they_were(tmp_path, ascii):
         assert model.observations.tolist() == [[0, 7, 2], [0, 3, 0], [1, 7, 0]]
 
 
+def test_a_model_from_the_parts_of_another():
+    old = colmap_model()
+    cameras, images = list(old.cameras.values()), list(old.images.values())
+    # the first point is dropped
+    kept = old.observations[old.observations[:, 0] == 1] - [1, 0, 0]
+    new = io.ColmapModel(cameras, images, old.points[1:], point_ids=np.array([5]), observations=kept)
+    assert new.images[7].point_ids.tolist() == [5, -1, -1]
+    assert new.images[3].point_ids.tolist() == [-1]
+    assert old.images[7].point_ids.tolist() == [99, -1, 10]
+    assert io.ColmapModel(cameras, images, old.points).images[7].point_ids.tolist() == [-1] * 3
+
+
 def test_the_files_hold_the_world_to_camera_pose(tmp_path):
     """As COLMAP documents images.txt: IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME."""
     io.write_colmap(tmp_path, colmap_model(), ascii=True)
@@ -652,10 +682,19 @@ def test_colmap_errors(tmp_path):
     ]:
         with pytest.raises(ValueError, match=message):
             io.ColmapModel(*arguments, **options)
-    # the binary form does not store how many parameters there are
-    short = io.ColmapModel([io.ColmapCamera(1, "OPENCV", (9, 9), np.ones(4))], [], points)
-    with pytest.raises(ValueError, match="OPENCV"):
-        io.write_colmap(tmp_path, short)
+    with pytest.raises(ValueError, match="errors: expected finite values, got NaN"):
+        io.ColmapModel([], [], points, errors=np.array([0, np.nan]))
+    for message, name, params in [
+        ("model: COLMAP has no camera model 'opencv'", "opencv", np.ones(8)),
+        ("params: OPENCV has 8 parameters, got 4", "OPENCV", np.ones(4)),
+        ("params: expected a positive focal length", "PINHOLE", np.array([500.0, 0, 320, 240])),
+        ("params: expected a positive focal length", "SIMPLE_RADIAL", np.array([-1.0, 320, 240, 0])),
+        ("params: expected finite values", "SIMPLE_PINHOLE", np.array([500, np.inf, 240])),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            io.ColmapCamera(1, name, (640, 480), params)
+    with pytest.raises(ValueError, match="name"):
+        io.ColmapImage(1, " ", 1, np.eye(4))
     io.write_colmap(tmp_path, io.ColmapModel([camera], [image], points))
     (tmp_path / "points3D.bin").unlink()
     with pytest.raises(FileNotFoundError, match=r"points3D\.bin"):

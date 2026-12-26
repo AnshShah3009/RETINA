@@ -15,8 +15,11 @@ use crate::helpers::{array1, read, rows, same_length, value_error};
 
 const LAS: &[(&str, ())] = &[("las", ()), ("laz", ())];
 
-/// What a LAS or LAZ file says about its points. An attribute that the file does not have is
-/// None. Get one from `read_las`; `len()` is the number of points.
+/// What a LAS or LAZ file says about its points. Get one from `read_las`; `len()` is the number
+/// of points.
+///
+/// `colors` and `gps_times` are None if the file has none. Every file has the other attributes;
+/// they are 0 where the program that wrote it did not know them, and None if there are no points.
 #[pyclass(module = "cv_native.io", frozen)]
 pub struct LasPoints {
     data: LasData,

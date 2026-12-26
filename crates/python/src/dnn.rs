@@ -301,7 +301,8 @@ fn resize_mode(resize: &str, fill: [u8; 3]) -> PyResult<ResizeMode> {
 ///     images: an image, or a sequence of them: (H, W, 3) uint8 RGB or (H, W) uint8.
 ///     scale: every value is ``(pixel - mean) * scale / std``.
 ///     size: (width, height) of the result. None keeps the size, which all images must share.
-///     mean: one number per plane of the result, for pixels from 0 to 255.
+///     mean: three numbers, one per plane of the result, for pixels from 0 to 255. For "gray" the
+///         first one counts, here and in `std` and `fill`.
 ///     std: one number per plane, for scaled pixels.
 ///     order: "rgb", "bgr" or "gray": the planes of the result.
 ///     resize: "stretch" ignores the aspect ratio, "crop" scales until the size is covered and

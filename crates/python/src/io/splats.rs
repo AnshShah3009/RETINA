@@ -14,7 +14,7 @@ use super::{format_of, read_file, write_file};
 use crate::errors::Error;
 use crate::functions;
 use crate::geometry::Points;
-use crate::helpers::{array1, points, read, rows, run, same_length, value_error};
+use crate::helpers::{array1, finite, points, read, rows, run, same_length, value_error};
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -72,6 +72,7 @@ impl Splats {
         sh: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let positions = points("positions", positions)?;
+        finite("positions", &positions)?;
         let n = positions.len();
         let column = |name: &str, array: &Bound<'_, PyAny>, shape: &str| {
             let input = read::<f32>(name, array, shape)?;
@@ -214,8 +215,10 @@ fn check(
 /// A quaternion (w, x, y, z) in the order of cv-rendering, with length 1. Zero stands for no
 /// rotation.
 fn unit([w, x, y, z]: [f32; 4]) -> Vector4<f32> {
-    let q = Vector4::new(x, y, z, w);
-    q.try_normalize(0.0).unwrap_or_else(Vector4::w)
+    // In float64, where the squares neither overflow nor vanish.
+    let q = Vector4::new(x, y, z, w).cast::<f64>();
+    q.try_normalize(0.0)
+        .map_or_else(Vector4::w, |q| q.cast::<f32>())
 }
 
 fn from_splat(splat: &Splat) -> Gaussian {

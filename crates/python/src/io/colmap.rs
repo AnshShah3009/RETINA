@@ -51,22 +51,27 @@ impl ColmapCamera {
         if !params.iter().all(|p| p.is_finite()) {
             return Err(value_error("params", "expected finite values"));
         }
-        if model.is_empty() || model.contains(char::is_whitespace) {
+        let needed = colmap::camera_model_params(&model)
+            .ok_or_else(|| value_error("model", format!("COLMAP has no camera model '{model}'")))?;
+        if params.len() != needed {
+            let got = params.len();
             return Err(value_error(
-                "model",
-                format!("'{model}' is not a camera model"),
+                "params",
+                format!("{model} has {needed} parameters, got {got}"),
             ));
         }
-        Ok(Self {
-            inner: Camera {
-                id,
-                model,
-                width,
-                height,
-                params,
-                intrinsics: None, // no writer looks at it
-            },
-        })
+        let inner = Camera {
+            id,
+            model,
+            width,
+            height,
+            params,
+            intrinsics: None, // no writer looks at it
+        };
+        if pinhole_part(&inner).is_some_and(|k| k.m11 <= 0.0 || k.m22 <= 0.0) {
+            return Err(value_error("params", "expected a positive focal length"));
+        }
+        Ok(Self { inner })
     }
 
     /// The number by which images refer to the camera.
@@ -160,7 +165,7 @@ impl ColmapImage {
         world_to_camera: &Bound<'_, PyAny>,
         keypoints: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        if name.is_empty() || name.contains(['\0', '\n', '\r']) {
+        if name.trim().is_empty() || name.contains(['\0', '\n', '\r']) {
             return Err(value_error("name", "expected the name of a file"));
         }
         let keypoints = keypoints
@@ -240,7 +245,8 @@ impl ColmapImage {
 ///     errors: (P,) float64, the mean reprojection error in pixels. Zero when omitted.
 ///     point_ids: (P,) int64. 1 to P when omitted.
 ///     observations: (O, 3) int64, which keypoint sees which point: the row of the point, the id
-///         of the image and the index of the keypoint. It sets the `point_ids` of the images.
+///         of the image and the index of the keypoint. It sets the `point_ids` of the images; those
+///         that they have from another model are forgotten.
 ///
 /// Get one from `read_colmap`, or make one from the result of `sfm.map_views` and give it to
 /// `write_colmap`. `len()` is the number of points.
@@ -280,6 +286,10 @@ impl ColmapModel {
     ) -> PyResult<Self> {
         let camera_ids = distinct("cameras", cameras.iter().map(|c| c.get().inner.id))?;
         let mut images: Vec<Image> = images.iter().map(|i| i.inner.clone()).collect();
+        // Images of another model still name its points.
+        for keypoint in images.iter_mut().flat_map(|i| &mut i.points2d) {
+            keypoint.point3d_id = -1;
+        }
         distinct("images", images.iter().map(|i| i.id))?;
         if let Some(image) = images.iter().find(|i| !camera_ids.contains(&i.camera_id)) {
             let (id, camera) = (image.id, image.camera_id);
@@ -305,6 +315,12 @@ impl ColmapModel {
         };
         same_length("colors", colors.len() / 3, n)?;
         same_length("errors", errors.len(), n)?;
+        if let Some(bad) = errors.iter().find(|e| !e.is_finite()) {
+            return Err(value_error(
+                "errors",
+                format!("expected finite values, got {bad}"),
+            ));
+        }
         same_length("point_ids", ids.len(), n)?;
         if let Some(bad) = ids.iter().find(|&&id| id < 0) {
             return Err(value_error(
@@ -533,6 +549,11 @@ fn read_colmap(py: Python<'_>, path: PathBuf) -> PyResult<ColmapModel> {
 ///     path: a folder that exists. Files of the same names in it are replaced.
 ///     model: ColmapModel.
 ///     ascii: write .txt files instead of .bin.
+///
+/// Files of the other form stay where they are. A folder with an older .bin model needs a
+/// different place for the .txt files, because `read_colmap` and COLMAP prefer .bin. The rigs and
+/// frames files of COLMAP 3.12 and later are not written, nor read by `read_colmap`: do not leave
+/// those of another model in the folder.
 ///
 /// Example:
 ///     >>> import os, tempfile
