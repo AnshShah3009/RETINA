@@ -82,6 +82,10 @@ pub use two_view::{
     estimate_two_view_geometry,
 };
 
+/// Whether a pair of images has a calibrated, uncalibrated, planar or no geometry.
+pub mod image_pair;
+pub use image_pair::{ImagePair, ImagePairClass, classify_image_pair};
+
 pub mod rig;
 pub use rig::{
     PosePrior, PoseRefineOptions, RefinedPose, RigCamera, estimate_rig_motion_usac,
