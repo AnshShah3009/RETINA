@@ -16,48 +16,39 @@ pub enum MorphShape {
     Cross,
 }
 
+/// The cells of a `width x height` structuring element, as offsets from the
+/// anchor `(width / 2, height / 2)`: those of `cv2.getStructuringElement`.
+///
+/// A small `Ellipse` is not round: 3x3 is a cross, and 5x5 has a single cell
+/// in its first and last row.
+///
+/// ```
+/// use cv_imgproc::{MorphShape, create_morph_kernel};
+///
+/// let mut cross = create_morph_kernel(MorphShape::Cross, 2, 3);
+/// cross.sort();
+/// assert_eq!(cross, [(-1, 0), (0, -1), (0, 0), (0, 1)]);
+/// ```
 pub fn create_morph_kernel(shape: MorphShape, width: u32, height: u32) -> Vec<(i32, i32)> {
-    let mut kernel = Vec::new();
-    let cx = width as i32 / 2;
-    let cy = height as i32 / 2;
-
-    match shape {
-        MorphShape::Rectangle => {
-            for y in 0..height as i32 {
-                for x in 0..width as i32 {
-                    kernel.push((x - cx, y - cy));
-                }
-            }
-        }
+    let (width, height) = (width as i32, height as i32);
+    let (cx, cy) = (width / 2, height / 2);
+    // The columns of the cells `dy` rows below the anchor.
+    let columns = |dy: i32| match shape {
+        MorphShape::Rectangle => -cx..width - cx,
+        MorphShape::Cross if dy == 0 => -cx..width - cx,
+        MorphShape::Cross => 0..width.min(1),
         MorphShape::Ellipse => {
-            let rx = width as f32 / 2.0;
-            let ry = height as f32 / 2.0;
-
-            for y in 0..height as i32 {
-                for x in 0..width as i32 {
-                    let dx = (x - cx) as f32;
-                    let dy = (y - cy) as f32;
-                    if (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1.0 {
-                        kernel.push((x - cx, y - cy));
-                    }
-                }
-            }
+            let (rx, ry) = (f64::from(cx), f64::from(cy));
+            let dy = f64::from(dy);
+            let inverse = if cy == 0 { 0.0 } else { 1.0 / (ry * ry) };
+            let half = rx * ((ry * ry - dy * dy) * inverse).sqrt();
+            let half = half.round_ties_even() as i32;
+            -half..(half + 1).min(width - cx)
         }
-        MorphShape::Cross => {
-            for i in -(width as i32 / 2)..=(width as i32 / 2) {
-                kernel.push((i, 0));
-            }
-            for i in -(height as i32 / 2)..=(height as i32 / 2) {
-                if i == 0 {
-                    // skip center (0,0) since horizontal arm already added it
-                    continue;
-                }
-                kernel.push((0, i));
-            }
-        }
-    }
-
-    kernel
+    };
+    (-cy..height - cy)
+        .flat_map(|dy| columns(dy).map(move |dx| (dx, dy)))
+        .collect()
 }
 
 /// Width plus height up to which a rectangle is dilated or eroded tap by tap.
@@ -65,19 +56,48 @@ pub fn create_morph_kernel(shape: MorphShape, width: u32, height: u32) -> Vec<(i
 /// taps are still four times faster than it.
 const MAX_LINE_TAPS: usize = 128;
 
-/// Separable fast path for rectangular kernels: identical bytes to the
-/// per-tap loops below (min/max are exact and the border maps are per-axis;
-/// see `cv_hal::cpu::morph_rect`). Returns `false` for any other kernel.
-fn rect_morph_once_into<P: Pixel<Subpixel = u8>>(
+/// The offsets `x0..=x1` by `y0..=y1`, as `(x0, x1, y0, y1)`.
+type Rectangle = (i32, i32, i32, i32);
+
+/// The rectangle that has the effect of `iterations` times `rectangle` on a
+/// `width x height` image.
+///
+/// Offsets add up as long as the steps outside the image read what a single
+/// step of the same length reads. That is so where the border repeats the
+/// edge or a constant, but not where it is a mirror.
+fn repeated_rectangle(
+    (x0, x1, y0, y1): Rectangle,
+    iterations: u32,
+    (width, height): (u32, u32),
+    border: BorderMode,
+) -> Option<Rectangle> {
+    if !matches!(border, BorderMode::Constant(_) | BorderMode::Replicate) {
+        return None;
+    }
+    // An offset beyond the image reads the same pixel as one of its size.
+    let repeat = |offset: i32, len: u32| {
+        let len = i64::from(len);
+        (i64::from(offset) * i64::from(iterations)).clamp(-len, len) as i32
+    };
+    Some((
+        repeat(x0, width),
+        repeat(x1, width),
+        repeat(y0, height),
+        repeat(y1, height),
+    ))
+}
+
+/// Dilate or erode by a rectangle, the rows and then the columns: identical
+/// bytes to [`morph_taps`] (min/max are exact and the border maps are
+/// per-axis; see `cv_hal::cpu::morph_rect`). `output` has the size of `src`,
+/// which is not empty.
+fn morph_rectangle<P: Pixel<Subpixel = u8>>(
     src: &Image8<P>,
     output: &mut Image8<P>,
-    kernel: &[(i32, i32)],
+    (x0, x1, y0, y1): Rectangle,
     border: BorderMode,
     is_max: bool,
-) -> bool {
-    let Some((x0, x1, y0, y1)) = cv_hal::cpu::morph_rect::as_rectangle(kernel) else {
-        return false;
-    };
+) {
     let width = src.width() as usize;
     let height = src.height() as usize;
     let kw = (x1 as i64 - x0 as i64 + 1) as usize;
@@ -89,7 +109,7 @@ fn rect_morph_once_into<P: Pixel<Subpixel = u8>>(
         let mut rows = Image8::new(src.width(), src.height());
         morph_taps(src, &mut rows, &row, border, is_max);
         morph_taps(&rows, output, &column, border, is_max);
-        return true;
+        return;
     }
     let axis_map = |n: usize, lo: i32, k: usize| -> Vec<Option<usize>> {
         (0..n + k - 1)
@@ -111,7 +131,7 @@ fn rect_morph_once_into<P: Pixel<Subpixel = u8>>(
     let channels = usize::from(P::CHANNEL_COUNT);
     if channels == 1 {
         plane(src.as_raw(), output.as_mut());
-        return true;
+        return;
     }
     let mut result = vec![0u8; width * height];
     for c in 0..channels {
@@ -120,26 +140,6 @@ fn rect_morph_once_into<P: Pixel<Subpixel = u8>>(
         for (out, &v) in output.iter_mut().skip(c).step_by(channels).zip(&result) {
             *out = v;
         }
-    }
-    true
-}
-
-/// Dilate (`is_max`) or erode once.
-fn morph_once_into<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
-    output: &mut Image8<P>,
-    kernel: &[(i32, i32)],
-    border: BorderMode,
-    is_max: bool,
-) {
-    if output.dimensions() != src.dimensions() {
-        *output = Image8::new(src.width(), src.height());
-    }
-    if src.width() == 0 || src.height() == 0 {
-        return;
-    }
-    if !rect_morph_once_into(src, output, kernel, border, is_max) {
-        morph_taps(src, output, kernel, border, is_max);
     }
 }
 
@@ -240,12 +240,29 @@ fn morph_into<P: Pixel<Subpixel = u8>>(
         }
         return;
     }
-    morph_once_into(src, dst, kernel, border, is_max);
+    if dst.dimensions() != src.dimensions() {
+        *dst = Image8::new(src.width(), src.height());
+    }
+    if src.width() == 0 || src.height() == 0 {
+        return;
+    }
+    let rectangle = cv_hal::cpu::morph_rect::as_rectangle(kernel);
+    let once = |src: &Image8<P>, dst: &mut Image8<P>| match rectangle {
+        Some(rectangle) => morph_rectangle(src, dst, rectangle, border, is_max),
+        None => morph_taps(src, dst, kernel, border, is_max),
+    };
+    if iterations > 1
+        && let Some(rectangle) = rectangle
+        && let Some(all) = repeated_rectangle(rectangle, iterations, src.dimensions(), border)
+    {
+        return morph_rectangle(src, dst, all, border, is_max);
+    }
+    once(src, dst);
     if iterations > 1 {
         let mut previous = Image8::new(src.width(), src.height());
         for _ in 1..iterations {
             std::mem::swap(&mut previous, dst);
-            morph_once_into(&previous, dst, kernel, border, is_max);
+            once(&previous, dst);
         }
     }
 }
