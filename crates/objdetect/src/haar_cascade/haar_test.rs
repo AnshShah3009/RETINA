@@ -1,242 +1,193 @@
-#[allow(unused_imports)]
 use super::*;
-#[allow(unused_imports)]
 use image::Luma;
 
+fn cascade(size: u32, rects: Vec<(Rect, f32)>, threshold: f32) -> HaarCascade {
+    HaarCascade {
+        stages: vec![CascadeStage {
+            threshold: 0.5,
+            features: vec![HaarFeature {
+                rects,
+                threshold,
+                left_val: 0.0,
+                right_val: 1.0,
+            }],
+        }],
+        size: (size, size),
+    }
+}
+
+/// The right half of a 20x20 window minus the left half. A perfect edge from
+/// black to white scores `200 * 255 / (324 * 127.5) = 1.235`.
+fn edge_cascade(threshold: f32) -> HaarCascade {
+    let rects = vec![
+        (Rect::new(0.0, 0.0, 20.0, 20.0), -1.0),
+        (Rect::new(10.0, 0.0, 10.0, 20.0), 2.0),
+    ];
+    cascade(20, rects, threshold)
+}
+
+/// Four times the central 10x10 square of a 20x20 window minus the window. A
+/// white square on black scores `(4 - 1) * 100 * 255 / (324 * 117.8) = 2.004`.
+fn square_cascade(threshold: f32) -> HaarCascade {
+    let rects = vec![
+        (Rect::new(0.0, 0.0, 20.0, 20.0), -1.0),
+        (Rect::new(5.0, 5.0, 10.0, 10.0), 4.0),
+    ];
+    cascade(20, rects, threshold)
+}
+
+/// A black image with white squares given as `(x, y, side)`.
+fn squares(width: u32, height: u32, squares: &[(u32, u32, u32)]) -> GrayImage {
+    GrayImage::from_fn(width, height, |x, y| {
+        let inside = |&(x0, y0, side): &(u32, u32, u32)| {
+            (x0..x0 + side).contains(&x) && (y0..y0 + side).contains(&y)
+        };
+        Luma([if squares.iter().any(inside) { 255 } else { 0 }])
+    })
+}
+
+fn boxes(rects: &[Rect]) -> Vec<[f32; 4]> {
+    rects.iter().map(|r| [r.x, r.y, r.w, r.h]).collect()
+}
+
 #[test]
-fn test_haar_integral_image() {
-    let mut img = GrayImage::new(4, 4);
-    for y in 0..4 {
-        for x in 0..4 {
-            img.put_pixel(x, y, Luma([1]));
+fn integral_image_sums() {
+    let img = GrayImage::from_fn(8, 6, |x, _| Luma([if x < 4 { 100 } else { 200 }]));
+    let sums = IntegralImage::new(&img, u64::from);
+    assert_eq!((sums.width, sums.data.len()), (9, 9 * 7));
+    assert_eq!(sums.rect_sum(0, 0, 4, 6), 4 * 6 * 100);
+    assert_eq!(sums.rect_sum(4, 0, 4, 6), 4 * 6 * 200);
+    assert_eq!(sums.rect_sum(3, 1, 2, 2), 600);
+    let squares = IntegralImage::new(&img, |v| u64::from(v) * u64::from(v));
+    assert_eq!(squares.rect_sum(3, 1, 2, 2), 2 * 10_000 + 2 * 40_000);
+}
+
+/// `response = sum / (area * std)` over the 22x22 pixels inside the window:
+/// `150 * 12 * 24 / (22 * 22 * 75) = 1.19008` for this edge.
+/// `cv2.CascadeClassifier` (5.1) with this cascade finds the window for a
+/// threshold of 1.189 and not for 1.191.
+#[test]
+fn thresholds_are_opencvs() {
+    let rects = || {
+        vec![
+            (Rect::new(0.0, 0.0, 24.0, 24.0), -1.0),
+            (Rect::new(0.0, 0.0, 12.0, 24.0), 2.0),
+        ]
+    };
+    let edge = GrayImage::from_fn(24, 24, |x, _| Luma([if x < 12 { 200 } else { 50 }]));
+    for (threshold, hits) in [(1.18, 1), (1.189, 1), (1.191, 0), (1.2, 0)] {
+        let found = cascade(24, rects(), threshold)
+            .detect(&edge, 1.1, 0)
+            .unwrap();
+        assert_eq!(found.len(), hits, "threshold {threshold}");
+    }
+}
+
+/// cv2 finds one box for the edge, `[11 10 26 26]`, and nothing in the noise.
+/// All several hundred windows of the first used to be returned, and half of
+/// those of the second.
+#[test]
+fn hits_are_grouped_and_noise_is_rejected() {
+    let rects = vec![
+        (Rect::new(0.0, 0.0, 24.0, 24.0), -1.0),
+        (Rect::new(0.0, 0.0, 12.0, 24.0), 2.0),
+    ];
+    let cascade = cascade(24, rects, 0.9);
+    let edge = GrayImage::from_fn(48, 48, |x, _| Luma([if x < 24 { 200 } else { 50 }]));
+    let single = cascade.detect(&edge, 1.1, 0).unwrap();
+    assert!(single.len() > 50, "{} hits", single.len());
+    // Scales up to 1.21, as the reference.
+    let cropped = image::imageops::crop_imm(&edge, 9, 9, 30, 30).to_image();
+    let found = cascade.detect(&cropped, 1.1, 3).unwrap();
+    assert_eq!(found.len(), 1, "{:?}", boxes(&found));
+    let r = &found[0];
+    assert!((r.x + r.w / 2.0 - 15.0).abs() <= 1.0, "{r:?}");
+    assert!((24.0..=30.0).contains(&r.w), "{r:?}");
+    assert_eq!(cascade.detect(&edge, 1.1, 3).unwrap().len(), 1);
+
+    let mut state = 1u32;
+    let noise = GrayImage::from_fn(48, 48, |_, _| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        Luma([100 + (state >> 16) as u8 % 40])
+    });
+    assert!(cascade.detect(&noise, 1.1, 0).unwrap().is_empty());
+}
+
+/// Values of `cv2.groupRectangles(rects, threshold, 0.2)`, OpenCV 5.1.
+#[test]
+fn groups_are_opencvs() {
+    let rects = [
+        [10, 10, 20, 20],
+        [12, 11, 20, 20],
+        [11, 9, 21, 21],
+        [9, 10, 22, 22],
+        [60, 60, 40, 40],
+        [61, 62, 40, 40],
+        [59, 61, 41, 41],
+        [60, 59, 39, 39],
+        [63, 60, 44, 44],
+        // Inside the group above, with fewer members: dropped.
+        [70, 70, 20, 20],
+        [71, 70, 20, 20],
+        [70, 71, 20, 20],
+        // Alone.
+        [100, 5, 24, 24],
+        [13, 14, 24, 24],
+        [16, 17, 24, 24],
+    ]
+    .map(|r| r.map(|v| v as f32))
+    .map(|[x, y, w, h]| Rect::new(x, y, w, h));
+    let group = |threshold| -> Vec<([f32; 4], usize)> {
+        group_rectangles(&rects, threshold, 0.2)
+            .iter()
+            .map(|&(r, n)| ([r.x, r.y, r.w, r.h], n))
+            .collect()
+    };
+    let small = ([10.0, 10.0, 21.0, 21.0], 4);
+    let large = ([61.0, 60.0, 41.0, 41.0], 5);
+    assert_eq!(group(1), [small, large, ([14.0, 16.0, 24.0, 24.0], 2)]);
+    assert_eq!(group(2), [small, large]);
+    assert_eq!(group(3), [small, large]);
+    assert_eq!(group(5), []);
+    assert_eq!(group(0).len(), rects.len());
+    assert_eq!(group_rectangles(&[], 3, 0.2).len(), 0);
+}
+
+/// Squares of 10 and 20 pixels are found once each, with boxes of twice their
+/// size around them.
+#[test]
+fn objects_of_different_sizes_are_found() {
+    let img = squares(200, 200, &[(55, 50, 10), (120, 130, 20)]);
+    let mut found = boxes(&square_cascade(1.5).detect(&img, 1.1, 3).unwrap());
+    found.sort_by(|a, b| a[2].total_cmp(&b[2]));
+    assert_eq!(found.len(), 2, "{found:?}");
+    for (got, want) in found.iter().zip([[50.0, 45.0, 20.0], [110.0, 120.0, 40.0]]) {
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() <= 0.1 * want[2], "{got:?} against {want:?}");
         }
     }
+}
 
-    let integral = compute_integral_image(&img).expect("Failed to compute integral image");
-    // 4x4 image -> 5x5 integral image
-    assert_eq!(integral.width, 5);
-    assert_eq!(integral.data.len() / integral.width, 5);
-
-    // Sum of 2x2 area at (1, 1)
-    let sum = get_rect_sum(&integral, 1, 1, 2, 2).expect("Failed to get rect sum");
-    assert_eq!(sum, 4);
+/// The closed form of `square_cascade`: accepted below 2.004, not above.
+#[test]
+fn only_the_matching_window_scores_full() {
+    let img = squares(60, 60, &[(25, 27, 10)]);
+    let found = square_cascade(2.0).detect(&img, 5.0, 0).unwrap();
+    assert_eq!(boxes(&found), [[20.0, 22.0, 20.0, 20.0]]);
+    assert!(
+        square_cascade(2.01)
+            .detect(&img, 5.0, 0)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
-fn test_haar_detection_simple() {
-    // Create a 100x100 black image with a 20x20 white square at (40, 40)
-    let mut img = GrayImage::new(100, 100);
-    for y in 40..60 {
-        for x in 40..60 {
-            img.put_pixel(x, y, Luma([255]));
-        }
-    }
-
-    // Create a simple cascade that detects a 20x20 white square
-    // A single stage with one feature: a 20x20 rectangle with weight 1.0
-    let feature = HaarFeature {
-        rects: vec![(Rect::new(0.0, 0.0, 20.0, 20.0), 1.0)],
-        threshold: 100.0, // Should be much higher for a white square
-        left_val: -1.0,
-        right_val: 1.0,
-    };
-
-    let stage = CascadeStage {
-        threshold: 0.5,
-        features: vec![feature],
-    };
-
-    let cascade = HaarCascade {
-        stages: vec![stage],
-        size: (20, 20),
-    };
-
-    let detections = cascade.detect(&img, 1.1, 0).expect("Detection failed");
-    assert!(!detections.is_empty());
-    // Check if at least one detection is near (40, 40)
-    let found = detections
-        .iter()
-        .any(|r| (r.x - 40.0).abs() < 5.0 && (r.y - 40.0).abs() < 5.0);
-    assert!(found);
-}
-
-#[test]
-fn test_haar_empty_image() {
-    let mut img = GrayImage::new(50, 50);
-    // Black (empty) image
-    for pixel in img.iter_mut() {
-        *pixel = 0;
-    }
-
-    let feature = HaarFeature {
-        rects: vec![(Rect::new(0.0, 0.0, 20.0, 20.0), 1.0)],
-        threshold: 100.0,
-        left_val: -1.0,
-        right_val: 1.0,
-    };
-
-    let stage = CascadeStage {
-        threshold: 0.5,
-        features: vec![feature],
-    };
-
-    let cascade = HaarCascade {
-        stages: vec![stage],
-        size: (20, 20),
-    };
-
-    let detections = cascade.detect(&img, 1.1, 0).expect("Detection failed");
-    // Empty image should have no detections
-    assert!(detections.is_empty());
-}
-
-#[test]
-fn test_haar_small_image() {
-    // Image smaller than cascade size
-    let img = GrayImage::new(10, 10);
-
-    let feature = HaarFeature {
-        rects: vec![(Rect::new(0.0, 0.0, 20.0, 20.0), 1.0)],
-        threshold: 100.0,
-        left_val: -1.0,
-        right_val: 1.0,
-    };
-
-    let stage = CascadeStage {
-        threshold: 0.5,
-        features: vec![feature],
-    };
-
-    let cascade = HaarCascade {
-        stages: vec![stage],
-        size: (20, 20),
-    };
-
-    let detections = cascade.detect(&img, 1.1, 0).expect("Detection failed");
-    // Image is smaller than cascade window
-    assert!(detections.is_empty());
-}
-
-#[test]
-fn test_haar_multiple_scales() {
-    let mut img = GrayImage::new(200, 200);
-
-    // Create white squares at different scales
-    // Small square at (50, 50)
-    for y in 50..70 {
-        for x in 50..70 {
-            img.put_pixel(x, y, Luma([255]));
-        }
-    }
-    // Larger square at (120, 120)
-    for y in 120..160 {
-        for x in 120..160 {
-            img.put_pixel(x, y, Luma([255]));
-        }
-    }
-
-    let feature = HaarFeature {
-        rects: vec![(Rect::new(0.0, 0.0, 20.0, 20.0), 1.0)],
-        threshold: 100.0,
-        left_val: -1.0,
-        right_val: 1.0,
-    };
-
-    let stage = CascadeStage {
-        threshold: 0.5,
-        features: vec![feature],
-    };
-
-    let cascade = HaarCascade {
-        stages: vec![stage],
-        size: (20, 20),
-    };
-
-    let detections = cascade.detect(&img, 1.1, 0).expect("Detection failed");
-
-    // Should find detections at multiple scales
-    assert!(!detections.is_empty());
-}
-
-#[test]
-fn test_haar_scale_factor_impact() {
-    let mut img = GrayImage::new(100, 100);
-    // Create white region
-    for y in 30..70 {
-        for x in 30..70 {
-            img.put_pixel(x, y, Luma([255]));
-        }
-    }
-
-    let feature = HaarFeature {
-        rects: vec![(Rect::new(0.0, 0.0, 20.0, 20.0), 1.0)],
-        threshold: 100.0,
-        left_val: -1.0,
-        right_val: 1.0,
-    };
-
-    let stage = CascadeStage {
-        threshold: 0.5,
-        features: vec![feature],
-    };
-
-    let cascade = HaarCascade {
-        stages: vec![stage],
-        size: (20, 20),
-    };
-
-    // Test with different scale factors
-    let detections_fast = cascade.detect(&img, 1.5, 0).expect("Detection failed"); // Larger scale factor
-    let detections_slow = cascade.detect(&img, 1.05, 0).expect("Detection failed"); // Smaller scale factor
-
-    // Smaller scale factor should check more scales, potentially finding more
-    assert!(!detections_fast.is_empty());
-    assert!(!detections_slow.is_empty());
-}
-
-#[test]
-fn test_haar_integral_image_bounds() {
-    // Test integral image computation doesn't overflow for large images
-    let mut img = GrayImage::new(256, 256);
-
-    // Create a high-value image
-    for pixel in img.iter_mut() {
-        *pixel = 200;
-    }
-
-    let integral = compute_integral_image(&img).expect("Failed to compute integral image");
-
-    // Integral image should be 257x257 (width + 1, height + 1)
-    assert_eq!(integral.width, 257);
-    assert_eq!(integral.data.len() / integral.width, 257);
-
-    // Final value should be sum of all pixels
-    let data = &integral.data;
-    let total = data[data.len() - 1];
-    assert_eq!(total, 256 * 256 * 200);
-}
-
-#[test]
-fn test_haar_rect_sum_correctness() {
-    let mut img = GrayImage::new(8, 8);
-
-    // Create a pattern: half white, half black
-    for y in 0..8 {
-        for x in 0..8 {
-            let val = if x < 4 { 100u8 } else { 200u8 };
-            img.put_pixel(x, y, Luma([val]));
-        }
-    }
-
-    let integral = compute_integral_image(&img).expect("Failed to compute integral image");
-
-    // Sum of left half (4x8, value 100) should be 4 * 8 * 100 = 3200
-    let left_sum = get_rect_sum(&integral, 0, 0, 4, 8).expect("Failed to get rect sum");
-    assert_eq!(left_sum, 3200);
-
-    // Sum of right half (4x8, value 200) should be 4 * 8 * 200 = 6400
-    let right_sum = get_rect_sum(&integral, 4, 0, 4, 8).expect("Failed to get rect sum");
-    assert_eq!(right_sum, 6400);
+fn an_image_smaller_than_the_window_has_no_objects() {
+    let img = GrayImage::from_fn(10, 10, |x, _| Luma([if x < 5 { 0 } else { 255 }]));
+    assert!(edge_cascade(0.1).detect(&img, 1.1, 0).unwrap().is_empty());
+    let empty = GrayImage::new(0, 0);
+    assert!(edge_cascade(0.1).detect(&empty, 1.1, 0).unwrap().is_empty());
 }
 
 /// The sliding-window scan must evaluate the window whose right and bottom
@@ -249,126 +200,9 @@ fn test_haar_rect_sum_correctness() {
 /// the one at (40, 20) in a 60x40 frame.
 #[test]
 fn window_flush_with_the_bottom_right_edge_is_detected() {
-    // A 20x20 white block whose bottom-right corner is the image's
-    // bottom-right corner, so the only fully-white in-frame 20x20 window is
-    // the one at (40, 20).
-    let mut img = GrayImage::new(60, 40);
-    for y in 20..40 {
-        for x in 40..60 {
-            img.put_pixel(x, y, Luma([255]));
-        }
-    }
-
-    // Only a *fully* white window passes: 20*20*255 = 102000. A window that
-    // includes any black background scores below that, and its non-zero
-    // variance divides the response down further.
-    let feature = HaarFeature {
-        rects: vec![(Rect::new(0.0, 0.0, 20.0, 20.0), 1.0)],
-        threshold: 100_000.0,
-        left_val: -1.0,
-        right_val: 1.0,
-    };
-    let stage = CascadeStage {
-        threshold: 0.5,
-        features: vec![feature],
-    };
-    let cascade = HaarCascade {
-        stages: vec![stage],
-        size: (20, 20),
-    };
-
-    let detections = cascade.detect(&img, 1.1, 0).expect("Detection failed");
-    assert!(
-        detections.iter().any(|r| r.x == 40.0 && r.y == 20.0),
-        "the window flush with the bottom-right edge was never evaluated; \
-         detections were {:?}",
-        detections
-            .iter()
-            .map(|r| (r.x, r.y, r.w, r.h))
-            .collect::<Vec<_>>()
-    );
-}
-
-#[test]
-fn test_haar_detection_no_false_positives() {
-    // Create image with no features
-    let img = GrayImage::new(100, 100);
-
-    // Create a cascade that should never trigger
-    let feature = HaarFeature {
-        rects: vec![(Rect::new(0.0, 0.0, 20.0, 20.0), 1.0)],
-        threshold: 5000.0, // Very high threshold
-        left_val: -1.0,
-        right_val: 1.0,
-    };
-
-    let stage = CascadeStage {
-        threshold: 1000.0, // Very high stage threshold
-        features: vec![feature],
-    };
-
-    let cascade = HaarCascade {
-        stages: vec![stage],
-        size: (20, 20),
-    };
-
-    let detections = cascade.detect(&img, 1.1, 0).expect("Detection failed");
-    // With high thresholds on empty image, should have no detections
-    assert!(detections.is_empty());
-}
-
-#[test]
-fn test_haar_cascade_size_validation() {
-    let mut img = GrayImage::new(100, 100);
-    // Create white region matching cascade size
-    for y in 0..40 {
-        for x in 0..40 {
-            img.put_pixel(x, y, Luma([255]));
-        }
-    }
-
-    let feature = HaarFeature {
-        rects: vec![(Rect::new(0.0, 0.0, 40.0, 40.0), 1.0)],
-        threshold: 100.0,
-        left_val: -1.0,
-        right_val: 1.0,
-    };
-
-    let stage = CascadeStage {
-        threshold: 0.5,
-        features: vec![feature],
-    };
-
-    let cascade = HaarCascade {
-        stages: vec![stage],
-        size: (40, 40),
-    };
-
-    let detections = cascade.detect(&img, 1.1, 0).expect("Detection failed");
-    // Should detect the matching region
-    assert!(!detections.is_empty());
-}
-
-/// A cascade with one feature: the right half of a 20x20 window minus the
-/// left half, in units of the window's standard deviation. A perfect edge
-/// scores 400.
-fn edge_cascade(threshold: f32) -> HaarCascade {
-    let feature = HaarFeature {
-        rects: vec![
-            (Rect::new(0.0, 0.0, 20.0, 20.0), -1.0),
-            (Rect::new(10.0, 0.0, 10.0, 20.0), 2.0),
-        ],
-        threshold,
-        left_val: -1.0,
-        right_val: 1.0,
-    };
-    HaarCascade {
-        stages: vec![CascadeStage {
-            threshold: 0.5,
-            features: vec![feature],
-        }],
-        size: (20, 20),
-    }
+    let img = squares(60, 40, &[(45, 25, 10)]);
+    let found = square_cascade(2.0).detect(&img, 5.0, 0).unwrap();
+    assert_eq!(boxes(&found), [[40.0, 20.0, 20.0, 20.0]]);
 }
 
 /// An image enlarged twice looks the same to the doubled window as the
@@ -385,7 +219,7 @@ fn detections_do_not_depend_on_the_size_of_the_object() {
     });
     let big = GrayImage::from_fn(120, 120, |x, y| *small.get_pixel(x / 2, y / 2));
 
-    let cascade = edge_cascade(100.0);
+    let cascade = edge_cascade(100.0 / 324.0);
     let at = |img: &GrayImage, side: f32| -> Vec<(f32, f32)> {
         let k = side / 20.0;
         cascade
@@ -408,15 +242,23 @@ fn detections_do_not_depend_on_the_size_of_the_object() {
 #[test]
 fn a_flat_image_has_no_response_at_any_scale() {
     let img = GrayImage::from_pixel(64, 64, Luma([200]));
-    for threshold in [0.5, -0.5] {
-        let found = edge_cascade(threshold).detect(&img, 1.35, 0).unwrap();
-        // Response 0: below 0.5 everywhere, above -0.5 everywhere.
-        assert_eq!(found.is_empty(), threshold > 0.0, "threshold {threshold}");
-        if threshold < 0.0 {
-            assert!(found.iter().any(|r| r.w == 20.0) && found.iter().any(|r| r.w == 27.0));
-            let at_second_scale = found.iter().filter(|r| r.w == 27.0).count();
-            assert_eq!(at_second_scale, 19 * 19);
-        }
+    let sums = IntegralImage::new(&img, u64::from);
+    let cascade = edge_cascade(0.0);
+    for scale in [1.0, 1.35, 1.35 * 1.35, 2.7] {
+        let window = ScaledWindow::new(&cascade, scale);
+        let sum = feature_sum(&window.rects, &sums, 3, 5);
+        assert!(sum.abs() < 1e-6, "scale {scale}: {sum}");
+    }
+}
+
+/// OpenCV evaluates a window only when its standard deviation is above 10
+/// grey levels: with cv2 5.1 a step of 21 levels is found, one of 20 is not.
+#[test]
+fn windows_without_contrast_are_rejected() {
+    for (step, hits) in [(20, 0), (21, 1)] {
+        let img = GrayImage::from_fn(20, 20, |x, _| Luma([100 + if x < 10 { 0 } else { step }]));
+        let found = edge_cascade(0.9).detect(&img, 1.1, 0).unwrap();
+        assert_eq!(found.len(), hits, "step {step}");
     }
 }
 
@@ -427,17 +269,36 @@ fn a_scale_factor_that_does_not_grow_is_an_error() {
     let img = GrayImage::new(40, 40);
     for factor in [1.0, 0.5, 0.0, -2.0, f32::NAN] {
         assert!(
-            edge_cascade(100.0).detect(&img, factor, 0).is_err(),
+            edge_cascade(0.3).detect(&img, factor, 0).is_err(),
             "{factor}"
         );
     }
+}
+
+/// OpenCV refuses features that leave the window when it loads them. Here they
+/// used to read past the end of the integral image.
+#[test]
+fn a_feature_outside_the_window_is_an_error() {
+    let img = GrayImage::from_fn(40, 40, |x, _| Luma([if x < 20 { 0 } else { 255 }]));
+    for rect in [
+        Rect::new(10.0, 0.0, 11.0, 20.0),
+        Rect::new(0.0, 15.0, 20.0, 6.0),
+        Rect::new(-1.0, 0.0, 5.0, 5.0),
+        Rect::new(0.0, 0.0, f32::NAN, 5.0),
+    ] {
+        let found = cascade(20, vec![(rect, 1.0)], 0.0).detect(&img, 1.1, 0);
+        assert!(found.is_err(), "{rect:?}");
+    }
+    assert!(
+        cascade(2, vec![], 0.0).detect(&img, 1.1, 0).is_err(),
+        "a 2x2 window has no inside"
+    );
 }
 
 /// An image exactly the size of the window holds one window.
 #[test]
 fn an_image_of_the_window_size_is_evaluated() {
     let img = GrayImage::from_fn(20, 20, |x, _| Luma([if x < 10 { 0 } else { 255 }]));
-    let found = edge_cascade(300.0).detect(&img, 1.1, 0).unwrap();
-    let found: Vec<_> = found.iter().map(|r| (r.x, r.y, r.w, r.h)).collect();
-    assert_eq!(found, [(0.0, 0.0, 20.0, 20.0)]);
+    let found = edge_cascade(300.0 / 324.0).detect(&img, 1.1, 0).unwrap();
+    assert_eq!(boxes(&found), [[0.0, 0.0, 20.0, 20.0]]);
 }

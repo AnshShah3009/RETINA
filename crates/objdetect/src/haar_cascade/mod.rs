@@ -5,12 +5,16 @@
 
 use cv_core::{Error, Rect, Result};
 use image::GrayImage;
+use rayon::prelude::*;
 
-/// Squared integral image for variance normalization (uses u64 to avoid overflow).
-struct SquaredIntegralImage {
-    data: Vec<u64>,
-    width: usize, // integral image width (src_width + 1)
-}
+mod group;
+pub use group::group_rectangles;
+
+/// `GROUP_EPS` of OpenCV's `detectMultiScale`.
+const GROUP_EPS: f32 = 0.2;
+/// Windows whose grey values vary less than this (standard deviation) are
+/// rejected without being evaluated, as in OpenCV.
+const MIN_STD_DEV: f64 = 10.0;
 
 /// Haar Cascade Classifier for object detection
 ///
@@ -47,7 +51,8 @@ pub struct HaarCascade {
 /// produce a stage response. The window is rejected if this response falls
 /// below the stage threshold.
 pub struct CascadeStage {
-    /// Decision threshold for this stage
+    /// Decision threshold for this stage. (OpenCV lowers the `stageThreshold`
+    /// of a cascade file by 1e-5 when it loads it.)
     pub threshold: f32,
     /// Haar features evaluated in this stage
     pub features: Vec<HaarFeature>,
@@ -62,13 +67,17 @@ pub struct CascadeStage {
 /// # Structure
 ///
 /// A Haar feature consists of:
-/// - Multiple weighted rectangular regions (positive and negative weights)
+/// - Multiple weighted rectangular regions (positive and negative weights),
+///   in pixels of the unscaled window, which they must not leave
 /// - A decision threshold for splitting responses
 /// - Left and right values (branch weights in the boosted tree)
 pub struct HaarFeature {
     /// Rectangles and their weights (positive/negative contributions)
     pub rects: Vec<(Rect, f32)>, // (rectangle, weight)
-    /// Feature response threshold for decision splitting
+    /// Feature response threshold for decision splitting, in OpenCV's units:
+    /// the `internalNodes` threshold of a cascade file. The response is the
+    /// weighted sum of the pixels divided by `area * std`, the pixel count and
+    /// the standard deviation of the window without its outermost pixels.
     pub threshold: f32,
     /// Weight if feature response is below threshold
     pub left_val: f32,
@@ -79,69 +88,40 @@ pub struct HaarFeature {
 impl HaarCascade {
     /// Detect objects in image using Haar cascade classifier
     ///
-    /// Performs multi-scale sliding window detection by evaluating the cascade
-    /// classifier at different image scales. Fast rejections occur at early stages
-    /// to avoid evaluating expensive later stages.
+    /// Slides the window over the image at growing scales and evaluates the
+    /// stages at each position until one rejects it, then merges the
+    /// overlapping hits. As in OpenCV's `detectMultiScale`, windows with
+    /// hardly any contrast (a standard deviation of 10 grey levels or less)
+    /// are rejected.
     ///
-    /// # Algorithm Details
-    ///
-    /// 1. **Integral Image**: Pre-computed for O(1) rectangle sum queries
-    /// 2. **Multi-scale Evaluation**: Slides a detection window at increasing scales
-    /// 3. **Cascade Evaluation**: Each window evaluated through all stages
-    /// 4. **Early Rejection**: Windows failing any stage are immediately rejected
+    /// Where OpenCV shrinks the image, this enlarges the rectangles, so the
+    /// windows found differ slightly between the two at scales above 1.
+    /// OpenCV also skips the position after one that the first stage rejected;
+    /// here every position is evaluated.
     ///
     /// # Arguments
     ///
     /// * `image` - Input grayscale image (any dimensions)
-    ///   - Image should be large enough to contain target objects
-    ///   - Recommend minimum dimension ≥ cascade size
-    ///
-    /// * `scale_factor` - Multiplicative scale increase per iteration (typically 1.05-1.4)
-    ///   - Smaller values (1.05) → slower but more detections
-    ///   - Larger values (1.4) → faster but may miss detections
-    ///   - Typical recommended: 1.1
-    ///   - Must be greater than 1, as in OpenCV
-    ///
-    /// * `_min_neighbors` - Minimum neighbors for grouping (reserved for future use)
-    ///   - Currently unused; kept for API compatibility
-    ///   - Future versions may implement non-maximal suppression
+    /// * `scale_factor` - Multiplicative scale increase per iteration
+    ///   (typically 1.05-1.4), greater than 1 as in OpenCV. Smaller values are
+    ///   slower but miss less.
+    /// * `min_neighbors` - Hits on one object cluster around it. Each cluster
+    ///   ([`group_rectangles`]) is reported once, if it has more than this
+    ///   many hits. OpenCV's default is 3. With 0 the single hits are returned.
     ///
     /// # Returns
     ///
-    /// * `Ok(Vec<Rect>)` - Detected object bounding rectangles in image coordinates
-    ///   - Each rectangle represents one detection
-    ///   - Coordinates: (x, y) = top-left, (w, h) = width/height
-    ///   - May contain overlapping detections (no grouping applied yet)
-    ///
-    /// * `Err(Error)` - If computation fails
+    /// The bounding rectangles of the objects, in image coordinates.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` if `scale_factor` is not greater than 1.
-    ///
-    /// Returns `MemoryError` if:
-    /// - Integral image tensor allocation fails
-    /// - Tensor data access fails
-    ///
-    /// # Computational Complexity
-    ///
-    /// - Integral Image: O(H × W)
-    /// - Detection: O(H × W × log_scale(H,W) × S × F)
-    ///   - S = number of stages
-    ///   - F = average features per stage
-    /// - Total: Fast in practice due to early rejections
-    ///
-    /// # Notes
-    ///
-    /// - Windows are evaluated on integer pixel boundaries
-    /// - Step size increases with scale to reduce redundant evaluations
-    /// - No grouping/suppression of overlapping detections
-    /// - Cascade trained on specific object class (e.g., frontal faces)
+    /// `InvalidInput` if `scale_factor` is not greater than 1, if the window is
+    /// smaller than 3x3 pixels, or if a rectangle of a feature leaves it.
     pub fn detect(
         &self,
         image: &GrayImage,
         scale_factor: f32,
-        _min_neighbors: u32,
+        min_neighbors: u32,
     ) -> Result<Vec<Rect>> {
         // Any other factor never leaves the first scale.
         if !(scale_factor > 1.0) {
@@ -149,221 +129,223 @@ impl HaarCascade {
                 "haar cascade scale_factor must be greater than 1, got {scale_factor}"
             )));
         }
+        self.validate()?;
 
-        // 1. Compute integral image and squared integral image
-        let integral = compute_integral_image(image)?;
-        let sq_integral = compute_squared_integral_image(image);
+        let sums = IntegralImage::new(image, u64::from);
+        let squares = IntegralImage::new(image, |v| u64::from(v) * u64::from(v));
 
-        let mut detections = Vec::new();
+        let mut hits = Vec::new();
         let (img_w, img_h) = image.dimensions();
 
         let mut scale = 1.0f32;
         while (scale * self.size.0 as f32) <= img_w as f32
             && (scale * self.size.1 as f32) <= img_h as f32
         {
-            let win_w = (self.size.0 as f32 * scale) as u32;
-            let win_h = (self.size.1 as f32 * scale) as u32;
-            let step = (scale * 2.0).max(1.0) as u32;
+            let window = ScaledWindow::new(self, scale);
+            let step = (scale * 2.0) as u32;
 
             // The last valid position is `img - win`, where the window's
             // right/bottom edge is flush with the image edge. An exclusive
             // `0..img - win` never evaluates it, so an object ending exactly
             // at the frame border is invisible. The loop condition above
             // guarantees `win <= img`, so the inclusive bound is non-negative.
-            for y in (0..=img_h - win_h).step_by(step as usize) {
-                for x in (0..=img_w - win_w).step_by(step as usize) {
-                    if self.evaluate_window(&integral, &sq_integral, x, y, win_w, win_h, scale)? {
-                        detections.push(Rect::new(x as f32, y as f32, win_w as f32, win_h as f32));
-                    }
-                }
-            }
+            let (win_w, win_h) = window.size;
+            let rows = (img_h - win_h) / step + 1;
+            let found: Vec<Rect> = (0..rows)
+                .into_par_iter()
+                .flat_map_iter(|row| {
+                    let (window, sums, squares) = (&window, &sums, &squares);
+                    let y = row * step;
+                    (0..=img_w - win_w)
+                        .step_by(step as usize)
+                        .filter(move |&x| self.accepts(window, sums, squares, x, y))
+                        .map(move |x| Rect::new(x as f32, y as f32, win_w as f32, win_h as f32))
+                })
+                .collect();
+            hits.extend(found);
             scale *= scale_factor;
         }
 
-        // 2. Group detections (min_neighbors) - simplified
-        Ok(detections)
+        Ok(group_rectangles(&hits, min_neighbors as usize, GROUP_EPS)
+            .into_iter()
+            .map(|(rect, _)| rect)
+            .collect())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn evaluate_window(
+    fn validate(&self) -> Result<()> {
+        let (w, h) = self.size;
+        if w < 3 || h < 3 {
+            return Err(Error::InvalidInput(format!(
+                "haar cascade window must be at least 3x3 pixels, got {w}x{h}"
+            )));
+        }
+        let mut rects = self
+            .stages
+            .iter()
+            .flat_map(|stage| &stage.features)
+            .flat_map(|feature| &feature.rects);
+        let inside = |start: f32, length: f32, size: u32| {
+            start >= 0.0 && length >= 0.0 && start + length <= size as f32
+        };
+        match rects.find(|(r, _)| !(inside(r.x, r.w, w) && inside(r.y, r.h, h))) {
+            Some((r, _)) => Err(Error::InvalidInput(format!(
+                "haar cascade feature rectangle {r:?} leaves the {w}x{h} window"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the window at `(x, y)` passes every stage.
+    fn accepts(
         &self,
-        integral: &IntegralImage,
-        sq_integral: &SquaredIntegralImage,
+        window: &ScaledWindow,
+        sums: &IntegralImage,
+        squares: &IntegralImage,
         x: u32,
         y: u32,
-        win_w: u32,
-        win_h: u32,
-        scale: f32,
-    ) -> Result<bool> {
-        // Compute window variance for normalization
-        let area = (win_w * win_h) as f64;
-        let win_sum = get_rect_sum(integral, x, y, win_w, win_h)? as f64;
-        let win_sq_sum = sq_integral.get_rect_sum(x, y, win_w, win_h) as f64;
-        let mean = win_sum / area;
-        let variance = (win_sq_sum / area - mean * mean).max(0.0);
-        let std_dev = variance.sqrt().max(1.0);
+    ) -> bool {
+        let pixels = f64::from(window.inner.w * window.inner.h);
+        let mean = window.inner.sum(sums, x, y) as f64 / pixels;
+        let variance = window.inner.sum(squares, x, y) as f64 / pixels - mean * mean;
+        if variance <= MIN_STD_DEV * MIN_STD_DEV {
+            return false;
+        }
+        // Responses are in units of the unscaled window, and so is the area.
+        let area = f64::from((self.size.0 - 2) * (self.size.1 - 2));
+        let to_response = 1.0 / (area * variance.sqrt());
 
-        for stage in &self.stages {
+        let mut rects = window.rects.as_slice();
+        self.stages.iter().all(|stage| {
             let mut stage_sum = 0.0f32;
             for feature in &stage.features {
-                let feature_sum = feature.evaluate(integral, x, y, scale)?;
-                // Normalize feature response by window variance
-                let normalized = feature_sum / std_dev as f32;
-                // Viola-Jones compares the variance-normalized response
-                // against the trained threshold directly; an extra scale^2
-                // factor made every decision scale-dependent. `evaluate`
-                // already gives the response of the unscaled window.
-                stage_sum += if normalized < feature.threshold {
+                let (own, rest) = rects.split_at(feature.rects.len());
+                rects = rest;
+                let response = feature_sum(own, sums, x, y) * to_response;
+                stage_sum += if response < f64::from(feature.threshold) {
                     feature.left_val
                 } else {
                     feature.right_val
                 };
             }
-            if stage_sum < stage.threshold {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+            stage_sum >= stage.threshold
+        })
     }
 }
 
-impl HaarFeature {
-    /// Response at window `(ox, oy)` in the units of the unscaled window.
+/// The weighted sum of a feature's rectangles in the window at `(x, y)`.
+fn feature_sum(rects: &[(PixelRect, f64)], sums: &IntegralImage, x: u32, y: u32) -> f64 {
+    rects
+        .iter()
+        .map(|(r, weight)| r.sum(sums, x, y) as f64 * weight)
+        .sum()
+}
+
+/// The cascade's window and rectangles at one scale, in whole pixels.
+struct ScaledWindow {
+    size: (u32, u32),
+    /// The window without its outermost pixels, for the contrast.
+    inner: PixelRect,
+    /// The rectangles of all features, in the order of the stages, with their
+    /// weights.
     ///
     /// The thresholds were trained at scale 1, where a rectangle covers
     /// `r.w * r.h` pixels. A scaled rectangle covers `scale^2` times as many,
-    /// and not exactly, because its sides are cut to whole pixels. Each sum is
-    /// therefore brought back to the trained area. That is OpenCV's
+    /// and not exactly, because its sides are cut to whole pixels. Each weight
+    /// therefore brings the sum back to the trained area. That is OpenCV's
     /// `weight / area` scaling, and it keeps a feature whose weights cancel at
     /// zero on a flat patch at every scale.
-    fn evaluate(&self, integral: &IntegralImage, ox: u32, oy: u32, scale: f32) -> Result<f32> {
-        let mut sum = 0.0f32;
-        for (r, weight) in &self.rects {
-            let rx = ox + (r.x * scale) as u32;
-            let ry = oy + (r.y * scale) as u32;
-            let rw = (r.w * scale) as u32;
-            let rh = (r.h * scale) as u32;
+    rects: Vec<(PixelRect, f64)>,
+}
 
-            let area = rw as f32 * rh as f32;
-            if area == 0.0 {
-                continue;
+impl ScaledWindow {
+    fn new(cascade: &HaarCascade, scale: f32) -> Self {
+        let size = (
+            (cascade.size.0 as f32 * scale) as u32,
+            (cascade.size.1 as f32 * scale) as u32,
+        );
+        // Rounding must not push a rectangle out of the window.
+        let cut = |x: f32, y: f32, w: f32, h: f32| {
+            let (x, y) = (
+                ((x * scale) as u32).min(size.0),
+                ((y * scale) as u32).min(size.1),
+            );
+            PixelRect {
+                x,
+                y,
+                w: ((w * scale) as u32).min(size.0 - x),
+                h: ((h * scale) as u32).min(size.1 - y),
             }
-            let to_trained_area = (r.w * r.h) / area;
-            sum += get_rect_sum(integral, rx, ry, rw, rh)? as f32 * weight * to_trained_area;
-        }
-        Ok(sum)
+        };
+        let rects = cascade
+            .stages
+            .iter()
+            .flat_map(|stage| &stage.features)
+            .flat_map(|feature| &feature.rects)
+            .map(|(r, weight)| {
+                let scaled = cut(r.x, r.y, r.w, r.h);
+                let pixels = f64::from(scaled.w) * f64::from(scaled.h);
+                let trained = f64::from(r.w) * f64::from(r.h);
+                let to_trained_area = if pixels > 0.0 { trained / pixels } else { 0.0 };
+                (scaled, f64::from(*weight) * to_trained_area)
+            })
+            .collect();
+        let inner = cut(
+            1.0,
+            1.0,
+            (cascade.size.0 - 2) as f32,
+            (cascade.size.1 - 2) as f32,
+        );
+        Self { size, inner, rects }
     }
 }
 
-/// Compute 2D cumulative sum (integral) image for O(1) rectangular region queries
-///
-/// The integral image `I(x,y)` equals the sum of all pixels in rectangle from
-/// (0,0) to (x,y). Any rectangular region sum can then be computed in O(1) time
-/// using three lookups: `I(x1,y1) + I(x0,y0) - I(x1,y0) - I(x0,y1)`.
-///
-/// # Arguments
-///
-/// * `src` - Input grayscale image
-///
-/// # Returns
-///
-/// * `Ok(Tensor<u64>)` - Integral image with dimensions (1, h+1, w+1)
-///   - Extra row/column at index 0 for boundary handling
-/// * `Err(MemoryError)` - If tensor allocation fails
-///
-/// # Algorithm
-///
-/// Uses 2D prefix sum: `I[y][x] = I[y-1][x] + I[y][x-1] - I[y-1][x-1] + pixel[y][x]`
-fn compute_integral_image(src: &GrayImage) -> Result<IntegralImage> {
-    let (w, h) = src.dimensions();
-    // u64: pixel sums reach 255*W*H, overflowing u32 past ~17 Mpx.
-    let mut integral = vec![0u64; (w as usize + 1) * (h as usize + 1)];
-    let src_raw = src.as_raw();
-
-    for y in 0..h as usize {
-        let mut row_sum = 0u64;
-        for x in 0..w as usize {
-            row_sum += src_raw[y * w as usize + x] as u64;
-            let idx = (y + 1) * (w as usize + 1) + (x + 1);
-            integral[idx] = integral[idx - (w as usize + 1)] + row_sum;
-        }
-    }
-
-    // Plain struct: cv_core's DataType has no u64 variant, so the integral
-    // image cannot live in a Tensor (same pattern as SquaredIntegralImage).
-    Ok(IntegralImage {
-        data: integral,
-        width: w as usize + 1,
-    })
+/// A rectangle of whole pixels, relative to a window.
+struct PixelRect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
 }
 
+impl PixelRect {
+    /// Sum over the rectangle in the window at `(x, y)`, in O(1).
+    fn sum(&self, integral: &IntegralImage, x: u32, y: u32) -> u64 {
+        integral.rect_sum(x + self.x, y + self.y, self.w, self.h)
+    }
+}
+
+/// Integral image `I` with an extra zero row and column: `I(x, y)` is the sum
+/// of all values above and to the left of `(x, y)`. `u64`, because sums of
+/// pixels overflow `u32` past about 17 megapixels.
 struct IntegralImage {
     data: Vec<u64>,
     width: usize, // src_width + 1
 }
 
 impl IntegralImage {
-    fn get_rect_sum(&self, x: u32, y: u32, w: u32, h: u32) -> Result<u64> {
-        let x0 = x as usize;
-        let y0 = y as usize;
-        let x1 = (x + w) as usize;
-        let y1 = (y + h) as usize;
-        let iw = self.width;
-        Ok(self.data[y1 * iw + x1] + self.data[y0 * iw + x0]
-            - self.data[y1 * iw + x0]
-            - self.data[y0 * iw + x1])
-    }
-}
-
-/// Compute squared integral image for variance normalization
-fn compute_squared_integral_image(src: &GrayImage) -> SquaredIntegralImage {
-    let (w, h) = src.dimensions();
-    let iw = w as usize + 1;
-    let mut data = vec![0u64; iw * (h as usize + 1)];
-    let src_raw = src.as_raw();
-
-    for y in 0..h as usize {
-        let mut row_sum = 0u64;
-        for x in 0..w as usize {
-            let val = src_raw[y * w as usize + x] as u64;
-            row_sum += val * val;
-            let idx = (y + 1) * iw + (x + 1);
-            data[idx] = data[idx - iw] + row_sum;
+    fn new(src: &GrayImage, value: impl Fn(u8) -> u64) -> Self {
+        let (w, h) = (src.width() as usize, src.height() as usize);
+        let width = w + 1;
+        let mut data = vec![0u64; width * (h + 1)];
+        for (y, row) in src.as_raw().chunks_exact(w.max(1)).enumerate() {
+            let (above, below) = data.split_at_mut((y + 1) * width);
+            let above = &above[y * width..];
+            let mut row_sum = 0;
+            for (x, &v) in row.iter().enumerate() {
+                row_sum += value(v);
+                below[x + 1] = above[x + 1] + row_sum;
+            }
         }
+        Self { data, width }
     }
 
-    SquaredIntegralImage { data, width: iw }
-}
-
-impl SquaredIntegralImage {
-    fn get_rect_sum(&self, x: u32, y: u32, w: u32, h: u32) -> u64 {
-        let x0 = x as usize;
-        let y0 = y as usize;
-        let x1 = (x + w) as usize;
-        let y1 = (y + h) as usize;
-        let iw = self.width;
-        self.data[y1 * iw + x1] + self.data[y0 * iw + x0]
-            - self.data[y1 * iw + x0]
-            - self.data[y0 * iw + x1]
+    fn rect_sum(&self, x: u32, y: u32, w: u32, h: u32) -> u64 {
+        let (x0, y0) = (x as usize, y as usize);
+        let (x1, y1) = (x0 + w as usize, y0 + h as usize);
+        let at = |x: usize, y: usize| self.data[y * self.width + x];
+        at(x1, y1) + at(x0, y0) - at(x0, y1) - at(x1, y0)
     }
 }
 
-/// Compute sum of pixels in axis-aligned rectangle using integral image
-///
-/// Efficiently computes rectangular region sum in O(1) time using
-/// precomputed integral image with four lookups.
-///
-/// # Arguments
-///
-/// * `integral` - Precomputed integral image
-/// * `x`, `y` - Top-left corner in original image coordinates
-/// * `w`, `h` - Rectangle width and height
-///
-/// # Returns
-///
-/// Sum of all pixel values in the specified rectangle
-fn get_rect_sum(integral: &IntegralImage, x: u32, y: u32, w: u32, h: u32) -> Result<u64> {
-    integral.get_rect_sum(x, y, w, h)
-}
 #[cfg(test)]
 mod haar_test;
