@@ -147,6 +147,24 @@ fn large_boxes_have_no_rounding_errors() {
     }
 }
 
+/// The buffer of an image may be longer than its pixels.
+#[test]
+fn bytes_after_the_pixels_are_ignored() {
+    let img = noise(20, 70, 9);
+    let mut bytes = img.as_raw().clone();
+    bytes.extend([255; 90]);
+    let long = GrayImage::from_raw(20, 70, bytes).unwrap();
+    for size in [0, 1, 3, 13, 40, 4097] {
+        let want = box_blur_ctx(&img, size, &cpu_runner());
+        assert_eq!(box_blur_ctx(&long, size, &cpu_runner()), want, "{size}");
+        // The same for the output, whose further bytes stay as they are.
+        let mut out = long.clone();
+        box_blur_cpu_with_border_into(&long, &mut out, size, BorderMode::Reflect101);
+        assert_eq!(out.as_raw()[..1400], want.as_raw()[..], "{size}");
+        assert_eq!(out.as_raw()[1400..], [255; 90], "{size}");
+    }
+}
+
 #[test]
 fn channels_are_averaged_apart() {
     let planes = [1, 2, 3].map(|seed| noise(43, 70, seed));

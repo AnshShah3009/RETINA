@@ -205,7 +205,7 @@ fn average_area<T: WindowSum, const C: usize>(
     columns: &Coverage,
     rows: &Coverage,
 ) {
-    let src_row = src.len() / rows.starts[rows.starts.len() - 1].0;
+    let src_row = columns.starts[columns.starts.len() - 1].0 * C;
     let dst_row = (columns.starts.len() - 1) * C;
     let weight = u64::from(columns.total) * u64::from(rows.total);
     dst.par_chunks_mut(dst_row).enumerate().for_each_init(

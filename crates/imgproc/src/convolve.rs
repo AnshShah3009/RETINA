@@ -765,7 +765,10 @@ fn box_blur_cpu_on<P: Pixel<Subpixel = u8>>(
         return;
     }
     let channels = usize::from(P::CHANNEL_COUNT);
+    // The buffer of an image may be longer than its pixels.
+    let len = width * height * channels;
     let (src, out): (&[u8], &mut [u8]) = (image, out);
+    let (src, out) = (&src[..len], &mut out[..len]);
     match size {
         0 => out.fill(0),
         1 => out.copy_from_slice(src),

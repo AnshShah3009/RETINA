@@ -54,8 +54,10 @@
 
 #![forbid(unsafe_code)]
 
-use cv_imgproc::resize::{Interpolation, resize, resize_rgb};
+use cv_imgproc::resize::{Interpolation, resize, resize_ctx, resize_rgb};
+use cv_runtime::orchestrator::ResourceGroup;
 use image::{GrayImage, Luma, Rgb, RgbImage};
+use std::sync::{Arc, OnceLock};
 
 /// `half-pixel`: output pixel `x` samples source `(x + 0.5)·w/nw − 0.5`.
 fn half_pixel(x: usize, w: usize, nw: usize) -> f64 {
@@ -242,13 +244,43 @@ fn rgb_channels_are_resized_like_gray_images() {
     }
 }
 
+/// `resize` on a group without a GPU.
 fn resize_on_cpu(img: &GrayImage, w: u32, h: u32, interpolation: Interpolation) -> GrayImage {
-    // RGB images are always resized on the CPU.
-    let rgb = RgbImage::from_fn(img.width(), img.height(), |x, y| {
-        Rgb([0, img.get_pixel(x, y)[0], 255])
+    static GROUP: OnceLock<Arc<ResourceGroup>> = OnceLock::new();
+    let group = GROUP.get_or_init(|| {
+        let cpu = cv_runtime::registry().unwrap().default_cpu().id();
+        let policy = cv_runtime::GroupPolicy::default();
+        cv_runtime::scheduler()
+            .unwrap()
+            .create_group_with_device("cpu_resize", 2, None, policy, cpu)
+            .unwrap()
     });
-    let out = resize_rgb(&rgb, w, h, interpolation);
-    channel(&out, 1)
+    resize_ctx(img, w, h, interpolation, group)
+}
+
+/// The buffer of an image may be longer than its pixels.
+#[test]
+fn bytes_after_the_pixels_are_ignored() {
+    let (w, h) = (12, 9);
+    let gray = channel(&noise(w, h), 0);
+    let mut bytes = gray.as_raw().clone();
+    bytes.extend([255; 40]);
+    let long = GrayImage::from_raw(w, h, bytes).unwrap();
+    for interpolation in [
+        Interpolation::Nearest,
+        Interpolation::Linear,
+        Interpolation::Cubic,
+        Interpolation::Lanczos,
+        Interpolation::Area,
+    ] {
+        for (nw, nh) in [(6, 3), (5, 7), (20, 30)] {
+            assert_eq!(
+                resize_on_cpu(&long, nw, nh, interpolation),
+                resize_on_cpu(&gray, nw, nh, interpolation),
+                "{interpolation:?} to {nw}x{nh}"
+            );
+        }
+    }
 }
 
 /// The definition of `Interpolation::Area`, by integers: overlaps in units of
