@@ -36,6 +36,7 @@ cv-rendering = { workspace = true }
 cv-runtime = { workspace = true }
 cv-sfm = { workspace = true }
 cv-slam = { workspace = true }
+cv-video = { workspace = true }
 cv-videoio = { workspace = true }
 cv-dnn = { workspace = true }
 cv-objdetect = { workspace = true }

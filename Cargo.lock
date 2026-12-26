@@ -2094,6 +2094,7 @@ dependencies = [
  "cv-sfm",
  "cv-signal",
  "cv-slam",
+ "cv-video",
  "cv-videoio",
  "image",
  "nalgebra",
