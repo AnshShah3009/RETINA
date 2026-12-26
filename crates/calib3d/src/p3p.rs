@@ -56,8 +56,29 @@ fn frame(p: &[Vector3<f64>; 3]) -> Matrix3<f64> {
 
 /// The distances of the corners from the camera, up to a common factor.
 fn distance_ratios(squares: &[f64; 3], rays: &[Vector3<f64>; 3]) -> Vec<Vector3<f64>> {
-    // The square of side `(i, j)` as a quadratic form in the distances.
-    let [ab, ac, bc] = SIDES.map(|(i, j)| {
+    let mut order = [0, 1, 2];
+    order.sort_by(|&x, &y| squares[x].total_cmp(&squares[y]));
+    let [shortest, middle, longest] = order;
+
+    // The ends of a short side are almost equally far away, and the difference
+    // `d[j] - d[i]`, in units of the side, takes the place of `d[j]`. So the
+    // coefficients below keep their digits however short the side is.
+    let (i, j) = SIDES[shortest];
+    let short = squares[shortest].sqrt();
+    let mut unit = Matrix3::identity();
+    unit[(j, i)] = 1.0;
+    unit[(j, j)] = short;
+
+    // The squares of the sides as quadratic forms, the first one divided by its
+    // value. Its cosine is close to one, which `half` avoids.
+    let half = (rays[i] - rays[j]).norm_squared() / 2.0;
+    let mut first = Matrix3::zeros();
+    first[(i, i)] = 2.0 * half / squares[shortest];
+    first[(i, j)] = half / short;
+    first[(j, i)] = first[(i, j)];
+    first[(j, j)] = 1.0;
+    let [middle_form, longest_form] = [middle, longest].map(|side| {
+        let (i, j) = SIDES[side];
         let mut m = Matrix3::zeros();
         m[(i, i)] = 1.0;
         m[(j, j)] = 1.0;
@@ -65,8 +86,10 @@ fn distance_ratios(squares: &[f64; 3], rays: &[Vector3<f64>; 3]) -> Vec<Vector3<
         m[(j, i)] = m[(i, j)];
         m
     });
-    let first = ab * squares[1] - ac * squares[0];
-    let second = ab * squares[2] - bc * squares[0];
+    // The square of the longest side is one, so these two have no constant.
+    let first = first - unit.transpose() * longest_form * unit;
+    let second = middle_form - longest_form * squares[middle];
+    let second = unit.transpose() * second * unit / short;
 
     // det(first + x second) = 0.
     let [a, b] = degenerate_member([
@@ -84,6 +107,7 @@ fn distance_ratios(squares: &[f64; 3], rays: &[Vector3<f64>; 3]) -> Vec<Vector3<
         .iter()
         .filter_map(|line| intersections(line, &conic))
         .flatten()
+        .map(|point| unit * point)
         .collect()
 }
 
@@ -145,8 +169,9 @@ fn intersections(line: &Vector3<f64>, conic: &Matrix3<f64>) -> Option<[Vector3<f
         v.dot(&(conic * v)),
     );
     let square = b * b - a * c;
-    // Rounding must not lose two solutions that coincide.
-    if square < -1e-12 * (b * b + (a * c).abs()) {
+    // Rounding must not lose two solutions that coincide. `distances` refuses
+    // what is none.
+    if square < -1e-6 * (b * b + (a * c).abs()) {
         return None;
     }
     let q = -(b + square.max(0.0).sqrt().copysign(b));
@@ -162,8 +187,10 @@ fn distances(
     rays: &[Vector3<f64>; 3],
 ) -> Option<Vector3<f64>> {
     let sides = |d: &Vector3<f64>| SIDES.map(|(i, j)| rays[i] * d[i] - rays[j] * d[j]);
-    let excess =
-        |sides: &[Vector3<f64>; 3]| Vector3::from_fn(|k, _| sides[k].norm_squared() - squares[k]);
+    // Relative to each side, or a short one would hardly count.
+    let excess = |sides: &[Vector3<f64>; 3]| {
+        Vector3::from_fn(|k, _| sides[k].norm_squared() / squares[k] - 1.0)
+    };
     let size: f64 = sides(&ratios).iter().map(|s| s.norm_squared()).sum();
     let mut d = ratios
         * (squares.iter().sum::<f64>() / size)
@@ -171,12 +198,12 @@ fn distances(
             .copysign(ratios.sum());
     let mut now = sides(&d);
     let mut error = excess(&now);
-    // Newton's method.
-    for _ in 0..5 {
+    // Newton's method. It only halves the way to two solutions that coincide.
+    for _ in 0..30 {
         let mut slope = Matrix3::zeros();
         for (k, (i, j)) in SIDES.into_iter().enumerate() {
-            slope[(k, i)] = 2.0 * rays[i].dot(&now[k]);
-            slope[(k, j)] = -2.0 * rays[j].dot(&now[k]);
+            slope[(k, i)] = 2.0 * rays[i].dot(&now[k]) / squares[k];
+            slope[(k, j)] = -2.0 * rays[j].dot(&now[k]) / squares[k];
         }
         let Some(inverse) = slope.try_inverse() else {
             break;
@@ -189,5 +216,8 @@ fn distances(
         }
         (d, now, error) = (next, next_sides, next_error);
     }
-    (d.min() > 0.0 && error.norm() < 1e-9).then_some(d)
+    // What rounding the distances does to the shortest side comes on top. Rays
+    // that are equal lead to distances without a limit, which are no solution.
+    let rounding = 1e-14 * d.norm() / squares.iter().copied().fold(1.0, f64::min).sqrt();
+    (d.min() > 0.0 && error.norm() < 1e-9 + rounding.min(1e-6)).then_some(d)
 }

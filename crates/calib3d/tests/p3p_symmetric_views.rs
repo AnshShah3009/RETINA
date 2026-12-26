@@ -139,8 +139,11 @@ fn every_triangle_of_a_board_seen_straight_on_finds_the_pose() {
                 let error = error(&object, &pose);
                 // Where the camera stands over the circumcircle of the
                 // triangle, two solutions coincide, and the pose is only as
-                // good as the square root of the rounding errors.
-                if error < 1e-5 {
+                // good as the square root of the rounding errors. Over three
+                // places of this circle there are three (the second derivative
+                // along the null vector of the equations is zero too), which
+                // leaves the cube root of 1e-15.
+                if error < 5e-5 {
                     solved += 1;
                 } else {
                     lost.push(([a, b, c], error));
@@ -171,6 +174,33 @@ fn random_triangles_find_the_pose() {
             lost += usize::from(error(&object, &pose) > 1e-6 * depth);
         }
         assert_eq!(lost, 0, "depth {depth}, of 3000");
+    }
+}
+
+/// Two points close together leave the pose well defined, but the equation of
+/// their distance is almost lost next to the other two. `cv2.solveP3P` 5.1 loses
+/// 4 of 20000 poses with `SOLVEPNP_P3P` at a side of 1e-3, and `SOLVEPNP_AP3P`
+/// none.
+#[test]
+fn a_triangle_with_a_short_side_finds_its_pose() {
+    let mut rng = Lcg(17);
+    for short in [1e-1, 1e-2, 1e-3, 1e-4, 1e-5] {
+        for order in ORDERS {
+            let mut lost = 0;
+            for _ in 0..2000 {
+                let (p, q) = (rng.vector(1.0), rng.vector(1.0));
+                // Away from the line `p q`, or no pose could be told.
+                let across = (p - q).cross(&rng.vector(1.0)).normalize();
+                let corners = [p, p + (across + rng.vector(0.5)) * short, q];
+                let object = order.map(|i| corners[i]);
+                let pose = Pose::new(
+                    Rotation3::new(rng.vector(2.0)).into_inner(),
+                    Vector3::new(0.1, -0.2, 4.0),
+                );
+                lost += usize::from(error(&object, &pose) > 1e-3);
+            }
+            assert_eq!(lost, 0, "side {short}, order {order:?}, of 2000");
+        }
     }
 }
 
