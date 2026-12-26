@@ -4,6 +4,7 @@
 //! This crate provides rendering and novel view synthesis algorithms:
 //! - 3D Gaussian Splatting
 //! - Differentiable rasterization
+//! - Training splats from a COLMAP reconstruction, and meshes from splats
 //! - Triangle meshes to depth and colour images
 //! - Future: NeRF, neural rendering methods
 

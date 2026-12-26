@@ -24,7 +24,6 @@ const LAYERS: &[(&str, u8)] = &[
     ("cv-io", 1),
     ("cv-math", 1),
     ("cv-eval", 1),
-    ("cv-rendering", 1),
     ("cv-videoio", 1),
     ("cv-viewer", 1),
     // L2 numerics
@@ -38,12 +37,13 @@ const LAYERS: &[(&str, u8)] = &[
     // L4 domain: images and 3-D data
     ("cv-imgproc", 4),
     ("cv-3d", 4),
-    // L5 domain: geometry, features, registration, photography
+    // L5 domain: geometry, features, registration, photography, rendering
     ("cv-calib3d", 5),
     ("cv-features", 5),
     ("cv-registration", 5),
     ("cv-dnn", 5),
     ("cv-photo", 5),
+    ("cv-rendering", 5),
     // L6 domain built on features and geometry
     ("cv-objdetect", 6),
     ("cv-cli", 6),

@@ -22,6 +22,9 @@
 //! - [`rasterize::GaussianRasterizer`]: Forward rendering pipeline
 //! - [`differentiable::DifferentiableRasterizer`]: Differentiable rendering for training
 //! - [`optimize::GaussianOptimizer`]: Training optimizer with densification/pruning
+//! - [`scene::SplatScene`]: Photographs with cameras, read from a COLMAP folder
+//! - [`train::train_scene`]: Training on many photographs, with a quality report
+//! - [`surface::mesh_from_splats`]: A triangle mesh of a trained scene
 //!
 //! ## Example
 //!
@@ -57,6 +60,10 @@ pub mod differentiable;
 pub mod io;
 pub mod optimize;
 pub mod rasterize;
+pub mod scene;
+#[cfg(feature = "tsdf")]
+pub mod surface;
+pub mod train;
 pub mod types;
 
 pub use differentiable::DifferentiableRasterizer;
@@ -66,4 +73,10 @@ pub use optimize::{
     TrainingStatus,
 };
 pub use rasterize::{Camera, GaussianRasterizer, RasterizationResult};
+pub use scene::{ColmapSceneOptions, SplatScene, View};
+#[cfg(feature = "tsdf")]
+pub use surface::{SplatMeshOptions, mesh_from_splats};
+pub use train::{
+    SceneTrainer, SceneTrainingConfig, SceneTrainingReport, ViewScore, score_views, train_scene,
+};
 pub use types::{Gaussian, GaussianCloud, ProjectedGaussian, SphericalHarmonics};
