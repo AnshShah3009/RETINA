@@ -63,8 +63,9 @@ trait Problem<const M: usize>: Clone + Sync {
     /// Sum of squared pixel errors of one view.
     fn cost(&self, view: usize) -> f64;
     fn equations(&self, view: usize) -> View<M>;
-    /// Whether a lens turns back between the points that it shows.
-    fn folds(&self) -> bool;
+    /// Whether every lens rises by more than `slope` between its points, see
+    /// [`LensModel::rises_within`].
+    fn rises(&self, slope: f64) -> bool;
     /// The problem after subtracting a step.
     fn moved(&self, shared: &DVector<f64>, poses: &[Vector6<f64>]) -> Self;
 }
@@ -270,8 +271,9 @@ impl<L: LensModel> Problem<MAX_CAMERA> for Single<'_, L> {
         out
     }
 
-    fn folds(&self) -> bool {
-        lens_folds(&self.eye.lens, self.seen.object, |view| self.poses[view])
+    fn rises(&self, slope: f64) -> bool {
+        let radius = farthest(self.seen.object, |view| self.poses[view]);
+        self.eye.lens.rises_within(radius, slope)
     }
 
     fn moved(&self, shared: &DVector<f64>, poses: &[Vector6<f64>]) -> Self {
@@ -283,13 +285,9 @@ impl<L: LensModel> Problem<MAX_CAMERA> for Single<'_, L> {
     }
 }
 
-/// Whether the lens turns back closer to the axis than the farthest point of
-/// the views, whose poses are `pose`.
-pub(crate) fn lens_folds<L: LensModel>(
-    lens: &L,
-    object: &[Vec<Point3<f64>>],
-    pose: impl Fn(usize) -> Pose,
-) -> bool {
+/// The largest distance from the axis of the points of the views, whose poses
+/// are `pose`, at depth one.
+fn farthest(object: &[Vec<Point3<f64>>], pose: impl Fn(usize) -> Pose) -> f64 {
     let mut farthest = 0.0f64;
     for (view, points) in object.iter().enumerate() {
         let pose = pose(view);
@@ -301,7 +299,7 @@ pub(crate) fn lens_folds<L: LensModel>(
             }
         }
     }
-    lens.folds_within(farthest.sqrt())
+    farthest.sqrt()
 }
 
 fn view_cost<L: LensModel>(eye: &Eye<L>, pose: &Pose, seen: Views, view: usize) -> f64 {
@@ -401,13 +399,14 @@ impl<L: LensModel> Problem<MAX_PAIR> for Double<'_, L> {
         out
     }
 
-    fn folds(&self) -> bool {
+    fn rises(&self, slope: f64) -> bool {
         let Pair { left, right, .. } = &self.pair;
-        let poses = &self.pair.poses;
-        lens_folds(&left.lens, self.seen[0].object, |view| poses[view])
-            || lens_folds(&right.lens, self.seen[1].object, |view| {
-                self.pair.right_from_left.compose(&poses[view])
-            })
+        let from_board = &self.pair.poses;
+        let left_radius = farthest(self.seen[0].object, |view| from_board[view]);
+        let right_radius = farthest(self.seen[1].object, |view| {
+            self.pair.right_from_left.compose(&from_board[view])
+        });
+        left.lens.rises_within(left_radius, slope) && right.lens.rises_within(right_radius, slope)
     }
 
     fn moved(&self, shared: &DVector<f64>, poses: &[Vector6<f64>]) -> Self {
@@ -428,7 +427,7 @@ impl<L: LensModel> Problem<MAX_PAIR> for Double<'_, L> {
 
 /// Minimises the reprojection error from `start` with Levenberg-Marquardt.
 /// Never returns a camera that fits worse than `start`, nor one whose lens
-/// turns back between the points unless that of `start` does.
+/// turns back between the points, or nearly so, unless that of `start` does.
 ///
 /// The number of poses and of views, and of points in each view, must agree.
 pub(crate) fn minimize<L: LensModel>(
@@ -497,14 +496,26 @@ fn total_cost<const M: usize>(problem: &impl Problem<M>) -> f64 {
 /// with a pole between the points; then the way down is walked again without
 /// the steps to such lenses.
 fn solve<const M: usize, P: Problem<M>>(start: P, max_iters: usize) -> P {
-    let found = descend(start.clone(), max_iters, true);
-    if !found.folds() || start.folds() {
+    // The second way often ends at the limit. At zero the lens would stand
+    // still at some radius, and the inverse would be useless around it. The
+    // smaller limit is for starts that ended at the larger one before.
+    const SLOPES: [f64; 2] = [0.02, 0.01];
+    let found = descend(start.clone(), max_iters, None);
+    if found.rises(SLOPES[0]) {
         return found;
     }
-    descend(start, max_iters, false)
+    match SLOPES.into_iter().find(|&slope| start.rises(slope)) {
+        Some(slope) => descend(start, max_iters, Some(slope)),
+        None => found,
+    }
 }
 
-fn descend<const M: usize, P: Problem<M>>(mut problem: P, max_iters: usize, may_fold: bool) -> P {
+/// `least` is the smallest slope of a lens that a step may lead to.
+fn descend<const M: usize, P: Problem<M>>(
+    mut problem: P,
+    max_iters: usize,
+    least: Option<f64>,
+) -> P {
     let n = problem.free();
     let mut cost = total_cost(&problem);
     // Nielsen's damping: a step as good as predicted divides it by up to
@@ -531,7 +542,7 @@ fn descend<const M: usize, P: Problem<M>>(mut problem: P, max_iters: usize, may_
         let next = problem.moved(&step.shared, &step.poses);
         let next_cost = total_cost(&next);
         let converged = step.size <= 1e-20 * cost;
-        if next_cost < cost && (may_fold || !next.folds()) {
+        if next_cost < cost && least.is_none_or(|slope| next.rises(slope)) {
             let gain = (cost - next_cost) / step.predicted;
             problem = next;
             cost = next_cost;

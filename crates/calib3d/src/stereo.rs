@@ -122,16 +122,7 @@ pub fn stereo_calibrate_lens<L: LensModel>(
     right: (&CameraIntrinsics, &L),
     refine_cameras: bool,
 ) -> Result<StereoCalibrationResult<L>> {
-    let views = object_points.len();
     let least = if refine_cameras { 3 } else { 1 };
-    if views < least || left_image_points.len() != views || right_image_points.len() != views {
-        return Err(Error::InvalidInput(format!(
-            "stereo_calibrate_lens needs the same views, at least {least}, from both cameras; \
-             got {views}, {} and {}",
-            left_image_points.len(),
-            right_image_points.len()
-        )));
-    }
     check_views(object_points, left_image_points, least)?;
     check_views(object_points, right_image_points, least)?;
 

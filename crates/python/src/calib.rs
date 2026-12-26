@@ -342,9 +342,9 @@ pub fn coefficient_count(rational: bool, thin_prism: bool, tilted: bool) -> usiz
 ///     5 of them, or 8, 12 or 14 with the rational, thin-prism or tilted model or if
 ///     `dist_coeffs` has more; the
 ///     pattern-to-camera transform of each view, (V, 4, 4) float64; and the root mean square
-///     of the distances between seen and projected points, in pixels. With more than 5
-///     coefficients the error can be larger than OpenCV's, which accepts lenses that no pixel
-///     can be undistorted through.
+///     of the distances between seen and projected points, in pixels. The error can be larger
+///     than OpenCV's, which also accepts lenses with a pole or a fold between the points, beyond
+///     which no pixel can be undistorted.
 ///
 /// Example:
 ///     >>> import numpy as np

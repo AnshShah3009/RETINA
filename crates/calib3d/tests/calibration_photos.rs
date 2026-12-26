@@ -119,12 +119,68 @@ fn every_lens_can_be_inverted() {
             let ours = calibrate_camera_extended(&boards, &views, SIZE, options).unwrap();
             assert!(ours.rms_reprojection_error < smaller, "{side}: {ours:?}");
             smaller = ours.rms_reprojection_error;
-            for view in &views {
-                let ideal = undistort_points(view, &ours.intrinsics, &ours.distortion).unwrap();
-                // Neighbours stay in order along the rows of the board.
-                for (a, b) in view.windows(2).zip(ideal.windows(2)) {
-                    assert!((a[1] - a[0]).dot(&(b[1] - b[0])) > 0.0, "{side}: {ours:?}");
-                }
+            assert_inverts(&views, &ours);
+        }
+    }
+}
+
+/// The lens rises up to the farthest point of the board, and
+/// undistorted neighbours along its rows stay in order.
+#[track_caller]
+fn assert_inverts(
+    views: &[Vec<Point2<f64>>],
+    camera: &CameraCalibrationResult<ExtendedDistortion>,
+) {
+    for (view, pose) in views.iter().zip(&camera.extrinsics) {
+        for p in &boards(1)[0] {
+            let seen = pose.rotation_matrix() * p.coords + pose.translation;
+            let radius = seen.x.hypot(seen.y) / seen.z;
+            assert!(camera.distortion.rises_within(radius, 0.0099), "{camera:?}");
+        }
+        let ideal = undistort_points(view, &camera.intrinsics, &camera.distortion).unwrap();
+        for (a, b) in view.windows(2).zip(ideal.windows(2)) {
+            assert!((a[1] - a[0]).dot(&(b[1] - b[0])) > 0.0, "{camera:?}");
+        }
+    }
+}
+
+/// Also when the pair together would fit better with others.
+#[test]
+fn the_lenses_of_a_rig_can_be_inverted() {
+    let [left, right] = SIDES.map(photos);
+    let boards = boards(left.len());
+    let mut options = model("rational");
+    options.thin_prism = true;
+    let rig = stereo_calibrate_extended(&boards, &left, &right, [SIZE; 2], [&options; 2]).unwrap();
+    assert_inverts(&left, &rig.left);
+    assert_inverts(&right, &rig.right);
+}
+
+/// Not even one that lacks another of its parts: the left photos leave the
+/// rational model with a tilt a better minimum than the way through the
+/// rational model with thin prisms.
+#[test]
+fn no_part_of_a_model_fits_better_than_the_whole() {
+    let views = photos("left");
+    for views in [&views[..], &views[..6]] {
+        let boards = boards(views.len());
+        let error = |parts: usize| {
+            let options = ExtendedCalibrationOptions {
+                rational: parts & 1 != 0,
+                thin_prism: parts & 2 != 0,
+                tilted: parts & 4 != 0,
+                ..Default::default()
+            };
+            let camera = calibrate_camera_extended(&boards, views, SIZE, options).unwrap();
+            camera.rms_reprojection_error
+        };
+        let errors: Vec<f64> = (0..8).map(error).collect();
+        for whole in 1..8 {
+            for part in (0..whole).filter(|part| part & whole == *part) {
+                assert!(
+                    errors[whole] <= errors[part] + 1e-12,
+                    "{whole} {part}: {errors:?}"
+                );
             }
         }
     }
@@ -195,6 +251,10 @@ fn a_guess_keeps_what_is_fixed() {
     };
     assert!(calibrate_camera_extended(&boards(2), views, SIZE, blind).is_err());
     assert!(calibrate_camera_extended(&[], &[], SIZE, options).is_err());
+    let mut torn = photos("left");
+    torn[1][5].x = f64::NAN;
+    let blind = calibrate_camera_extended(&boards(13), &torn, SIZE, model("rational"));
+    assert!(matches!(blind, Err(cv_core::Error::InvalidInput(_))));
     let mut bad = options;
     bad.initial = Some((
         CameraIntrinsics { fx: f64::NAN, ..k },

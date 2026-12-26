@@ -4,7 +4,7 @@
 //! and refinement of calibration results through iterative optimization.
 
 use crate::Result;
-use crate::calibration_solver::{self, Camera, Fixed, Views, lens_folds};
+use crate::calibration_solver::{self, Camera, Fixed, Views};
 use cv_core::{
     CameraIntrinsics, Distortion, ExtendedDistortion, FisheyeDistortion, LensModel, Pose,
 };
@@ -280,14 +280,16 @@ impl ExtendedCalibrationOptions {
 ///
 /// Needs views of at least four points each, with `z = 0`: at least three, or
 /// one with [`initial`](ExtendedCalibrationOptions::initial). Without that it
-/// fits the five coefficients first and then adds one model after the other, each
-/// time both from the smaller ones and from no distortion, and keeps the
-/// best result: a larger model never fits worse than a smaller one. The extra
-/// coefficients take part of each other's effect, so many different sets fit a
-/// few views equally well: compare reprojection errors rather than coefficients.
+/// fits the five coefficients, then these with each extra model, and so on up
+/// to all that were asked for, each time from no distortion and from the next
+/// smaller fits. It keeps the best result: a larger model never fits worse than
+/// one that it contains. The extra coefficients take part of each other's
+/// effect, so many different sets fit a few views equally well: compare
+/// reprojection errors rather than coefficients.
 ///
-/// The lens can be inverted at every point of the views, see
-/// [`LensModel::folds_within`]. `cv::calibrateCamera` does not ask for that: on
+/// The radial part of the lens can be inverted up to the farthest point of the
+/// views, see [`LensModel::folds_within`]: its slope stays above 0.01, unless
+/// that of `initial` does not. `cv::calibrateCamera` does not ask for that: on
 /// few or noisy views its rational model often reaches a lower error with a
 /// pole in the middle of the image, with which images cannot be undistorted.
 ///
@@ -328,8 +330,9 @@ pub fn calibrate_camera_extended(
     };
     let missing =
         || cv_core::Error::AlgorithmError("calibrate_camera_extended found no camera".into());
+    let least = if options.initial.is_some() { 1 } else { 3 };
+    check_views(object_points, image_points, least)?;
     if let Some(initial) = options.initial {
-        check_views(object_points, image_points, 1)?;
         let start = guessed_calibration(object_points, image_points, initial, &options.base)?;
         return Some(refine(&start, &fixed)?)
             .filter(is_valid_camera_calibration)
@@ -343,37 +346,36 @@ pub fn calibrate_camera_extended(
         distortion: ExtendedDistortion::from(start.distortion),
         rms_reprojection_error: start.rms_reprojection_error,
     };
-    let folds = |result: &CameraCalibrationResult<ExtendedDistortion>| {
-        lens_folds(&result.distortion, object_points, |view| {
-            result.extrinsics[view]
-        })
-    };
-    // The larger models have several minima, so each is fitted from the closed
-    // form and from every smaller one.
-    let mut starts = vec![start];
-    for group in [0..5, 5..8, 8..12, 12..14] {
-        let adds = fixed.lens[group.clone()].contains(&false);
-        if !adds && group.start > 0 {
-            continue;
-        }
+    // The larger models have several minima, so each set of extra parts is
+    // fitted from the closed form and from the best fit without each part. The
+    // number of a set has one bit for each part, so smaller sets come first.
+    let mut parts = vec![5..8, 8..12, 12..14];
+    parts.retain(|part| fixed.lens[part.clone()].contains(&false));
+    let mut fits: Vec<CameraCalibrationResult<ExtendedDistortion>> = Vec::new();
+    for set in 0..1usize << parts.len() {
         let mut model = fixed;
-        model.lens[group.end..].fill(true);
+        let mut starts = vec![&start];
+        for (i, part) in parts.iter().enumerate() {
+            if set & (1 << i) == 0 {
+                model.lens[part.clone()].fill(true);
+            } else {
+                starts.push(&fits[set ^ (1 << i)]);
+            }
+        }
         let results: Vec<_> = starts
-            .par_iter()
+            .into_par_iter()
             .map(|start| refine(start, &model))
             .collect::<Result<_>>()?;
         let best = results
             .into_iter()
             .filter(is_valid_camera_calibration)
             .min_by(|a, b| {
-                folds(a).cmp(&folds(b)).then(
-                    a.rms_reprojection_error
-                        .total_cmp(&b.rms_reprojection_error),
-                )
+                a.rms_reprojection_error
+                    .total_cmp(&b.rms_reprojection_error)
             });
-        starts.push(best.ok_or_else(missing)?);
+        fits.push(best.ok_or_else(missing)?);
     }
-    starts.pop().ok_or_else(missing)
+    fits.pop().ok_or_else(missing)
 }
 
 fn check_ratio(ratio: f64) -> Result<()> {
