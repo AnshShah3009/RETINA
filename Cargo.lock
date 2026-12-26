@@ -2215,6 +2215,7 @@ dependencies = [
  "nalgebra",
  "pollster",
  "rayon",
+ "rustfft",
 ]
 
 [[package]]
