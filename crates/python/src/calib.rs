@@ -61,7 +61,7 @@ pub fn read_camera(
     Ok(CameraIntrinsics::new(fx, fy, cx, cy, width, height))
 }
 
-fn lens(coefficients: Option<&Bound<'_, PyAny>>, fisheye: bool) -> PyResult<Lens> {
+pub fn lens(coefficients: Option<&Bound<'_, PyAny>>, fisheye: bool) -> PyResult<Lens> {
     match coefficients {
         Some(c) => read_lens("dist_coeffs", c, fisheye),
         None if fisheye => Ok(FisheyeDistortion::new(0.0, 0.0, 0.0, 0.0).into()),

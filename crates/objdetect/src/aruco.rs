@@ -27,10 +27,8 @@
 //! assert_eq!(detections[0].id, 7);
 //! ```
 
-use crate::charuco::{Camera, estimate_planar_pose};
-use cv_calib3d::{
-    corner_subpix, project_points_with_distortion, solve_dlt_homography, undistort_points,
-};
+use crate::marker_pose::fit_square;
+use cv_calib3d::{corner_subpix, solve_dlt_homography};
 use cv_core::{CameraIntrinsics, CpuTensor, Distortion, Error, Float, Result, TensorShape};
 use cv_imgproc::{Contour, approx_poly_dp, find_contours};
 use nalgebra::{Point2, Point3};
@@ -1078,14 +1076,9 @@ impl ArucoDetector {
 // Pose estimation
 // ---------------------------------------------------------------------------
 
-/// Largest corner reprojection error [`estimate_marker_pose`] accepts, as a
-/// fraction of the marker's longest side in the image. Detection noise is a
-/// pixel or less; an error this large means the corners are not a square seen
-/// by this camera.
-const MAX_POSE_ERROR: f64 = 0.25;
-
 /// Estimate the pose of a detected marker, as OpenCV's
-/// `estimatePoseSingleMarkers` (`solvePnP` with `SOLVEPNP_ITERATIVE`).
+/// `solvePnP` with `SOLVEPNP_IPPE_SQUARE` and `solvePnPRefineLM`.
+/// [`fit_marker_pose`](crate::marker_pose::fit_marker_pose) takes any lens.
 ///
 /// The marker's own axes are OpenCV's: the origin is its centre, X points to
 /// its right, Y to its top and Z out of its face, towards the camera. Corner 0
@@ -1094,11 +1087,13 @@ const MAX_POSE_ERROR: f64 = 0.25;
 ///
 /// The marker-to-image homography gives a first pose, which
 /// Levenberg-Marquardt then refines on the pixel reprojection error, so corners
-/// that carry detection noise get the best-fitting pose.
+/// that carry detection noise get the best-fitting pose. The second pose that
+/// may fit a square, tilted the other way, is tried too.
 ///
 /// # Arguments
 /// * `marker` - detected marker with image-space corners
-/// * `marker_length` - physical side length of the marker in world units (e.g. metres)
+/// * `marker_length` - physical side length of the marker in world units (e.g. metres),
+///   a positive number
 /// * `camera_matrix` - 3x3 camera intrinsic matrix (row-major)
 /// * `dist_coeffs` - 5-element distortion coefficients `[k1, k2, p1, p2, k3]`
 ///
@@ -1141,62 +1136,20 @@ pub fn estimate_marker_pose(
     let corners = marker.corners.map(|(x, y)| Point2::new(x, y));
 
     let [k1, k2, p1, p2, k3] = *dist_coeffs;
-    let camera = Camera {
-        intrinsics: CameraIntrinsics::new(
-            camera_matrix[0][0],
-            camera_matrix[1][1],
-            camera_matrix[0][2],
-            camera_matrix[1][2],
-            0,
-            0,
-        ),
-        distortion: Distortion::new(k1, k2, p1, p2, k3),
-    };
-
-    let undistorted = undistort_points(&corners, &camera.intrinsics, &camera.distortion)?;
-    if !is_strictly_convex(&undistorted) {
-        return Err(Error::AlgorithmError(
-            "marker pose: the corners are not a convex quadrilateral, so they are not a \
-             square seen in perspective"
-                .into(),
-        ));
-    }
-    let pose = estimate_planar_pose(&obj_pts, &corners, &camera).ok_or_else(|| {
-        Error::AlgorithmError("marker pose: the marker-to-image homography is undefined".into())
-    })?;
-
-    let projected =
-        project_points_with_distortion(&obj_pts, &camera.intrinsics, &pose, &camera.distortion)?;
-    let error = (0..4)
-        .map(|i| (projected[i] - corners[i]).norm())
-        .fold(0.0, f64::max);
-    let side = (0..4)
-        .map(|i| (corners[(i + 1) % 4] - corners[i]).norm())
-        .fold(0.0, f64::max);
-    if !(error <= MAX_POSE_ERROR * side) {
-        return Err(Error::AlgorithmError(format!(
-            "marker pose: the best pose misses a corner by {error:.1} px on a marker {side:.1} px \
-             wide, so the corners are not a square seen by this camera"
-        )));
-    }
+    let camera = CameraIntrinsics::new(
+        camera_matrix[0][0],
+        camera_matrix[1][1],
+        camera_matrix[0][2],
+        camera_matrix[1][2],
+        0,
+        0,
+    );
+    let lens = Distortion::new(k1, k2, p1, p2, k3);
+    let (pose, _) = fit_square(&obj_pts, &corners, &camera, &lens)?;
 
     // The quaternion keeps the axis of a half turn, which the
     // `(R - R^T) / (2 sin(angle))` formula loses.
     Ok((pose.rotation.scaled_axis(), pose.translation))
-}
-
-/// Whether the four points turn the same way, and by a real angle, at every
-/// corner. `false` when any coordinate is not finite.
-fn is_strictly_convex(quad: &[Point2<f64>]) -> bool {
-    let turns: Vec<f64> = (0..4)
-        .map(|i| {
-            let a = quad[(i + 1) % 4] - quad[i];
-            let b = quad[(i + 2) % 4] - quad[(i + 1) % 4];
-            a.perp(&b) / (a.norm() * b.norm())
-        })
-        .collect();
-    // About 0.06 degrees: below that the quadrilateral is a triangle.
-    turns.iter().all(|&t| t > 1e-3) || turns.iter().all(|&t| t < -1e-3)
 }
 
 // ---------------------------------------------------------------------------

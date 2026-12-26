@@ -36,6 +36,7 @@ cv-sfm = { workspace = true }
 cv-slam = { workspace = true }
 cv-videoio = { workspace = true }
 cv-dnn = { workspace = true }
+cv-objdetect = { workspace = true }
 cv-optimize = { workspace = true }
 cv-photo = { workspace = true }
 cv-imgproc = { workspace = true }
