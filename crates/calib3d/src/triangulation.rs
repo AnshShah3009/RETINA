@@ -114,7 +114,31 @@ pub fn recover_pose_from_essential(
         ));
     }
 
+    // A zero focal length makes the intrinsic matrix singular; the identity
+    // fallback would leave every pixel un-normalised and quietly change what
+    // "positive depth" means.
+    let k_inv = intrinsics.try_inverse_matrix().ok_or_else(|| {
+        cv_core::Error::InvalidInput(format!(
+            "recover_pose_from_essential: intrinsics are singular (fx={}, fy={})",
+            intrinsics.fx, intrinsics.fy
+        ))
+    })?;
+
+    if !essential.iter().all(|v| v.is_finite()) || essential.amax() == 0.0 {
+        return Err(cv_core::Error::InvalidInput(
+            "recover_pose_from_essential: the essential matrix must be finite and not zero"
+                .to_string(),
+        ));
+    }
+    // An essential matrix has no scale: that of `[t]_x R` is the length of the
+    // baseline, and other estimators choose their own. Give it the two singular
+    // values of 1 that it has for a unit baseline. The largest element goes
+    // first, so that no square overflows or vanishes.
+    let essential = essential / essential.amax();
     let svd = essential.svd(true, true);
+    let mut values = svd.singular_values;
+    values.as_mut_slice().sort_by(|a, b| b.total_cmp(a));
+    let essential = essential * (2.0 / (values[0] + values[1]));
     let mut u = svd.u.ok_or_else(|| {
         cv_core::Error::AlgorithmError("SVD U missing in recover_pose_from_essential".to_string())
     })?;
@@ -279,23 +303,13 @@ pub fn recover_pose_from_essential(
             // pairing that recovers the pose in 0/400 random cases. What it lets
             // through is an `E` that is merely noisy, which the cheirality test
             // then judges on its own merits.
-            let scale = essential.norm().max(1e-12);
+            let scale = essential.norm();
             if residual.min(residual_flipped) / scale > 0.5 {
                 continue;
             }
             candidates.push(p);
         }
     }
-
-    // A zero focal length makes the intrinsic matrix singular; the identity
-    // fallback would leave every pixel un-normalised and quietly change what
-    // "positive depth" means.
-    let k_inv = intrinsics.try_inverse_matrix().ok_or_else(|| {
-        cv_core::Error::InvalidInput(format!(
-            "recover_pose_from_essential: intrinsics are singular (fx={}, fy={})",
-            intrinsics.fx, intrinsics.fy
-        ))
-    })?;
 
     if candidates.is_empty() {
         return Err(cv_core::Error::AlgorithmError(
