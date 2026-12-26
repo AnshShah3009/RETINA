@@ -17,6 +17,7 @@ use crate::runtime;
 ///     voxel_size: side of a voxel, in metres.
 ///     truncation: distance from a surface at which its influence ends; 4 to 5 voxels.
 ///     depth_scale: depth image units per metre: 1000 for millimetres, 1 for metres.
+///     max_depth: ignore depths beyond this many metres; no limit when omitted.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -33,14 +34,23 @@ pub struct TSDFVolume(cv_3d::TSDFVolume);
 #[pymethods]
 impl TSDFVolume {
     #[new]
-    #[pyo3(signature = (voxel_size, truncation, depth_scale=1000.0))]
-    fn new(voxel_size: f32, truncation: f32, depth_scale: f32) -> PyResult<Self> {
+    #[pyo3(signature = (voxel_size, truncation, depth_scale=1000.0, max_depth=None))]
+    fn new(
+        voxel_size: f32,
+        truncation: f32,
+        depth_scale: f32,
+        max_depth: Option<f32>,
+    ) -> PyResult<Self> {
         positive("voxel_size", voxel_size)?;
         positive("truncation", truncation)?;
         positive("depth_scale", depth_scale)?;
-        Ok(Self(
-            cv_3d::TSDFVolume::new(voxel_size, truncation).with_depth_scale(depth_scale),
-        ))
+        let mut volume =
+            cv_3d::TSDFVolume::new(voxel_size, truncation).with_depth_scale(depth_scale);
+        if let Some(max_depth) = max_depth {
+            positive("max_depth", max_depth)?;
+            volume = volume.with_max_depth(max_depth);
+        }
+        Ok(Self(volume))
     }
 
     /// Merge one depth image.

@@ -26,7 +26,7 @@
 use crate::Result;
 use crate::georef::Frame;
 use crate::mesh::TriangleMesh;
-use crate::obj::triangulate_face;
+use crate::polygon::triangulate_face;
 use cv_core::Error;
 use cv_core::point_cloud::PointCloud;
 use nalgebra::{Point3, Vector3};
@@ -455,7 +455,7 @@ impl Polygons {
                 &[a, b, c] => faces.push([a, b, c].map(|v| v as usize)),
                 [_, _, _, ..] => {
                     let polygon: Vec<usize> = corners.iter().map(|&c| c as usize).collect();
-                    faces.extend(triangulate_face(vertices, &polygon));
+                    triangulate_face(vertices, &polygon, &mut faces);
                 }
                 _ => {
                     return Err(Error::ParseError(format!(

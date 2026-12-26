@@ -623,7 +623,7 @@ fn calibrate_camera_planar_with_options_enforces_aspect_ratio() {
     let options = CameraCalibrationOptions {
         fix_aspect_ratio: Some(target_ratio),
         fix_principal_point: None,
-        use_intrinsic_guess: false,
+        initial: None,
         zero_tangent_dist: false,
         fix_focal_length: false,
         fix_k1: false,
@@ -676,7 +676,7 @@ fn calibrate_camera_planar_with_options_enforces_principal_point() {
     let options = CameraCalibrationOptions {
         fix_aspect_ratio: None,
         fix_principal_point: Some((300.0, 250.0)),
-        use_intrinsic_guess: false,
+        initial: None,
         zero_tangent_dist: false,
         fix_focal_length: false,
         fix_k1: false,
