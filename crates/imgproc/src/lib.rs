@@ -15,6 +15,8 @@ pub mod drawing;
 pub mod edges;
 pub mod fit_ellipse;
 pub mod geometry;
+mod grab_cut;
+mod grid_cut;
 pub mod histogram;
 pub mod hough;
 mod kernels;
