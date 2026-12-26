@@ -49,3 +49,20 @@ fn perspective_warp_shows_the_border() {
         }
     }
 }
+
+/// A homography has no scale. In `f32` the determinant of the small one is 0,
+/// as if it were singular. The large one stays above the smallest `w` of the
+/// samplers.
+#[test]
+fn scaled_homographies_are_not_singular() {
+    let m = Matrix3::new(0.9, 0.1, 0.3, -0.1, 1.1, 0.2, 0.01, -0.02, 1.0);
+    let warp = |m: Matrix3<f32>| {
+        let linear = Interpolation::Linear;
+        warp_perspective_ex(&input(), &m, 6, 5, linear, BorderMode::Constant(77))
+    };
+    let want = warp(m);
+    assert!(want.iter().any(|&v| v != 77));
+    for scale in [2f32.powi(-60), 2f32.powi(20)] {
+        assert_eq!(warp(m * scale), want, "times {scale}");
+    }
+}

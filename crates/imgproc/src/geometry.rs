@@ -146,7 +146,7 @@ pub fn warp_perspective_ex_ctx<P: Pixel<Subpixel = u8>>(
     border: BorderMode,
     group: &RuntimeRunner,
 ) -> Image8<P> {
-    let inverse = matrix.try_inverse().unwrap_or_else(|| match border {
+    let inverse = invert(matrix).unwrap_or_else(|| match border {
         BorderMode::Constant(_) => constant_map(-100.0),
         _ => constant_map(0.0),
     });
@@ -160,6 +160,12 @@ pub fn warp_perspective_ex_ctx<P: Pixel<Subpixel = u8>>(
         typ,
         group,
     )
+}
+
+/// The inverse, computed in `f64` as in OpenCV. In `f32` the determinant of a
+/// matrix with small entries underflows, as if it had no inverse.
+fn invert(matrix: &Matrix3<f32>) -> Option<Matrix3<f32>> {
+    matrix.cast::<f64>().try_inverse().map(|m| m.cast())
 }
 
 /// The matrix that maps every point to `(c, c)`.
@@ -353,7 +359,7 @@ pub fn warp_affine_ex_ctx<P: Pixel<Subpixel = u8>>(
         1.0,
     );
 
-    let inverse = matrix.try_inverse().unwrap_or_else(|| constant_map(0.0));
+    let inverse = invert(&matrix).unwrap_or_else(|| constant_map(0.0));
     let typ = cv_hal::context::WarpType::Affine;
     warp_by_inverse(
         src,
