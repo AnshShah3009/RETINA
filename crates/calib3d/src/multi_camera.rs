@@ -3,6 +3,7 @@ use crate::calibration::{
     board_poses, calibrate_camera_extended, calibrate_camera_fisheye, fisheye_fixed_parameters,
 };
 use crate::calibration_solver::{self, AnyEye, Fixed, Loss, Optics, Rig, Sight};
+use crate::new_camera::require_camera;
 use crate::{Lens, Result};
 use cv_core::{CameraIntrinsics, Error, LensModel, Pose};
 use nalgebra::{Matrix2, Matrix6, Point2, Point3, Vector2};
@@ -142,8 +143,9 @@ pub struct CameraUncertainty {
 ///
 /// # Errors
 /// - Numbers of cameras, views or points that do not match, points of the board
-///   that are not finite or have `z != 0`, or an `outlier_scale` that is not
-///   positive.
+///   that are not finite or have `z != 0`, a known camera whose parameters are
+///   not finite or whose focal length is zero, or an `outlier_scale` that is
+///   not positive.
 /// - A camera that is not known, or that is to be refined, with fewer than
 ///   three views in which it can place the board: that takes four points, and
 ///   more than one of them off any line. One such view is enough for a
@@ -216,7 +218,10 @@ fn check(
 ) -> Result<()> {
     let invalid =
         |problem: String| Err(Error::InvalidInput(format!("calibrate_cameras: {problem}")));
-    if cameras.is_empty() || image_points.len() != cameras.len() {
+    if cameras.is_empty() {
+        return invalid("no cameras".into());
+    }
+    if image_points.len() != cameras.len() {
         return invalid(format!(
             "{} cameras need as many lists of image points, got {}",
             cameras.len(),
@@ -225,6 +230,22 @@ fn check(
     }
     if outlier_scale.is_some_and(|scale| !(scale.is_finite() && scale > 0.0)) {
         return invalid("outlier_scale must be positive".into());
+    }
+    for (i, camera) in cameras.iter().enumerate() {
+        if let RigCamera::Known {
+            intrinsics, lens, ..
+        } = camera
+        {
+            let finite = match lens {
+                Lens::Perspective(lens) => lens.coefficients().iter().all(|c| c.is_finite()),
+                Lens::Fisheye(lens) => lens.coefficients().iter().all(|c| c.is_finite()),
+            };
+            if !finite || require_camera(intrinsics).is_err() {
+                return invalid(format!(
+                    "camera {i} needs finite parameters, with focal lengths that are not zero"
+                ));
+            }
+        }
     }
     for (view, board) in object_points.iter().enumerate() {
         let flat = |p: &Point3<f64>| p.x.is_finite() && p.y.is_finite() && p.z.abs() <= 1e-9;

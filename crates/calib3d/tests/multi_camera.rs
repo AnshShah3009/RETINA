@@ -582,6 +582,21 @@ fn cameras_that_cannot_be_found_are_an_error() {
     );
     let error = one.unwrap_err().to_string();
     assert!(error.contains("no camera saw enough"), "{error}");
+    let error = calibrate_cameras(&boards, &[], &[], None).unwrap_err();
+    assert!(error.to_string().contains("no cameras"), "{error}");
+    let (k, lens) = scene.cameras[2];
+    let flat = CameraIntrinsics { fx: 0.0, ..k };
+    let vague = Lens::from(Distortion::new(f64::NAN, 0.0, 0.0, 0.0, 0.0));
+    for (intrinsics, lens) in [(flat, lens), (k, vague)] {
+        let mut cameras = scene.known(false);
+        cameras[2] = RigCamera::Known {
+            intrinsics,
+            lens,
+            refine: false,
+        };
+        let error = message(&scene.images, &cameras, None);
+        assert!(error.contains("camera 2 needs finite"), "{error}");
+    }
     let error = message(&scene.images, &scene.unknown(), Some(0.0));
     assert!(error.contains("outlier_scale"), "{error}");
 }

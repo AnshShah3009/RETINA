@@ -230,6 +230,22 @@ def test_a_rig_of_unknown_cameras_fits_better_than_opencvs(cv2):
     assert np.mean(ours) < np.mean(theirs)
 
 
+def test_a_rig_of_one_camera_is_as_uncertain_as_opencv_says(cv2):
+    images = [image for image in ring(noise=0.3, views=12)[0] if image is not None]
+    _, error, [(k, lens)], _, view_errors, [(camera, spread, _)] = stereo.calibrate_cameras(
+        BOARD, [images], [SIZE], fix_coefficients=["k3"]
+    )
+    want_error, want_k, want_lens, _, _, want, _, want_errors = cv2.calibrateCameraExtended(
+        [np.float32(BOARD)] * 12, [np.float32(image) for image in images], SIZE, None, None,
+        flags=cv2.CALIB_FIX_K3, criteria=(3, 200, 1e-14),
+    )  # fmt: skip
+    assert error == pytest.approx(want_error, rel=1e-6)
+    np.testing.assert_allclose(k, want_k, rtol=1e-4)
+    np.testing.assert_allclose(lens, want_lens.ravel(), atol=1e-4)
+    np.testing.assert_allclose([*camera, *spread], want[:9, 0], rtol=1e-2)
+    np.testing.assert_allclose(view_errors[0], want_errors[:, 0], rtol=1e-3)
+
+
 def test_a_rig_leaves_out_what_was_not_seen():
     images = ring()
     images[1][0][:20] = np.nan
