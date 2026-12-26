@@ -166,6 +166,11 @@ fn lens_distortion_is_removed() {
         &[fx, fy, cx, cy, 0.05, -0.01, 0.002, 0.0],
         FisheyeDistortion::new(0.05, -0.01, 0.002, 0.0),
     );
+    check_lens(
+        "FISHEYE",
+        &[fx, fy, cx, cy],
+        FisheyeDistortion::new(0.0, 0.0, 0.0, 0.0),
+    );
 }
 
 #[test]
@@ -304,4 +309,33 @@ fn unusable_scenes_and_settings_are_errors() {
     let mut short = scene.clone();
     short.train[0].pixels.pop();
     assert!(train_scene(&short, &config).is_err());
+}
+
+/// The unit of a reconstruction is arbitrary, so it must not change the result.
+#[test]
+fn training_does_not_depend_on_the_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    write_folder(dir.path(), SIZE, K, 8, 200);
+    let scene = SplatScene::from_colmap(dir.path(), &all_views()).unwrap();
+    let mut config = SceneTrainingConfig::for_iterations(150);
+    config.optimizer.densification.grad_threshold = 0.001;
+    let run = |unit: f32| {
+        let mut scene = scene.clone();
+        for view in &mut scene.train {
+            let mut column = view.camera.view_matrix.column_mut(3);
+            column *= unit;
+        }
+        for p in &mut scene.points.points {
+            *p *= unit;
+        }
+        let report = train_scene(&scene, &config).unwrap();
+        (mean_psnr(&report.train), report.cloud.num_gaussians())
+    };
+    let (psnr, count) = run(1.0);
+    for unit in [1.0 / 1024.0, 1024.0] {
+        let (p, n) = run(unit);
+        println!("unit {unit}: {p} dB and {n} splats, {psnr} dB and {count} at 1");
+        assert!((p - psnr).abs() < 0.1, "{p} instead of {psnr} dB at {unit}");
+        assert!((n as f64 / count as f64 - 1.0).abs() < 0.02);
+    }
 }

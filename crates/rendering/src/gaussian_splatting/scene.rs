@@ -38,7 +38,7 @@ impl View {
     /// A view in which every pixel is valid.
     ///
     /// # Errors
-    /// If `pixels` does not have one entry per pixel of the camera.
+    /// If `pixels` does not have one entry per pixel of the camera, or is empty.
     pub fn new(name: impl Into<String>, camera: Camera, pixels: Vec<[u8; 3]>) -> Result<Self> {
         let view = Self {
             name: name.into(),
@@ -60,6 +60,12 @@ impl View {
                 self.pixels.len(),
                 self.camera.width,
                 self.camera.height
+            )));
+        }
+        if self.valid.as_ref().is_some_and(|v| !v.contains(&true)) {
+            return Err(Error::InvalidInput(format!(
+                "view '{}' has no valid pixel",
+                self.name
             )));
         }
         Ok(())
@@ -105,8 +111,9 @@ impl SplatScene {
     /// `.bin` or as `.txt` files. A photograph may be smaller or larger than its
     /// camera in the model, which is then scaled. Lens distortion is removed;
     /// the cameras of the scene are plain pinholes with the focal lengths of the
-    /// model. Every COLMAP camera model except `FOV` and the thin-prism ones is
-    /// supported.
+    /// model. The camera models are `SIMPLE_PINHOLE`, `PINHOLE`, `SIMPLE_RADIAL`,
+    /// `RADIAL`, `OPENCV`, `FULL_OPENCV`, `SIMPLE_FISHEYE`, `FISHEYE`,
+    /// `SIMPLE_RADIAL_FISHEYE`, `RADIAL_FISHEYE` and `OPENCV_FISHEYE`.
     ///
     /// # Errors
     /// If a file is missing or damaged, an image refers to a camera that is not
@@ -248,6 +255,32 @@ impl Lens {
             Self::Fisheye(lens) => lens.distort(x, y),
         }
     }
+
+    /// The distance from the axis, up to `farthest`, at which the lens model
+    /// turns back. Fitted coefficients hold only as far as the photograph
+    /// reaches; beyond, the polynomial may fall and show its middle again.
+    fn turning_radius(&self, farthest: f64) -> f64 {
+        const STEPS: u32 = 1000;
+        let radial = match self {
+            Self::Pinhole => return farthest,
+            Self::Perspective(lens) => {
+                let mut c = lens.coefficients();
+                c[2..4].fill(0.0);
+                Self::Perspective(ExtendedDistortion::from_coefficients(c))
+            }
+            Self::Fisheye(lens) => Self::Fisheye(*lens),
+        };
+        let mut reached = (0.0, 0.0);
+        for step in 1..=STEPS {
+            let r = farthest * f64::from(step) / f64::from(STEPS);
+            let distorted = radial.distort(r, 0.0).0;
+            if distorted.is_nan() || distorted <= reached.1 {
+                break;
+            }
+            reached = (r, distorted);
+        }
+        reached.0
+    }
 }
 
 /// The parameter lists of <https://colmap.github.io/cameras.html>.
@@ -275,6 +308,8 @@ fn optics(camera: &colmap::Camera) -> Result<Optics> {
             [fx, fy, cx, cy],
             perspective([k1, k2], [p1, p2], [k3, k4, k5, k6]),
         ),
+        ("SIMPLE_FISHEYE", &[f, cx, cy]) => ([f, f, cx, cy], fisheye(none)),
+        ("FISHEYE", &[fx, fy, cx, cy]) => ([fx, fy, cx, cy], fisheye(none)),
         ("SIMPLE_RADIAL_FISHEYE", &[f, cx, cy, k]) => ([f, f, cx, cy], fisheye([k, 0.0, 0.0, 0.0])),
         ("RADIAL_FISHEYE", &[f, cx, cy, k1, k2]) => ([f, f, cx, cy], fisheye([k1, k2, 0.0, 0.0])),
         ("OPENCV_FISHEYE", &[fx, fy, cx, cy, k1, k2, k3, k4]) => {
@@ -289,10 +324,14 @@ fn optics(camera: &colmap::Camera) -> Result<Optics> {
         }
     };
     let usable = |f: f64| f > 0.0 && f.is_finite();
-    if !(usable(pinhole[0]) && usable(pinhole[1])) || camera.params.iter().any(|p| !p.is_finite()) {
+    if !(usable(pinhole[0]) && usable(pinhole[1]))
+        || camera.params.iter().any(|p| !p.is_finite())
+        || camera.width == 0
+        || camera.height == 0
+    {
         return Err(Error::InvalidInput(format!(
-            "camera {}: unusable parameters {:?}",
-            camera.id, camera.params
+            "camera {}: unusable size {}x{} or parameters {:?}",
+            camera.id, camera.width, camera.height, camera.params
         )));
     }
     Ok(Optics { pinhole, lens })
@@ -361,11 +400,22 @@ fn undistort(
     lens: &Lens,
 ) -> (Vec<[u8; 3]>, Vec<bool>) {
     let (w, h) = (width as usize, height as usize);
+    let corner = |u: f64, v: f64| ((u - cx) / fx).hypot((v - cy) / fy);
+    let (right, bottom) = (f64::from(width), f64::from(height));
+    let farthest = [(0.0, 0.0), (right, 0.0), (0.0, bottom), (right, bottom)]
+        .map(|(u, v)| corner(u, v))
+        .into_iter()
+        .fold(0.0, f64::max);
+    let limit = lens.turning_radius(farthest);
     (0..w * h)
         .into_par_iter()
         .map(|i| {
             let (u, v) = ((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
-            let (x, y) = lens.distort((u - cx) / fx, (v - cy) / fy);
+            let (x, y) = ((u - cx) / fx, (v - cy) / fy);
+            if x.hypot(y) > limit {
+                return ([0; 3], false);
+            }
+            let (x, y) = lens.distort(x, y);
             sample(photo, [w, h], fx * x + cx - 0.5, fy * y + cy - 0.5)
                 .map_or(([0; 3], false), |color| (color, true))
         })
@@ -466,5 +516,47 @@ mod tests {
         let lens = Lens::Perspective(ExtendedDistortion::from_coefficients(c));
         let (_, valid) = undistort(&photo, [w, h], k, &lens);
         assert!(!valid[0] && valid[40 * w as usize + 50]);
+    }
+
+    #[test]
+    fn a_folded_lens_model_is_not_followed_beyond_its_turning_point() {
+        // r (1 - 0.3 r^2) grows up to r = 1 / sqrt(0.9) = 1.054 and then falls
+        // back to 0: beyond that radius the model reads the middle of the
+        // photograph a second time.
+        let [w, h] = [201u32, 41u32];
+        let photo = vec![[200u8; 3]; (w * h) as usize];
+        let mut c = [0.0; 14];
+        c[0] = -0.3;
+        let lens = Lens::Perspective(ExtendedDistortion::from_coefficients(c));
+        let (_, valid) = undistort(&photo, [w, h], [60.0, 60.0, 100.5, 20.5], &lens);
+        let limit = 60.0 / 0.9f64.sqrt(); // 63.2 pixels
+        for x in 0..w as usize {
+            let covered = (x as f64 - 100.0).abs() < limit;
+            assert_eq!(valid[20 * w as usize + x], covered, "column {x}");
+        }
+    }
+
+    #[test]
+    fn cameras_without_pixels_are_errors() {
+        let camera = |width| colmap::Camera {
+            id: 1,
+            model: "PINHOLE".into(),
+            width,
+            height: 10,
+            params: vec![10.0, 10.0, 5.0, 5.0],
+            intrinsics: None,
+        };
+        assert!(optics(&camera(10)).is_ok());
+        assert!(optics(&camera(0)).is_err());
+    }
+
+    #[test]
+    fn a_view_without_a_valid_pixel_is_an_error() {
+        let intrinsics = CameraIntrinsicsF32::new(4.0, 4.0, 1.0, 1.0, 2, 2);
+        let mut view = View::new("view", intrinsics.into(), vec![[0; 3]; 4]).unwrap();
+        view.valid = Some(vec![false, true, false, false]);
+        assert!(view.check().is_ok());
+        view.valid = Some(vec![false; 4]);
+        assert!(view.check().is_err());
     }
 }

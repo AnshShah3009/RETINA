@@ -12,6 +12,11 @@ use super::types::{Gaussian, GaussianCloud, ProjectedGaussian, SphericalHarmonic
 /// outside it. See the note on the cull radius in `compute_tile_bounds`.
 pub(crate) const ALPHA_CUTOFF: f32 = 1e-4;
 
+/// Side of a screen tile in pixels for trained scenes. Their splats are a few
+/// pixels wide, and small tiles keep the lists per pixel short. The image does
+/// not depend on it.
+pub(super) const TILE: u32 = 8;
+
 /// The least work worth a task in [`GaussianRasterizer::rasterize_over`].
 const PIXELS_PER_TASK: usize = 4096;
 
@@ -659,7 +664,19 @@ impl GaussianRasterizer {
     /// assert_eq!(depth[0], 0.0);
     /// ```
     pub fn render_surface_depth(&self, cloud: &GaussianCloud) -> Vec<f32> {
+        self.surface_depth(&self.prepare(cloud))
+    }
+
+    /// [`render_surface_depth`](Self::render_surface_depth) and
+    /// [`rasterize`](Self::rasterize) together.
+    #[cfg(feature = "tsdf")]
+    pub(super) fn render_surface(&self, cloud: &GaussianCloud) -> (Vec<f32>, RasterizationResult) {
         let prep = self.prepare(cloud);
+        let image = self.composite(&prep, Vector3::zeros());
+        (self.surface_depth(&prep), image)
+    }
+
+    fn surface_depth(&self, prep: &Prepared) -> Vec<f32> {
         // Change of depth per pixel along the splat, `S_pp^-1 S_pz`. The third
         // coordinate of `ProjectedGaussian::covariance` is depth / centre depth.
         let slopes: Vec<Vector2<f32>> = prep
@@ -680,7 +697,7 @@ impl GaussianRasterizer {
             .with_min_len(PIXELS_PER_TASK)
             .for_each(|(i, out)| {
                 let (px, py) = self.pixel(i);
-                self.composite_pixel(&prep, px, py, |c| {
+                self.composite_pixel(prep, px, py, |c| {
                     if c.transmittance >= 0.5 && c.transmittance * (1.0 - c.alpha) < 0.5 {
                         let slope = slopes[c.idx];
                         let z = prep.projected[c.idx].depth + slope.x * c.dx + slope.y * c.dy;

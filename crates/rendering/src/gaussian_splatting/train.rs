@@ -35,14 +35,9 @@ use rand::seq::SliceRandom;
 use rayon::prelude::*;
 
 use super::optimize::{GaussianOptimizer, TrainingConfig};
-use super::rasterize::{Camera, DifferentiableRasterizer, RasterizationResult};
+use super::rasterize::{Camera, DifferentiableRasterizer, RasterizationResult, TILE};
 use super::scene::{SplatScene, View};
 use super::types::GaussianCloud;
-
-/// Side of a screen tile in pixels. The splats of a trained scene are a few
-/// pixels wide, and small tiles keep the lists per pixel short. The image does
-/// not depend on it.
-const TILE: u32 = 8;
 
 /// Settings of [`SceneTrainer`].
 #[derive(Clone, Debug)]
@@ -130,7 +125,8 @@ pub struct ViewScore {
     pub name: String,
     /// Decibels, over the valid pixels.
     pub psnr: f64,
-    /// SSIM with black beyond the border, as 3DGS papers report it.
+    /// SSIM with black beyond the border, as 3DGS papers report it. Pixels that
+    /// are not valid count as equal, so a view with many of them scores higher.
     pub ssim: f64,
 }
 

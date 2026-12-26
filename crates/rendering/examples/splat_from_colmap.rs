@@ -3,7 +3,8 @@
 //! ```text
 //! cargo run --release -p cv-rendering --example splat_from_colmap -- \
 //!     <COLMAP folder> <output.ply> [--iterations 3000] [--downscale 1]
-//!     [--test-every 8] [--images <folder>] [--mesh <mesh.ply> --voxel <size>]
+//!     [--test-every 8] [--images <folder>] [--mesh <mesh.ply> --voxel <size>
+//!     --max-depth <distance>]
 //! ```
 //!
 //! Prints the PSNR and SSIM of the views that were kept out of the training.
@@ -22,7 +23,7 @@ use cv_rendering::gaussian_splatting::{
 };
 
 const USAGE: &str = "splat_from_colmap <COLMAP folder> <output.ply> [--iterations N] \
-     [--downscale N] [--test-every N] [--images FOLDER] [--mesh FILE --voxel SIZE]";
+     [--downscale N] [--test-every N] [--images FOLDER] [--mesh FILE --voxel SIZE --max-depth DISTANCE]";
 
 struct Arguments {
     folder: PathBuf,
@@ -31,6 +32,7 @@ struct Arguments {
     options: ColmapSceneOptions,
     mesh: Option<PathBuf>,
     voxel: Option<f32>,
+    max_depth: Option<f32>,
 }
 
 fn parse<T: FromStr>(name: &str, value: &str) -> Result<T> {
@@ -42,7 +44,7 @@ fn arguments() -> Result<Arguments> {
     let mut files = Vec::new();
     let mut iterations = 3000;
     let mut options = ColmapSceneOptions::default();
-    let (mut mesh, mut voxel) = (None, None);
+    let (mut mesh, mut voxel, mut max_depth) = (None, None, None);
     let mut rest = std::env::args().skip(1);
     while let Some(argument) = rest.next() {
         if !argument.starts_with("--") {
@@ -59,6 +61,7 @@ fn arguments() -> Result<Arguments> {
             "--images" => options.images = Some(value.into()),
             "--mesh" => mesh = Some(value.into()),
             "--voxel" => voxel = Some(parse(&argument, &value)?),
+            "--max-depth" => max_depth = Some(parse(&argument, &value)?),
             _ => return Err(Error::InvalidInput(format!("unknown {argument}\n{USAGE}"))),
         }
     }
@@ -71,6 +74,7 @@ fn arguments() -> Result<Arguments> {
         options,
         mesh,
         voxel,
+        max_depth,
     })
 }
 
@@ -129,8 +133,10 @@ fn run() -> Result<()> {
 
     if let Some(path) = &arguments.mesh {
         let voxel = arguments.voxel.unwrap_or(scene.extent() / 200.0);
+        let mut options = SplatMeshOptions::new(voxel);
+        options.max_depth = arguments.max_depth.unwrap_or(options.max_depth);
         let cameras: Vec<_> = scene.train.iter().map(|view| view.camera.clone()).collect();
-        let mesh = mesh_from_splats(trainer.cloud(), &cameras, &SplatMeshOptions::new(voxel))?;
+        let mesh = mesh_from_splats(trainer.cloud(), &cameras, &options)?;
         println!(
             "mesh: {} vertices, {} faces",
             mesh.num_vertices(),

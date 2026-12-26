@@ -221,6 +221,9 @@ fn stray_splats_and_far_surfaces_are_left_out() {
     options.max_depth = 0.0;
     assert!(mesh_from_splats(&cloud, &cameras(3.0), &options).is_err());
     assert!(mesh_from_splats(&cloud, &cameras(3.0), &SplatMeshOptions::new(f32::NAN)).is_err());
+    let mut blurred = SplatMeshOptions::new(0.1);
+    blurred.footprint_blur = -1.0;
+    assert!(mesh_from_splats(&cloud, &cameras(3.0), &blurred).is_err());
     let nothing = mesh_from_splats(
         &GaussianCloud::new(),
         &cameras(3.0),

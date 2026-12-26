@@ -16,7 +16,7 @@ use cv_runtime::orchestrator::RuntimeRunner;
 use nalgebra::{Matrix4, Point3, Vector3};
 use rayon::prelude::*;
 
-use super::rasterize::{Camera, GaussianRasterizer};
+use super::rasterize::{Camera, GaussianRasterizer, TILE};
 use super::types::GaussianCloud;
 
 /// Largest depth in the units of the volume. [`TSDFVolume`] is made for rooms
@@ -32,6 +32,8 @@ pub struct SplatMeshOptions {
     /// Less leaves holes, more moves curved surfaces towards the cameras.
     pub truncation: f32,
     /// Ignore surfaces farther than this from a camera; no limit by default.
+    /// Photographs of the outdoors need one: a distant background fills a large
+    /// volume, and surfaces nearer than 1/800 of the farthest are lost.
     pub max_depth: f32,
     /// Leave out connected parts with fewer triangles than this, which are
     /// mostly stray splats; 50 by default.
@@ -61,7 +63,8 @@ impl SplatMeshOptions {
 /// triangles. The mesh is empty if nothing solid is in view.
 ///
 /// # Errors
-/// If `voxel_size`, `truncation` or `max_depth` is not a positive number.
+/// If `voxel_size`, `truncation` or `max_depth` is not a positive number, or
+/// `footprint_blur` is negative.
 ///
 /// # Example
 /// ```
@@ -107,14 +110,24 @@ pub fn mesh_from_splats(
         )));
     }
 
-    let frames: Vec<Frame> = cameras
+    if !(options.footprint_blur >= 0.0 && options.footprint_blur.is_finite()) {
+        return Err(Error::InvalidInput(format!(
+            "footprint_blur is {}, not a number from 0 up",
+            options.footprint_blur
+        )));
+    }
+
+    // Two passes over the cameras. Keeping the frames of the first would take 7
+    // bytes per pixel, gigabytes for the photographs of a normal scene.
+    let rasterizer = |camera: &Camera| {
+        GaussianRasterizer::new(camera.clone(), TILE, TILE)
+            .with_footprint_blur(options.footprint_blur)
+    };
+    let farthest = cameras
         .iter()
-        .map(|camera| Frame::render(cloud, camera, options))
-        .collect();
-    let farthest = frames
-        .iter()
-        .flat_map(|f| &f.depth)
-        .fold(0.0f32, |m, &d| m.max(d));
+        .flat_map(|camera| rasterizer(camera).render_surface_depth(cloud))
+        .filter(|&d| d <= options.max_depth)
+        .fold(0.0f32, f32::max);
     if farthest == 0.0 {
         return Ok(TriangleMesh::new());
     }
@@ -125,7 +138,8 @@ pub fn mesh_from_splats(
     // The volume runs on the calling thread's pool. Asking the runtime for a
     // runner would start the GPU, which this does not use.
     let runner = RuntimeRunner::Sync(DeviceId(0));
-    for (frame, camera) in frames.iter().zip(cameras) {
+    for camera in cameras {
+        let frame = Frame::render(cloud, &rasterizer(camera), options.max_depth);
         volume.integrate_ctx(
             &frame.depth,
             Some(&frame.color),
@@ -153,14 +167,11 @@ struct Frame {
 }
 
 impl Frame {
-    fn render(cloud: &GaussianCloud, camera: &Camera, options: &SplatMeshOptions) -> Self {
-        let rasterizer = GaussianRasterizer::new(camera.clone(), 16, 16)
-            .with_footprint_blur(options.footprint_blur);
-        let mut depth = rasterizer.render_surface_depth(cloud);
-        for d in depth.iter_mut().filter(|d| **d > options.max_depth) {
+    fn render(cloud: &GaussianCloud, rasterizer: &GaussianRasterizer, max_depth: f32) -> Self {
+        let (mut depth, image) = rasterizer.render_surface(cloud);
+        for d in depth.iter_mut().filter(|d| **d > max_depth) {
             *d = 0.0;
         }
-        let image = rasterizer.rasterize(cloud);
         let color = image
             .color
             .iter()
