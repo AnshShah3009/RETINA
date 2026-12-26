@@ -2,8 +2,8 @@
 //! `decompose_homography` against `cv2.decomposeHomographyMat` 4.13.
 
 use cv_calib3d::two_view::{
-    TwoViewConfig, TwoViewGeometry, TwoViewModel, decompose_homography, estimate_two_view_geometry,
-    visible_homography_motions,
+    HomographyMotion, TwoViewConfig, TwoViewGeometry, TwoViewModel, decompose_homography,
+    estimate_two_view_geometry, visible_homography_motions,
 };
 use cv_core::CameraIntrinsics;
 use nalgebra::{Matrix3, Point2, Rotation3, Vector3};
@@ -220,6 +220,37 @@ fn unusable_input() {
     assert!(g.is_none(), "{g:?}");
 }
 
+/// No camera sees a point there. As points at infinity they would still lie on epipolar
+/// lines, and make the wall look like a scene with depth.
+#[test]
+fn huge_coordinates_are_outliers() {
+    let (r, t) = motion();
+    for (depth, model) in [
+        (cloud as Depth, TwoViewModel::General),
+        (wall, TwoViewModel::Planar),
+    ] {
+        for huge in [1e6, -1e8, 1e9, 1e30, -1e100, 1e160, 1e300, f64::MAX] {
+            let mut case = case(depth, &r, &t, (500, 0.3, 0), 5);
+            for (i, p) in case.second[..100].iter_mut().enumerate() {
+                if i % 3 != 0 {
+                    p.x = huge;
+                }
+                if i % 3 != 1 {
+                    p.y = huge;
+                }
+            }
+            let g = estimate(&case);
+            assert_eq!(g.model, model, "{huge}");
+            assert_eq!(g.inliers.len(), 500);
+            assert!(!g.inliers[..100].contains(&true), "{huge}");
+            let kept = g.inliers.iter().filter(|&&inlier| inlier).count();
+            assert!(kept > 390, "{huge}: {kept}");
+            let (turn, direction) = pose_error(&g, &r, &t);
+            assert!(turn < 0.5 && direction < 2.0, "{huge}: {turn} {direction}");
+        }
+    }
+}
+
 #[test]
 fn the_result_is_reproducible() {
     let (r, t) = motion();
@@ -284,6 +315,30 @@ fn homography_decomposition_matches_opencv() {
     assert!(expected.iter().all(|e| centre.iter().any(|n| near(n, e))));
     let whole = normals([0.0, 0.0, 639.0, 479.0]);
     assert!(whole.len() == 1 && near(&whole[0], &expected[0]));
+}
+
+/// The determinant of a large one overflows, that of a small one underflows.
+#[test]
+fn the_scale_of_a_homography_does_not_matter() {
+    let k = camera();
+    let r = Rotation3::from_euler_angles(0.1, -0.2, 0.3).into_inner();
+    let (t, n) = (
+        Vector3::new(0.3, -0.1, 0.2),
+        Vector3::new(0.2, 0.1, 1.0).normalize(),
+    );
+    let h = k.matrix() * (r + t * n.transpose()) * k.try_inverse_matrix().unwrap();
+    for scale in [
+        1.0, -1.0, 1e110, -1e110, 1e200, -1e305, 1e-120, -1e-120, -1e-300,
+    ] {
+        let solutions = decompose_homography(&(h * scale), &k).unwrap();
+        assert_eq!(solutions.len(), 4, "{scale:e}");
+        let is_true = |m: &HomographyMotion| {
+            (m.rotation - r).norm() < 1e-9
+                && (m.translation - t).norm() < 1e-9
+                && (m.normal - n).norm() < 1e-9
+        };
+        assert!(solutions.iter().any(is_true), "{scale:e}: {solutions:?}");
+    }
 }
 
 #[test]

@@ -67,11 +67,12 @@
 //!    placed again, now with views on all sides of it. It keeps the new pose if that is
 //!    clearly the more confident one.
 //!
-//! 9. **Several seeds.** A map that registers all views and explains the matches between
-//!    them is final. Otherwise further ones are grown, first from seeds outside of all
-//!    that are there. The one that explains most of the images is kept, and extended by
-//!    the others where a view that both have, or the matches between their views, show
-//!    how they lie to each other. Those for which nothing does are returned beside it.
+//! 9. **Several seeds.** A map that has all views which verified pairs link to it, and
+//!    explains the matches between them, is final. Otherwise further ones are grown, first
+//!    from seeds outside of all that are there. The one that explains most of the images is
+//!    kept, and extended by the others where a view that both have, or the matches between
+//!    their views, show how they lie to each other. Those for which nothing does are
+//!    returned beside it.
 //!
 //! 10. **Output.** [`Reconstruction`] holds the cameras in ascending view order,
 //!    the 3D points in creation order and each point's surviving observations.
@@ -338,12 +339,14 @@ pub struct MapperConfig {
     /// Number of candidate seeds for which the full incremental registration is
     /// attempted. Two-view initialization is ill-conditioned whenever the seed
     /// parallax is small, and a map can end before it reaches all views. So several
-    /// seeds are tried until a map has all views and agrees with their matches. The
-    /// one that explains most wins, and the others extend it where they can. `1`
-    /// disables this.
+    /// seeds are tried until each map agrees with the matches between its views and has
+    /// all views that verified pairs link to them. The one that explains most wins, and
+    /// the others extend it where they can. `1` disables this.
     pub seed_hypotheses: usize,
-    /// Force a specific seed pair, bypassing the ranking. `None` lets the mapper
-    /// choose. Useful for reproducing a run or for diagnosing initialization.
+    /// Try this pair of views first, in either order, whatever its rank. It has to be a
+    /// verified pair with a relative pose. `None` lets the mapper choose. Useful for
+    /// reproducing a run or for diagnosing initialization. With `seed_hypotheses: 1`
+    /// the map is the one of this seed; otherwise that of another one can replace it.
     pub seed_pair: Option<(usize, usize)>,
     /// Minimum parallax, in degrees, for a triangulated point to be accepted.
     pub min_parallax_deg: f64,
@@ -611,7 +614,8 @@ pub struct Mapping {
     pub reconstruction: Reconstruction,
     /// Maps of views that it lacks, for which it was not certain how they lie to it. Each
     /// has a frame and a scale of its own, and at least three views that no map before it
-    /// has. It can share views with them.
+    /// has. It can share views with them. A map that the matches of verified pairs
+    /// contradict is left out.
     pub others: Vec<Reconstruction>,
     /// What was registered and why anything failed.
     pub report: MappingReport,
@@ -640,10 +644,68 @@ fn progress(args: std::fmt::Arguments<'_>) {
 /// parallax its relative pose can be badly wrong and no amount of downstream
 /// work repairs it.
 /// The mapper therefore grows a map from up to `seed_hypotheses` seeds, and stops early
-/// as soon as one has every view and explains the matches between them. It keeps the one
-/// that explains most, and joins the others to it where it is certain how they lie. Those
-/// where it is not are returned in [`Mapping::others`].
+/// once the maps have every view that verified pairs link to them, and explain the matches
+/// between them. It keeps the one that explains most, and joins the others to it where it
+/// is certain how they lie. Those where it is not are returned in [`Mapping::others`].
+///
+/// Features beyond [`View::len`], and those with a position that is not finite or that no
+/// camera with these intrinsics can see, take no part.
 pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperConfig) -> Mapping {
+    let Some((usable, number)) = without_unusable_features(views, intrinsics) else {
+        return map_usable_views(views, intrinsics, config);
+    };
+    let mut mapping = map_usable_views(&usable, intrinsics, config);
+    for map in std::iter::once(&mut mapping.reconstruction).chain(&mut mapping.others) {
+        for (view, keypoint) in map.observations.iter_mut().flatten() {
+            *keypoint = number[*view][*keypoint];
+        }
+    }
+    mapping
+}
+
+/// Tangent of the largest angle between the optical axis and what a pinhole camera sees,
+/// one millionth of a radian short of a right angle. The squares of far larger numbers
+/// overflow in the solvers.
+const MAX_TANGENT: f64 = 1e6;
+
+/// The views without the features that nothing can be done with, and for each view the
+/// numbers that the others had. `None` if all features can be used.
+fn without_unusable_features(
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+) -> Option<(Vec<View>, Vec<Vec<usize>>)> {
+    let usable = |keypoint: &KeyPoint| {
+        let x = (keypoint.x - intrinsics.cx) / intrinsics.fx;
+        let y = (keypoint.y - intrinsics.cy) / intrinsics.fy;
+        x.abs() <= MAX_TANGENT && y.abs() <= MAX_TANGENT
+    };
+    let whole = |view: &View| {
+        view.keypoints.len() == view.descriptors.len() && view.keypoints.iter().all(usable)
+    };
+    if views.iter().all(whole) {
+        return None;
+    }
+    let clean = |view: &View| {
+        let kept: Vec<usize> = (0..view.len())
+            .filter(|&i| usable(&view.keypoints[i]))
+            .collect();
+        let descriptor = |&i: &usize| view.descriptors.descriptors[i].clone();
+        let descriptors = Descriptors {
+            descriptors: kept.iter().map(descriptor).collect(),
+        };
+        let keypoints = kept.iter().map(|&i| view.keypoints[i]).collect();
+        let view = View::new(keypoints, descriptors, view.width, view.height);
+        (view, kept)
+    };
+    Some(views.iter().map(clean).unzip())
+}
+
+/// [`map_views`] for views whose keypoints and descriptors are parallel and usable.
+fn map_usable_views(
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+    config: &MapperConfig,
+) -> Mapping {
     let n = views.len();
     progress(format_args!("map_views: {n} views"));
 
@@ -736,7 +798,7 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
     let mut loop_pairs = LoopPairs::new();
     let mut seeds = candidates;
     while parts.len() < config.seed_hypotheses.max(1) {
-        let Some(next) = next_seed(&seeds, &parts, config) else {
+        let Some(next) = next_seed(&seeds, &parts, &verified, config) else {
             break;
         };
         let seed = seeds.remove(next);
@@ -748,11 +810,7 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
             part = run_incremental(part, &verified, &mut loop_pairs, views, intrinsics, config);
         }
         part.judge(&verified, views, intrinsics, config);
-        let done = part.settled && part.est.poses.len() == n;
         parts.push(part);
-        if done {
-            break;
-        }
     }
     // The one that explains most of the images first; the sort keeps the first of equals.
     parts.sort_by_key(|part| std::cmp::Reverse(part.explained));
@@ -790,7 +848,6 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
             for &view in &new {
                 joined.outcomes[view].clone_from(&other.outcomes[view]);
             }
-            others.remove(at);
             if refine(&mut joined.est, views, intrinsics, config) {
                 joined.ba_runs += 1;
             }
@@ -806,7 +863,10 @@ pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperC
             // A wrong join contradicts matches that agreed with the map before.
             if joined.settled || (!best.settled && joined.explained > best.explained) {
                 best = joined;
+                others.remove(at);
                 at = 0;
+            } else {
+                at += 1;
             }
         }
         let separate = separate(&best.est, others);
@@ -946,15 +1006,34 @@ fn separate(best: &Est, others: Vec<Hypothesis>) -> Vec<Reconstruction> {
     kept
 }
 
-/// The best seed that lies outside of all `parts`. If there is none, the best one left,
-/// as long as no more than [`MapperConfig::seed_candidates`] were tried.
-fn next_seed(seeds: &[SeedChoice], parts: &[Hypothesis], config: &MapperConfig) -> Option<usize> {
-    let covered = |view: usize| parts.iter().any(|p| p.est.cam_of_view[view].is_some());
-    let more = !seeds.is_empty() && parts.len() < config.seed_candidates.max(1);
+/// The best seed that lies outside of all `parts`. If there is none, the best one left
+/// that can still lead to more, as long as no more than [`MapperConfig::seed_candidates`]
+/// were tried.
+///
+/// A seed inside a map that can be relied on leads to nothing new if no verified pair
+/// links that map to a view it lacks: a blank image, or one of another place.
+fn next_seed(
+    seeds: &[SeedChoice],
+    parts: &[Hypothesis],
+    verified: &[VerifiedPair],
+    config: &MapperConfig,
+) -> Option<usize> {
+    let has = |part: &Hypothesis, view: usize| part.est.cam_of_view[view].is_some();
+    let covered = |view: usize| parts.iter().any(|part| has(part, view));
+    let outside = seeds
+        .iter()
+        .position(|seed| !covered(seed.a) && !covered(seed.b));
+    if outside.is_some() || parts.len() >= config.seed_candidates.max(1) {
+        return outside;
+    }
+    let complete: Vec<&Hypothesis> = parts
+        .iter()
+        .filter(|part| part.settled)
+        .filter(|part| verified.iter().all(|p| has(part, p.a) == has(part, p.b)))
+        .collect();
     seeds
         .iter()
-        .position(|seed| !covered(seed.a) && !covered(seed.b))
-        .or(more.then_some(0))
+        .position(|seed| !complete.iter().any(|part| has(part, seed.a)))
 }
 
 /// The map of a seed pair. The world frame is its first camera.
@@ -1250,7 +1329,7 @@ fn select_pairs(views: &[View], config: &MapperConfig) -> Vec<(usize, usize)> {
     .max(1);
 
     for i in 0..n {
-        for j in i + 1..(i + 1 + window).min(n) {
+        for j in i + 1..(i + 1).saturating_add(window).min(n) {
             pairs.push((i, j));
         }
     }
@@ -1872,6 +1951,7 @@ fn seed_candidates(
     let mut scored: Vec<(usize, SeedChoice)> = Vec::new();
     let mut diagnostics: Vec<(usize, usize, usize)> = Vec::new();
     let mut forced: Option<SeedChoice> = None;
+    let requested = config.seed_pair.map(|(a, b)| (a.min(b), a.max(b)));
     for pair in verified {
         if pair.inliers.len() < config.min_seed_inliers {
             continue;
@@ -1880,7 +1960,7 @@ fn seed_candidates(
             continue;
         };
         diagnostics.push((pair.a, pair.b, good));
-        if config.seed_pair == Some((pair.a, pair.b)) {
+        if requested == Some((pair.a, pair.b)) {
             forced = Some(choice);
         }
         if good > 0 {
@@ -1889,7 +1969,7 @@ fn seed_candidates(
     }
 
     // A forced seed may be a pair below `min_seed_inliers`; build it anyway.
-    if let Some(requested) = config.seed_pair
+    if let Some(requested) = requested
         && forced.is_none()
         && let Some(pair) = verified
             .iter()
@@ -4115,13 +4195,17 @@ mod tests {
             settled: true,
         };
         let seeds = [seed(1, 2), seed(2, 3), seed(3, 4)];
-        assert_eq!(next_seed(&seeds, &[], &config), Some(0));
-        assert_eq!(
-            next_seed(&seeds, std::slice::from_ref(&part), &config),
-            Some(2)
-        );
-        assert_eq!(next_seed(&seeds[..2], &[part], &config), Some(0));
-        assert_eq!(next_seed(&[], &[], &config), None);
+        let pairs = [scene.pair(1, 2), scene.pair(2, 3), scene.pair(3, 4)];
+        let mut parts = [part];
+        assert_eq!(next_seed(&seeds, &[], &pairs, &config), Some(0));
+        assert_eq!(next_seed(&seeds, &parts, &pairs, &config), Some(2));
+        assert_eq!(next_seed(&seeds[..2], &parts, &pairs, &config), Some(0));
+        assert_eq!(next_seed(&[], &[], &pairs, &config), None);
+        // Nothing links the map to views 3 and 4, so it cannot get better if it is good.
+        let pairs = [scene.pair(0, 2), scene.pair(1, 2), scene.pair(3, 4)];
+        assert_eq!(next_seed(&seeds[..1], &parts, &pairs, &config), None);
+        parts[0].settled = false;
+        assert_eq!(next_seed(&seeds[..1], &parts, &pairs, &config), Some(0));
     }
 
     /// Views of two places that have nothing in common, five of each.
@@ -4175,5 +4259,250 @@ mod tests {
             assert_eq!((a.0, a.1.matrix()), (b.0, b.1.matrix()));
         }
         assert_eq!(one.points, four.points);
+    }
+
+    /// Features of the views, to put scenes together that no camera path gives.
+    struct Sketch {
+        seen: Vec<Descriptors>,
+        /// Points shown so far; each has a descriptor of its own.
+        shown: usize,
+        random: u64,
+    }
+
+    impl Sketch {
+        fn new(views: usize) -> Self {
+            Self {
+                seen: vec![Descriptors::new(); views],
+                shown: 0,
+                random: 5,
+            }
+        }
+
+        fn within(&mut self, low: f64, high: f64) -> f64 {
+            self.random = self
+                .random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            low + (high - low) * (self.random >> 32) as f64 / f64::from(u32::MAX)
+        }
+
+        /// Show `n` new points to these views, each from the camera centre given with it.
+        /// All cameras look along z.
+        fn show(&mut self, n: usize, from: &[(usize, Vector3<f64>)]) {
+            for _ in 0..n {
+                let point = Point3::new(
+                    self.within(-1.5, 1.5),
+                    self.within(-1.1, 1.1),
+                    self.within(4.0, 6.0),
+                );
+                let mut state = (self.shown as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let bytes: Vec<u8> = (0..32)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        (state >> 56) as u8
+                    })
+                    .collect();
+                for &(view, centre) in from {
+                    let p = point - centre;
+                    let at = KeyPoint::new(500.0 * p.x / p.z + 320.0, 500.0 * p.y / p.z + 240.0);
+                    self.seen[view].push(cv_core::Descriptor::new(bytes.clone(), at));
+                }
+                self.shown += 1;
+            }
+        }
+
+        fn views(self) -> Vec<View> {
+            let view = |seen| View::from_descriptors(seen, 640, 480);
+            self.seen.into_iter().map(view).collect()
+        }
+    }
+
+    /// Two places, seen by views 0 to 9 and 10 to 19. With `suggested`, 25 points that
+    /// some views of both see say how the places lie to each other. With `contradicted`,
+    /// the matches of neighbouring views from both, of something that moves, say no.
+    fn places_with_a_doubtful_link(suggested: bool, contradicted: bool) -> Vec<View> {
+        let centre = |view: usize| {
+            let i = view as f64;
+            Vector3::new(0.25 * (i % 10.0) - 1.1, 0.1 * i.sin(), 0.0)
+        };
+        let at = |views: &[usize]| -> Vec<(usize, Vector3<f64>)> {
+            views.iter().map(|&view| (view, centre(view))).collect()
+        };
+        let mut sketch = Sketch::new(20);
+        sketch.show(200, &at(&(0..10).collect::<Vec<_>>()));
+        sketch.show(200, &at(&(10..20).collect::<Vec<_>>()));
+        if suggested {
+            sketch.show(25, &at(&[0, 1, 2, 3, 4, 15, 16, 17, 18, 19]));
+            for a in 0..5 {
+                for b in 15..20 {
+                    sketch.show(12, &at(&[a, b]));
+                }
+            }
+        }
+        if contradicted {
+            for a in 6..10_usize {
+                for b in 10..14.min(a + 6) {
+                    let side = if (a + b) % 2 == 0 { 1.0 } else { -1.0 };
+                    let x = side * sketch.within(0.8, 1.2);
+                    let step = Vector3::new(x, sketch.within(-0.6, 0.6), 0.0);
+                    sketch.show(400, &[(a, Vector3::zeros()), (b, step)]);
+                }
+            }
+        }
+        sketch.views()
+    }
+
+    fn views_of_maps(mapping: &Mapping) -> Vec<Vec<usize>> {
+        let mut maps = vec![mapping.reconstruction.view_indices()];
+        maps.extend(mapping.others.iter().map(Reconstruction::view_indices));
+        maps.sort();
+        maps
+    }
+
+    #[test]
+    fn a_map_whose_join_is_undone_is_returned_beside_the_best() {
+        let config = MapperConfig {
+            pair_selection: PairSelection::Sequential { window: 5 },
+            ..MapperConfig::default()
+        };
+        let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+        let maps = |suggested, contradicted| {
+            let views = places_with_a_doubtful_link(suggested, contradicted);
+            views_of_maps(&map_views(&views, &k, &config))
+        };
+        let all: Vec<usize> = (0..20).collect();
+        assert_eq!(maps(true, false), std::slice::from_ref(&all));
+        assert_eq!(maps(true, true), [&all[..10], &all[10..]]);
+    }
+
+    /// What no verified pair links to a map cannot be reached from another seed in it.
+    #[test]
+    fn a_map_that_has_all_it_can_have_is_grown_once() {
+        let mut scene = test_scene::Scene::new(8);
+        let blank = View::new(Vec::new(), Descriptors::new(), 640, 480);
+        scene.views.insert(4, blank);
+        let mapping = map_views(&scene.views, &scene.k, &MapperConfig::default());
+        assert_eq!(mapping.report.registered, 8);
+        assert!(!mapping.report.outcomes[4].registered);
+        assert_eq!(mapping.report.seed_hypotheses_tried, 1);
+
+        let (views, k) = two_places();
+        let mapping = map_views(&views, &k, &MapperConfig::default());
+        assert_eq!(views_of_maps(&mapping).len(), 2);
+        assert_eq!(mapping.report.seed_hypotheses_tried, 2);
+    }
+
+    /// Four views in a row, and one that only its descriptors link to their map.
+    fn scene_with_a_far_view() -> test_scene::Scene {
+        let mut scene = test_scene::Scene::new(8);
+        for view in &mut scene.views[4..7] {
+            *view = View::new(Vec::new(), Descriptors::new(), 640, 480);
+        }
+        scene
+    }
+
+    #[test]
+    fn features_without_a_usable_position_cost_nothing_but_themselves() {
+        let registered = [0, 1, 2, 3, 7];
+        let whole = scene_with_a_far_view();
+        let config = MapperConfig::default();
+        let mapping = map_views(&whole.views, &whole.k, &config);
+        assert_eq!(mapping.reconstruction.view_indices(), registered);
+
+        for bad in [f64::NAN, f64::INFINITY, 1e300, -1e160, 1e30, 1e9, -1e8, 1e6] {
+            let mut scene = scene_with_a_far_view();
+            // One in the view that the map finds, and many in one of a pair.
+            scene.views[7].keypoints[7].x = bad;
+            for keypoint in &mut scene.views[1].keypoints[..30] {
+                keypoint.y = bad;
+            }
+            let mapping = map_views(&scene.views, &scene.k, &config);
+            let map = &mapping.reconstruction;
+            assert_eq!(map.view_indices(), registered, "{bad}");
+            assert_eq!(map.points.len(), 150, "{bad}");
+            let mut seen_by_1 = 0;
+            for observations in &map.observations {
+                // Keypoints that belong together have the same number, in the views as given.
+                assert!(observations.iter().all(|o| o.1 == observations[0].1));
+                assert!(!observations.contains(&(7, 7)), "{bad}");
+                assert!(!observations.iter().any(|o| o.0 == 1 && o.1 < 30), "{bad}");
+                seen_by_1 += observations.iter().filter(|o| o.0 == 1).count();
+            }
+            assert_eq!(seen_by_1, 120, "{bad}");
+        }
+    }
+
+    /// The maps beside the best one count the keypoints as the caller does, too.
+    #[test]
+    fn unusable_features_do_not_shift_the_numbers_of_any_map() {
+        let (mut views, k) = two_places();
+        let maps = |views: &[View]| {
+            let mapping = map_views(views, &k, &MapperConfig::default());
+            let mut maps = vec![mapping.reconstruction];
+            maps.extend(mapping.others);
+            maps.sort_by_key(Reconstruction::view_indices);
+            maps
+        };
+        let whole = maps(&views);
+        views[1].keypoints[0].x = f64::NAN;
+        views[6].keypoints[0].x = f64::NAN;
+        let maps = maps(&views);
+        assert_eq!((whole.len(), maps.len()), (2, 2));
+        for (map, whole) in maps.iter().zip(&whole) {
+            assert_eq!(map.view_indices(), whole.view_indices());
+            // Keypoints that belong together have the same number in this scene.
+            assert!(
+                map.observations
+                    .iter()
+                    .all(|seen| seen.iter().all(|o| o.1 == seen[0].1))
+            );
+            assert_eq!(map.observation_count(), whole.observation_count() - 1);
+        }
+    }
+
+    #[test]
+    fn lists_of_different_length_are_used_as_far_as_both_go() {
+        let mut scene = scene_with_a_far_view();
+        scene.views[1].keypoints.truncate(140);
+        scene.views[7].keypoints.truncate(130);
+        scene.views[2].descriptors.descriptors.truncate(120);
+        let mapping = map_views(&scene.views, &scene.k, &MapperConfig::default());
+        let map = &mapping.reconstruction;
+        assert_eq!(map.view_indices(), [0, 1, 2, 3, 7]);
+        let of = |view: usize| {
+            map.observations
+                .iter()
+                .flatten()
+                .filter(move |o| o.0 == view)
+        };
+        assert_eq!([1, 2, 7].map(|view| of(view).count()), [140, 120, 130]);
+    }
+
+    #[test]
+    fn the_order_of_a_forced_seed_does_not_matter() {
+        let scene = test_scene::Scene::new(6);
+        let seed = |seed_pair| {
+            let config = MapperConfig {
+                seed_pair,
+                ..MapperConfig::default()
+            };
+            map_views(&scene.views, &scene.k, &config).report.seed
+        };
+        assert_ne!(seed(None), Some((1, 3)));
+        assert_eq!(seed(Some((1, 3))), Some((1, 3)));
+        assert_eq!(seed(Some((3, 1))), Some((1, 3)));
+    }
+
+    #[test]
+    fn the_widest_window_pairs_all_views() {
+        let scene = test_scene::Scene::new(4);
+        let config = MapperConfig {
+            pair_selection: PairSelection::Sequential { window: usize::MAX },
+            ..MapperConfig::default()
+        };
+        let pairs = select_pairs(&scene.views, &config);
+        assert_eq!(pairs, [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]);
     }
 }
