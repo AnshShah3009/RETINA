@@ -483,11 +483,12 @@ impl Grid {
         // search above ends anywhere in there. The middle of that range is
         // where the light ring stands out from the dark centre. Both stay in
         // the pattern for a shift of one module, so its surroundings do not
-        // move the result. Dirt or a reflection may hide the centre; the score
-        // of the whole pattern has to do then.
+        // move the result. Blur weakens the centre and is no reason to give it
+        // up; dirt or a reflection may hide it, and the score of the whole
+        // pattern has to do then.
         let ring = |p: Point| mean(p, &light) - f64::from(gray.at(p));
         let (_, mut u, mut v) = best;
-        let seen = ring(at(u, v)) > 0.5 * contrast;
+        let seen = ring(at(u, v)) > 0.25 * contrast;
         let height = |u: f64, v: f64| {
             let p = at(u, v);
             if seen { ring(p) } else { score(p) }
