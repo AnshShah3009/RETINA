@@ -340,3 +340,7 @@ def test_imu_arguments():
     graph.add_prior(1, np.zeros(2), 1.0)
     with pytest.raises(ValueError, match="another length"):
         graph.add_imu((0, 1, 2), (3, 4, 5), imu[0], GRAVITY)
+    # The refused factor leaves nothing behind.
+    with pytest.raises(ValueError, match="another length"):
+        graph.add_between(3, 1, np.zeros(3), 1.0)
+    np.testing.assert_allclose(graph.optimize({1: np.ones(2)})[1], 0, atol=1e-6)

@@ -260,15 +260,20 @@ pub struct FactorGraph {
 }
 
 impl FactorGraph {
-    fn need(&mut self, name: &str, key: u64, need: Need) -> PyResult<()> {
-        let need = match self.needs.get(&key) {
-            Some(old) => old.and(need).ok_or_else(|| {
-                let problem = "has another length in an earlier factor than";
-                value_error(name, format!("variable {key} {problem} {need} here"))
-            })?,
-            None => need,
-        };
-        self.needs.insert(key, need);
+    /// Notes what a new factor needs from its variables, or nothing when one conflicts.
+    fn need(&mut self, needs: &[(&str, u64, Need)]) -> PyResult<()> {
+        let mut merged = BTreeMap::new();
+        for &(name, key, need) in needs {
+            let need = match merged.get(&key).or_else(|| self.needs.get(&key)) {
+                Some(old) => Need::and(*old, need).ok_or_else(|| {
+                    let problem = "has another length in an earlier factor than";
+                    value_error(name, format!("variable {key} {problem} {need} here"))
+                })?,
+                None => need,
+            };
+            merged.insert(key, need);
+        }
+        self.needs.extend(merged);
         Ok(())
     }
 
@@ -322,7 +327,7 @@ impl FactorGraph {
     ) -> PyResult<()> {
         let value = read_variable("value", value)?;
         let noise = read_noise(sigma, value.dim())?;
-        self.need("key", key, Need::of(&value))?;
+        self.need(&[("key", key, Need::of(&value))])?;
         self.inner.add(PriorFactor::new(Key(key), value, noise));
         Ok(())
     }
@@ -343,8 +348,8 @@ impl FactorGraph {
     ) -> PyResult<()> {
         let measurement = read_variable("measurement", measurement)?;
         let noise = read_noise(sigma, measurement.dim())?;
-        self.need("key1", key1, Need::of(&measurement))?;
-        self.need("key2", key2, Need::of(&measurement))?;
+        let need = Need::of(&measurement);
+        self.need(&[("key1", key1, need), ("key2", key2, need)])?;
         self.inner
             .add(BetweenFactor::new(Key(key1), Key(key2), measurement, noise));
         Ok(())
@@ -364,8 +369,10 @@ impl FactorGraph {
             distance >= 0.0 && distance.is_finite(),
             "a number that is not negative",
         )?;
-        self.need("key1", key1, Need::Position)?;
-        self.need("key2", key2, Need::Position)?;
+        self.need(&[
+            ("key1", key1, Need::Position),
+            ("key2", key2, Need::Position),
+        ])?;
         self.inner.add(RangeFactor::new(
             Key(key1),
             Key(key2),
@@ -391,14 +398,18 @@ impl FactorGraph {
         gravity: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let gravity = vector3("gravity", gravity)?;
-        for (name, (pose, velocity, bias)) in [("first", first), ("second", second)] {
-            self.need(name, pose, Need::Pose)?;
-            self.need(name, velocity, Need::Exactly(3))?;
-            self.need(name, bias, Need::Exactly(6))?;
-        }
         let keys = |(pose, velocity, bias)| [Key(pose), Key(velocity), Key(bias)];
-        let factor = CombinedImuFactor::new(keys(first), keys(second), imu.inner.clone(), gravity);
-        self.inner.add(factor.map_err(Error::from)?);
+        let factor = CombinedImuFactor::new(keys(first), keys(second), imu.inner.clone(), gravity)
+            .map_err(Error::from)?;
+        self.need(&[
+            ("first", first.0, Need::Pose),
+            ("first", first.1, Need::Exactly(3)),
+            ("first", first.2, Need::Exactly(6)),
+            ("second", second.0, Need::Pose),
+            ("second", second.1, Need::Exactly(3)),
+            ("second", second.2, Need::Exactly(6)),
+        ])?;
+        self.inner.add(factor);
         Ok(())
     }
 

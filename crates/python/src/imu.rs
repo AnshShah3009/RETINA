@@ -324,7 +324,8 @@ impl ImuInitialization {
 /// Args:
 ///     cameras: world-from-camera transforms of K keyframes, (K, 4, 4) float64, in any world
 ///         frame. At least 3, or 4 with an unknown scale; 10 over some seconds are good.
-///     imu: the K - 1 results of `preintegrate_imu` between them.
+///     imu: the K - 1 results of `preintegrate_imu` between them. The bias they were
+///         integrated with is the first estimate.
 ///     body_from_camera: pose of the camera in the IMU frame, (4, 4) float64; the identity if
 ///         missing.
 ///     gravity: its length, m/s^2.
@@ -332,8 +333,8 @@ impl ImuInitialization {
 ///     rotation_sigma: standard deviation of the camera rotations, radians.
 ///     position_sigma: standard deviation of the camera positions in their unit; 1 % of the
 ///         median distance between two keyframes if missing.
-///     gyro_bias_sigma: expected size of the gyroscope bias, rad/s.
-///     accel_bias_sigma: expected size of the accelerometer bias, m/s^2.
+///     gyro_bias_sigma: expected error of the gyroscope bias in `imu`, rad/s.
+///     accel_bias_sigma: expected error of the accelerometer bias in `imu`, m/s^2.
 ///
 /// Returns:
 ///     An ImuInitialization. See its `scale_sigma` for how well the motion shows the scale.
