@@ -1620,15 +1620,17 @@ mod tests {
             assert_eq!(found.ids, (0..104).collect::<Vec<i32>>(), "f {f}");
 
             // Misread, at the border and next to each other: two that swapped
-            // ids with a marker of the next cell, and one from far away.
-            let mut misread = markers.clone();
-            misread.swap(0, 7);
-            (misread[0].id, misread[7].id) = (0, 7);
-            misread[62].id = 30;
-            let kept = consistent_markers(&misread, &board, None);
-            let ids: Vec<usize> = kept.iter().map(|m| m.id).collect();
-            let expected: Vec<usize> = (0..62).filter(|id| ![0, 7].contains(id)).collect();
-            assert_eq!(ids, expected, "f {f}");
+            // ids, and one from far away. A marker beside both of a pair is
+            // only cleared by judging it again once they are gone.
+            for (a, b) in [(0, 7), (0, 14), (1, 7)] {
+                let mut misread = markers.clone();
+                (misread[a].id, misread[b].id) = (b, a);
+                misread[62].id = 30;
+                let kept = consistent_markers(&misread, &board, None);
+                let ids: Vec<usize> = kept.iter().map(|m| m.id).collect();
+                let expected: Vec<usize> = (0..62).filter(|id| ![a, b].contains(id)).collect();
+                assert_eq!(ids, expected, "f {f}, {a} and {b}");
+            }
         }
     }
 
