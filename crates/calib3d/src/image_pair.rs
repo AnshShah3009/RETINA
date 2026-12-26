@@ -98,8 +98,8 @@ pub struct ImagePair {
 /// shows a plane or a rotation, which the pose then tells apart.
 ///
 /// # Errors
-/// Lists of different lengths, values that are not finite, or cameras without a
-/// focal length.
+/// Lists of different lengths, values that are not finite, thresholds that are
+/// not positive, a confidence that is no probability, or cameras without a focal length.
 ///
 /// ```
 /// use cv_calib3d::{ImagePairClass, classify_image_pair, image_pair::ImagePairConfig};
@@ -132,7 +132,7 @@ pub fn classify_image_pair(
     cameras: Option<(&CameraIntrinsics, &CameraIntrinsics)>,
     config: &ImagePairConfig,
 ) -> Result<ImagePair> {
-    check(points1, points2)?;
+    check(points1, points2, config)?;
     let two_view = &config.two_view;
     let geometry = match cameras {
         Some((k1, k2)) => estimate_two_view_geometry(points1, points2, k1, k2, two_view)?,
@@ -211,7 +211,24 @@ pub fn classify_image_pair(
     })
 }
 
-fn check(points1: &[Point2<f64>], points2: &[Point2<f64>]) -> Result<()> {
+fn check(points1: &[Point2<f64>], points2: &[Point2<f64>], config: &ImagePairConfig) -> Result<()> {
+    let two_view = &config.two_view;
+    for threshold in [
+        two_view.epipolar_threshold_px,
+        two_view.homography_threshold_px,
+    ] {
+        if !(threshold > 0.0 && threshold.is_finite()) {
+            return Err(Error::InvalidInput(format!(
+                "classify_image_pair: a threshold must be positive, got {threshold}"
+            )));
+        }
+    }
+    if !(0.0..=1.0).contains(&two_view.confidence) {
+        return Err(Error::InvalidInput(format!(
+            "classify_image_pair: the confidence must be between 0 and 1, got {}",
+            two_view.confidence
+        )));
+    }
     if points1.len() != points2.len() {
         return Err(Error::InvalidInput(format!(
             "classify_image_pair: {} points against {}",

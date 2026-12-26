@@ -199,5 +199,18 @@ fn bad_input_is_an_error() {
     bad[7].y = f64::NAN;
     assert!(classify_image_pair(&bad, second, None, &config).is_err());
     let (k, none) = (camera(500.0), camera(0.0));
+    for threshold in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        for cameras in [None, Some((&k, &k))] {
+            let mut bad = config;
+            bad.two_view.epipolar_threshold_px = threshold;
+            assert!(classify_image_pair(first, second, cameras, &bad).is_err());
+            let mut bad = config;
+            bad.two_view.homography_threshold_px = threshold;
+            assert!(classify_image_pair(first, second, cameras, &bad).is_err());
+        }
+    }
+    let mut bad = config;
+    bad.two_view.confidence = 1.5;
+    assert!(classify_image_pair(first, second, None, &bad).is_err());
     assert!(classify_image_pair(first, second, Some((&k, &none)), &config).is_err());
 }
