@@ -85,6 +85,17 @@ mod tests {
         }
     }
 
+    /// The shorter steps round to no change at all. Two such zeros agree, but they do not
+    /// speak against the usual step. `2.1e7` is the distance to a satellite in metres.
+    #[test]
+    fn steps_lost_in_the_rounding_are_not_used() {
+        for offset in [1e5, 1e6, 5e6, 2.1e7, 1e8] {
+            let got = slope(|x| (offset + x) - offset, 0.0);
+            let rounding = f64::EPSILON * offset / STEP;
+            assert!((got - 1.0).abs() <= rounding, "offset {offset:e}: {got}");
+        }
+    }
+
     #[test]
     fn a_step_out_of_the_domain_is_shortened() {
         // ln is not defined at x - STEP.

@@ -57,6 +57,29 @@ fn covariance_follows_the_units() {
     }
 }
 
+/// Only the product of `p[1]` and `p[2]` is determined, so the inverse of `J^T J` does not
+/// exist. That must not touch the variance of `p[0]`, which with x centred on 0 is
+/// `s^2 / n`, whatever the unit of `p[1]`. It came out as 0 for a unit of 1e-8.
+#[test]
+fn a_redundant_parameter_does_not_hide_the_variance_of_another() {
+    let x: Vec<f64> = (0..11).map(|i| i as f64 - 5.0).collect();
+    let noise = |i: usize| if i % 2 == 0 { 0.01 } else { -0.01 };
+    let y: Vec<f64> = (0..11).map(|i| 3.0 + 6.0 * x[i] + noise(i)).collect();
+    for exponent in -14..=14 {
+        let unit = 10f64.powi(exponent);
+        let model = |x: f64, p: &[f64]| p[0] + p[1] / unit * p[2] * x;
+        let fit = curve_fit(model, &x, &y, &[2.0, 2.0 * unit, 3.5], 100).unwrap();
+        let rss: f64 = fit.residuals.iter().map(|r| r * r).sum();
+        let expected = rss / 8.0 / 11.0;
+        let got = fit.covariance[0][0];
+        assert!(
+            (got / expected - 1.0).abs() < 1e-6,
+            "unit {unit:e}: {got:e}, expected {expected:e}"
+        );
+        assert!(fit.covariance[1][1] > 0.0 && fit.covariance[2][2] > 0.0);
+    }
+}
+
 /// A parameter whose true value is zero gets close to it, but its scale stays that of the
 /// data. A step in proportion to its value would find no slope there.
 #[test]

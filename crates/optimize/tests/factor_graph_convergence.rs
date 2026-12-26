@@ -229,6 +229,73 @@ fn a_linear_problem_is_solved_at_every_scale_of_values_and_noise() {
     }
 }
 
+/// Points held in place by a very small sigma, at coordinates as large as those of a map.
+/// The rounding of such a prior is large beside everything else in standard deviations, but
+/// that says nothing about the point that is measured from them: its first step of a
+/// metre passed for rounding error and was the last.
+#[test]
+fn fixed_points_with_large_coordinates_do_not_end_the_search() {
+    for sigma in [1e-3, 1e-6, 1e-9] {
+        let origin = [5e6, 4e6];
+        let mut graph = FactorGraph::new();
+        let mut initial = Values::new();
+        for (i, a) in ANCHORS.iter().enumerate() {
+            let key = Key(i as u64);
+            let anchor = Variable::Point2([origin[0] + a[0], origin[1] + a[1]]);
+            let noise = NoiseModel::Isotropic(sigma, 2);
+            graph.add(PriorFactor::new(key, anchor.clone(), noise));
+            let distance = (a[0] - 1.0f64).hypot(a[1] - 2.0);
+            graph.add(RangeFactor::new(key, Key(9), distance, NoiseModel::Unit(1)));
+            initial.insert(key, anchor);
+        }
+        let start = Variable::Point2([origin[0] + 3.0, origin[1] + 1.0]);
+        initial.insert(Key(9), start);
+        for (method, solution) in both(&graph, &initial) {
+            let p = solution.get(&Key(9)).unwrap().to_vector();
+            let off = (p[0] - origin[0] - 1.0).hypot(p[1] - origin[1] - 2.0);
+            assert!(off < 1e-6, "{method}, sigma {sigma:e}: off by {off:e}");
+        }
+    }
+}
+
+/// A chain with exact steps hangs on a weak prior at 1 and starts at 0, so all of it has to
+/// move together. The damping, a share of the strong information in the steps, holds it
+/// back, and a cost that has nothing to do with it makes the little that is left look
+/// negligible. The search used to end at 0.
+#[test]
+fn lm_moves_a_stiff_chain_to_its_weak_prior() {
+    for (sigma, outlier) in [(1e-3, 0.0), (1e-3, 1e3), (1e-4, 1e3), (1e-5, 1e2)] {
+        let mut graph = FactorGraph::new();
+        let mut initial = Values::new();
+        let prior = |key, x| PriorFactor::new(Key(key), Variable::Scalar(x), NoiseModel::Unit(1));
+        graph.add(prior(0, 1.0));
+        for i in 0..50 {
+            initial.insert(Key(i), Variable::Scalar(i as f64));
+            if i > 0 {
+                let noise = NoiseModel::Isotropic(sigma, 1);
+                let step = Variable::Scalar(1.0);
+                graph.add(BetweenFactor::new(Key(i - 1), Key(i), step, noise));
+            }
+        }
+        // Two measurements that contradict each other, with a cost of 2 outlier^2.
+        initial.insert(Key(100), Variable::Scalar(0.0));
+        graph.add(prior(100, -outlier));
+        graph.add(prior(100, outlier));
+        for (method, solution) in both(&graph, &initial) {
+            for i in [0, 49] {
+                let x = solution.get(&Key(i)).unwrap().to_vector()[0];
+                let off = (x - (i as f64 + 1.0)).abs();
+                // The promised accuracy: `tolerance` standard deviations per unit of residual.
+                let allowed = 1e-6 * outlier.max(1.0) * 2.0;
+                assert!(
+                    off < allowed,
+                    "{method}, sigma {sigma:e}, outlier {outlier:e}: point {i} off by {off:e}"
+                );
+            }
+        }
+    }
+}
+
 /// Without a prior the origin is free. The differences still have one answer, also when
 /// the information is far below the constant 1e-6 that used to be added to it.
 #[test]
