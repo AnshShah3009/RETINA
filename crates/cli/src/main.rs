@@ -26,8 +26,15 @@ use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    match run(&argv) {
+    // `std::env::args` panics on an argument that is not Unicode.
+    let argv: Result<Vec<String>, String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|arg| format!("argument {arg:?} is not valid Unicode"))
+        })
+        .collect();
+    match argv.and_then(|argv| run(&argv)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("cv-bench: error: {message}");
@@ -347,22 +354,20 @@ fn command_model(argv: &[String]) -> Result<(), String> {
         None => None,
     };
 
+    // COLMAP lists every detected feature of an image. An observation is one
+    // that sees a 3D point, and an image without any was not registered.
+    let observations = images.iter().map(|image| {
+        let seen = image.points2d.iter().filter(|p| p.point3d_id >= 0);
+        seen.count()
+    });
     let image_count = images.len();
-    let registered = images
-        .iter()
-        .filter(|image| !image.points2d.is_empty())
-        .count();
-    let total_observations: usize = images.iter().map(|image| image.points2d.len()).sum();
-    let registered_observations: usize = images
-        .iter()
-        .filter(|image| !image.points2d.is_empty())
-        .map(|image| image.points2d.len())
-        .sum();
+    let registered = observations.clone().filter(|&n| n > 0).count();
+    let total_observations: usize = observations.sum();
     let registration = cv_eval::registration_rate(registered, image_count);
     let mean_observations = if registered == 0 {
         0.0
     } else {
-        registered_observations as f64 / registered as f64
+        total_observations as f64 / registered as f64
     };
     let camera_count = match &cameras {
         Some(cameras) => cameras.len(),
