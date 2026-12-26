@@ -903,7 +903,7 @@ fn rank_images(database: &Database, query: &Descriptors, k: usize) -> Vec<usize>
     if let (Some(bow), Some(vocabulary)) = (database.bow_index(), database.vocabulary()) {
         let bytes = descriptors_to_bytes(query);
         let bow_vector = BowVector::from_descriptors(vocabulary, &bytes);
-        let hits = bow.query(&bow_vector, k);
+        let hits = bow.search(&bow_vector, k);
         if !hits.is_empty() {
             return hits.into_iter().map(|(id, _)| id).collect();
         }
