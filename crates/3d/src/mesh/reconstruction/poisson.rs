@@ -26,9 +26,6 @@ use rayon::prelude::*;
 /// that one sample per cell of the surface shows.
 const FLAT_DENSITY: f32 = 0.55;
 
-/// How often the samples are brought to one level.
-const LEVELLING_STEPS: usize = 4;
-
 /// Poisson Surface Reconstruction.
 ///
 /// `depth` sets the grid of `2^depth` cells per side (at most 8) that the
@@ -256,12 +253,17 @@ impl Samples {
     }
 
     /// Shift `chi` so that it is 0 at the samples: first by its mean there, then
-    /// step by step by what is left, spread out as the normals were.
-    fn level_out(&self, chi: &mut Grid, depth: usize) {
+    /// by what is left on average around each one.
+    ///
+    /// The average reaches twice as far as the normals were spread. Going on
+    /// until each sample is met, and over the same distance, gained a little on
+    /// exact points, but it followed the noise of others: on a unit sphere with
+    /// noise of 0.02 the error grew from 0.003 to 0.017, and blobs came off.
+    fn level_out(mut self, chi: &mut Grid, depth: usize) {
         /// Below this weight a cell is not at the surface, and the shift fades.
         const AT_SURFACE: f32 = 0.2;
 
-        let read = |chi: &Grid| -> Vec<f32> {
+        let left = |chi: &Grid| -> Vec<f32> {
             self.positions
                 .par_iter()
                 .map(|position| chi.interpolate(position))
@@ -269,23 +271,25 @@ impl Samples {
         };
         let mut area = 0.0;
         let mut sum = 0.0;
-        for (v, &a) in read(chi).into_iter().zip(&self.areas) {
+        for (v, &a) in left(chi).into_iter().zip(&self.areas) {
             area += f64::from(a);
             sum += f64::from(a) * f64::from(v);
         }
         let mean = (sum / area) as f32;
         chi.values.par_iter_mut().for_each(|v| *v -= mean);
 
-        let weights = self.spread(depth, None, |i, n| self.areas[i] * (n * n) as f32);
-        for _ in 0..LEVELLING_STEPS {
-            let left = read(chi);
-            let shifts = self.spread(depth, None, |i, n| left[i] * self.areas[i] * (n * n) as f32);
-            chi.values
-                .par_iter_mut()
-                .zip(&shifts.values)
-                .zip(&weights.values)
-                .for_each(|((v, shift), weight)| *v -= shift / weight.max(AT_SURFACE));
+        let left = left(chi);
+        let coarsest = *grids(depth).start() as f32;
+        for level in &mut self.levels {
+            *level = (*level - 1.0).max(coarsest);
         }
+        let weights = self.spread(depth, None, |i, n| self.areas[i] * (n * n) as f32);
+        let shifts = self.spread(depth, None, |i, n| left[i] * self.areas[i] * (n * n) as f32);
+        chi.values
+            .par_iter_mut()
+            .zip(&shifts.values)
+            .zip(&weights.values)
+            .for_each(|((v, shift), weight)| *v -= shift / weight.max(AT_SURFACE));
     }
 }
 

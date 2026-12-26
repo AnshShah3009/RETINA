@@ -8,6 +8,7 @@ use cv_3d::mesh::reconstruction::{create_sphere_point_cloud, poisson_reconstruct
 use cv_core::PointCloud;
 use nalgebra::{Point3, Vector3};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
+use rand_distr::{Distribution, StandardNormal};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 
@@ -61,20 +62,23 @@ fn the_mesh_faces_the_way_the_normals_do() {
 
 /// With grids finer than the points are apart the old field had holes: the
 /// error grew from 0.0021 at depth 5 to 0.0030, the area to 12.98.
-/// Open3D: 0.0003 to 0.0004.
+/// Open3D: mean 0.0034, 0.0003 and 0.0004, largest 0.020, 0.0012 and 0.0012.
 #[test]
 fn a_finer_grid_is_not_less_accurate() {
     let cloud = create_sphere_point_cloud(Point3::origin(), 1.0, 2000);
     let mut coarser = f32::INFINITY;
-    for depth in [4, 5, 7] {
+    for (depth, largest) in [(4, 0.02), (5, 0.006), (7, 0.004)] {
         let mesh = poisson_reconstruction(&cloud, depth, 1.0).unwrap();
         let (mean, max) = off_the_sphere(&mesh);
-        assert!(mean < coarser && max < 0.01, "depth {depth}: {mean}, {max}");
+        assert!(
+            mean < coarser && max < largest,
+            "depth {depth}: {mean}, {max}"
+        );
         coarser = mean;
         let area = mesh.surface_area();
         assert!((area - 4.0 * PI).abs() < 0.01 * 4.0 * PI, "{area}");
     }
-    assert!(coarser < 0.001);
+    assert!(coarser < 0.0013, "{coarser}");
 }
 
 /// The upper half 20 times as dense as the lower one. Before: area 14.29, mean
@@ -94,6 +98,29 @@ fn uneven_density_is_followed() {
     assert!(mean < 0.001 && max < 0.01, "{mean}, {max}");
     assert!((mesh.surface_area() - 4.0 * PI).abs() < 0.01 * 4.0 * PI);
     assert_closed(&mesh);
+}
+
+/// Noise of a third of the distance between the points. Open3D: mean 0.005,
+/// largest 0.03. Pulling the surface to each point gave 0.017 and 0.11, with
+/// eleven blobs beside the sphere.
+#[test]
+fn noise_is_smoothed_and_not_followed() {
+    let mut rng = StdRng::seed_from_u64(3);
+    let mut cloud = create_sphere_point_cloud(Point3::origin(), 1.0, 4000);
+    for p in &mut cloud.points {
+        let noise: f32 = StandardNormal.sample(&mut rng);
+        *p *= 1.0 + 0.02 * noise;
+    }
+    for depth in [5, 7] {
+        let mesh = poisson_reconstruction(&cloud, depth, 1.0).unwrap();
+        let (mean, max) = off_the_sphere(&mesh);
+        assert!(mean < 0.006 && max < 0.03, "depth {depth}: {mean}, {max}");
+        let area = mesh.surface_area();
+        assert!((area - 4.0 * PI).abs() < 0.03 * 4.0 * PI, "{area}");
+        // One surface without handles: V - E + F = 2.
+        assert_closed(&mesh);
+        assert_eq!(2 * mesh.vertices.len(), mesh.faces.len() + 4);
+    }
 }
 
 /// 20000 random points on the unit cube. Open3D at depth 6: mean 0.0004,
