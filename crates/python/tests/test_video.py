@@ -97,3 +97,28 @@ def test_a_capture_can_move_to_another_thread(sequence):
     thread.start()
     thread.join()
     assert len(frames) == 12
+
+
+def test_threads_take_turns_at_one_capture(tmp_path):
+    rng = np.random.default_rng(0)
+    images = rng.integers(0, 256, (40, 240, 320), np.uint8)
+    for i, image in enumerate(images):
+        (tmp_path / f"{i}.png").write_bytes(png(image))
+    capture, frames, errors = video.VideoCapture(tmp_path), [], []
+
+    def read():
+        try:
+            while (frame := capture.read()) is not None:
+                frames.append(frame)
+                assert capture.is_opened()
+        except Exception as error:  # noqa: BLE001
+            errors.append(error)
+
+    threads = [threading.Thread(target=read) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    # Every frame once, whoever read it.
+    assert sorted(f.tobytes() for f in frames) == sorted(i.tobytes() for i in images)

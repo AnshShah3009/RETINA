@@ -24,6 +24,7 @@ fn main() {
     println!("  - plot_line.svg");
     println!("  - plot_scatter.svg");
     println!("  - plot_3d.html (open in browser for interactive 3D)");
+    println!("  - plot_3d.svg");
 }
 
 fn create_line_plot() {

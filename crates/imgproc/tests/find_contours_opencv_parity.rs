@@ -20,7 +20,7 @@
 use cv_core::{CpuTensor, TensorShape};
 use cv_imgproc::{
     ContourApproximation, ContourHierarchy, ContourRetrieval, ContourWithHierarchy, find_contours,
-    find_contours_with,
+    find_contours_of_length, find_contours_with,
 };
 
 const MODES: [(ContourRetrieval, ContourApproximation); 8] = [
@@ -230,6 +230,51 @@ fn hole_flags_follow_the_tree() {
         list.sort_by(|a, b| a.points.cmp(&b.points));
         tree.sort_by(|a, b| a.points.cmp(&b.points));
         assert_eq!(list, tree, "{name}");
+    }
+}
+
+/// The contours of a range of lengths are those of the whole list, which
+/// `all_modes_match_opencv` compares with OpenCV, in its order.
+#[test]
+fn contours_of_a_length_are_part_of_the_list() {
+    let mut kept = 0;
+    for (name, g, _) in CASES {
+        let (img, w, h) = build(g);
+        let t = tensor(img, w, h);
+        for lengths in [0..=usize::MAX, 1..=1, 5..=20, 21..=400] {
+            let mut expected = find_contours(&t).unwrap();
+            expected.retain(|c| lengths.contains(&c.points.len()));
+            let found = find_contours_of_length(&t, lengths.clone()).unwrap();
+            assert_eq!(found, expected, "{name} {lengths:?}");
+            kept += usize::from(lengths.end() < &usize::MAX) * found.len();
+        }
+    }
+    assert!(kept > 1000, "only {kept} contours");
+}
+
+/// In every image of 4 x 4 pixels, the list has the borders of the tree, which
+/// another scan finds, and single pixels and holes of one pixel can be taken
+/// away without changing a border of another length.
+#[test]
+fn all_small_images_have_the_borders_of_the_tree() {
+    let (tree, all) = (ContourRetrieval::Tree, ContourApproximation::None);
+    for bits in 0..1u32 << 16 {
+        let image: Vec<u8> = (0..16).map(|i| (bits >> i & 1) as u8).collect();
+        let t = tensor(image, 4, 4);
+        let list = find_contours(&t).unwrap();
+        let (mut expected, _) = find_contours_with(&t, tree, all).unwrap();
+        let mut sorted = list.clone();
+        for contours in [&mut sorted, &mut expected] {
+            contours.sort_by(|a, b| (&a.points, a.is_hole).cmp(&(&b.points, b.is_hole)));
+        }
+        assert_eq!(sorted, expected, "{bits:#06x}");
+
+        for lengths in [2..=3, 5..=usize::MAX] {
+            let mut expected = list.clone();
+            expected.retain(|c| lengths.contains(&c.points.len()));
+            let found = find_contours_of_length(&t, lengths).unwrap();
+            assert_eq!(found, expected, "{bits:#06x}");
+        }
     }
 }
 

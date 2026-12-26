@@ -7,7 +7,7 @@
 
 use crate::point_cloud::PointCloud;
 use nalgebra::{Point3, Vector3};
-use rand::RngExt;
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rand_distr::Distribution;
 use rand_distr::weighted::WeightedIndex;
 use rayon::prelude::*;
@@ -137,21 +137,24 @@ impl TriangleMesh {
         (min, max)
     }
 
+    /// The area of each face.
+    fn face_areas(&self) -> impl IndexedParallelIterator<Item = f64> {
+        self.faces.par_iter().map(|face| {
+            let [v0, v1, v2] = face.map(|v| self.vertices[v].cast::<f64>());
+            (v1 - v0).cross(&(v2 - v0)).norm() * 0.5
+        })
+    }
+
     /// Calculate surface area
+    ///
+    /// The sum is taken in chunks of fixed size, so it is the same in every
+    /// call and for any number of threads.
     pub fn surface_area(&self) -> f32 {
-        self.faces
-            .par_iter()
-            .map(|face| {
-                let v0 = self.vertices[face[0]];
-                let v1 = self.vertices[face[1]];
-                let v2 = self.vertices[face[2]];
-
-                let e1 = v1 - v0;
-                let e2 = v2 - v0;
-
-                e1.cross(&e2).norm() * 0.5
-            })
-            .sum()
+        let chunks: Vec<f64> = self
+            .face_areas()
+            .fold_chunks(4096, || 0.0, |sum, area| sum + area)
+            .collect();
+        chunks.into_iter().sum::<f64>() as f32
     }
 
     /// Convert to point cloud (vertex positions)
@@ -160,32 +163,44 @@ impl TriangleMesh {
     }
 
     /// Sample points from mesh surface
+    ///
+    /// Uniformly by area. The same mesh gives the same points in every call;
+    /// [`sample_points_seeded`](Self::sample_points_seeded) gives other ones.
     pub fn sample_points(&self, num_points: usize) -> PointCloud {
+        self.sample_points_seeded(num_points, 0)
+    }
+
+    /// [`sample_points`](Self::sample_points) with a seed of your choice.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use cv_core::mesh::TriangleMesh;
+    /// use nalgebra::Point3;
+    ///
+    /// let corners = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]].map(|[x, y]| Point3::new(x, y, 0.0));
+    /// let mesh = TriangleMesh::with_vertices_and_faces(corners.to_vec(), vec![[0, 1, 2]]);
+    /// let points = mesh.sample_points_seeded(100, 7).points;
+    /// assert_eq!(points, mesh.sample_points_seeded(100, 7).points);
+    /// assert_ne!(points, mesh.sample_points_seeded(100, 8).points);
+    /// ```
+    pub fn sample_points_seeded(&self, num_points: usize, seed: u64) -> PointCloud {
         if self.faces.is_empty() {
             return PointCloud::new(Vec::new());
         }
 
-        // 1. Calculate area of each face
-        let face_areas: Vec<f32> = self
-            .faces
-            .par_iter()
-            .map(|face| {
-                let v0 = self.vertices[face[0]];
-                let v1 = self.vertices[face[1]];
-                let v2 = self.vertices[face[2]];
-                let e1 = v1 - v0;
-                let e2 = v2 - v0;
-                e1.cross(&e2).norm() * 0.5
-            })
+        // Build weighted index for sampling faces by area
+        // A face with a non-finite vertex has no area, and no points.
+        let face_areas: Vec<f64> = self
+            .face_areas()
+            .map(|area| if area.is_finite() { area } else { 0.0 })
             .collect();
-
-        // 2. Build weighted index for sampling faces
-        let dist: WeightedIndex<f32> = match WeightedIndex::new(&face_areas) {
+        let dist: WeightedIndex<f64> = match WeightedIndex::new(&face_areas) {
             Ok(d) => d,
             Err(_) => return PointCloud::new(Vec::new()), // All zero area faces
         };
 
-        let mut rng = rand::rng();
+        let mut rng = StdRng::seed_from_u64(seed);
         let mut sampled_points = Vec::with_capacity(num_points);
 
         for _ in 0..num_points {

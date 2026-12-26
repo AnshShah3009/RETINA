@@ -72,20 +72,6 @@ impl DeviceRuntime {
     pub fn new(context: BackendContext) -> Self {
         let id = context.device_id();
 
-        // MemoryManager needs Arc<Device> for GPU pooling.
-        // If it's CPU, we still need a MemoryManager but it doesn't do GPU pooling.
-        // We'll provide a dummy device for CPU or handle it in MemoryManager.
-        // For now, let's extract the device from the context.
-
-        let memory = match &context {
-            BackendContext::Gpu(c) => Arc::new(MemoryManager::new(id, Some(c.device.clone()))),
-            BackendContext::Mlx(_) => {
-                // MLX contexts don't use standard wgpu buffer pooling yet
-                Arc::new(MemoryManager::new(id, None))
-            }
-            BackendContext::Cpu(_) => Arc::new(MemoryManager::new(id, None)),
-        };
-
         Self {
             id,
             backend: context.backend_type(),
@@ -93,7 +79,7 @@ impl DeviceRuntime {
             last_submitted: Mutex::new(SubmissionIndex(0)),
             last_completed: Mutex::new(SubmissionIndex(0)),
             executors: Mutex::new(ExecutorPool::new(id)),
-            memory,
+            memory: Arc::new(MemoryManager::new(id)),
             static_cpu: std::sync::OnceLock::new(),
         }
     }
@@ -116,13 +102,8 @@ impl DeviceRuntime {
 
     /// The HAL compute device this runtime owns, for kernel dispatch.
     ///
-    /// CPU is answered from *this* registry's own `CpuBackend` - the instance the
-    /// runtime created and gave a device id to. Resolving that id through
-    /// `cv_hal::compute::get_device_by_id` cannot work: HAL owns a separate,
-    /// lazily-initialised `CPU_CONTEXT` whose `CpuBackend` draws its id from the
-    /// same counter, so the two ids differ and the lookup fails. That is what made
-    /// every CPU `ResourceGroup`/`RuntimeRunner` report "device not found" for the
-    /// device it was itself bound to (see `tests/cpu_runner_device_resolution.rs`).
+    /// CPU is answered from *this* registry's own `CpuBackend`
+    /// (see `tests/cpu_runner_device_resolution.rs`).
     ///
     /// GPU and MLX contexts are process-wide singletons that the registry obtained
     /// from HAL, so the HAL lookup is the right answer for them.
@@ -158,9 +139,6 @@ impl DeviceRuntime {
         if index > *last {
             *last = index;
         }
-
-        // Collect garbage when GPU operations complete
-        self.memory.collect_garbage(index);
     }
 
     /// Estimate usable memory in MB for this device.
@@ -215,11 +193,19 @@ impl DeviceRegistry {
         })
     }
 
-    /// Register a new device context
+    /// Register a new device context. It replaces one with the same id.
     pub fn register_device(&self, context: BackendContext, is_default_gpu: bool) {
         let id = context.device_id();
         let runtime = Arc::new(DeviceRuntime::new(context));
-        self.devices.lock().insert(id, runtime);
+        let backend = runtime.backend();
+        if let Some(old) = self.devices.lock().insert(id, runtime)
+            && old.backend() != backend
+        {
+            tracing::warn!(
+                "{id:?} was a {:?} device and is a {backend:?} device now",
+                old.backend()
+            );
+        }
 
         if is_default_gpu {
             *self.default_gpu.lock() = Some(id);

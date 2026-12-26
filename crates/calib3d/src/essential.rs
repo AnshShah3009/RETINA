@@ -1,4 +1,4 @@
-use nalgebra::{DMatrix, Matrix3};
+use nalgebra::{DMatrix, Matrix3, Schur};
 
 /// Essential Matrix solver using Nistér's 5-point Algorithm.
 pub struct EssentialSolver;
@@ -41,6 +41,14 @@ impl EssentialSolver {
             q[i * 9 + 6] = x1;
             q[i * 9 + 7] = y1;
             q[i * 9 + 8] = 1.0;
+        }
+
+        // The products of finite coordinates can overflow, and the SVD does not
+        // return then.
+        if q.iter().any(|v| !v.is_finite()) {
+            return Err(cv_core::Error::InvalidInput(
+                "5-point correspondences are too large".into(),
+            ));
         }
 
         // Null space of Q (dimension 4) from the SVD of Q padded with zero
@@ -611,10 +619,26 @@ impl EssentialSolver {
             for i in 0..10 {
                 comp[(i, 9)] = -c[i] / c[10];
             }
-            let eigs = comp.complex_eigenvalues();
-            for ev in eigs.iter() {
-                if ev.im.abs() <= 1e-10 {
-                    roots.push(ev.re);
+            // The eigenvalue iteration does not return either.
+            if comp.iter().any(|v| !v.is_finite()) {
+                return Err(cv_core::Error::AlgorithmError(
+                    "the 5-point polynomial is not finite".into(),
+                ));
+            }
+            // Nor does it for some finite matrices with a repeated eigenvalue, so
+            // the steps are limited; `cv_math` has an iteration that gets on.
+            let eigs = match Schur::try_new(comp.clone(), f64::EPSILON, 300) {
+                Some(schur) => {
+                    let eigs = schur.complex_eigenvalues();
+                    eigs.iter().map(|ev| (ev.re, ev.im)).collect()
+                }
+                None => {
+                    cv_math::linalg::eigenvalues(&comp).map_err(cv_core::Error::AlgorithmError)?
+                }
+            };
+            for (re, im) in eigs {
+                if im.abs() <= 1e-10 {
+                    roots.push(re);
                 }
             }
         }
@@ -637,6 +661,9 @@ impl EssentialSolver {
                 for cc in 0..3 {
                     flat[r * 3 + cc] = bz[r][cc];
                 }
+            }
+            if flat.iter().any(|v| !v.is_finite()) {
+                continue;
             }
             let bzm = DMatrix::from_row_slice(3, 3, &flat);
             let svd2 = bzm.svd(true, true);

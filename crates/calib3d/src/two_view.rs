@@ -10,6 +10,7 @@
 
 use crate::Result;
 use crate::essential::EssentialSolver;
+use crate::robust_fit::samples_needed;
 use cv_core::{CameraIntrinsics, Pose, skew_symmetric};
 use nalgebra::{Matrix3, Point2, Rotation3, SMatrix, SVector, Vector2, Vector3};
 
@@ -156,14 +157,58 @@ pub fn decompose_homography(
     })
 }
 
+/// The motions that put a plane with these points in front of the camera, as
+/// `cv2.filterHomographyDecompByVisibleRefpoints` finds them.
+///
+/// `points` are pixels of the first view that belong to the plane. Of the four
+/// solutions of [`decompose_homography`] one or two remain; they are kept if
+/// every point agrees, so the points must not contain outliers. A motion without
+/// a plane, a pure rotation, stays.
+///
+/// # Errors
+///
+/// `InvalidInput` when the intrinsics are singular.
+///
+/// # Example
+///
+/// ```
+/// use cv_calib3d::two_view::{decompose_homography, visible_homography_motions};
+/// use cv_core::CameraIntrinsics;
+/// use nalgebra::{Matrix3, Point2, Vector3};
+///
+/// let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+/// let motion = Vector3::new(-0.2, 0.0, 0.0) * Vector3::new(0.0, 0.0, 1.0).transpose();
+/// let h = k.matrix() * (Matrix3::identity() + motion) * k.matrix().try_inverse().unwrap();
+/// let corners = [[0.0, 0.0], [639.0, 0.0], [0.0, 479.0], [639.0, 479.0]].map(Point2::from);
+/// let visible = visible_homography_motions(&decompose_homography(&h, &k)?, &corners, &k)?;
+/// assert!(visible.iter().all(|m| m.normal.z > 0.0));
+/// # Ok::<(), cv_core::Error>(())
+/// ```
+pub fn visible_homography_motions(
+    motions: &[HomographyMotion],
+    points: &[Point2<f64>],
+    intrinsics: &CameraIntrinsics,
+) -> Result<Vec<HomographyMotion>> {
+    let to_ray = inverse_intrinsics(intrinsics)?;
+    let sees = |m: &&HomographyMotion| {
+        // The depth of a point is the distance of the plane over `n . ray`.
+        let normal = to_ray.tr_mul(&m.normal);
+        m.normal == Vector3::zeros() || points.iter().all(|p| normal.dot(&p.to_homogeneous()) > 0.0)
+    };
+    Ok(motions.iter().filter(sees).copied().collect())
+}
+
 /// [`decompose_homography`] in normalised coordinates.
 fn decompose_normalized(h: &Matrix3<f64>) -> Option<Vec<HomographyMotion>> {
     // The SVD does not terminate on NaN.
     if !h.iter().all(|v| v.is_finite()) {
         return None;
     }
-    // `H` is known up to scale: the middle singular value of `R + t n'` is 1,
-    // and its determinant is positive when both cameras see the same side.
+    // `H` is known up to scale. That of its entries keeps the determinant from
+    // overflowing to infinity or NaN.
+    let h = &(h / h.amax().max(f64::MIN_POSITIVE));
+    // The middle singular value of `R + t n'` is 1, and its determinant is
+    // positive when both cameras see the same side.
     let mut svd = h.svd(false, true);
     svd.sort_by_singular_values();
     let scale = svd.singular_values[1];
@@ -218,6 +263,8 @@ fn decompose_normalized(h: &Matrix3<f64>) -> Option<Vec<HomographyMotion>> {
 /// For a planar pair the poses that the homography allows compete with the one
 /// from the essential matrix on all correspondences, so that a few points off
 /// the plane are enough to decide.
+///
+/// Points so far off the image that no camera could see them are never inliers.
 ///
 /// The result is deterministic. `Ok(None)` means that no model reaches
 /// [`TwoViewConfig::min_inliers`].
@@ -280,6 +327,29 @@ pub fn estimate_two_view_geometry(
     }
     let k1_inv = inverse_intrinsics(intrinsics1)?;
     let k2_inv = inverse_intrinsics(intrinsics2)?;
+    let visible = |(a, b): (&Point2<f64>, &Point2<f64>)| {
+        [(k1_inv, a), (k2_inv, b)].iter().all(|(k_inv, p)| {
+            let v = k_inv * Vector3::new(p.x, p.y, 1.0);
+            v.x.abs().max(v.y.abs()) <= MAX_TANGENT * v.z.abs()
+        })
+    };
+    let is_visible: Vec<bool> = points1.iter().zip(points2).map(visible).collect();
+    if is_visible.contains(&false) {
+        let only = |points: &[Point2<f64>]| -> Vec<Point2<f64>> {
+            let kept = points.iter().zip(&is_visible).filter(|&(_, &kept)| kept);
+            kept.map(|(p, _)| *p).collect()
+        };
+        let (first, second) = (only(points1), only(points2));
+        let found = estimate_two_view_geometry(&first, &second, intrinsics1, intrinsics2, config)?;
+        return Ok(found.map(|mut geometry| {
+            let mut inliers = geometry.inliers.into_iter();
+            geometry.inliers = is_visible
+                .iter()
+                .map(|&kept| kept && inliers.next() == Some(true))
+                .collect();
+            geometry
+        }));
+    }
     let normalize = |k_inv: &Matrix3<f64>, p: &Point2<f64>| {
         let v = k_inv * Vector3::new(p.x, p.y, 1.0);
         Vector2::new(v.x / v.z, v.y / v.z)
@@ -364,6 +434,10 @@ pub fn estimate_two_view_geometry(
     Ok(Some(geometry))
 }
 
+/// Tangent of the largest angle between the optical axis and what a pinhole camera
+/// can see: one millionth of a radian short of a right angle.
+const MAX_TANGENT: f64 = 1e6;
+
 /// A correspondence in normalised image coordinates.
 pub(crate) type Pair = (Vector2<f64>, Vector2<f64>);
 
@@ -381,6 +455,9 @@ fn inverse_intrinsics(intrinsics: &CameraIntrinsics) -> Result<Matrix3<f64>> {
 
 /// The rotation closest to `m` in the Frobenius norm.
 fn nearest_rotation(m: &Matrix3<f64>) -> Option<Matrix3<f64>> {
+    if !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let svd = m.svd(true, true);
     let (u, v_t) = (svd.u?, svd.v_t?);
     let sign = (u * v_t).determinant().signum();
@@ -399,7 +476,7 @@ impl Motion {
         skew_symmetric(&self.t) * self.r
     }
 
-    fn pose(&self) -> Pose {
+    pub(crate) fn pose(&self) -> Pose {
         Pose::new(self.r, self.t)
     }
 
@@ -479,7 +556,9 @@ impl Motion {
             for (a, b) in pairs {
                 let (x1, x2) = (a.push(1.0), b.push(1.0));
                 let (value, weight) = epipolar_residual(&e, &x1, &x2);
-                if value * value * weight > threshold {
+                // Also skips the NaN of a match far outside every image.
+                let error = value * value * weight;
+                if error.is_nan() || error > threshold {
                     continue;
                 }
                 // d(x2' [t] R x1).
@@ -599,15 +678,6 @@ fn transfer_inliers(h: &Matrix3<f64>, pairs: &[Pair], threshold: f64) -> Vec<boo
         .collect()
 }
 
-/// Samples needed to draw one free of outliers with the given confidence.
-fn samples_needed(inliers: usize, total: usize, sample: i32, confidence: f64) -> f64 {
-    let clean = (inliers as f64 / total as f64).powi(sample);
-    if clean >= 1.0 {
-        return 1.0;
-    }
-    ((1.0 - confidence.clamp(0.0, 1.0 - 1e-12)).ln() / (1.0 - clean).ln()).max(1.0)
-}
-
 /// Deterministic sampler of distinct indices.
 struct Sampler(u64);
 
@@ -696,7 +766,7 @@ fn ransac_motion(pairs: &[Pair], threshold: f64, config: &TwoViewConfig) -> Opti
             .iter()
             .filter(|&&m| m)
             .count();
-        needed = samples_needed(inliers, n, 5, config.confidence);
+        needed = samples_needed(inliers as f64 / n as f64, 5, config.confidence);
     }
     for (_, e) in &finalists {
         try_model(e);
@@ -745,7 +815,7 @@ fn ransac_homography(
     let mut sampler = Sampler(config.seed ^ 0xd1b5_4a32_d192_ed03);
     let mut best: Option<Matrix3<f64>> = None;
     let mut best_cost = f64::INFINITY;
-    let mut needed = samples_needed(wanted_inliers, n, 4, config.confidence);
+    let mut needed = samples_needed(wanted_inliers as f64 / n as f64, 4, config.confidence);
     let mut iteration = 0usize;
     while (iteration as f64) < needed.min(config.homography_iterations as f64) {
         iteration += 1;
@@ -779,7 +849,11 @@ fn ransac_homography(
             .iter()
             .filter(|&&m| m)
             .count();
-        needed = needed.min(samples_needed(inliers, n, 4, config.confidence));
+        needed = needed.min(samples_needed(
+            inliers as f64 / n as f64,
+            4,
+            config.confidence,
+        ));
     }
     best
 }

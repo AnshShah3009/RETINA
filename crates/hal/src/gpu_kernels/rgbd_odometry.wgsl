@@ -1,5 +1,6 @@
 // RGBD Odometry Shader — per-pixel linear system accumulation
-// Computes J^T*J (21 upper-triangle) + J^T*r (6) = 27 floats per pixel.
+// Computes J^T*J (21 upper-triangle), J^T*r (6), the cost, 1 for a match and 1 for a
+// point that falls on the target surface = 30 floats per pixel.
 // The Jacobian is the analytical point-to-plane form:
 //   J = [n_x, n_y, n_z, (p x n)_x, (p x n)_y, (p x n)_z]
 // where p is the transformed source point and n is the target normal.
@@ -7,19 +8,14 @@
 struct OdometryParams {
     width: u32,
     height: u32,
-    max_iterations: u32,
-    min_depth: f32,
-    max_depth: f32,
-    // Pad to 48 bytes (3 x 16) for proper WGSL uniform alignment
-    _pad1: u32,
-    _pad2: u32,
-    _pad3: u32,
+    max_distance: f32,
+    _pad: u32,
 }
 
 @group(0) @binding(0) var<storage, read> source_depth: array<f32>;
 @group(0) @binding(1) var<storage, read> target_vertices: array<vec3<f32>>;
 @group(0) @binding(2) var<storage, read> target_normals: array<vec3<f32>>;
-@group(0) @binding(3) var<storage, read_write> output_linear_system: array<f32>; // 27 floats per pixel
+@group(0) @binding(3) var<storage, read_write> output_linear_system: array<f32>; // 30 floats per pixel
 
 @group(1) @binding(0) var<uniform> transform: mat4x4<f32>;
 @group(1) @binding(1) var<uniform> intrinsics: vec4<f32>; // fx, fy, cx, cy
@@ -37,21 +33,23 @@ fn depth_to_3d(u: u32, v: u32, depth: f32) -> vec3<f32> {
     return vec3<f32>(x, y, depth);
 }
 
+// The nearest pixel. Pixel u is backprojected through its integer coordinate, so
+// this is the rounded projection.
 fn project_3d(point: vec3<f32>) -> vec2<i32> {
     let fx = intrinsics.x;
     let fy = intrinsics.y;
     let cx = intrinsics.z;
     let cy = intrinsics.w;
 
-    let u = i32(point.x * fx / point.z + cx);
-    let v = i32(point.y * fy / point.z + cy);
+    let u = i32(round(point.x * fx / point.z + cx));
+    let v = i32(round(point.y * fy / point.z + cy));
 
     return vec2<i32>(u, v);
 }
 
 fn set_zero(pixel_idx: u32) {
-    let out_base = pixel_idx * 27u;
-    for (var i = 0u; i < 27u; i++) {
+    let out_base = pixel_idx * 30u;
+    for (var i = 0u; i < 30u; i++) {
         output_linear_system[out_base + i] = 0.0;
     }
 }
@@ -81,6 +79,12 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let p_h = vec4<f32>(source_point, 1.0);
     let target_point = (transform * p_h).xyz;
 
+    // Points behind the camera have a projection too, but no partner
+    if (!(target_point.z > 0.0)) {
+        set_zero(pixel_idx);
+        return;
+    }
+
     // Project to target image
     let proj = project_3d(target_point);
 
@@ -104,6 +108,15 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let diff = target_point - target_v;
     let residual = dot(diff, target_n);
 
+    // Further away is no match. It costs what a point at the limit costs, so that no
+    // step gains by moving points beyond it.
+    if (!(abs(residual) <= params.max_distance)) {
+        set_zero(pixel_idx);
+        output_linear_system[pixel_idx * 30u + 27u] = params.max_distance * params.max_distance;
+        output_linear_system[pixel_idx * 30u + 29u] = 1.0;
+        return;
+    }
+
     // Analytical Jacobian: J = [n_x, n_y, n_z, (p x n)_x, (p x n)_y, (p x n)_z]
     let p = target_point;
     let n = target_n;
@@ -113,8 +126,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     J[0] = n.x; J[1] = n.y; J[2] = n.z;
     J[3] = cross_p_n.x; J[4] = cross_p_n.y; J[5] = cross_p_n.z;
 
-    // Compute J^T * J (21 upper-triangle elements) and J^T * r (6 elements) = 27 total
-    let out_base = pixel_idx * 27u;
+    // J^T * J (21 upper-triangle elements), J^T * r (6 elements), the cost and the counts
+    let out_base = pixel_idx * 30u;
     var out_idx = 0u;
 
     // Upper triangle of J^T * J (symmetric)
@@ -130,4 +143,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         output_linear_system[out_base + out_idx] = J[i] * residual;
         out_idx++;
     }
+
+    output_linear_system[out_base + 27u] = residual * residual;
+    output_linear_system[out_base + 28u] = 1.0;
+    output_linear_system[out_base + 29u] = 1.0;
 }

@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
@@ -25,6 +24,8 @@ rand_distr = { workspace = true }
 futures = { workspace = true }
 hashbrown = { workspace = true }
 tracing = { workspace = true }
+# Exact orient3d for the convex hull; already in the tree via `geo`.
+robust = "1.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -5,13 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "Video processing and optical flow algorithms"
 
 [dependencies]
 cv-core = { workspace = true }
 cv-hal = { workspace = true }
+cv-math = { workspace = true }
 nalgebra = { workspace = true }
 image = { workspace = true }
 rayon = { workspace = true }

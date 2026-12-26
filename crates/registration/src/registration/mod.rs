@@ -62,6 +62,12 @@ impl SimpleNN {
         (d2.sqrt() < distance).then_some((index, d2))
     }
 
+    /// The points within `radius`, with their indices.
+    pub(crate) fn within(&self, query: &Point3<f32>, radius: f32) -> Vec<(Point3<f32>, usize)> {
+        let found = self.tree.search_radius(query, radius);
+        found.into_iter().map(|(p, i, _)| (p, i)).collect()
+    }
+
     /// Up to `k` nearest neighbours, closest first, as `(point, index, dist_sq)`.
     pub(crate) fn k_nearest(
         &self,
@@ -352,6 +358,17 @@ pub(crate) fn fit_rigid(
 /// about 1e-14.
 const RCOND: f64 = 1e-10;
 
+/// [`RCOND`], or more where the f32 coordinates are too coarse for it.
+///
+/// Points at distance `c` from the origin are rounded by up to `c * 2^-24`. In
+/// units of the radius that is the error of a lever arm, and its square is what
+/// an undetermined turn shows up as: 1e-7 for a pipe of 1 m, 5 km away. The
+/// factor 4 is a margin.
+fn rcond(centre: &nalgebra::Vector3<f64>, radius: f64) -> f64 {
+    let rounding = f64::from(f32::EPSILON) * centre.amax() / radius;
+    RCOND.max(4.0 * rounding * rounding)
+}
+
 /// The coordinates the normal equations are built and solved in: origin at the
 /// centroid of the source under the initial pose, unit length its RMS radius.
 ///
@@ -429,7 +446,7 @@ impl SolveFrame {
     /// Apply the Gauss-Newton step of `ata * delta = -atb`, built from rows of
     /// this frame, and return the new running pose in world coordinates.
     ///
-    /// Directions whose eigenvalue is below [`RCOND`] of the largest are not
+    /// Directions whose eigenvalue is below [`rcond`] of the largest are not
     /// determined by the correspondences and get no motion. An exact inverse
     /// only notices a singular matrix when rounding happens to leave it exactly
     /// singular, which a plane facing along an axis does and a tilted one does
@@ -452,10 +469,14 @@ impl SolveFrame {
         if largest <= 0.0 {
             return None;
         }
+        let least = rcond(&self.centre, self.radius) * largest;
         let rhs = eigen.eigenvectors.transpose() * atb.component_mul(&scale);
-        let solved = rhs.zip_map(&eigen.eigenvalues, |b, l| {
-            if l > RCOND * largest { -b / l } else { 0.0 }
-        });
+        let solved = rhs.zip_map(
+            &eigen.eigenvalues,
+            |b, l| {
+                if l > least { -b / l } else { 0.0 }
+            },
+        );
         let delta = (eigen.eigenvectors * solved).component_mul(&scale);
         if !delta.iter().all(|v| v.is_finite()) {
             return None;
@@ -535,8 +556,12 @@ pub(crate) fn fitness_and_rmse(
     if correspondences.is_empty() {
         return (fitness, f32::INFINITY);
     }
-    let total: f32 = correspondences.iter().map(|c| c.2).sum();
-    (fitness, (total / correspondences.len() as f32).sqrt())
+    // In f64: an f32 sum of a million pairs drifts by some tenths of a percent.
+    let total: f64 = correspondences.iter().map(|c| f64::from(c.2)).sum();
+    (
+        fitness,
+        (total / correspondences.len() as f64).sqrt() as f32,
+    )
 }
 
 /// Standard point-to-plane ICP with context-aware acceleration

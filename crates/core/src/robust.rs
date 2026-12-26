@@ -4,7 +4,7 @@
 
 use rand::SeedableRng;
 use rand::rngs::StdRng;
-use rand::seq::SliceRandom;
+use rand::seq::{SliceRandom, index};
 use std::marker::PhantomData;
 
 /// Start of the random samples: the same data gives the same result, as in OpenCV.
@@ -35,6 +35,21 @@ pub struct RobustResult<M> {
     pub inliers: Vec<bool>,
     pub num_inliers: usize,
     pub residual: f64,
+}
+
+/// Samples after which the search may stop: enough to have drawn, with the
+/// wanted confidence, one of `k` good points (Fischler and Bolles 1981).
+fn samples_needed(num_inliers: usize, n: usize, k: usize, config: &RobustConfig) -> f64 {
+    let clean = (num_inliers as f64 / n as f64).powi(k as i32);
+    if clean >= 1.0 {
+        // No later sample can do better, and the formula would take `ln(0)`.
+        0.0
+    } else if clean > 0.0 {
+        let needed = (1.0 - config.confidence).ln() / (-clean).ln_1p();
+        needed.min(config.max_iterations as f64)
+    } else {
+        config.max_iterations as f64
+    }
 }
 
 /// Trait for models that can be estimated robustly
@@ -130,20 +145,7 @@ impl<D, M: RobustModel<D>> Ransac<D, M> {
                     best_model = Some(model);
                     best_residual = residual;
 
-                    // Update adaptive iteration bound:
-                    // w = inlier ratio, k = log(1 - confidence) / log(1 - w^sample_size)
-                    let w = best_num_inliers as f64 / n as f64;
-                    let w_k = w.powi(k as i32);
-                    if w_k >= 1.0 {
-                        // Every point is an inlier: no later sample can do
-                        // better. The formula's `ln(0)` used to be skipped
-                        // here, leaving the bound at max_iterations, so the
-                        // easiest possible input ran the longest.
-                        adaptive_k = (iteration + 1) as f64;
-                    } else if w_k > 0.0 {
-                        let new_k = (1.0 - self.config.confidence).ln() / (1.0 - w_k).ln();
-                        adaptive_k = new_k.min(self.config.max_iterations as f64);
-                    }
+                    adaptive_k = samples_needed(best_num_inliers, n, k, &self.config);
                 }
             }
         }
@@ -239,12 +241,11 @@ impl<D, M: RobustModel<D>> LMedS<D, M> {
                 let mut errors: Vec<f64> = data
                     .iter()
                     .map(|d| estimator.compute_error(&model, d))
-                    .filter(|&e| e.is_finite())
+                    // A point without a finite error is an outlier. Leaving it
+                    // out would favour models that few points can be measured
+                    // against.
+                    .map(|e| if e.is_finite() { e } else { f64::INFINITY })
                     .collect();
-
-                if errors.is_empty() {
-                    continue;
-                }
 
                 // Square the errors so the sqrt in the sigma formula is correct:
                 // compute_error() returns Euclidean distances (unsquared), but the
@@ -345,18 +346,20 @@ impl<D, M: RobustModel<D>> Prosac<D, M> {
 
         let mut rng = StdRng::seed_from_u64(SEED);
 
-        // PROSAC parameters
         let t_max = self.config.max_iterations;
+        // Samples come from the best `n_sub` points.
         let mut n_sub = m;
 
-        // Precompute C(N, m) for the growth function denominator
-        let mut c_total = 1.0_f64;
+        // Of `t_max` uniform samples, `t_n` lie within the best `n_sub` points
+        // on average: t_max / C(n, m) at the start, where n_sub = m.
+        let mut t_n = t_max as f64;
         for i in 0..m {
-            c_total *= (n - i) as f64 / (m - i) as f64;
+            t_n *= (m - i) as f64 / (n - i) as f64;
         }
-
-        // Initialize t_n = C(m, m) / C(N, m) * t_max = 1 / C(N, m) * t_max
-        let mut t_n = t_max as f64 / c_total;
+        // The last sample to draw from the best `n_sub` points. Each size gets
+        // at least one, however small `t_n` is, or the set would skip the good
+        // points before the first sample.
+        let mut last = 1.0;
 
         // Adaptive iteration bound (same as RANSAC)
         let mut adaptive_k = t_max as f64;
@@ -367,31 +370,24 @@ impl<D, M: RobustModel<D>> Prosac<D, M> {
                 break;
             }
 
-            // 1. Determine size of subset to sample from (Growth Function)
-            // Progressive sampling: starts with small subset of high-quality data
-            // Use recurrence: T_{n+1} = (n+1)/(n+1-m) * T_n
-            while t > t_n as usize && n_sub < n {
-                let prev_n_sub = n_sub as f64;
+            // 1. Grow the subset (Chum and Matas 2005, equations 3 and 5)
+            while t as f64 > last && n_sub < n {
                 n_sub += 1;
-                t_n = t_n * (prev_n_sub + 1.0) / (prev_n_sub + 1.0 - m as f64);
+                let next = t_n * n_sub as f64 / (n_sub - m) as f64;
+                last += (next - t_n).ceil();
+                t_n = next;
             }
 
             // 2. Sample
-            let mut sample_indices = Vec::with_capacity(m);
-            if n_sub < n {
-                // Choice of m-1 points from n_sub-1 and 1 point being the n_sub-th
-                sample_indices.push(n_sub - 1);
-                let mut pool: Vec<usize> = (0..n_sub - 1).collect();
-                pool.shuffle(&mut rng);
-                sample_indices.extend(pool.iter().take(m - 1));
+            let chosen = if n_sub < n {
+                // The newest point and m - 1 of those before it.
+                let mut chosen = index::sample(&mut rng, n_sub - 1, m - 1).into_vec();
+                chosen.push(n_sub - 1);
+                chosen
             } else {
-                // Standard RANSAC sampling if subset reached full data
-                let mut pool: Vec<usize> = (0..n).collect();
-                pool.shuffle(&mut rng);
-                sample_indices.extend(pool.iter().take(m));
-            }
-
-            let sample: Vec<&D> = sample_indices.iter().map(|&idx| &data[idx]).collect();
+                index::sample(&mut rng, n, m).into_vec()
+            };
+            let sample: Vec<&D> = chosen.iter().map(|&i| &data[i]).collect();
 
             // 3. Estimate & Score
             if let Some(model) = estimator.estimate(&sample) {
@@ -422,13 +418,7 @@ impl<D, M: RobustModel<D>> Prosac<D, M> {
                     best_model = Some(model);
                     best_residual = residual;
 
-                    // Update adaptive iteration bound
-                    let w = best_num_inliers as f64 / n as f64;
-                    let w_m = w.powi(m as i32);
-                    if w_m > 0.0 && w_m < 1.0 {
-                        let new_k = (1.0 - self.config.confidence).ln() / (1.0 - w_m).ln();
-                        adaptive_k = new_k.min(t_max as f64);
-                    }
+                    adaptive_k = samples_needed(best_num_inliers, n, m, &self.config);
                 }
             }
         }
@@ -750,6 +740,60 @@ mod tests {
         }
     }
 
+    /// Eight inliers of 1000 make a clean sample less likely than the rounding
+    /// error of one. The logarithm was 0 then and the search over at once.
+    #[test]
+    fn a_first_model_without_support_does_not_end_the_search() {
+        use std::cell::Cell;
+        /// The first model fits the first eight points, all later ones fit all.
+        struct SecondIsRight(Cell<usize>);
+        impl RobustModel<usize> for SecondIsRight {
+            type Model = usize;
+            fn min_sample_size(&self) -> usize {
+                8
+            }
+            fn estimate(&self, _: &[&usize]) -> Option<usize> {
+                self.0.set(self.0.get() + 1);
+                Some(self.0.get())
+            }
+            fn compute_error(&self, model: &usize, data: &usize) -> f64 {
+                if *model > 1 || *data < 8 { 0.0 } else { 1e3 }
+            }
+        }
+        let data: Vec<usize> = (0..1000).collect();
+        let config = RobustConfig::default();
+        let model = || SecondIsRight(Cell::new(0));
+        let uniform = Ransac::new(config.clone()).run(&model(), &data);
+        let progressive = Prosac::new(config).run(&model(), &data);
+        assert_eq!((uniform.num_inliers, progressive.num_inliers), (1000, 1000));
+    }
+
+    /// Points that a model cannot be measured against count against it.
+    #[test]
+    fn lmeds_counts_points_without_a_finite_error() {
+        /// The value of one point; two of the ten have a finite error to 0.
+        struct Constant;
+        impl RobustModel<f64> for Constant {
+            type Model = f64;
+            fn min_sample_size(&self) -> usize {
+                1
+            }
+            fn estimate(&self, data: &[&f64]) -> Option<f64> {
+                Some(*data[0])
+            }
+            fn compute_error(&self, model: &f64, data: &f64) -> f64 {
+                if *model == 0.0 && *data != 0.0 {
+                    f64::INFINITY
+                } else {
+                    (model - data).abs()
+                }
+            }
+        }
+        let data = [0.0, 0.0, 5.1, 5.2, 5.3, 5.4, 5.5, 5.6, 5.7, 5.8];
+        let fit = LMedS::new(RobustConfig::default()).run(&Constant, &data);
+        assert!(fit.model.unwrap() > 5.0, "{:?}", fit.model);
+    }
+
     mod prosac_tests {
         use super::*;
 
@@ -785,6 +829,73 @@ mod tests {
             let result = prosac.run(&estimator, &points);
 
             assert!(result.model.is_some());
+        }
+
+        /// Few good points at the head of a long list are what PROSAC is for.
+        /// The schedule used to jump past them before the first sample.
+        #[test]
+        fn the_best_points_are_tried_first() {
+            let mut seed = 7_u64;
+            let mut between = |low: f64, high: f64| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                low + (high - low) * ((seed >> 11) as f64 / (1u64 << 53) as f64)
+            };
+            let points: Vec<Point2<f64>> = (0..1000)
+                .map(|i| match i {
+                    0..20 => Point2::new(i as f64, 2.0 * i as f64 + 1.0),
+                    _ => Point2::new(between(0.0, 1000.0), between(-5000.0, 5000.0)),
+                })
+                .collect();
+            for max_iterations in [1, 10, 1000] {
+                let config = RobustConfig {
+                    threshold: 0.01,
+                    max_iterations,
+                    confidence: 0.99,
+                };
+                let fit = Prosac::new(config).run(&LineEstimator, &points);
+                let line = fit.model.unwrap();
+                assert!((-line.a / line.b - 2.0).abs() < 1e-9, "{max_iterations}");
+                assert!(fit.num_inliers >= 20 && !fit.inliers[..20].contains(&false));
+            }
+        }
+
+        /// The sizes of the sets that samples come from, against the schedule of
+        /// Chum and Matas (2005) worked out by hand.
+        #[test]
+        fn the_set_grows_as_in_the_paper() {
+            use std::cell::RefCell;
+            /// Records the highest index of each sample and never finds a model.
+            struct Newest(RefCell<Vec<usize>>);
+            impl RobustModel<usize> for Newest {
+                type Model = ();
+                fn min_sample_size(&self) -> usize {
+                    2
+                }
+                fn estimate(&self, data: &[&usize]) -> Option<()> {
+                    assert_ne!(data[0], data[1]);
+                    self.0.borrow_mut().push(**data.iter().max().unwrap());
+                    None
+                }
+                fn compute_error(&self, _: &(), _: &usize) -> f64 {
+                    0.0
+                }
+            }
+            let data: Vec<usize> = (0..1000).collect();
+            let config = RobustConfig {
+                max_iterations: 1000,
+                ..RobustConfig::default()
+            };
+            let newest = Newest(RefCell::default());
+            Prosac::new(config).run(&newest, &data);
+            let newest = newest.0.into_inner();
+            // T_n = 1000 C(n, 2) / C(1000, 2) = n (n - 1) / 999 grows by less
+            // than one per point up to n = 500: one sample for each size.
+            let expected: Vec<usize> = (1..500).collect();
+            assert_eq!(newest[..499], expected);
+            // Then by up to two: two samples for each.
+            assert_eq!(newest[499..505], [500, 500, 501, 501, 502, 502]);
         }
     }
 

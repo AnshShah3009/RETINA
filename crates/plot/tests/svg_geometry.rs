@@ -176,14 +176,13 @@ fn single_point_line_series_emits_no_polyline_but_stays_well_formed() {
     assert!(!svg.contains("NaN"), "non-finite coordinate in SVG: {svg}");
 }
 
-/// Grid rendering is fully determined by the flag: 6 vertical + 6 horizontal
-/// lines, the outermost ones exactly on the plot-area edges.
+/// A grid has one line per tick, across the whole plot area.
 ///
-/// Wrong answer: 5 or 10 lines (off-by-one in the loop bounds), grid lines
-/// that stop short of the plot area (wrong plot width), or the grid drawn even
-/// though `grid(false)` was set.
+/// Wrong answer: lines that are not at the labelled values (they used to be at
+/// fifths of the panel), lines that stop short of the plot area, or the grid
+/// drawn even though `grid(false)` was set.
 #[test]
-fn grid_toggle_controls_exactly_twelve_gridlines() {
+fn grid_toggle_controls_one_line_per_tick() {
     let mut on = Figure::new("g").size(800.0, 600.0).legend(false).grid(true);
     on.scatter(&[0.0, 1.0], &[0.0, 1.0], "s");
 
@@ -192,35 +191,24 @@ fn grid_toggle_controls_exactly_twelve_gridlines() {
         .into_iter()
         .filter(|t| t.contains("class=\"grid\""))
         .collect();
-    assert_eq!(grid.len(), 12, "expected 6 vertical + 6 horizontal: {svg}");
+    // Both axes show -0.05 .. 1.05 with the ticks 0, 0.25, 0.5, 0.75 and 1.
+    assert_eq!(grid.len(), 10, "expected 5 vertical + 5 horizontal: {svg}");
 
     let plot_w = 800.0 - ML - MR;
     let plot_h = 600.0 - MT - MB;
-    let vertical: Vec<f64> = grid
-        .iter()
-        .copied()
-        .filter(|t| attr_f64(t, "x1") == attr_f64(t, "x2"))
-        .map(|t| attr_f64(t, "x1"))
-        .collect();
-    let horizontal: Vec<f64> = grid
-        .iter()
-        .copied()
-        .filter(|t| attr_f64(t, "y1") == attr_f64(t, "y2"))
-        .map(|t| attr_f64(t, "y1"))
-        .collect();
-
-    assert_eq!(vertical.len(), 6, "vertical grid lines: {vertical:?}");
-    assert_eq!(horizontal.len(), 6, "horizontal grid lines: {horizontal:?}");
-    for (i, x) in vertical.iter().enumerate() {
-        assert_close(*x, ML + i as f64 / 5.0 * plot_w, "vertical grid x");
-    }
-    assert_close(
-        *vertical.last().unwrap(),
-        800.0 - MR,
-        "last vertical grid line must sit on the right edge of the plot area",
-    );
-    for (i, y) in horizontal.iter().enumerate() {
-        assert_close(*y, MT + i as f64 / 5.0 * plot_h, "horizontal grid y");
+    let near = |a: f64, b: f64| (a - b).abs() < 0.006;
+    for i in 0..5 {
+        let part = (0.05 + 0.25 * i as f64) / 1.1;
+        let x = ML + part * plot_w;
+        let vertical = |t: &&&str| near(attr_f64(t, "x1"), x) && near(attr_f64(t, "x2"), x);
+        let line = grid.iter().find(vertical).expect("a line at the x tick");
+        assert_close(attr_f64(line, "y1"), MT, "top of a vertical line");
+        assert_close(attr_f64(line, "y2"), 600.0 - MB, "its bottom");
+        let y = MT + (1.0 - part) * plot_h;
+        let horizontal = |t: &&&str| near(attr_f64(t, "y1"), y) && near(attr_f64(t, "y2"), y);
+        let line = grid.iter().find(horizontal).expect("a line at the y tick");
+        assert_close(attr_f64(line, "x1"), ML, "left end of a horizontal line");
+        assert_close(attr_f64(line, "x2"), 800.0 - MR, "its right end");
     }
 
     let mut off = Figure::new("g")

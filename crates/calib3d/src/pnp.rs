@@ -3,6 +3,7 @@
 /// This module provides functions to estimate camera pose (rotation and translation)
 /// given a set of 3D object points and their 2D image projections.
 use crate::Result;
+use crate::p3p::poses_of_triangle;
 use crate::project::{camera_point_jacobian, rotation_vector_jacobian};
 use cv_core::{CameraIntrinsics, CameraModel, Distortion, LensModel, Pose};
 use cv_hal;
@@ -47,12 +48,44 @@ fn require_finite_correspondences(
     Ok(())
 }
 
+/// The centroid of `points`, their principal axes as the columns of a rotation
+/// or reflection, and the scatter along each, largest first.
+fn principal_axes(points: &[Point3<f64>]) -> (Vector3<f64>, Matrix3<f64>, Vector3<f64>) {
+    let centroid = points.iter().map(|p| p.coords).sum::<Vector3<f64>>() / points.len() as f64;
+    let mut scatter = Matrix3::zeros();
+    for p in points {
+        let d = p.coords - centroid;
+        scatter += d * d.transpose();
+    }
+    // Squares of huge coordinates overflow, and `svd` would not return.
+    if !scatter.iter().all(|v| v.is_finite()) {
+        return (centroid, Matrix3::identity(), Vector3::zeros());
+    }
+    let svd = scatter.svd(true, false);
+    let axes = svd.u.unwrap_or_else(Matrix3::identity);
+    (centroid, axes, svd.singular_values)
+}
+
+/// Refuses points on a line: any turn about the line gives the same image.
+fn require_two_dimensions(scatter: &Vector3<f64>) -> Result<()> {
+    if scatter[1] > 1e-12 * scatter[0] {
+        return Ok(());
+    }
+    Err(cv_core::Error::InvalidInput(
+        "the object points are on a line, which leaves the pose open".into(),
+    ))
+}
+
 /// Solves the Perspective-n-Point problem using Direct Linear Transform (DLT)
 ///
 /// Object points are Hartley-normalized before assembly. Planar inputs (the
 /// typical chessboard/calibration-target case) are detected automatically and
 /// solved through a homography decomposition instead — plain DLT is rank
 /// deficient there and returns an arbitrary mixture of solutions.
+///
+/// # Errors
+/// Fewer than six points, points that are not finite or all on one line, or a
+/// focal length of zero.
 pub fn solve_pnp_dlt(
     object_points: &[Point3<f64>],
     image_points: &[Point2<f64>],
@@ -91,25 +124,13 @@ pub fn solve_pnp_dlt(
 
     // ---- Planarity detection ----
     let n_pts = object_points.len();
-    let centroid = object_points
-        .iter()
-        .fold(Vector3::<f64>::zeros(), |acc, p| acc + p.coords)
-        / n_pts as f64;
-    let mut cov = Matrix3::<f64>::zeros();
-    for p in object_points {
-        let d = p.coords - centroid;
-        cov += d * d.transpose();
-    }
-    let cov_svd = cov.svd(true, true);
-    let svs = cov_svd.singular_values;
-    let planar = svs[0] > 1e-12 && svs[2] <= 1e-6 * svs[0];
+    let (centroid, u_mat, svs) = principal_axes(object_points);
+    require_two_dimensions(&svs)?;
+    let planar = svs[2] <= 1e-6 * svs[0];
 
     let pose = if planar {
         // ---- Homography-based pose for planar targets ----
         // Plane basis from the covariance eigenvectors.
-        let u_mat = cov_svd.u.ok_or_else(|| {
-            cv_core::Error::AlgorithmError("SVD failed in planarity analysis".to_string())
-        })?;
         let u_axis = u_mat.column(0);
         let n_axis = u_mat.column(2);
         let v_axis = n_axis.cross(&u_axis);
@@ -402,6 +423,14 @@ pub fn solve_pnp_ransac(
 /// Samples that are tried at the same time.
 const RANSAC_ROUND: usize = 128;
 
+/// A pose from three points always fits these three, so only a fourth inlier
+/// says that it is more than a coincidence.
+const MIN_INLIERS: usize = 4;
+
+/// Enough steps of [`solve_pnp_refine_lens`] to converge from a poor start. It
+/// ends by itself, most often after less than ten.
+pub(crate) const MAX_STEPS: usize = 200;
+
 /// A pose from one sample, and the points that agree with it.
 struct Hypothesis {
     pose: Pose,
@@ -420,6 +449,13 @@ impl Hypothesis {
 /// Errors are measured in the distorted image, in pixels. OpenCV's
 /// `fisheye::solvePnPRansac` measures them after undistortion, where a pixel
 /// near the edge of a wide lens is many times larger.
+///
+/// The pose minimises the squared errors of the inliers, which are the points
+/// within the threshold of this pose.
+///
+/// # Errors
+/// Fewer than four points, points that are not finite or all on one line, or no
+/// pose with at least four inliers.
 ///
 /// ```
 /// use cv_calib3d::{project_points_with_distortion, solve_pnp_ransac_lens};
@@ -489,7 +525,7 @@ pub fn solve_pnp_ransac_lens<L: LensModel>(
                     sum_err += err;
                 }
             }
-            if count == 0 || count < least {
+            if count < least {
                 continue;
             }
             let found = Hypothesis {
@@ -507,7 +543,7 @@ pub fn solve_pnp_ransac_lens<L: LensModel>(
     // on the number of threads. What one round finds saves the next one work.
     let mut best: Option<Hypothesis> = None;
     for first in (0..iters).step_by(RANSAC_ROUND) {
-        let known = best.as_ref().map_or(0, |b| b.count);
+        let known = best.as_ref().map_or(MIN_INLIERS, |b| b.count);
         let round: Vec<Option<Hypothesis>> = (first..iters.min(first + RANSAC_ROUND))
             .into_par_iter()
             .with_min_len(8)
@@ -519,60 +555,45 @@ pub fn solve_pnp_ransac_lens<L: LensModel>(
             }
         }
     }
-    let best_pose = best.map(|b| b.pose);
-    let best_inliers: Vec<bool> = match &best_pose {
-        Some(pose) => (0..n)
-            .map(|j| error_px(pose, j))
-            .map(|e| e.is_finite() && e <= reprojection_threshold_px)
-            .collect(),
-        None => Vec::new(),
+    let Some(best) = best else {
+        return Err(cv_core::Error::AlgorithmError(
+            "RANSAC found no pose that four points agree with".to_string(),
+        ));
+    };
+    let inliers_of = |pose: &Pose| -> Vec<usize> {
+        (0..n)
+            .filter(|&j| {
+                let err = error_px(pose, j);
+                err.is_finite() && err <= reprojection_threshold_px
+            })
+            .collect()
     };
 
-    let best_pose = best_pose.ok_or_else(|| {
-        cv_core::Error::AlgorithmError("RANSAC failed to estimate PnP pose".to_string())
-    })?;
-
-    let inlier_obj: Vec<Point3<f64>> = object_points
-        .iter()
-        .zip(best_inliers.iter())
-        .filter_map(|(p, &m)| if m { Some(*p) } else { None })
-        .collect();
-    let inlier_img: Vec<Point2<f64>> = image_points
-        .iter()
-        .zip(best_inliers.iter())
-        .filter_map(|(p, &m)| if m { Some(*p) } else { None })
-        .collect();
-
-    // Refine on the inliers whenever the refinement is over-determined
-    // (>= 4 points). It used to require 6, so a 4- or 5-inlier result was
-    // returned as the raw minimal-sample P3P pose. The refined pose is kept
-    // only if it fits the inliers no worse, by the squared error that the
-    // refinement lowers. The mean error prefers the P3P pose when there are few
-    // inliers, because that pose fits its own three points exactly.
-    let squared_error = |pose: &Pose| {
-        inlier_obj
-            .iter()
-            .zip(&inlier_img)
-            .map(|(o, i)| reprojection_error_px_dist(pose, intrinsics, distortion, o, i).powi(2))
-            .sum::<f64>()
-    };
-    let refined_pose = if inlier_obj.len() >= 4 {
-        match solve_pnp_refine_lens(
-            &best_pose,
-            &inlier_obj,
-            &inlier_img,
-            intrinsics,
-            distortion,
-            20,
-        ) {
-            Ok(p) if squared_error(&p) <= squared_error(&best_pose) => p,
-            _ => best_pose,
+    // Refit to the inliers until they stay the same. Each refit lowers the sum
+    // of the squared errors, limited to the squared threshold, so this ends.
+    let mut pose = best.pose;
+    let mut inliers = inliers_of(&pose);
+    for _ in 0..10 {
+        let object: Vec<_> = inliers.iter().map(|&j| object_points[j]).collect();
+        let image: Vec<_> = inliers.iter().map(|&j| image_points[j]).collect();
+        let Ok(refined) = refine_either_tilt(&pose, &object, &image, intrinsics, distortion) else {
+            break;
+        };
+        let found = inliers_of(&refined);
+        if found.len() < MIN_INLIERS {
+            break;
         }
-    } else {
-        best_pose
-    };
-
-    Ok((refined_pose, best_inliers))
+        pose = refined;
+        if found == inliers {
+            break;
+        }
+        inliers = found;
+    }
+    let mut mask = vec![false; n];
+    for j in inliers {
+        mask[j] = true;
+    }
+    Ok((pose, mask))
 }
 
 fn reprojection_error_px_dist<L: LensModel>(
@@ -583,7 +604,7 @@ fn reprojection_error_px_dist<L: LensModel>(
     image_point: &Point2<f64>,
 ) -> f64 {
     // A point behind the camera is not an inlier, whatever pixel it would
-    // mirror to. `project_point_dist` maps such points to (0, 0), so an
+    // mirror to. `project_camera_point` maps such points to (0, 0), so an
     // observation near the image origin used to score a behind-camera pose
     // as a good fit.
     let pc = extrinsics.rotation * object_point.coords + extrinsics.translation;
@@ -616,6 +637,8 @@ pub fn solve_pnp_refine(
 }
 
 /// [`solve_pnp_refine`] for any [`LensModel`].
+///
+/// Ends before `max_iters` steps once it has converged.
 pub fn solve_pnp_refine_lens<L: LensModel>(
     initial: &Pose,
     object_points: &[Point3<f64>],
@@ -643,13 +666,17 @@ pub fn solve_pnp_refine_lens<L: LensModel>(
 /// EPnP on the viewing rays, or P3P where EPnP has no unique answer, then
 /// [`solve_pnp_refine_lens`].
 ///
+/// A target that is flat or far away looks almost the same when it is tilted the
+/// other way. Both tilts are refined, and the one with the smaller error is
+/// returned.
+///
 /// All points must be good matches; see [`solve_pnp_ransac_lens`] otherwise.
 /// OpenCV's `fisheye::solvePnP` minimises the error after undistortion
 /// instead, so on noisy points its pose fits the image less well.
 ///
 /// # Errors
-/// Fewer than four points, points that are not finite, or pixels that the lens
-/// model cannot undistort.
+/// Fewer than four points, points that are not finite or all on one line, or
+/// pixels that the lens model cannot undistort.
 ///
 /// ```
 /// use cv_calib3d::{project_points_with_distortion, solve_pnp_lens};
@@ -677,6 +704,8 @@ pub fn solve_pnp_lens<L: LensModel>(
             "solve_pnp_lens needs >=4 paired points".to_string(),
         ));
     }
+    require_finite_correspondences(object_points, image_points)?;
+    require_two_dimensions(&principal_axes(object_points).2)?;
     let objects: Vec<Vector3<f64>> = object_points.iter().map(|p| p.coords).collect();
     let pixels: Vec<[f64; 2]> = image_points.iter().map(|p| [p.x, p.y]).collect();
     let model = cv_core::PinholeModel::new(*intrinsics, *lens);
@@ -690,7 +719,79 @@ pub fn solve_pnp_lens<L: LensModel>(
         return solve_pnp_ransac_lens(object_points, image_points, intrinsics, lens, all, 64)
             .map(|(pose, _)| pose);
     };
-    solve_pnp_refine_lens(&initial, object_points, image_points, intrinsics, lens, 20)
+    refine_either_tilt(&initial, object_points, image_points, intrinsics, lens)
+}
+
+/// `pose` with the points tilted the other way: mirrored at the plane through
+/// their centroid that faces the camera, and at their own plane.
+///
+/// Without perspective, a flat target gives the same image in both poses. With
+/// little of it, each is close to a minimum of the reprojection error.
+/// `None` for a centroid at the camera.
+fn other_tilt(pose: &Pose, object_points: &[Point3<f64>]) -> Option<Pose> {
+    let (centroid, axes, _) = principal_axes(object_points);
+    let middle = pose.rotation * centroid + pose.translation;
+    let sight = middle.try_normalize(0.0)?;
+    let mirror = |v: Vector3<f64>| Matrix3::identity() - 2.0 * v * v.transpose();
+    let r = mirror(sight) * pose.rotation_matrix() * mirror(axes.column(2).into());
+    Some(Pose::new(r, middle - r * centroid))
+}
+
+/// Points and steps that decide whether the [`other_tilt`] is worth refining.
+const PROBE_POINTS: usize = 16;
+const PROBE_STEPS: usize = 8;
+
+/// The refined [`other_tilt`] of `pose`, if it has the smaller squared error.
+/// `pose` must be a minimum of this error itself.
+pub(crate) fn better_tilt<L: LensModel>(
+    pose: &Pose,
+    object_points: &[Point3<f64>],
+    image_points: &[Point2<f64>],
+    intrinsics: &CameraIntrinsics,
+    lens: &L,
+) -> Option<Pose> {
+    let refine = |start: &Pose, object: &[Point3<f64>], image: &[Point2<f64>], steps| {
+        solve_pnp_refine_lens(start, object, image, intrinsics, lens, steps).ok()
+    };
+    let squared_error = |pose: &Pose, object: &[Point3<f64>], image: &[Point2<f64>]| -> f64 {
+        object
+            .iter()
+            .zip(image)
+            .map(|(o, i)| reprojection_error_px_dist(pose, intrinsics, lens, o, i).powi(2))
+            .sum()
+    };
+    // With some perspective the other tilt fits far worse, and a few steps on a
+    // few points show it. Multiples of the golden ratio spread these over the
+    // whole list. Equal gaps could pick a single column of a board.
+    let n = object_points.len();
+    let (object, image): (Vec<_>, Vec<_>) = (0..n.min(PROBE_POINTS))
+        .map(|i| match n > PROBE_POINTS {
+            true => ((i as f64 * 0.618_033_988_749_895).fract() * n as f64) as usize,
+            false => i,
+        })
+        .map(|i| (object_points[i], image_points[i]))
+        .unzip();
+    let start = other_tilt(pose, object_points)?;
+    let probe = refine(&start, &object, &image, PROBE_STEPS)?;
+    if squared_error(&probe, &object, &image) > 4.0 * squared_error(pose, &object, &image) {
+        return None;
+    }
+    let other = refine(&start, object_points, image_points, MAX_STEPS)?;
+    let error = |pose| squared_error(pose, object_points, image_points);
+    (error(&other) < error(pose)).then_some(other)
+}
+
+/// The least-squares pose near `start` or with the [`other_tilt`], whichever
+/// fits better.
+fn refine_either_tilt<L: LensModel>(
+    start: &Pose,
+    object: &[Point3<f64>],
+    image: &[Point2<f64>],
+    intrinsics: &CameraIntrinsics,
+    lens: &L,
+) -> Result<Pose> {
+    let pose = solve_pnp_refine_lens(start, object, image, intrinsics, lens, MAX_STEPS)?;
+    Ok(better_tilt(&pose, object, image, intrinsics, lens).unwrap_or(pose))
 }
 
 /// Points per unit of work in [`solve_pnp_refine_ctx`].
@@ -735,7 +836,17 @@ fn refine_pose<L: LensModel>(
     }
     require_finite_correspondences(object_points, image_points)?;
 
-    let mut params = extrinsics_to_params(initial);
+    // The points turn about their centroid. A turn about a distant origin would
+    // move them so far that the steps would have to be tiny.
+    let centroid =
+        object_points.iter().map(|p| p.coords).sum::<Vector3<f64>>() / object_points.len() as f64;
+    let shifted = |pose: &Pose, by: Vector3<f64>| {
+        Pose::new(
+            pose.rotation_matrix(),
+            pose.rotation * by + pose.translation,
+        )
+    };
+    let mut params = extrinsics_to_params(&shifted(initial, centroid));
     let mut lambda = 0.001;
 
     // Points are processed in fixed chunks whose sums are added in order, so
@@ -746,7 +857,8 @@ fn refine_pose<L: LensModel>(
             o.iter()
                 .zip(i)
                 .map(|(p3, p2)| {
-                    let pred = project_point_dist(intrinsics, distortion, pose, p3);
+                    let pc = pose.rotation * (p3.coords - centroid) + pose.translation;
+                    let pred = project_camera_point(intrinsics, distortion, &pc);
                     (pred.x - p2.x).powi(2) + (pred.y - p2.y).powi(2)
                 })
                 .sum::<f64>()
@@ -773,7 +885,7 @@ fn refine_pose<L: LensModel>(
             let mut ata = nalgebra::Matrix6::<f64>::zeros();
             let mut atb = nalgebra::Vector6::<f64>::zeros();
             for (p3, p2) in o.iter().zip(i) {
-                let rotated = base.rotation * p3.coords;
+                let rotated = base.rotation * (p3.coords - centroid);
                 let pc = rotated + base.translation;
                 // Such a point has the same residual at every pose nearby.
                 if pc.z.abs() <= 1e-12 {
@@ -818,6 +930,9 @@ fn refine_pose<L: LensModel>(
         }
 
         if let Some(delta) = lhs.lu().solve(&jtr) {
+            // The part of the error that this step removes, if the problem were
+            // linear. A tiny one makes it the last step, and so does a NaN.
+            let last = !(delta.dot(&jtr) > 1e-12 * current_err);
             let mut next_params = params;
             for k in 0..6 {
                 next_params[k] -= delta[k];
@@ -829,11 +944,17 @@ fn refine_pose<L: LensModel>(
                 params = next_params;
                 current_err = next_err;
                 lambda /= 10.0;
-                if delta.norm() < 1e-8 {
+                let turn = delta.fixed_rows::<3>(0).norm();
+                let shift = delta.fixed_rows::<3>(3).norm();
+                if last
+                    || turn < 1e-8 && shift < 1e-8 * Vector3::from_column_slice(&params[3..]).norm()
+                {
                     break;
                 }
                 // A rejected step leaves the pose, and so these, unchanged.
                 (jtj, jtr) = normal_equations(&params);
+            } else if last {
+                break;
             } else {
                 lambda *= 10.0;
             }
@@ -842,7 +963,7 @@ fn refine_pose<L: LensModel>(
         }
     }
 
-    Ok(params_to_extrinsics(&params))
+    Ok(shifted(&params_to_extrinsics(&params), -centroid))
 }
 
 fn extrinsics_to_params(ext: &Pose) -> [f64; 6] {
@@ -875,16 +996,6 @@ fn params_to_extrinsics(params: &[f64; 6]) -> Pose {
     Pose::new(rot, t)
 }
 
-fn project_point_dist<L: LensModel>(
-    intrinsics: &CameraIntrinsics,
-    distortion: &L,
-    ext: &Pose,
-    p: &Point3<f64>,
-) -> Point2<f64> {
-    let pc = ext.rotation * p.coords + ext.translation;
-    project_camera_point(intrinsics, distortion, &pc)
-}
-
 fn project_camera_point<L: LensModel>(
     intrinsics: &CameraIntrinsics,
     distortion: &L,
@@ -905,31 +1016,28 @@ fn project_camera_point<L: LensModel>(
 /// Perspective-n-Point (PnP) solver for absolute pose estimation.
 pub struct PnpSolver;
 
-/// Convolution of two dense polynomials, low-degree coefficient first.
-///
-/// Public only so the Grunert quartic assembly can be checked directly by
-/// `tests/p3p_quartic_scaling_regression.rs`; it is not part of the PnP API
-/// and no solver outside this module calls it.
-pub fn pmul(a: &[f64], b: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0; a.len() + b.len() - 1];
-    for (i, &x) in a.iter().enumerate() {
-        for (j, &y) in b.iter().enumerate() {
-            out[i + j] += x * y;
-        }
-    }
-    out
-}
-
 impl PnpSolver {
-    /// Estimate absolute camera pose from 3 3D-2D correspondences using the
-    /// P3P algorithm (Grunert's distance parametrization).
+    /// The camera poses that map three object points onto three pixels, at most
+    /// four, with the points in front of the camera. A fourth point tells which
+    /// of them is right.
     ///
-    /// Eliminating two of the three unknown camera-to-point distances yields
-    /// a quartic in the ratio q = v/w; each real positive root reconstructs
-    /// candidate distances, and the rigid transform mapping object points to
-    /// their ray-scaled camera points is recovered by Kabsch/Umeyama.
-    /// Returns up to 4 candidate poses; callers must disambiguate by
-    /// cheirality or reprojection.
+    /// # Errors
+    /// Object points on a line or not finite, or a pixel without a viewing ray.
+    ///
+    /// ```
+    /// use cv_calib3d::pnp::PnpSolver;
+    /// use cv_core::{CameraIntrinsics, Distortion, PinholeModel};
+    /// use nalgebra::Vector3;
+    ///
+    /// // Three corners of a square, two units in front of the camera.
+    /// let corners = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [-1.0, 1.0, 0.0]].map(Vector3::from);
+    /// let pixels = [[-80.0, -160.0], [720.0, -160.0], [-80.0, 640.0]];
+    /// let k = CameraIntrinsics::new(800.0, 800.0, 320.0, 240.0, 640, 480);
+    /// let model = PinholeModel::new(k, Distortion::none());
+    /// let poses = PnpSolver::estimate_p3p(&corners, &pixels, &model).unwrap();
+    /// let ahead = Vector3::new(0.0, 0.0, 2.0);
+    /// assert!(poses.iter().any(|pose| (pose.translation - ahead).norm() < 1e-9));
+    /// ```
     pub fn estimate_p3p<L: LensModel>(
         object_points: &[nalgebra::Vector3<f64>; 3],
         image_points: &[[f64; 2]; 3],
@@ -950,208 +1058,11 @@ impl PnpSolver {
             rays[i] = pt_cam.coords / norm;
         }
 
-        // Work in units of the side `BC`. The quartic coefficients below are
-        // sixth powers of a length and are compared with absolute thresholds,
-        // so in raw object units a triangle of a few millimetres expressed in
-        // metres (or metres in kilometres) fell under them and had no pose.
-        let unit = (object_points[1] - object_points[2]).norm();
-        if !(unit >= 1e-12) {
-            return Err(cv_core::Error::InvalidInput(
+        poses_of_triangle(object_points, &rays).ok_or_else(|| {
+            cv_core::Error::InvalidInput(
                 "P3P requires non-degenerate (non-collinear, distinct) points".into(),
-            ));
-        }
-        let pa = object_points[0] / unit;
-        let pb = object_points[1] / unit;
-        let pc = object_points[2] / unit;
-
-        // Side lengths, each opposite the apex angle between its rays.
-        let sa = (pb - pc).norm(); // opposite angle(rB, rC)
-        let sb = (pa - pc).norm(); // opposite angle(rA, rC)
-        let sc = (pa - pb).norm(); // opposite angle(rA, rB)
-        if sb < 1e-12 || sc < 1e-12 {
-            return Err(cv_core::Error::InvalidInput(
-                "P3P requires non-degenerate (non-collinear, distinct) points".into(),
-            ));
-        }
-        let ca = rays[1].dot(&rays[2]);
-        let cb = rays[0].dot(&rays[2]);
-        let cg = rays[0].dot(&rays[1]);
-
-        // Quartic coefficients in q = v/w, low-degree first.
-        //   p(q) = [m·d(q) + a²·(q² − 1)] / [2a²(cg·q − cb)]
-        //   w²  = a² / d(q),  d(q) = q² − 2ca·q + 1,  m = b² − c²
-        // obtained by eliminating p from the law-of-cosines system:
-        //   b²·d = a²(p² + 1 − 2p·cb),  c²·d = a²(p² + q² − 2pq·cg),
-        //   w²  = a²/d.
-        let m = sb * sb - sc * sc;
-        let dpoly = [1.0, -2.0 * ca, 1.0];
-        let npoly = [m * dpoly[0] - sa * sa, m * dpoly[1], m * dpoly[2] + sa * sa];
-        let dpoly_d = [-2.0 * sa * sa * cb, 2.0 * sa * sa * cg];
-
-        let t1 = pmul(&npoly, &npoly); // scaled by a² below
-        let t2 = pmul(&npoly, &dpoly_d); // scaled by −2a²cb below
-        // T3 = (a² − b²·d) · D²  where  a² appears ONLY in the constant term.
-        let t3 = {
-            let t = [sa * sa - sb * sb, 2.0 * sb * sb * ca, -sb * sb];
-            pmul(&t, &pmul(&dpoly_d, &dpoly_d))
-        };
-
-        let mut coeff = [0.0f64; 5];
-        for (deg, &v) in t1.iter().enumerate() {
-            coeff[deg] += sa * sa * v;
-        }
-        for (deg, &v) in t2.iter().enumerate() {
-            coeff[deg] += -2.0 * sa * sa * cb * v;
-        }
-        for (deg, &v) in t3.iter().enumerate() {
-            coeff[deg] += v;
-        }
-
-        let c4 = coeff[4];
-        if !c4.is_finite() || c4.abs() < 1e-14 {
-            return Ok(Vec::new());
-        }
-
-        let mut companion = nalgebra::DMatrix::<f64>::zeros(4, 4);
-        companion[(0, 3)] = -coeff[0] / c4;
-        companion[(1, 3)] = -coeff[1] / c4;
-        companion[(2, 3)] = -coeff[2] / c4;
-        companion[(3, 3)] = -coeff[3] / c4;
-        for i in 0..3 {
-            companion[(i + 1, i)] = 1.0;
-        }
-
-        let roots = companion.complex_eigenvalues();
-
-        let mut results = Vec::new();
-        let mut seen_q: Vec<f64> = Vec::new();
-
-        for root in roots.iter() {
-            // Companion-matrix eigenvalues of a real quartic come in
-            // conjugate pairs with tiny spurious imaginary parts; accept
-            // roots whose imaginary component is negligible RELATIVE to the
-            // real one, then polish with a Newton step on the quartic.
-            let scale = root.re.abs().max(1.0);
-            if root.im.abs() > 1e-6 * scale {
-                continue;
-            }
-            let mut q = root.re;
-
-            let poly_at = |x: f64| -> f64 {
-                coeff[4] * x.powi(4)
-                    + coeff[3] * x.powi(3)
-                    + coeff[2] * x * x
-                    + coeff[1] * x
-                    + coeff[0]
-            };
-            let poly_prime = |x: f64| -> f64 {
-                4.0 * coeff[4] * x.powi(3) + 3.0 * coeff[3] * x * x + 2.0 * coeff[2] * x + coeff[1]
-            };
-            for _ in 0..5 {
-                let f = poly_at(q);
-                let fp = poly_prime(q);
-                if !fp.is_finite() || fp.abs() < 1e-14 {
-                    break;
-                }
-                q -= f / fp;
-            }
-
-            if q <= 1e-8 || !q.is_finite() {
-                continue;
-            }
-            if seen_q.iter().any(|&prev| (prev - q).abs() < 1e-9) {
-                continue;
-            }
-            seen_q.push(q);
-
-            let d = q * q - 2.0 * ca * q + 1.0;
-            if d <= 1e-12 {
-                continue;
-            }
-            let w_sq = sa * sa / d;
-            if w_sq <= 0.0 || !w_sq.is_finite() {
-                continue;
-            }
-            let w = w_sq.sqrt();
-
-            let denom = 2.0 * sa * sa * (cg * q - cb);
-            if denom.abs() < 1e-12 {
-                continue;
-            }
-            let p = (m * d + sa * sa * (q * q - 1.0)) / denom;
-            // The law-of-cosines system is satisfied by a negative distance
-            // ratio too; that solution puts point A behind the camera.
-            if p <= 1e-8 || !p.is_finite() {
-                continue;
-            }
-
-            let cam_a = rays[0] * (p * w);
-            let cam_b = rays[1] * (q * w);
-            let cam_c = rays[2] * w;
-
-            // Sanity: reconstructed side lengths must match.
-            let tol = 1e-6 * sa.max(sb).max(sc).max(1.0);
-            if ((cam_b - cam_c).norm() - sa).abs() > tol
-                || ((cam_a - cam_c).norm() - sb).abs() > tol
-                || ((cam_a - cam_b).norm() - sc).abs() > tol
-            {
-                continue;
-            }
-
-            // Kabsch (rigid, no scale): find R,t minimizing Σ|R·P + t − Q|²,
-            // i.e. world→camera under this crate's convention.
-            let src = [pa, pb, pc];
-            let dst = [cam_a, cam_b, cam_c];
-            let mut src_c = Vector3::zeros();
-            let mut dst_c = Vector3::zeros();
-            for i in 0..3 {
-                src_c += src[i];
-                dst_c += dst[i];
-            }
-            src_c /= 3.0;
-            dst_c /= 3.0;
-
-            let mut h_mat = Matrix3::<f64>::zeros();
-            for i in 0..3 {
-                let dp = src[i] - src_c;
-                let dq = dst[i] - dst_c;
-                h_mat += dp * dq.transpose();
-            }
-            let svd_h = h_mat.svd(true, true);
-            let u = svd_h
-                .u
-                .ok_or_else(|| cv_core::Error::AlgorithmError("SVD failed in P3P".to_string()))?;
-            let vt = svd_h
-                .v_t
-                .ok_or_else(|| cv_core::Error::AlgorithmError("SVD failed in P3P".to_string()))?;
-            let mut r_rot = vt.transpose() * u.transpose();
-            if r_rot.determinant() < 0.0 {
-                // R = V diag(1, 1, -1) U^T: flip V's last *column*, which is
-                // row 2 of V^T. Flipping column 2 of V^T instead gave a matrix
-                // that maps none of the points, so on three points (rank-2
-                // covariance, this branch about half the time) the true pose
-                // was discarded by the check below.
-                let mut vt_fix = vt;
-                for cc in 0..3 {
-                    vt_fix[(2, cc)] = -vt_fix[(2, cc)];
-                }
-                r_rot = vt_fix.transpose() * u.transpose();
-            }
-            let t_vec = dst_c - r_rot * src_c;
-
-            // Reject mirrored solutions that fail side reconstruction again.
-            let ok = src.iter().zip(dst.iter()).all(|(sp, dq)| {
-                let pred = r_rot * sp + t_vec;
-                (pred - dq).norm() < tol.max(1e-9)
-            });
-            if !ok {
-                continue;
-            }
-
-            results.push(Pose::new(r_rot, t_vec * unit));
-        }
-
-        Ok(results)
+            )
+        })
     }
 
     /// Estimate absolute camera pose from n 3D-2D correspondences using the EPnP algorithm.

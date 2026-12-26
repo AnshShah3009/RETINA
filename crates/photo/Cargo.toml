@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 
 [dependencies]
@@ -13,7 +12,13 @@ cv-core = { workspace = true }
 # The gray bilateral filter is cv-imgproc's `bilateral_filter_gray`, the one
 # implementation shared with the colour and depth bilateral filters.
 cv-imgproc = { workspace = true }
+# Panorama stitching: features and matches, robust homographies.
+cv-features = { workspace = true }
+cv-calib3d = { workspace = true }
+cv-hal = { workspace = true }
 image = { workspace = true }
+nalgebra = { workspace = true }
+rayon = { workspace = true }
 
 [features]
 default = []

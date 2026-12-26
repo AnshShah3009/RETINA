@@ -30,6 +30,10 @@ pub struct LasData {
     /// Point intensities (0-1 range). None if not available.
     pub intensities: Option<Vec<f32>>,
     /// Classification codes (e.g., ground=2, vegetation=3). None if not available.
+    ///
+    /// These are the codes as the file records them. 12 marks overlap points in
+    /// point formats 0 to 5. Formats 6 and up have a flag for overlap instead,
+    /// which is not read.
     pub classifications: Option<Vec<u8>>,
     /// Return numbers (1-based). None if not available.
     pub return_numbers: Option<Vec<u8>>,
@@ -82,9 +86,63 @@ pub fn read_las_with_offset<P: AsRef<Path>>(path: P) -> cv_core::Result<(LasData
     Ok((data, frame.offset()))
 }
 
+/// The largest number of points worth reserving memory for.
+///
+/// Every size in the header is a claim of the file, and the `las` crate
+/// allocates and zeroes buffers of such sizes before it reads into them. So this
+/// compares them with the size of the file and refuses what cannot fit.
+fn check_header_sizes(path: &Path) -> cv_core::Result<u64> {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    let failed = |e: &dyn std::fmt::Display| {
+        cv_core::Error::IoError(format!("Failed to open LAS file: {e}"))
+    };
+    let file = std::fs::File::open(path).map_err(|e| failed(&e))?;
+    let size = file.metadata().map_err(|e| failed(&e))?.len();
+    let mut file = BufReader::new(file);
+    let header = las::raw::Header::read_from(&mut file).map_err(|e| failed(&e))?;
+
+    // LAS 1.4 has a second, wider count, for when the old field is zero.
+    let points = match (header.number_of_point_records, header.large_file) {
+        (0, Some(large)) => large.number_of_point_records,
+        (points, _) => u64::from(points),
+    };
+    let record = u64::from(header.point_data_record_length);
+    let compressed = header.point_data_record_format & 0x80 != 0;
+    let end = points
+        .checked_mul(record)
+        .and_then(|bytes| bytes.checked_add(u64::from(header.offset_to_point_data)));
+    if end.is_none_or(|end| !compressed && end > size) {
+        return Err(cv_core::Error::ParseError(format!(
+            "LAS header declares {points} points of {record} bytes, but the file has only \
+             {size} bytes"
+        )));
+    }
+
+    if let Some(evlr) = header.evlr {
+        // An extended record is 60 bytes and its data, whose length is at 20.
+        let start = evlr.start_of_first_evlr;
+        let mut length = [0; 8];
+        file.seek(SeekFrom::Start(start.saturating_add(20)))
+            .and_then(|_| file.read_exact(&mut length))
+            .map_err(|e| failed(&e))?;
+        let length = u64::from_le_bytes(length);
+        let end = start.checked_add(60).and_then(|s| s.checked_add(length));
+        if end.is_none_or(|end| end > size) {
+            return Err(cv_core::Error::ParseError(format!(
+                "LAS extended record at byte {start} declares {length} bytes, but the file \
+                 has only {size}"
+            )));
+        }
+    }
+    // A compressed point can take less than a byte, and then the vector grows.
+    Ok(points.min(size))
+}
+
 fn read_las_in_frame(path: &Path, frame: &mut Frame) -> cv_core::Result<LasData> {
     use las::{PointDataBuilder, Reader};
 
+    let num_points = check_header_sizes(path)?;
     let mut reader = Reader::from_path(path)
         .map_err(|e| cv_core::Error::IoError(format!("Failed to open LAS file: {}", e)))?;
 
@@ -95,16 +153,7 @@ fn read_las_in_frame(path: &Path, frame: &mut Frame) -> cv_core::Result<LasData>
     // after the points are read - see the `compute_bounds` call below.
     let format = *header.point_format();
 
-    // The header's point count is a file-controlled u64. Reserving for it up
-    // front means a 4-byte field claiming four billion points commits ~48 GB
-    // before a single point has been read, and the file need not contain any -
-    // the allocation happens on the header alone. Cap the reservation at
-    // something plausible for a cloud and let the vector grow if the file turns
-    // out to be longer.
-    const MAX_REASONABLE_LAS_POINTS: usize = 200_000_000;
-    let num_points = (header.number_of_points() as usize).min(MAX_REASONABLE_LAS_POINTS);
-
-    let mut points = Vec::with_capacity(num_points);
+    let mut points = Vec::with_capacity(num_points as usize);
     let mut colors_vec: Vec<Point3<f32>> = Vec::new();
     let mut intensities_vec: Vec<f32> = Vec::new();
     let mut classifications_vec: Vec<u8> = Vec::new();
@@ -132,17 +181,22 @@ fn read_las_in_frame(path: &Path, frame: &mut Frame) -> cv_core::Result<LasData>
     // (no per-batch allocation, memory independent of the file's point count);
     // each batch still yields `Result<Point>`, so the per-record checks below
     // are unchanged.
-    // Small in unit tests so a round-trip exercises the batch boundary.
+    //
+    // A record may be up to 64 KB long, so the batch is bounded in bytes as
+    // well. Small in unit tests so a round-trip exercises the batch boundary.
     const BATCH: u64 = if cfg!(test) { 1000 } else { 1 << 20 };
+    const BATCH_BYTES: u64 = 64 << 20;
+    let batch_points = (BATCH_BYTES / u64::from(format.len()).max(1)).clamp(1, BATCH);
     let mut batch = PointDataBuilder::new().for_header(reader.header()).build();
     loop {
         let n = reader
-            .fill_points(BATCH, &mut batch)
+            .fill_points(batch_points, &mut batch)
             .map_err(|e| cv_core::Error::IoError(format!("Failed to read LAS point: {}", e)))?;
         if n == 0 {
             break;
         }
-        for point_result in batch.points() {
+        // `las::Point` has no class 12, so the class comes from the record itself.
+        for (point_result, class) in batch.points().zip(batch.classification()) {
             let point = point_result
                 .map_err(|e| cv_core::Error::IoError(format!("Failed to read LAS point: {}", e)))?;
 
@@ -185,8 +239,7 @@ fn read_las_in_frame(path: &Path, frame: &mut Frame) -> cv_core::Result<LasData>
             }
 
             if has_classification {
-                let class_u8: u8 = point.classification.into();
-                classifications_vec.push(class_u8);
+                classifications_vec.push(class);
             }
 
             if has_returns {
@@ -390,6 +443,10 @@ fn choose_transforms(min: Vector3<f64>, max: Vector3<f64>) -> las::Vector<las::T
 /// The integer grid is chosen from the extent of the cloud, so map coordinates
 /// and small objects are both stored without extra loss. Non-finite coordinates
 /// are an error, because LAS cannot represent them.
+///
+/// Classes above 31 and more than 7 returns need the point formats of LAS 1.4,
+/// which always hold a GPS time; it is written as 0 if `data` has none. More
+/// than 15 returns are an error.
 pub fn write_las<P: AsRef<Path>>(path: P, data: &LasData) -> cv_core::Result<()> {
     write_las_with_offset(path, data, &Vector3::zeros())
 }
@@ -422,16 +479,28 @@ pub fn write_las_with_offset<P: AsRef<Path>>(
     if !data.points.is_empty() {
         builder.transforms = choose_transforms(min, max);
     }
+    // The older formats store five bits of class and three of each return value,
+    // the extended ones eight and four.
+    let largest = |values: &Option<Vec<u8>>| values.iter().flatten().copied().max().unwrap_or(0);
+    let returns = largest(&data.return_numbers).max(largest(&data.number_of_returns));
+    if returns > 15 {
+        return Err(cv_core::Error::InvalidInput(format!(
+            "LAS cannot store the return number {returns}; the largest is 15"
+        )));
+    }
+    let extended = returns > 7 || largest(&data.classifications) > 31;
     // Pick a point format that actually carries the fields we write. Formats 0
     // and 2 have no GPS time slot, so writing `gps_times` with them silently
     // dropped it; formats 1 and 3 include GPS time.
     let has_color = data.colors.is_some();
     let has_gps = data.gps_times.is_some();
     builder.point_format = match (has_color, has_gps) {
-        (true, true) => las::point::Format::new(3).unwrap(), // XYZ + GPS + RGB
-        (false, true) => las::point::Format::new(1).unwrap(), // XYZ + GPS
-        (true, false) => las::point::Format::new(2).unwrap(), // XYZ + RGB
-        (false, false) => las::point::Format::new(0).unwrap(), // XYZ only
+        (true, _) if extended => las::point::Format::new(7).unwrap(), // XYZ + GPS + RGB
+        (false, _) if extended => las::point::Format::new(6).unwrap(), // XYZ + GPS
+        (true, true) => las::point::Format::new(3).unwrap(),          // XYZ + GPS + RGB
+        (false, true) => las::point::Format::new(1).unwrap(),         // XYZ + GPS
+        (true, false) => las::point::Format::new(2).unwrap(),         // XYZ + RGB
+        (false, false) => las::point::Format::new(0).unwrap(),        // XYZ only
     };
 
     let header = builder
@@ -446,6 +515,7 @@ pub fn write_las_with_offset<P: AsRef<Path>>(
             x: pt.x as f64 + offset.x,
             y: pt.y as f64 + offset.y,
             z: pt.z as f64 + offset.z,
+            gps_time: extended.then_some(0.0),
             ..Default::default()
         };
 
@@ -467,8 +537,14 @@ pub fn write_las_with_offset<P: AsRef<Path>>(
 
         if let Some(ref classifications) = data.classifications {
             if i < classifications.len() {
-                point.classification =
-                    las::point::Classification::new(classifications[i]).unwrap_or_default();
+                // The only code without a class is 12.
+                match las::point::Classification::new(classifications[i]) {
+                    Ok(class) => point.classification = class,
+                    Err(_) => {
+                        point.classification = las::point::Classification::Unclassified;
+                        point.is_overlap = true;
+                    }
+                }
             }
         }
 
@@ -490,8 +566,12 @@ pub fn write_las_with_offset<P: AsRef<Path>>(
             }
         }
 
-        writer
-            .write_point(point)
+        let written = if extended && point.is_overlap {
+            overlap_record(point, writer.header()).and_then(|record| writer.write_points(&record))
+        } else {
+            writer.write_point(point)
+        };
+        written
             .map_err(|e| cv_core::Error::IoError(format!("Failed to write LAS point: {}", e)))?;
     }
 
@@ -500,6 +580,21 @@ pub fn write_las_with_offset<P: AsRef<Path>>(
         .map_err(|e| cv_core::Error::IoError(format!("Failed to close LAS writer: {}", e)))?;
 
     Ok(())
+}
+
+/// The record of a class 12 point in point formats 6 and up, where the `las`
+/// crate would write class 1 with the overlap flag. This has the flag and the
+/// class.
+fn overlap_record(point: las::Point, header: &las::Header) -> las::Result<las::PointData> {
+    let mut raw = point.into_raw(header.transforms())?;
+    if let las::raw::point::Flags::ThreeByte(_, _, class) = &mut raw.flags {
+        *class = 12;
+    }
+    let mut bytes = Vec::new();
+    raw.write_to(&mut bytes, header.point_format())?;
+    las::PointDataBuilder::new()
+        .for_header(header)
+        .build_from_bytes(bytes)
 }
 
 /// A 0-1 value as a 16-bit integer, rounded to nearest rather than truncated.

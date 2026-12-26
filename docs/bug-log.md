@@ -481,7 +481,8 @@ oddness as the first assertions — they are cheap and they fail loudly.
 A survey rather than a bug hunt, now kept at `GAPS.md` in the repo root. It exists
 because the bug count and the gap count answer different questions: this workspace
 aims to replace OpenCV, Open3D, Matplotlib, SciPy and VSLoc-RS, and what disqualifies
-a replacement is a capability that **looks present and is not**.
+a replacement is a capability that **looks present and is not**. The original survey is in
+the git history of `GAPS.md`; the counts below are from that time.
 
 Measured coverage, worst first — public items per `#[test]`:
 

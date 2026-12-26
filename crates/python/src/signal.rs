@@ -93,7 +93,7 @@ fn welch<'py>(
 /// Design a digital Butterworth low-pass filter, like `scipy.signal.butter`.
 ///
 /// Args:
-///     order: filter order, at least 1.
+///     order: filter order, 1 to 1000.
 ///     cutoff: cut-off frequency, between 0 and half the sample rate.
 ///     sample_rate: samples per second.
 ///
@@ -113,6 +113,8 @@ fn butter_lowpass(
     sample_rate: f64,
 ) -> PyResult<Pair<'_>> {
     require("order", order, order > 0, "at least 1")?;
+    // The coefficients of higher orders are too large for a float64.
+    require("order", order, order <= 1000, "at most 1000")?;
     positive("sample_rate", sample_rate)?;
     require(
         "cutoff",

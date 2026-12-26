@@ -392,24 +392,13 @@ pub trait ComputeContext: Send + Sync {
 
     /// Resize with an explicit interpolation mode.
     ///
-    /// [`Self::resize`] takes no mode, so every backend picks its own default.
-    /// That is a problem wherever a result has to be reproducible across
-    /// backends: `Orb::detect_ctx` builds its pyramid through this call and the
-    /// CPU detector resamples with the `Triangle` filter, so the two produce
-    /// different corners from identical pixels no matter what happens downstream.
-    /// A caller that needs a specific resampling has no way to ask for one.
+    /// The CPU has [`Interpolation::Linear`]; the GPU has it too, and a Lanczos
+    /// filter for the two others with a wide support.
     ///
-    /// The default of [`Self::resize`] is unchanged; this is additive.
+    /// # Errors
     ///
-    /// Not yet overridden by any backend. `cv-hal` takes `image` as a
-    /// dev-dependency only, so a backend implementation would either promote it
-    /// to a runtime dependency - putting an image library into a hardware
-    /// abstraction layer, which it should not carry - or hand-roll the
-    /// convolution, which is exactly the kind of divergence this method is meant
-    /// to remove. The right resolution is for the resampling to live in
-    /// `cv-core`, where both the HAL and the feature detectors can use it; that
-    /// is a larger refactor than a missing default argument, so the method
-    /// exists and defaults to `resize` until then.
+    /// `NotSupported` for a mode the backend does not have. Another filter in
+    /// its place would give other pixels than the caller asked for.
     fn resize_with<
         T: Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
@@ -419,10 +408,11 @@ pub trait ComputeContext: Send + Sync {
         new_shape: (usize, usize),
         interpolation: Interpolation,
     ) -> Result<Tensor<T, S>> {
-        // Backends that cannot honour the mode still have to do something, and
-        // silently substituting a different filter would reproduce the very
-        // divergence this method exists to remove.
-        let _ = interpolation;
+        if interpolation != Interpolation::Linear {
+            return Err(crate::Error::NotSupported(format!(
+                "resize: this backend has no {interpolation:?} interpolation, only Linear"
+            )));
+        }
         self.resize(input, new_shape)
     }
 

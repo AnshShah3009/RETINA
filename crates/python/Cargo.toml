@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 publish = false
 
@@ -26,16 +25,19 @@ pyo3 = { workspace = true, features = ["abi3-py310"] }
 numpy = { workspace = true }
 cv-core = { workspace = true }
 cv-hal = { workspace = true }
+cv-io = { workspace = true, features = ["gltf", "las"] }
 cv-features = { workspace = true }
 cv-3d = { workspace = true }
 cv-calib3d = { workspace = true }
 cv-pointcloud = { workspace = true }
 cv-registration = { workspace = true }
+cv-rendering = { workspace = true }
 cv-runtime = { workspace = true }
 cv-sfm = { workspace = true }
 cv-slam = { workspace = true }
 cv-videoio = { workspace = true }
 cv-dnn = { workspace = true }
+cv-objdetect = { workspace = true }
 cv-optimize = { workspace = true }
 cv-photo = { workspace = true }
 cv-imgproc = { workspace = true }

@@ -86,6 +86,10 @@ pub enum MatchType {
     BruteForceL2,
 }
 
+/// The distance of two descriptors that cannot be compared because their
+/// lengths differ. No pair of descriptors is really that far apart.
+const NOT_COMPARABLE: f32 = u32::MAX as f32;
+
 impl MatchType {
     /// The distance between two descriptors as this kind of matching measures it.
     pub fn distance(&self, a: &cv_core::Descriptor, b: &cv_core::Descriptor) -> f32 {
@@ -97,7 +101,7 @@ impl MatchType {
                 // descriptor used to report distance 0 and win. Hamming already
                 // returns this sentinel for the same reason.
                 if a.data.len() != b.data.len() {
-                    return u32::MAX as f32;
+                    return NOT_COMPARABLE;
                 }
                 a.data
                     .iter()
@@ -150,7 +154,8 @@ impl Matcher {
     /// The `k` closest training descriptors of each query descriptor, closest first.
     /// Equal distances are ordered by ascending train index.
     ///
-    /// Neither the ratio test nor the cross-check is applied.
+    /// Neither the ratio test nor the cross-check is applied. Training descriptors
+    /// of another length than the query are no neighbours of it.
     ///
     /// # Example
     ///
@@ -236,7 +241,9 @@ impl Matcher {
                     }
                 }
 
-                if let Some((train_idx, distance)) = best_match {
+                if let Some((train_idx, distance)) = best_match
+                    && distance < NOT_COMPARABLE
+                {
                     let mut keep_match = true;
 
                     if let Some(threshold) = self.ratio_threshold
@@ -526,6 +533,7 @@ where
 
             distances
                 .into_iter()
+                .filter(|&(d, _)| d < NOT_COMPARABLE)
                 .map(|(distance, train_idx)| {
                     FeatureMatch::new(query_idx as i32, train_idx as i32, distance)
                 })
@@ -802,6 +810,29 @@ mod tests {
         assert!(PackedL2::new(259, &q, &q).is_none());
     }
 
+    /// The only train descriptors have another length: nothing matches. They
+    /// used to match at distance 4294967295.
+    #[test]
+    fn descriptors_of_another_length_do_not_match() {
+        let set = |lengths: &[usize]| Descriptors {
+            descriptors: lengths
+                .iter()
+                .map(|&n| cv_core::Descriptor::new(vec![1; n], cv_core::KeyPoint::new(0.0, 0.0)))
+                .collect(),
+        };
+        for kind in [MatchType::BruteForceHamming, MatchType::BruteForceL2] {
+            let matcher = Matcher::new(kind);
+            let (query, train) = (set(&[32, 16]), set(&[16, 64]));
+            let matches = matcher.match_descriptors(&query, &train).matches;
+            assert_eq!(matches.len(), 1);
+            assert_eq!((matches[0].query_idx, matches[0].train_idx), (1, 0));
+            for k in [2, 40] {
+                let nearest = matcher.knn_match(&query, &train, k);
+                assert_eq!([nearest[0].len(), nearest[1].len()], [0, 1]);
+            }
+        }
+    }
+
     /// Mixed descriptor lengths keep the per-descriptor path and its
     /// length-mismatch sentinel.
     #[test]
@@ -852,9 +883,13 @@ mod tests {
                 assert_eq!(flatten(knn_match(&q, &t, k)), reference(&q, &t, k));
             }
         }
-        // Mixed lengths take the per-descriptor path with its sentinel.
+        // Train descriptor 0 has another length and is nobody's neighbour.
         let q = make_descriptors_from_bytes(&[&[0u8; 4], &[1u8; 4]]);
         let t = make_descriptors_from_bytes(&[&[0u8; 8], &[3u8; 4], &[0u8; 4]]);
-        assert_eq!(flatten(knn_match(&q, &t, 3)), reference(&q, &t, 3));
+        let mut expect = reference(&q, &t, 3);
+        for nearest in &mut expect {
+            assert_eq!(nearest.pop().map(|m| m.1), Some(0));
+        }
+        assert_eq!(flatten(knn_match(&q, &t, 3)), expect);
     }
 }

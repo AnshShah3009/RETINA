@@ -10,9 +10,12 @@
 
 #![forbid(unsafe_code)]
 
-use cv_3d::odometry::{OdometryMethod, compute_rgbd_odometry};
+use cv_3d::odometry::{
+    OdometryMethod, OdometryOptions, compute_rgbd_odometry, compute_rgbd_odometry_ctx,
+};
 use cv_3d::tsdf::CameraIntrinsics;
-use nalgebra::{Matrix4, Point3, Vector3};
+use cv_runtime::orchestrator::RuntimeRunner;
+use nalgebra::{Isometry3, Matrix4, Point3, Vector3};
 
 const W: usize = 64;
 const H: usize = 48;
@@ -78,7 +81,9 @@ fn bumpy_pair(t_true: &Matrix4<f32>) -> (Vec<f32>, Vec<f32>, Vec<Vector3<u8>>, V
             let z = 1.0 + 0.05 * (12.0 * x).sin() * (9.0 * y).cos();
             let idx = v * W + u;
             sd[idx] = z;
-            sc[idx] = color(texture(5.0 * x, 4.0 * y));
+            // Waves of 12 pixels. The motion is 2 pixels, and brightness alone can
+            // only tell motions up to a quarter of a wave apart.
+            sc[idx] = color(texture(2.5 * x, 2.0 * y));
             world.push(Point3::new(x * z, y * z, z));
         }
     }
@@ -228,4 +233,98 @@ fn missing_inputs_fail_rather_than_guess() {
         "Hybrid without both colours must fail"
     );
     let _ = tc;
+}
+
+/// Exact depth of a corner of a room with three balls, seen from `camera_to_world`.
+fn room(k: &CameraIntrinsics, camera_to_world: &Isometry3<f32>) -> Vec<f32> {
+    let balls = [
+        ([-0.6, 0.3, 2.0], 0.35),
+        ([0.5, 0.0, 1.7], 0.25),
+        ([0.1, -0.6, 2.4], 0.3),
+    ];
+    let from = camera_to_world.translation.vector;
+    let depth = |i: u32| {
+        let (u, v) = ((i % k.width) as f32, (i / k.width) as f32);
+        let ray = camera_to_world * Vector3::new((u - k.cx) / k.fx, (v - k.cy) / k.fy, 1.0);
+        // Back wall, floor and the wall on the right.
+        let mut z = f32::INFINITY;
+        for (axis, at) in [(2, 3.0), (1, 0.9), (0, 1.4)] {
+            let t = (at - from[axis]) / ray[axis];
+            z = if t > 0.0 { z.min(t) } else { z };
+        }
+        for (centre, radius) in balls {
+            let c = Vector3::from(centre) - from;
+            let (a, b) = (ray.norm_squared(), ray.dot(&c));
+            let inside = b * b - a * (c.norm_squared() - radius * radius);
+            if inside > 0.0 {
+                z = z.min((b - inside.sqrt()) / a);
+            }
+        }
+        z
+    };
+    (0..k.width * k.height).map(depth).collect()
+}
+
+/// The GPU solved the full resolution only, from the identity, while the CPU goes
+/// from coarse to fine, so a motion of many pixels was lost on the GPU.
+#[test]
+fn the_gpu_follows_the_same_large_motion_as_the_cpu() {
+    let registry = cv_runtime::device_registry::registry().unwrap();
+    let Some(gpu) = registry.default_gpu() else {
+        println!("Skipping GPU test (no adapter)");
+        return;
+    };
+    let k = CameraIntrinsics::new(260.0, 260.0, 159.5, 119.5, 320, 240);
+    let moved = Isometry3::new(
+        Vector3::new(0.21, -0.07, 0.14),
+        Vector3::new(0.028, -0.07, 0.042),
+    );
+    let (sd, td) = (room(&k, &moved), room(&k, &Isometry3::identity()));
+    let error = |id| {
+        let runner = RuntimeRunner::Sync(id);
+        let method = OdometryMethod::PointToPlane;
+        let result =
+            compute_rgbd_odometry_ctx(&sd, &td, None, None, &k, 320, 240, method, &runner).unwrap();
+        (result.transformation - moved.to_homogeneous()).norm()
+    };
+    let (cpu, gpu) = (error(registry.default_cpu().id()), error(gpu.id()));
+    assert!(cpu < 0.15 && gpu < 1.1 * cpu, "{cpu} {gpu}");
+}
+
+/// Every point was matched with the surface at its pixel, however far behind it. On
+/// real frames the parts that a moving camera uncovers threw the pose off by metres.
+#[test]
+fn what_the_motion_hides_does_not_pull_the_pose() {
+    let k = CameraIntrinsics::new(260.0, 260.0, 159.5, 119.5, 320, 240);
+    let moved = Isometry3::new(
+        Vector3::new(0.10, -0.04, 0.05),
+        Vector3::new(0.02, -0.04, 0.03),
+    );
+    let (sd, td) = (room(&k, &moved), room(&k, &Isometry3::identity()));
+    let registry = cv_runtime::device_registry::registry().unwrap();
+    let mut devices = vec![registry.default_cpu().id()];
+    match registry.default_gpu() {
+        Some(gpu) => devices.push(gpu.id()),
+        None => println!("no GPU: only the CPU is tested"),
+    }
+    for id in devices {
+        let runner = RuntimeRunner::Sync(id);
+        let run = |max_distance| {
+            let options = OdometryOptions {
+                max_distance,
+                ..Default::default()
+            };
+            let result = cv_3d::odometry::compute_rgbd_odometry_with(
+                &sd, &td, None, None, &k, 320, 240, &options, &runner,
+            )
+            .unwrap();
+            let error = (result.transformation - moved.to_homogeneous()).norm();
+            (error, result.fitness)
+        };
+        let ((error, fitness), (unlimited, _)) = (run(0.07), run(f32::MAX.sqrt() / 16.0));
+        println!("{id:?}: {error} {fitness}, without a limit {unlimited}");
+        assert!(error < 0.005, "{error}");
+        assert!(unlimited > 1.8 * error, "{unlimited} {error}");
+        assert!((0.8..1.0).contains(&fitness), "{fitness}");
+    }
 }

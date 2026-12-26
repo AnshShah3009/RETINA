@@ -218,6 +218,24 @@ depth: points only from three views or more, a prior on the motion, 2000 feature
 window of 40 keyframes, and weighting the adjustment of the whole map by the noise of
 each feature (17.1 and 18.9 instead of 11.5 and 12.6 cm on fr1/room).
 
+## RGB-D odometry between two frames
+
+`cv_3d::odometry::compute_rgbd_odometry` on 90 pairs of TUM frames, five frames apart
+(30 of each sequence), from the identity as the starting pose, December 2026. The error is
+the median distance between the found and the true translation. Open3D 0.20
+(`rgbd_odometry_multi_scale`, point to plane, default losses) got the same pairs.
+
+| Sequence | Point to plane, before | CPU | GPU | Open3D | Hybrid, before | Hybrid |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fr1/room | 96 cm | 1.44 cm | 1.46 cm | 2.70 cm | 1.46 cm | 0.89 cm |
+| fr1/desk | 72 cm | 1.43 cm | 1.43 cm | 1.26 cm | 1.41 cm | 1.03 cm |
+| fr3/office | 1.66 cm | 0.76 cm | 0.76 cm | 0.72 cm | 0.53 cm | 0.33 cm |
+
+"Before" had no limit on the distance between two points of a pair, so points hidden in
+one of the frames decided the pose. `OdometryOptions::max_distance` is 7 cm, and more on
+the coarse levels of the pyramid. A pair of 640x480 frames takes about 50 ms with point to
+plane on the GPU (RTX 5070 Ti Laptop) and 0.2 s with Hybrid on the CPU, which took 3.1 s.
+
 ## What is still serial
 
 * The 8 ORB pyramid levels are still processed one after another; parallelising

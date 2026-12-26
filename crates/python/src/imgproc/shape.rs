@@ -626,7 +626,8 @@ fn hough_circles<'py>(
 /// Args:
 ///     image: (H, W) uint8.
 ///     corners: (N, 2) float64, approximate (x, y).
-///     window: half the size (x, y) of the area to look at, (5, 5) for 11 x 11 pixels.
+///     window: half the size (x, y) of the area to look at, (5, 5) for 11 x 11 pixels; at
+///         most the size of the image.
 ///     max_iterations: the most steps per corner.
 ///     epsilon: stop when a step is smaller than this, in pixels.
 ///
@@ -653,6 +654,14 @@ fn corner_subpix<'py>(
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let image = Gray::read("image", image)?.image;
     let corners = points2("corners", corners)?;
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    if window.0 > width || window.1 > height {
+        let (expected, got) = ((width, height), window);
+        return Err(value_error(
+            "window",
+            format!("expected at most {expected:?}, the size of the image, got {got:?}"),
+        ));
+    }
     let criteria = cv_imgproc::SubpixCriteria {
         max_iters: Some(max_iterations),
         epsilon: Some(epsilon),

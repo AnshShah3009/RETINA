@@ -494,10 +494,12 @@ fn registration_ransac(
 ///     max_correspondence_distance: distance within which a moved point counts as matched.
 ///     max_iterations: number of steps of the optimisation.
 ///     ratio: keep a feature match only when it is this much better than the second best.
-///     max_correspondences: the most matches to use.
+///     max_correspondences: the most matches to use, taken at random from those that
+///         keep the distances between their points.
 ///
 /// Returns:
-///     A RegistrationResult with its correspondences.
+///     A RegistrationResult with its correspondences. Check its fitness: a pose is
+///     returned for clouds that do not match, too.
 ///
 /// Raises:
 ///     RuntimeError: no transform was found.

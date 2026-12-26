@@ -1,3 +1,5 @@
+use super::lens::{bernstein, split};
+
 /// Radial and Tangential distortion coefficients (Brown-Conrady model).
 ///
 /// - `k1, k2, k3`: Radial distortion coefficients.
@@ -70,16 +72,27 @@ impl Distortion {
     /// At r = 0.8 it returned 1.132 where the answer is 0.8 - a normalised error
     /// of 0.33, about 166 px at fx = 500, presented as a successful undistort.
     ///
-    /// Bisection is used because the radial map `r -> r * (1 + k1 r^2 + ...)` is
-    /// monotone for coefficients that keep it meaningful, so a bracket always
-    /// exists and the iteration cannot run away. Tangential terms are handled by
-    /// one fixed-point correction afterwards, which converges quickly once the
-    /// radius is right.
+    /// The radius is now solved in a bracket, because the radial map
+    /// `r -> r * (1 + k1 r^2 + ...)` grows from the axis up to its first turning
+    /// point, so that the iteration cannot run away. Beyond that point the model
+    /// folds back over the image and means nothing; the search ends there.
+    /// Tangential terms are handled by Newton steps afterwards, which converge
+    /// quickly once the radius is right.
     ///
-    /// Returns `None` when the radius has no solution - which is a real case, not
-    /// an error case: a sufficiently strong distortion maps some radii outside
-    /// the representable range, and the caller needs to distinguish "no
-    /// correction exists" from "correction is zero".
+    /// Returns `None` when no point inside that fold is distorted to `(x, y)` -
+    /// which is a real case, not an error case: the corners of an image can lie
+    /// outside of what the model reaches, and the caller needs to distinguish
+    /// "no correction exists" from "correction is zero".
+    ///
+    /// ```
+    /// use cv_core::Distortion;
+    ///
+    /// // r (1 - r^2 / 2) grows up to 0.5443, at r = 0.8165.
+    /// let barrel = Distortion::new(-0.5, 0.0, 0.0, 0.0, 0.0);
+    /// let (x, _) = barrel.remove_checked(0.5, 0.0).unwrap();
+    /// assert!((x - 0.618034).abs() < 1e-6);
+    /// assert!(barrel.remove_checked(0.545, 0.0).is_none());
+    /// ```
     pub fn remove_checked(&self, x: f64, y: f64) -> Option<(f64, f64)> {
         if !x.is_finite() || !y.is_finite() {
             return None;
@@ -87,21 +100,19 @@ impl Distortion {
 
         // No distortion at all is both the most common case (every rectified
         // pipeline runs one) and the one with an exactly known answer. Short
-        // circuiting it is exact, and avoids paying for ~80 bisection steps to
+        // circuiting it is exact, and avoids paying for an iteration to
         // reproduce the input to within a few ULP.
         if self.k1 == 0.0 && self.k2 == 0.0 && self.k3 == 0.0 && self.p1 == 0.0 && self.p2 == 0.0 {
             return Some((x, y));
         }
 
-        // The forward radial map.
-        let radial = |r: f64| {
-            let r2 = r * r;
-            r * (1.0 + self.k1 * r2 + self.k2 * r2 * r2 + self.k3 * r2 * r2 * r2)
-        };
         invert_distortion(
             x,
             y,
-            radial,
+            &RadialMap {
+                above: [1.0, self.k1, self.k2, self.k3],
+                below: [1.0, 0.0, 0.0, 0.0],
+            },
             |x, y| self.apply(x, y),
             |x, y| {
                 let (j11, j12, j22) = self.jacobian(x, y);
@@ -120,14 +131,148 @@ impl Distortion {
     }
 }
 
+/// The radial part of a lens model: `r * above(r^2) / below(r^2)`, with the
+/// coefficients of both polynomials from the constant term up.
+pub(super) struct RadialMap {
+    pub above: [f64; 4],
+    pub below: [f64; 4],
+}
+
+impl RadialMap {
+    /// The distorted radius.
+    fn value(&self, r: f64) -> f64 {
+        r * horner(&self.above, r * r) / horner(&self.below, r * r)
+    }
+
+    /// How far `r` is distorted beyond `target`, times `below`, which removes
+    /// the poles and keeps the sign inside the first one.
+    fn excess(&self, r: f64, target: f64) -> f64 {
+        r * horner(&self.above, r * r) - target * horner(&self.below, r * r)
+    }
+
+    /// The derivative of [`RadialMap::excess`] by `r`.
+    fn excess_slope(&self, r: f64, target: f64) -> f64 {
+        let [_, a1, a2, a3] = self.above;
+        let [_, b1, b2, b3] = self.below;
+        let above = horner(&[self.above[0], 3.0 * a1, 5.0 * a2, 7.0 * a3], r * r);
+        above - target * r * horner(&[2.0 * b1, 4.0 * b2, 6.0 * b3], r * r)
+    }
+
+    /// What the slope of the map exceeds `least` by, times `below^2`, as a
+    /// polynomial in `r^2`.
+    pub fn slope_above(&self, least: f64) -> [f64; 7] {
+        let mut slope = [0.0; 7];
+        for (i, a) in self.above.iter().enumerate() {
+            for (j, b) in self.below.iter().enumerate() {
+                let factor = 1.0 + 2.0 * (i as f64 - j as f64);
+                slope[i + j] += (factor * a - least * self.below[i]) * b;
+            }
+        }
+        slope
+    }
+
+    /// The smallest radius up to `end` where the map turns back or has a pole.
+    fn first_fold(&self, end: f64) -> Option<f64> {
+        let turn = first_root(self.slope_above(0.0), end * end);
+        let pole = first_root(self.below, turn.unwrap_or(end * end));
+        pole.or(turn).map(f64::sqrt)
+    }
+
+    /// A radius up to which the map grows: where it has reached `target`, or
+    /// else the first fold.
+    fn bracket(&self, target: f64) -> Option<f64> {
+        let mut end = target.max(1e-12);
+        // Bounded, so that pathological coefficients cannot spin here.
+        for _ in 0..200 {
+            if let Some(fold) = self.first_fold(end) {
+                return Some(fold);
+            }
+            if self.excess(end, target) >= 0.0 {
+                return Some(end);
+            }
+            end *= 1.5;
+        }
+        None
+    }
+
+    /// The radius in `[0, end]` that is distorted to `target`: Newton steps,
+    /// replaced by bisection when they leave the bracket.
+    fn solve(&self, target: f64, end: f64) -> f64 {
+        let (mut lo, mut hi) = (0.0, end);
+        let mut r = target.min(end);
+        for _ in 0..200 {
+            let excess = self.excess(r, target);
+            if excess == 0.0 {
+                break;
+            }
+            if excess > 0.0 {
+                hi = r;
+            } else {
+                lo = r;
+            }
+            let newton = r - excess / self.excess_slope(r, target);
+            let next = if newton > lo && newton < hi {
+                newton
+            } else {
+                0.5 * (lo + hi)
+            };
+            let step = (next - r).abs();
+            r = next;
+            if step <= f64::EPSILON * r {
+                break;
+            }
+        }
+        r
+    }
+}
+
+fn horner(coefficients: &[f64], x: f64) -> f64 {
+    coefficients.iter().rev().fold(0.0, |sum, c| sum * x + c)
+}
+
+/// The smallest root in `[0, end]` of the polynomial `c[0] + c[1] x + ...`.
+///
+/// A polynomial lies between its smallest and its largest Bernstein
+/// coefficient, so an interval where all are positive has no root. Halving the
+/// others from the left finds even a narrow dip below zero.
+fn first_root<const N: usize>(mut c: [f64; N], end: f64) -> Option<f64> {
+    let mut power = 1.0;
+    for c in &mut c {
+        *c *= power;
+        power *= end;
+    }
+    first_root_bernstein(bernstein(c), 0.0, 1.0, 50).map(|t| t * end)
+}
+
+/// The start of the first interval, `width` halved up to `halvings` times,
+/// where the polynomial with these Bernstein coefficients is not positive.
+fn first_root_bernstein<const N: usize>(
+    b: [f64; N],
+    start: f64,
+    width: f64,
+    halvings: usize,
+) -> Option<f64> {
+    if b.iter().all(|&v| v > 0.0) {
+        return None;
+    }
+    // The first coefficient is the value at the start.
+    if b[0] <= 0.0 || halvings == 0 {
+        return Some(start);
+    }
+    let (left, right) = split(b, 0.5);
+    let half = 0.5 * width;
+    first_root_bernstein(left, start, half, halvings - 1)
+        .or_else(|| first_root_bernstein(right, start + half, half, halvings - 1))
+}
+
 /// The point that `apply` maps to `(x, y)`, or `None` when there is none.
 ///
-/// `radial` is the radial part of `apply` on the radius alone. It gives the
-/// starting point; see [`Distortion::remove_checked`] for the method.
+/// `radial` is the radial part of `apply`. It gives the starting point and the
+/// limit of the search; see [`Distortion::remove_checked`] for the method.
 pub(super) fn invert_distortion(
     x: f64,
     y: f64,
-    radial: impl Fn(f64) -> f64,
+    radial: &RadialMap,
     apply: impl Fn(f64, f64) -> (f64, f64),
     jacobian: impl Fn(f64, f64) -> [[f64; 2]; 2],
 ) -> Option<(f64, f64)> {
@@ -140,42 +285,61 @@ pub(super) fn invert_distortion(
     }
     let cos_t = x / r;
     let sin_t = y / r;
+    let end = radial.bracket(r)?;
+    let refine = |radius: f64| {
+        refine_inverse(x, y, (radius * cos_t, radius * sin_t), &apply, &jacobian)
+            .filter(|&(ux, uy)| is_on_inner_sheet(radial, end, &jacobian, ux, uy))
+    };
 
-    // The distorted radius is at least the undistorted one when the
-    // polynomial is positive there, but a barrel distortion can make it
-    // smaller. Bracket both ways rather than assuming.
-    let mut lo = 0.0f64;
-    let mut hi = r.max(1e-12);
-    // Grow the upper bound until it brackets, bounded so a pathological
-    // coefficient cannot spin here.
-    let mut grew = 0;
-    while radial(hi) < r && grew < 200 {
-        hi *= 1.5;
-        grew += 1;
-    }
-    if !radial(hi).is_finite() || radial(hi) < r {
-        return None;
-    }
-    // The map need not be monotone if the polynomial turns over; verify the
-    // bracket actually contains the root before bisecting.
-    if !(radial(lo) <= r && r <= radial(hi)) {
-        return None;
-    }
-
-    let mut r_undistorted = 0.5 * (lo + hi);
-    for _ in 0..80 {
-        let mid = 0.5 * (lo + hi);
-        if mid == lo || mid == hi {
-            break; // converged to f64 precision
+    if radial.excess(end, r) >= 0.0 {
+        let found = refine(radial.solve(r, end));
+        if found.is_some() {
+            return found;
         }
-        r_undistorted = mid;
-        if radial(mid) < r {
-            lo = mid;
-        } else {
-            hi = mid;
+    } else {
+        // Beyond what the radial part reaches at the fold. The other terms may
+        // still make up for the difference, but not for more than they add.
+        let reached = radial.value(end);
+        let (ax, ay) = apply(end * cos_t, end * sin_t);
+        let others = (ax - reached * cos_t).hypot(ay - reached * sin_t);
+        if !(r - reached <= 2.0 * others) {
+            return None;
         }
     }
+    // Next to the fold the map is flat, and a Newton step from there can go
+    // anywhere. From further inside the steps approach it without passing it.
+    refine(0.9 * end)
+}
 
+/// Whether `(ux, uy)` lies before the first fold of the lens model.
+///
+/// `clear` is a radius up to which the radial part has none. The sheet behind
+/// the first fold is mirrored; the one behind a second fold is not, but the
+/// radial part rises again there.
+fn is_on_inner_sheet(
+    radial: &RadialMap,
+    clear: f64,
+    jacobian: impl Fn(f64, f64) -> [[f64; 2]; 2],
+    ux: f64,
+    uy: f64,
+) -> bool {
+    let [[j11, j12], [j21, j22]] = jacobian(ux, uy);
+    // Zero up to rounding at the fold itself.
+    if j11 * j22 - j12 * j21 < -1e-12 {
+        return false;
+    }
+    let r = ux.hypot(uy);
+    r <= clear || radial.first_fold(r).is_none() || horner(&radial.slope_above(0.0), r * r) <= 0.0
+}
+
+/// The point that `apply` maps to `(x, y)`, by Newton steps from `start`.
+fn refine_inverse(
+    x: f64,
+    y: f64,
+    start: (f64, f64),
+    apply: impl Fn(f64, f64) -> (f64, f64),
+    jacobian: impl Fn(f64, f64) -> [[f64; 2]; 2],
+) -> Option<(f64, f64)> {
     // Refine on the full 2-D map with damped Newton steps, starting from
     // the solved radius on the distorted point's ray. The tangential terms
     // move the angle as well as the radius, so the radial solution is only
@@ -187,7 +351,8 @@ pub(super) fn invert_distortion(
     // k3 = .05 plus p1 = 1e-3 diverged at r = 0.8, `remove_checked`
     // returned `None`, and `remove` handed back the *distorted* point -
     // 166.6 px off at fx = 500 where `cv2.undistortPointsIter` is exact.
-    let (mut ux, mut uy) = (r_undistorted * cos_t, r_undistorted * sin_t);
+    let r = x.hypot(y);
+    let (mut ux, mut uy) = start;
     let tol2 = (1e-15 * r.max(1.0)).powi(2);
     for _ in 0..50 {
         let (ax, ay) = apply(ux, uy);

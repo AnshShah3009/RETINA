@@ -125,100 +125,53 @@ impl FrameConvention {
         Self::right_handed(CameraConvention::COLMAP)
     }
 
-    /// Convert a 3x3 rotation matrix from this convention to another
-    pub fn convert_rotation(&self, other: &Self, rotation: &Matrix3<f32>) -> Matrix3<f32> {
-        if self.handedness == other.handedness && self.camera_convention == other.camera_convention
-        {
-            return *rotation;
-        }
-
-        // Build rotation matrices for each convention
-        let self_forward = self.camera_convention.camera_forward();
-        let self_up = self.camera_convention.camera_up();
-        let self_right = self.camera_convention.camera_right();
-
-        let other_forward = other.camera_convention.camera_forward();
-        let other_up = other.camera_convention.camera_up();
-        let other_right = other.camera_convention.camera_right();
-
-        // Create basis change matrices
-        let self_to_world = Matrix3::new(
-            self_right.x,
-            self_up.x,
-            self_forward.x,
-            self_right.y,
-            self_up.y,
-            self_forward.y,
-            self_right.z,
-            self_up.z,
-            self_forward.z,
-        );
-
-        let world_to_other = Matrix3::new(
-            other_right.x,
-            other_up.x,
-            other_forward.x,
-            other_right.y,
-            other_up.y,
-            other_forward.y,
-            other_right.z,
-            other_up.z,
-            other_forward.z,
-        );
-
-        // Convert: B^T * R * A where A is source basis, B is target basis
-        world_to_other.transpose() * rotation * self_to_world
+    /// The matrix that turns coordinates in this convention into coordinates
+    /// of the same point in `other`.
+    fn basis_change(&self, other: &Self) -> Matrix3<f32> {
+        // The columns are the same three directions in the coordinates of each.
+        let axes = |c: &CameraConvention| {
+            Matrix3::from_columns(&[c.camera_right(), c.camera_up(), c.camera_forward()])
+        };
+        axes(&other.camera_convention) * axes(&self.camera_convention).transpose()
     }
 
-    /// Convert a 4x4 transform from this convention to another
+    /// Convert a rotation from this convention to another.
+    ///
+    /// Both sides of the rotation change their coordinates: `R' = C R C^T`,
+    /// where `C` turns coordinates of this convention into those of `other`.
+    /// The result is a rotation also between a right- and a left-handed frame.
+    pub fn convert_rotation(&self, other: &Self, rotation: &Matrix3<f32>) -> Matrix3<f32> {
+        let change = self.basis_change(other);
+        change * rotation * change.transpose()
+    }
+
+    /// Convert a 4x4 rigid transform from this convention to another.
+    ///
+    /// With `C` as in [`FrameConvention::convert_rotation`], the new transform
+    /// moves a converted point to where the old one moves the point:
+    /// `T'(C x) = C T(x)`, so `R' = C R C^T` and `t' = C t`.
+    ///
+    /// ```
+    /// use cv_core::FrameConvention;
+    /// use nalgebra::{Matrix4, Vector3};
+    ///
+    /// // One metre down and two ahead in OpenCV is y = -1, z = -2 in OpenGL.
+    /// let step = Matrix4::new_translation(&Vector3::new(0.0, 1.0, 2.0));
+    /// let (cv, gl) = (FrameConvention::opencv(), FrameConvention::opengl());
+    /// let moved = cv.convert_transform(&gl, &step);
+    /// assert_eq!(moved, Matrix4::new_translation(&Vector3::new(0.0, -1.0, -2.0)));
+    /// ```
     pub fn convert_transform(&self, other: &Self, transform: &Matrix4<f32>) -> Matrix4<f32> {
         let rotation = transform.fixed_view::<3, 3>(0, 0).into_owned();
-        let translation = Vector3::new(transform[(0, 3)], transform[(1, 3)], transform[(2, 3)]);
-
-        let new_rotation = self.convert_rotation(other, &rotation);
-
-        // Build the basis-change matrix C = B^T * A to transform translation
-        let self_forward = self.camera_convention.camera_forward();
-        let self_up = self.camera_convention.camera_up();
-        let self_right = self.camera_convention.camera_right();
-
-        let other_forward = other.camera_convention.camera_forward();
-        let other_up = other.camera_convention.camera_up();
-        let other_right = other.camera_convention.camera_right();
-
-        let self_to_world = Matrix3::new(
-            self_right.x,
-            self_up.x,
-            self_forward.x,
-            self_right.y,
-            self_up.y,
-            self_forward.y,
-            self_right.z,
-            self_up.z,
-            self_forward.z,
-        );
-
-        let world_to_other = Matrix3::new(
-            other_right.x,
-            other_up.x,
-            other_forward.x,
-            other_right.y,
-            other_up.y,
-            other_forward.y,
-            other_right.z,
-            other_up.z,
-            other_forward.z,
-        );
-
-        let basis_change = world_to_other.transpose() * self_to_world;
-        let new_translation = basis_change * translation;
+        let translation = transform.fixed_view::<3, 1>(0, 3).into_owned();
 
         let mut result = Matrix4::identity();
-        result.fixed_view_mut::<3, 3>(0, 0).copy_from(&new_rotation);
-        result[(0, 3)] = new_translation.x;
-        result[(1, 3)] = new_translation.y;
-        result[(2, 3)] = new_translation.z;
-
+        result
+            .fixed_view_mut::<3, 3>(0, 0)
+            .copy_from(&self.convert_rotation(other, &rotation));
+        result
+            .fixed_view_mut::<3, 1>(0, 3)
+            .copy_from(&(self.basis_change(other) * translation));
         result
     }
 }
@@ -247,15 +200,14 @@ impl TypedPose {
         }
     }
 
-    /// Transform to a different frame convention
+    /// The same pose in a different frame convention, by the rule of
+    /// [`FrameConvention::convert_transform`].
     pub fn convert_to(&self, target_convention: &FrameConvention) -> Self {
-        let new_rotation = self
-            .convention
-            .convert_rotation(target_convention, &self.rotation);
-
         Self {
-            position: self.position,
-            rotation: new_rotation,
+            position: self.convention.basis_change(target_convention) * self.position,
+            rotation: self
+                .convention
+                .convert_rotation(target_convention, &self.rotation),
             convention: target_convention.clone(),
         }
     }

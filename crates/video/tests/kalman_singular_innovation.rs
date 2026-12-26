@@ -25,8 +25,10 @@
 //! invertible, and is what `DynamicKalmanFilter::correct` in the same module
 //! already used.
 
-use cv_video::kalman::{ExtendedKalmanFilter, KalmanFilter, KalmanFilterState, utils};
-use nalgebra::{SMatrix, SVector};
+use cv_video::kalman::{
+    DynamicKalmanFilter, ExtendedKalmanFilter, KalmanFilter, KalmanFilterState, utils,
+};
+use nalgebra::{DMatrix, DVector, SMatrix, SVector};
 
 /// `H` observing position `(x, y)` of a `(x, y, vx, vy)` state.
 fn position_observer() -> SMatrix<f64, 2, 4> {
@@ -206,4 +208,72 @@ fn perfect_trust_in_the_sensor_does_not_freeze_the_filter() {
          moved {:.3e}, so the filter is frozen",
         (state.x - before).norm()
     );
+}
+
+/// Six noiseless sensors that all see combinations of the same two quantities.
+/// The covariance of the innovation then has rank 2, a case for which the
+/// singular values of nalgebra 0.35 can be wrong while the vectors are right.
+#[test]
+fn redundant_noiseless_sensors_give_the_state() {
+    let mut seed = 88_172_645_463_325_252_u64;
+    let mut number = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+    };
+    let mut worst = 0.0_f64;
+    for _ in 0..20_000 {
+        let h = SMatrix::<f64, 6, 2>::from_fn(|_, _| number());
+        let kf = KalmanFilter::<2, 6>::new(
+            SMatrix::identity(),
+            SMatrix::zeros(),
+            h,
+            SMatrix::zeros(),
+            SMatrix::zeros(),
+        );
+        // The least singular value of `h` says how well the sensors tell the
+        // two quantities apart.
+        if h.singular_values()[1] < 0.3 {
+            continue;
+        }
+        let truth = SVector::<f64, 2>::new(number(), number());
+        let mut state = KalmanFilterState::new(SVector::zeros(), SMatrix::identity());
+        kf.update(&mut state, &(h * truth));
+        worst = worst.max((state.x - truth).norm());
+    }
+    assert!(worst < 1e-9, "{worst:e}");
+}
+
+/// The gain has no units when state and measurement have the same ones. In
+/// metres instead of kilometres, or in normalised image coordinates instead of
+/// pixels, the covariances are tiny, and a fixed threshold took them for zero.
+#[test]
+fn small_covariances_do_not_silence_the_measurement() {
+    for scale in [1.0, 1e-4, 1e-9] {
+        let variance = scale * scale;
+        let kf = KalmanFilter::<4, 2>::new(
+            SMatrix::identity(),
+            SMatrix::zeros(),
+            position_observer(),
+            SMatrix::zeros(),
+            SMatrix::identity() * variance,
+        );
+        let mut state = diagonal_state([variance; 4]);
+        kf.update(&mut state, &(SVector::<f64, 2>::new(1.0, -2.0) * scale));
+        assert!((state.x[0] / scale - 0.5).abs() < 1e-12, "{scale:e}");
+
+        let mut dynamic = DynamicKalmanFilter::new(4, 2, 0);
+        dynamic.meas_matrix =
+            DMatrix::from_row_slice(2, 4, position_observer().transpose().as_slice());
+        dynamic.process_noise_cov = DMatrix::zeros(4, 4);
+        dynamic.meas_noise_cov = DMatrix::identity(2, 2) * variance;
+        dynamic.error_cov_post = DMatrix::identity(4, 4) * variance;
+        dynamic.predict(None);
+        dynamic.correct(&(DVector::from_vec(vec![1.0, -2.0]) * scale));
+        assert!(
+            (dynamic.state_post[0] / scale - 0.5).abs() < 1e-12,
+            "{scale:e}"
+        );
+    }
 }

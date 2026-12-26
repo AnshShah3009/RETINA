@@ -8,18 +8,14 @@ use rayon::prelude::*;
 
 /// Parameters for the LBD (Line Binary Descriptor) extractor.
 pub struct LbdParams {
-    /// Number of scale layers used when sampling orthogonal gradients.
-    pub n_layers: usize,
-    /// Width of the sampling band around each line segment (in pixels).
+    /// Number of samples on each side of the line, 1 to 8. They are spread over
+    /// about 10 pixels whatever their number.
     pub n_bandwidth: usize,
 }
 
 impl Default for LbdParams {
     fn default() -> Self {
-        Self {
-            n_layers: 3,
-            n_bandwidth: 7,
-        }
+        Self { n_bandwidth: 7 }
     }
 }
 
@@ -36,13 +32,11 @@ impl Lbd {
 
     /// Compute LBD descriptors for a set of line segments in the image.
     ///
-    /// Samples 32 points along each segment; at each point compares gradient
-    /// magnitudes across `params.n_bandwidth` paired offsets orthogonal to
-    /// the line. The normal is CANONICALLY oriented (fixed half-plane rule)
-    /// so that swapping a segment's endpoints — which Hough output does
-    /// arbitrarily — yields the identical descriptor instead of a bitwise
-    /// inversion.
-    #[allow(clippy::needless_range_loop)]
+    /// Samples 32 points along each segment. At each it compares the gradient
+    /// magnitudes at `n_bandwidth` distances from the line, on one side with
+    /// those on the other. The two sides and the order of the points do not
+    /// depend on which endpoint comes first, which is arbitrary in the output
+    /// of a Hough transform.
     pub fn compute(
         &self,
         image: &GrayImage,
@@ -51,42 +45,35 @@ impl Lbd {
         let grad = sobel_l1_magnitude(image);
         let (w, h) = image.dimensions();
 
-        let bandwidth = self.params.n_bandwidth.max(1);
-        // Spacing between paired samples: keep the band inside ~7px total
-        // span regardless of requested width.
-        let step = 1.5f32 * 7.0 / bandwidth as f32;
-        let n_bits = bandwidth.min(8).max(1);
+        let n_bits = self.params.n_bandwidth.clamp(1, 8);
+        let step = 10.5 / n_bits as f32;
 
         segments
             .par_iter()
             .map(|seg| {
                 let mut packed = [0u8; 32];
 
-                let dx = seg.x2 - seg.x1;
-                let dy = seg.y2 - seg.y1;
+                // From left to right, a vertical line upwards. The normal then
+                // points down, or right from a vertical line.
+                let (mut from, mut to) = ((seg.x1, seg.y1), (seg.x2, seg.y2));
+                if to.0 < from.0 || (to.0 == from.0 && to.1 > from.1) {
+                    std::mem::swap(&mut from, &mut to);
+                }
+                let (dx, dy) = (to.0 - from.0, to.1 - from.1);
                 let len = (dx * dx + dy * dy).sqrt();
 
                 if len > 1e-5 {
-                    // Orthogonal vector, canonically oriented into the upper
-                    // half-plane (or +x when horizontal) so endpoint order
-                    // does not flip descriptor bits.
-                    let mut nx = -dy / len;
-                    let mut ny = dx / len;
-                    if ny < 0.0 || (ny.abs() <= 1e-6 && nx < 0.0) {
-                        nx = -nx;
-                        ny = -ny;
-                    }
-
-                    for i in 0..32 {
+                    let (nx, ny) = (-dy / len, dx / len);
+                    for (i, byte) in packed.iter_mut().enumerate() {
                         let t = i as f32 / 31.0;
-                        let lx = seg.x1 + t * dx;
-                        let ly = seg.y1 + t * dy;
+                        let lx = from.0 + t * dx;
+                        let ly = from.1 + t * dy;
 
-                        let mut byte_val = 0u8;
                         for bit in 0..n_bits {
-                            // Center the offsets around zero, positive side
-                            // along the canonical normal.
-                            let offset = (bit as f32 - (n_bits as f32 - 1.0) / 2.0) * step;
+                            // Never 0, where a pixel is compared with itself,
+                            // and no two bits at opposite offsets, which say
+                            // the same.
+                            let offset = (bit as f32 + 0.5) * step;
                             let x_p = (lx + nx * offset).round() as i32;
                             let y_p = (ly + ny * offset).round() as i32;
                             let x_n = (lx - nx * offset).round() as i32;
@@ -108,11 +95,10 @@ impl Lbd {
                                 let g_n = grad[idx_n];
 
                                 if g_p > g_n {
-                                    byte_val |= 1 << bit;
+                                    *byte |= 1 << bit;
                                 }
                             }
                         }
-                        packed[i] = byte_val;
                     }
                 }
 

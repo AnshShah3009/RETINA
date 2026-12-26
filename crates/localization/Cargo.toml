@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "End-to-end visual localization: retrieval + 2D-3D matching + PnP pose estimation against a landmark database"
 
@@ -44,4 +43,9 @@ required-features = ["synthetic"]
 # `image` decoder and the `cv-eval` retrieval metrics).
 [[example]]
 name = "tum_benchmark"
+required-features = ["synthetic"]
+
+# Recall of the retrieval methods on TUM RGB-D sequences.
+[[example]]
+name = "place_recognition"
 required-features = ["synthetic"]
