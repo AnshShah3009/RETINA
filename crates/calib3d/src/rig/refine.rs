@@ -1,7 +1,7 @@
 //! Refinement of a pose on the pixels of one or several cameras, with weights,
 //! a robust loss and a prior.
 
-use super::{Prepared, RigCamera, middle, prepare_scene};
+use super::{MountedCamera, Prepared, middle, prepare_scene};
 use crate::Result;
 use crate::project::camera_point_jacobian;
 use cv_core::{CameraIntrinsics, Error, LensModel, Pose};
@@ -187,7 +187,7 @@ pub fn solve_pnp_refine_prior<L: LensModel>(
     lens: &L,
     options: &PoseRefineOptions,
 ) -> Result<RefinedPose> {
-    let camera = RigCamera {
+    let camera = MountedCamera {
         intrinsics: *intrinsics,
         lens: *lens,
         cam_from_rig: Pose::identity(),
@@ -216,7 +216,7 @@ pub fn solve_pnp_refine_prior<L: LensModel>(
 /// camera, negative weights, or points and a prior that leave the pose open.
 ///
 /// ```
-/// use cv_calib3d::{PoseRefineOptions, RigCamera, refine_rig_pose};
+/// use cv_calib3d::{PoseRefineOptions, MountedCamera, refine_rig_pose};
 /// use cv_core::{CameraIntrinsics, Distortion, Pose};
 /// use nalgebra::{Matrix3, Point3, Rotation3, Vector3};
 ///
@@ -227,7 +227,7 @@ pub fn solve_pnp_refine_prior<L: LensModel>(
 ///     (Matrix3::identity(), Vector3::zeros()),
 ///     (side, Vector3::new(0.0, 0.0, 0.3)),
 /// ]
-/// .map(|(r, t)| RigCamera {
+/// .map(|(r, t)| MountedCamera {
 ///     intrinsics: k,
 ///     lens: Distortion::none(),
 ///     cam_from_rig: Pose::new(r, t),
@@ -255,7 +255,7 @@ pub fn refine_rig_pose<L: LensModel>(
     object_points: &[Point3<f64>],
     image_points: &[Point2<f64>],
     camera_indices: &[usize],
-    cameras: &[RigCamera<L>],
+    cameras: &[MountedCamera<L>],
     options: &PoseRefineOptions,
 ) -> Result<RefinedPose> {
     let name = "refine_rig_pose";

@@ -33,6 +33,7 @@ MESH.compute_vertex_normals()
         ("a.pcd", {}),
         ("a.pcd", {"ascii": True}),
         ("a.pcd", {"compressed": True}),
+        ("a.obj", {}),
     ],
 )
 def test_clouds_come_back_as_they_were(tmp_path, name, options):
@@ -45,10 +46,7 @@ def test_clouds_come_back_as_they_were(tmp_path, name, options):
         assert np.allclose(cloud.colors, COLORS, atol=1e-7)
 
 
-def test_obj_and_las_clouds(tmp_path):
-    io.write_point_cloud(tmp_path / "a.obj", CLOUD)
-    cloud = io.read_point_cloud(tmp_path / "a.obj")
-    assert np.array_equal(cloud.points, POINTS) and cloud.colors is None
+def test_las_clouds(tmp_path):
     for name in ("a.las", "a.laz"):
         io.write_point_cloud(tmp_path / name, CLOUD)
         cloud = io.read_point_cloud(tmp_path / name)
@@ -525,7 +523,7 @@ def test_tum(tmp_path):
     for name, arguments in [
         ("timestamps", (times + np.nan, poses)),
         ("poses: expected 1 row", (times, poses[[0, 0]])),
-        (r"poses\[0\]", (times, 2 * poses)),
+        ("poses: transform 0", (times, 2 * poses)),
     ]:
         with pytest.raises(ValueError, match=name):
             io.write_tum_trajectory(tmp_path / "bad.txt", *arguments)

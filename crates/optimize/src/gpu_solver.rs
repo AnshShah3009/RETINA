@@ -58,6 +58,10 @@ impl GpuCgSolver {
 
         // rr = r·r
         let mut rr = r.dot(&r);
+        // `b = 0`, or nearly so: `x = 0` is the answer, and there is no direction to search.
+        if rr.sqrt() < self.tolerance {
+            return Ok(x);
+        }
 
         for _k in 0..self.max_iterations {
             // Compute Ap = A * p (sparse matrix-vector multiply)
@@ -65,8 +69,10 @@ impl GpuCgSolver {
 
             // α = rr / (p·Ap)
             let p_ap = p.dot(&ap);
-            if p_ap.abs() < 1e-30 {
-                return Err("CG: breakdown, p·Ap ≈ 0".to_string());
+            // `A` has no energy along `p`. A small value is no reason to stop: it only
+            // tells the units, as explained in `sparse::CgSolver`.
+            if p_ap.is_nan() || p_ap <= 0.0 {
+                return Err("CG: breakdown, p·Ap <= 0".to_string());
             }
             let alpha = rr / p_ap;
 
@@ -446,5 +452,26 @@ mod tests {
                 b[i]
             );
         }
+    }
+
+    /// `b = 0` has the solution 0, and a small matrix is no less solvable than a large
+    /// one. Both were reported as a breakdown.
+    #[test]
+    fn cpu_solver_handles_a_zero_right_hand_side_and_small_units() {
+        let entry = |i, val| Triplet {
+            row: i,
+            col: i,
+            val,
+        };
+        let solver = GpuCgSolver::new();
+        let a = SparseMatrix::from_triplets(2, 2, &[entry(0, 2.0), entry(1, 3.0)]);
+        let x = solver.solve_cpu(&a, &DVector::zeros(2)).unwrap();
+        assert_eq!(x, DVector::zeros(2));
+
+        let solver = solver.with_tolerance(1e-26);
+        let a = SparseMatrix::from_triplets(2, 2, &[entry(0, 2e-12), entry(1, 3e-12)]);
+        let x = solver.solve_cpu(&a, &DVector::from_vec(vec![2e-12, 6e-12]));
+        let off = (x.unwrap() - DVector::from_vec(vec![1.0, 2.0])).norm();
+        assert!(off < 1e-9, "off by {off:e}");
     }
 }

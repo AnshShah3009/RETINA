@@ -80,6 +80,10 @@ impl VoxelBlock {
     }
 }
 
+/// Up to this number of blocks per frame, about 400 MB, nothing is wrong with
+/// blocks that few pixels reach.
+const MAX_SPARSE_BLOCKS: usize = 1 << 16;
+
 /// TSDF Volume for RGBD integration
 pub struct TSDFVolume {
     voxel_size: f32,
@@ -112,6 +116,7 @@ impl TSDFVolume {
     /// Ignore depths beyond `max_depth`, in the units of the volume (after
     /// `depth_scale`). There is no limit by default; set one when the sensor
     /// gets too noisy with distance, or marks missing depth with a large value.
+    /// A frame that consists mostly of such values is an error without a limit.
     ///
     /// # Example
     ///
@@ -344,6 +349,17 @@ impl TSDFVolume {
                 })
         });
 
+        // Blocks that outnumber the pixels are what missing depth marked with a
+        // large number looks like, or millimetres taken for metres. They would
+        // take gigabytes and hold single points.
+        if touched.len() > MAX_SPARSE_BLOCKS && touched.len() * 4 > expected {
+            return Err(cv_core::Error::InvalidInput(format!(
+                "the {width}x{height} depth image reaches {} voxel blocks, so its points are \
+                 too far apart for a voxel_size of {vs}; check depth_scale, or leave out far \
+                 depths using with_max_depth",
+                touched.len()
+            )));
+        }
         for &c in &touched {
             self.blocks.entry(c).or_insert_with(|| VoxelBlock::new(c));
         }

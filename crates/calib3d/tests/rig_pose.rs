@@ -2,7 +2,7 @@
 //! refinement, and whether the errors are as large as the noise says.
 
 use cv_calib3d::{
-    PosePrior, PoseRefineOptions, RigCamera, UsacOptions, estimate_rig_motion_usac,
+    MountedCamera, PosePrior, PoseRefineOptions, UsacOptions, estimate_rig_motion_usac,
     refine_rig_pose, solve_pnp_refine_lens, solve_pnp_refine_prior, solve_pnp_usac,
     solve_rig_pnp_scale_usac, solve_rig_pnp_usac,
 };
@@ -27,11 +27,11 @@ fn lens() -> Distortion {
 }
 
 /// Four cameras on the sides of a box, 0.6 by 0.6 metres, that look outwards.
-fn car() -> Vec<RigCamera> {
+fn car() -> Vec<MountedCamera> {
     (0..4)
         .map(|i| {
             let turn = Rotation3::from_euler_angles(0.05, f64::from(i) * FRAC_PI_2, 0.02);
-            RigCamera {
+            MountedCamera {
                 intrinsics: intrinsics(),
                 lens: lens(),
                 cam_from_rig: Pose::new(turn.into_inner(), Vector3::new(0.02, -0.1, -0.3)),
@@ -57,7 +57,14 @@ struct Scene {
 impl Scene {
     /// `n` points 2 to 8 metres away, in the cameras in turn, with this noise
     /// in pixels and share of outliers.
-    fn new(rig: &[RigCamera], pose: &Pose, n: usize, noise: f64, outliers: f64, seed: u64) -> Self {
+    fn new(
+        rig: &[MountedCamera],
+        pose: &Pose,
+        n: usize,
+        noise: f64,
+        outliers: f64,
+        seed: u64,
+    ) -> Self {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut scene = Self::default();
         for i in 0..n {
@@ -96,7 +103,11 @@ impl Scene {
         out
     }
 
-    fn refine(&self, rig: &[RigCamera], options: &PoseRefineOptions) -> cv_calib3d::RefinedPose {
+    fn refine(
+        &self,
+        rig: &[MountedCamera],
+        options: &PoseRefineOptions,
+    ) -> cv_calib3d::RefinedPose {
         refine_rig_pose(
             &truth(),
             &self.points,
@@ -421,7 +432,7 @@ struct Matches {
 }
 
 fn matches(
-    rig: &[RigCamera],
+    rig: &[MountedCamera],
     motion: &Pose,
     (n, noise, outliers): (usize, f64, f64),
     seed: u64,
@@ -433,7 +444,7 @@ fn matches(
         cameras: [vec![], vec![]],
         is_outlier: vec![],
     };
-    let project = |camera: &RigCamera, p: &Point3<f64>| {
+    let project = |camera: &MountedCamera, p: &Point3<f64>| {
         let p = camera.cam_from_rig.transform_point(p);
         (p.z > 0.5)
             .then(|| project_point(&p, &camera.intrinsics, None, Some(&camera.lens)).unwrap())
@@ -466,7 +477,11 @@ fn matches(
     out
 }
 
-fn estimate_motion(rig: &[RigCamera], m: &Matches, threshold: f64) -> cv_calib3d::UsacResult<Pose> {
+fn estimate_motion(
+    rig: &[MountedCamera],
+    m: &Matches,
+    threshold: f64,
+) -> cv_calib3d::UsacResult<Pose> {
     let [first, second] = &m.cameras;
     let options = UsacOptions::new(threshold);
     estimate_rig_motion_usac(&m.first, &m.second, first, second, rig, &options).unwrap()
@@ -790,7 +805,7 @@ fn bad_input_is_an_error() {
 
     let m = matches(&rig, &motion(), (30, 0.0, 0.0), 1);
     let [first, second] = &m.cameras;
-    let estimate = |rig: &[RigCamera], a: &[usize], n: usize| {
+    let estimate = |rig: &[MountedCamera], a: &[usize], n: usize| {
         let (p, q) = (&m.first[..n], &m.second[..n]);
         estimate_rig_motion_usac(p, q, a, &second[..n], rig, &options).is_ok()
     };

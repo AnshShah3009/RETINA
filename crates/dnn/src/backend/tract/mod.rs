@@ -1,5 +1,8 @@
 //! The default engine: tract, pure Rust, on the CPU.
 
+mod operators;
+mod windows;
+
 use super::{InferenceBackend, LoadOptions, ModelSource};
 use crate::tensor::{ElementType, NamedTensor, TensorData, TensorSpec, with_data};
 use cv_core::{Error, Result};
@@ -101,8 +104,17 @@ impl TractBackend {
                 .map_err(failed("Failed to fix an input shape"))?;
         }
 
-        let model = model
-            .into_optimized()
+        let mut model = model
+            .into_typed()
+            .map_err(failed("Failed to analyse ONNX model"))?;
+        windows::fold_windows(&mut model).map_err(failed("Failed to simplify ONNX model"))?;
+        let optimize = |mut model: TypedModel| {
+            model.declutter()?;
+            operators::replace_slow_operators(&mut model)?;
+            model.optimize()?;
+            Ok(model)
+        };
+        let model = optimize(model)
             .map_err(failed("Failed to optimize ONNX model"))?
             .into_runnable()
             .map_err(failed("Failed to create runnable ONNX model"))?;

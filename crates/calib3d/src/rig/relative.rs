@@ -1,6 +1,6 @@
 //! The motion of a rig between two moments, from matches alone.
 
-use super::{Prepared, RigCamera, is_same_place, prepare};
+use super::{MountedCamera, Prepared, is_same_place, prepare};
 use crate::Result;
 use crate::essential::EssentialSolver;
 use crate::robust_fit::{Problem, Sampler, UsacOptions, search};
@@ -36,13 +36,13 @@ use nalgebra::{Matrix3, Point2, SMatrix, SVector, UnitQuaternion, Vector2, Vecto
 /// do not tell the length of the motion.
 ///
 /// ```
-/// use cv_calib3d::{RigCamera, UsacOptions, estimate_rig_motion_usac};
+/// use cv_calib3d::{MountedCamera, UsacOptions, estimate_rig_motion_usac};
 /// use cv_core::{CameraIntrinsics, Distortion, Pose, project_point};
 /// use nalgebra::{Matrix3, Point3, Rotation3, Vector3};
 ///
 /// let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
 /// let side = Rotation3::from_axis_angle(&Vector3::y_axis(), 1.6).into_inner();
-/// let rig = [(Matrix3::identity(), 0.0), (side, 0.5)].map(|(r, x)| RigCamera {
+/// let rig = [(Matrix3::identity(), 0.0), (side, 0.5)].map(|(r, x)| MountedCamera {
 ///     intrinsics: k,
 ///     lens: Distortion::none(),
 ///     cam_from_rig: Pose::new(r, Vector3::new(x, 0.0, 0.1)),
@@ -69,7 +69,7 @@ pub fn estimate_rig_motion_usac<L: LensModel>(
     points2: &[Point2<f64>],
     cameras1: &[usize],
     cameras2: &[usize],
-    cameras: &[RigCamera<L>],
+    cameras: &[MountedCamera<L>],
     options: &UsacOptions,
 ) -> Result<UsacResult<Pose>> {
     let name = "estimate_rig_motion_usac";
@@ -748,7 +748,7 @@ mod tests {
     fn the_gradient_is_the_slope_of_the_cost() {
         let rig: Vec<_> = [0.0, 0.5, 1.1]
             .into_iter()
-            .map(|a| RigCamera {
+            .map(|a| MountedCamera {
                 intrinsics: CameraIntrinsics::new(500.0 + 100.0 * a, 520.0, 320.0, 240.0, 640, 480),
                 lens: Distortion::none(),
                 cam_from_rig: Pose::new(

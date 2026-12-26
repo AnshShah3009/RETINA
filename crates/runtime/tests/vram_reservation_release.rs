@@ -3,6 +3,8 @@
 //! Kept in its own test binary with a single test: the scheduler reads
 //! `CV_RUNTIME_SHM` once per process.
 
+mod noop_gpu;
+
 use cv_runtime::memory::UnifiedBuffer;
 use cv_runtime::orchestrator::{WorkloadHint, scheduler};
 use std::time::Duration;
@@ -51,6 +53,27 @@ fn a_buffer_releases_only_its_own_reservation() {
 
     s.release_device(cpu_idx).unwrap();
     assert_eq!(used_mb(cpu_idx), 0);
+
+    // A buffer that finds no room on another device stays where it is, and so
+    // does its reservation.
+    let small = noop_gpu::register().id;
+    let large = noop_gpu::register().id;
+    let (small_idx, large_idx) = (small.0 as u8, large.0 as u8);
+    s.mock_init_device(small_idx, 2).unwrap();
+    s.mock_init_device(large_idx, 1024).unwrap();
+    let mut moving: UnifiedBuffer<u8> = UnifiedBuffer::new(3 * MB).with_auto_reserve();
+    moving.sync_to_device(large).unwrap();
+    assert_eq!(used_mb(large_idx), 3);
+    assert!(moving.sync_to_device(small).is_err());
+    assert_eq!(moving.device_id(), Some(large));
+    assert_eq!((used_mb(small_idx), used_mb(large_idx)), (0, 3));
+    // With room, the reservation moves along.
+    let other = noop_gpu::register().id;
+    s.mock_init_device(other.0 as u8, 1024).unwrap();
+    moving.sync_to_device(other).unwrap();
+    assert_eq!((used_mb(large_idx), used_mb(other.0 as u8)), (0, 3));
+    drop(moving);
+    assert_eq!(used_mb(other.0 as u8), 0);
 
     // Dropping one of two buffers on a GPU keeps the other one's reservation.
     let Some(gpu) = reg.default_gpu().map(|g| g.id()) else {

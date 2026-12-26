@@ -227,8 +227,6 @@ struct Settings {
 
 struct Index {
     database: BowDatabase,
-    /// Length of the word vector of each keyframe.
-    norms: Vec<f32>,
     /// Keyframes there were when the vocabulary was trained.
     trained_on: usize,
 }
@@ -529,11 +527,10 @@ impl Search {
             self.index = Some(Index::new(vocabulary, n));
         }
         let Some(index) = &mut self.index else { return };
-        for i in index.norms.len()..n {
+        for i in index.database.len()..n {
             let kf = read(&map.keyframes[i]);
             let data: Vec<&[u8]> = slices(&kf.descriptors);
             let bow = BowVector::from_descriptors(index.database.vocabulary(), &data);
-            index.norms.push(bow.norm_l2());
             index.database.add_vector(i, bow);
         }
         index.database.build();
@@ -557,18 +554,14 @@ impl Search {
             connected.extend(covisible.neighbours(map, i));
         }
         let (_, bow) = &index.database.entries()[query];
-        let mut scored: Vec<(usize, f32)> = index
-            .database
-            .query(bow, index.norms.len())
-            .into_iter()
-            .filter(|(i, _)| !connected.contains(i) && index.norms[*i] > 0.0)
-            .map(|(i, s)| (i, s / index.norms[i]))
-            .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let similar = index.database.query(bow, index.database.len());
         let mut chosen: Vec<usize> = Vec::new();
-        for (i, _) in scored {
+        for (i, _) in similar {
             if chosen.len() == max {
                 break;
+            }
+            if connected.contains(&i) {
+                continue;
             }
             if chosen
                 .iter()
@@ -585,7 +578,6 @@ impl Index {
     fn new(vocabulary: Vocabulary, trained_on: usize) -> Self {
         Self {
             database: BowDatabase::new(vocabulary),
-            norms: Vec::new(),
             trained_on,
         }
     }

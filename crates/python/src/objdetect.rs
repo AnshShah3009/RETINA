@@ -234,6 +234,11 @@ fn detect_markers<'py>(
 
 /// Find where markers are, `cv2.solvePnP` with `SOLVEPNP_IPPE_SQUARE` and a refinement.
 ///
+/// The frame of a marker is that of OpenCV's examples: the origin at its centre, x to its
+/// right, y to its top and z out of its face, towards the viewer. The boards of `calib` and
+/// `CharucoBoard` have y down and z away instead. The tilt of a marker that is small in the
+/// image is uncertain, as two poses fit it nearly as well.
+///
 /// Args:
 ///     corners: (N, 4, 2) float32 or float64 from `detect_markers`.
 ///     marker_length: length of the side of the black square. The poses are in its unit.
@@ -243,11 +248,6 @@ fn detect_markers<'py>(
 ///     (poses, errors): (N, 4, 4) float64, from the frame of each marker to that of the camera;
 ///     and (N,) float64, the root mean square of the distances between the corners and where
 ///     the pose puts them, in pixels. Both are NaN if the corners do not show a square.
-///
-///     The frame of a marker is that of OpenCV's examples: the origin at its centre, x to its
-///     right, y to its top and z out of its face, towards the viewer. The boards of `calib` and
-///     `CharucoBoard` have y down and z away instead. The tilt of a marker that is small in the
-///     image is uncertain, as two poses fit it nearly as well.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -323,6 +323,9 @@ type BoardCorners<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<i64>>);
 /// The square at the top left is black, as in OpenCV since 4.6. Older boards with an even
 /// number of rows ("legacy pattern") differ and are not found.
 ///
+/// With three or more photos, `calib.calibrate_camera` finds the camera:
+/// `calibrate_camera([board.points[ids] for ids in all_ids], all_corners, size)`.
+///
 /// Example:
 ///     >>> import numpy as np
 ///     >>> from cv_native import calib, objdetect
@@ -335,9 +338,6 @@ type BoardCorners<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray1<i64>>);
 ///     >>> pose = calib.solve_pnp(board.points[ids], corners, K)
 ///     >>> print(pose[2, 3].round(3))  # 4 cm are 100 pixels wide
 ///     0.24
-///
-///     With three or more photos, `calib.calibrate_camera` finds the camera:
-///     `calibrate_camera([board.points[ids] for ids in all_ids], all_corners, size)`.
 #[pyclass(module = "cv_native.objdetect", frozen)]
 pub struct CharucoBoard {
     /// Draws, in OpenCV's `f32`.

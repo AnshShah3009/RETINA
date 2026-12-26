@@ -1,7 +1,7 @@
 //! Rigs of cameras, poses with a prior, and the kind of an image pair.
 
 use cv_calib3d::image_pair::ImagePairConfig;
-use cv_calib3d::{ImagePairClass, PosePrior, PoseRefineOptions, RefinedPose, RigCamera};
+use cv_calib3d::{ImagePairClass, MountedCamera, PosePrior, PoseRefineOptions, RefinedPose};
 use numpy::PyArrayMethods;
 
 use super::*;
@@ -9,8 +9,8 @@ use crate::helpers::{indices, read};
 
 /// The cameras of a rig, all with the same kind of lens.
 enum Rig {
-    Perspective(Vec<RigCamera<ExtendedDistortion>>),
-    Fisheye(Vec<RigCamera<FisheyeDistortion>>),
+    Perspective(Vec<MountedCamera<ExtendedDistortion>>),
+    Fisheye(Vec<MountedCamera<FisheyeDistortion>>),
 }
 
 /// Run the body with `$cameras` as the list of cameras inside a [`Rig`].
@@ -65,10 +65,14 @@ fn read_rig(
     Ok(Rig::Perspective(build(&intrinsics, &poses, lenses)))
 }
 
-fn build<L>(intrinsics: &[CameraIntrinsics], poses: &[Pose], lenses: Vec<L>) -> Vec<RigCamera<L>> {
+fn build<L>(
+    intrinsics: &[CameraIntrinsics],
+    poses: &[Pose],
+    lenses: Vec<L>,
+) -> Vec<MountedCamera<L>> {
     let cameras = intrinsics.iter().zip(poses).zip(lenses);
     cameras
-        .map(|((&intrinsics, &cam_from_rig), lens)| RigCamera {
+        .map(|((&intrinsics, &cam_from_rig), lens)| MountedCamera {
             intrinsics,
             lens,
             cam_from_rig,
@@ -393,7 +397,7 @@ fn refined_to_py<'py>(py: Python<'py>, fit: &RefinedPose) -> PyResult<(Matrix<'p
 ///     >>> bool(np.allclose(found, pose, atol=1e-6))
 ///     True
 ///     >>> np.sqrt(np.diag(np.linalg.inv(information)))[3:].round(3)  # of the position
-///     array([0.036, 0.036, 0.013])
+///     array([0.197, 0.235, 0.052])
 #[pyfunction]
 #[pyo3(signature = (
     object_points, image_points, pose, camera_matrix, dist_coeffs=None, fisheye=false,

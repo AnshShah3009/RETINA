@@ -13,6 +13,9 @@ pub use distortion::{
     undistort_features, undistort_image, undistort_points,
 };
 
+mod lens;
+pub use lens::Lens;
+
 /// Camera matrices for undistorted images.
 pub mod new_camera;
 pub use new_camera::{
@@ -93,7 +96,7 @@ pub use image_pair::{ImagePair, ImagePairClass, classify_image_pair};
 
 pub mod rig;
 pub use rig::{
-    PosePrior, PoseRefineOptions, RefinedPose, RigCamera, estimate_rig_motion_usac,
+    MountedCamera, PosePrior, PoseRefineOptions, RefinedPose, estimate_rig_motion_usac,
     refine_rig_pose, solve_pnp_refine_prior, solve_rig_p3p, solve_rig_p4p_scale,
     solve_rig_pnp_scale_usac, solve_rig_pnp_usac,
 };
@@ -115,6 +118,12 @@ pub use calibration::{
     calibrate_camera_from_chessboard_images_with_options, calibrate_camera_planar,
     calibrate_camera_planar_with_options, generate_chessboard_object_points,
     refine_camera_calibration_iterative,
+};
+
+/// Calibration of several cameras that are fixed to each other.
+pub mod multi_camera;
+pub use multi_camera::{
+    CalibratedCamera, CameraUncertainty, RigCalibration, RigCamera, calibrate_cameras,
 };
 
 pub mod essential;

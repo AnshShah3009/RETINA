@@ -22,16 +22,18 @@ use crate::Result;
 use cv_core::{CameraIntrinsics, Distortion, Error, LensModel, PinholeModel, Pose};
 use nalgebra::{Matrix3, Point2, Point3, Vector3};
 
-/// A camera of a rig.
+/// A camera whose place on a rig is known, for example a
+/// [`CalibratedCamera`](crate::CalibratedCamera) with its lens taken out of the
+/// [`Lens`](crate::Lens).
 ///
 /// ```
-/// use cv_calib3d::RigCamera;
+/// use cv_calib3d::MountedCamera;
 /// use cv_core::{CameraIntrinsics, Distortion, Pose};
 /// use nalgebra::{Matrix3, Vector3};
 ///
 /// let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
 /// // The right one of a pair, 12 cm beside the left one, which is the origin.
-/// let right = RigCamera {
+/// let right = MountedCamera {
 ///     intrinsics: k,
 ///     lens: Distortion::none(),
 ///     cam_from_rig: Pose::new(Matrix3::identity(), Vector3::new(-0.12, 0.0, 0.0)),
@@ -39,7 +41,7 @@ use nalgebra::{Matrix3, Point2, Point3, Vector3};
 /// assert!((right.center().x - 0.12).abs() < 1e-12);
 /// ```
 #[derive(Debug, Clone, Copy)]
-pub struct RigCamera<L = Distortion> {
+pub struct MountedCamera<L = Distortion> {
     /// Focal lengths and principal point.
     pub intrinsics: CameraIntrinsics,
     /// The lens distortion.
@@ -48,7 +50,7 @@ pub struct RigCamera<L = Distortion> {
     pub cam_from_rig: Pose,
 }
 
-impl<L> RigCamera<L> {
+impl<L> MountedCamera<L> {
     /// Where the camera is, in the frame of the rig.
     pub fn center(&self) -> Vector3<f64> {
         self.cam_from_rig.inverse().translation
@@ -64,7 +66,7 @@ struct Prepared<L> {
 }
 
 impl<L: LensModel> Prepared<L> {
-    fn new(camera: &RigCamera<L>) -> Self {
+    fn new(camera: &MountedCamera<L>) -> Self {
         Self {
             model: PinholeModel::new(camera.intrinsics, camera.lens),
             rotation: camera.cam_from_rig.rotation_matrix(),
@@ -98,7 +100,7 @@ impl<L: LensModel> Prepared<L> {
 /// Checks a rig and which of its cameras took the pixels.
 fn prepare<L: LensModel>(
     name: &str,
-    cameras: &[RigCamera<L>],
+    cameras: &[MountedCamera<L>],
     camera_indices: &[usize],
     pixels: &[Point2<f64>],
 ) -> Result<Vec<Prepared<L>>> {
@@ -161,7 +163,7 @@ fn prepare_scene<L: LensModel>(
     object_points: &[Point3<f64>],
     image_points: &[Point2<f64>],
     camera_indices: &[usize],
-    cameras: &[RigCamera<L>],
+    cameras: &[MountedCamera<L>],
 ) -> Result<Vec<Prepared<L>>> {
     if object_points.len() != image_points.len() {
         return Err(Error::InvalidInput(format!(

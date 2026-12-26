@@ -2,7 +2,7 @@
 
 use super::minimal::solve;
 use super::refine::{Observation, PoseRefineOptions, refine};
-use super::{Prepared, RigCamera, is_same_place, middle, prepare_scene};
+use super::{MountedCamera, Prepared, is_same_place, middle, prepare_scene};
 use crate::Result;
 use crate::robust_fit::{Problem, UsacOptions, search};
 use crate::usac::UsacResult;
@@ -25,14 +25,14 @@ use nalgebra::{Point2, Point3, Similarity3, Vector3};
 /// finite, an index of no camera, or only degenerate samples.
 ///
 /// ```
-/// use cv_calib3d::{RigCamera, UsacOptions, solve_rig_pnp_usac};
+/// use cv_calib3d::{MountedCamera, UsacOptions, solve_rig_pnp_usac};
 /// use cv_core::{CameraIntrinsics, Distortion, Pose, project_point};
 /// use nalgebra::{Matrix3, Point3, Rotation3, Vector3};
 ///
 /// // Two cameras back to back.
 /// let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
 /// let back = Rotation3::from_axis_angle(&Vector3::y_axis(), std::f64::consts::PI).into_inner();
-/// let cameras = [(Matrix3::identity(), 0.1), (back, 0.1)].map(|(r, z)| RigCamera {
+/// let cameras = [(Matrix3::identity(), 0.1), (back, 0.1)].map(|(r, z)| MountedCamera {
 ///     intrinsics: k,
 ///     lens: Distortion::none(),
 ///     cam_from_rig: Pose::new(r, Vector3::new(0.0, 0.0, -z)),
@@ -58,7 +58,7 @@ pub fn solve_rig_pnp_usac<L: LensModel>(
     object_points: &[Point3<f64>],
     image_points: &[Point2<f64>],
     camera_indices: &[usize],
-    cameras: &[RigCamera<L>],
+    cameras: &[MountedCamera<L>],
     options: &UsacOptions,
 ) -> Result<UsacResult<Pose>> {
     let name = "solve_rig_pnp_usac";
@@ -89,13 +89,13 @@ pub fn solve_rig_pnp_usac<L: LensModel>(
 /// from cameras in one place.
 ///
 /// ```
-/// use cv_calib3d::{RigCamera, UsacOptions, solve_rig_pnp_scale_usac};
+/// use cv_calib3d::{MountedCamera, UsacOptions, solve_rig_pnp_scale_usac};
 /// use cv_core::{CameraIntrinsics, Distortion, Pose, project_point};
 /// use nalgebra::{Matrix3, Point3, Similarity3, Vector3};
 ///
 /// // Two cameras side by side, half a metre apart.
 /// let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
-/// let cameras = [0.0, 0.5].map(|x| RigCamera {
+/// let cameras = [0.0, 0.5].map(|x| MountedCamera {
 ///     intrinsics: k,
 ///     lens: Distortion::none(),
 ///     cam_from_rig: Pose::new(Matrix3::identity(), Vector3::new(-x, 0.0, 0.0)),
@@ -120,7 +120,7 @@ pub fn solve_rig_pnp_scale_usac<L: LensModel>(
     object_points: &[Point3<f64>],
     image_points: &[Point2<f64>],
     camera_indices: &[usize],
-    cameras: &[RigCamera<L>],
+    cameras: &[MountedCamera<L>],
     options: &UsacOptions,
 ) -> Result<UsacResult<Similarity3<f64>>> {
     let name = "solve_rig_pnp_scale_usac";

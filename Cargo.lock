@@ -2031,9 +2031,14 @@ dependencies = [
 name = "cv-photo"
 version = "0.2.0"
 dependencies = [
+ "cv-calib3d",
  "cv-core",
+ "cv-features",
+ "cv-hal",
  "cv-imgproc",
  "image",
+ "nalgebra",
+ "rayon",
 ]
 
 [[package]]
@@ -2120,7 +2125,6 @@ dependencies = [
  "atomic-wait",
  "bytemuck",
  "core_affinity",
- "crossbeam-channel",
  "cv-core",
  "cv-distributed",
  "cv-hal",
