@@ -7,7 +7,7 @@ use cv_objdetect::aruco::{
     ArucoDetector, ArucoDictionary, CornerRefineMethod, DetectedMarker, DetectorParameters,
     draw_marker,
 };
-use cv_objdetect::boards::{MarkerBoard, RigCamera, marker_pose};
+use cv_objdetect::boards::{MarkerBoard, MountedCamera, marker_pose};
 use cv_objdetect::charuco::CharucoBoard;
 use cv_objdetect::marker_pose::fit_marker_pose;
 use nalgebra::{Point2, Point3, UnitQuaternion, Vector3};
@@ -214,7 +214,7 @@ fn assert_rig<L: LensModel>(lens: L) {
         let turn = UnitQuaternion::from_scaled_axis(Vector3::y() * angle);
         Pose::from_quat_translation(turn, ahead - turn * ahead)
     };
-    let cameras = [0.0, 1.05, -1.05].map(|angle| RigCamera {
+    let cameras = [0.0, 1.05, -1.05].map(|angle| MountedCamera {
         intrinsics: camera(),
         lens,
         cam_from_rig: around(angle),
@@ -414,7 +414,7 @@ fn impossible_input_is_an_error() {
     assert!(MarkerBoard::from_corners([(1, [corners[0]; 4])]).is_err());
 
     let board = MarkerBoard::grid(2, 2, 0.1, 0.1, 0).unwrap();
-    let camera = RigCamera::single(k, none);
+    let camera = MountedCamera::single(k, none);
     let nothing: [Vec<DetectedMarker>; 1] = [Vec::new()];
     assert!(board.estimate_rig_pose(&nothing, &[camera], 3.0).is_err());
     assert!((board.estimate_rig_pose(&nothing, &[camera, camera], 3.0)).is_err());

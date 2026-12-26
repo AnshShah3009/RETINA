@@ -2,7 +2,9 @@
 
 use cv_core::{CameraIntrinsics, Distortion, LensModel, Pose};
 use cv_objdetect::aruco::DetectedMarker;
-use cv_objdetect::boards::{MarkerBoard, MarkerMap, MarkerMapOptions, RigCamera, build_marker_map};
+use cv_objdetect::boards::{
+    MarkerBoard, MarkerMap, MarkerMapOptions, MountedCamera, build_marker_map,
+};
 use nalgebra::{Matrix3, Point3, UnitQuaternion, Vector3};
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -13,8 +15,8 @@ use marker_scene::{Noise, view};
 const LENGTH: f64 = 0.16;
 type Frames = Vec<Vec<Vec<DetectedMarker>>>;
 
-fn camera() -> RigCamera<Distortion> {
-    RigCamera::single(
+fn camera() -> MountedCamera<Distortion> {
+    MountedCamera::single(
         CameraIntrinsics::new(1000.0, 1000.0, 960.0, 540.0, 1920, 1080),
         Distortion::new(-0.12, 0.03, 0.0005, -0.0004, 0.0),
     )
@@ -71,7 +73,7 @@ fn walk(count: usize) -> Vec<Pose> {
 
 fn see(
     markers: &MarkerBoard,
-    cameras: &[RigCamera<Distortion>],
+    cameras: &[MountedCamera<Distortion>],
     poses: &[Pose],
     noise: &mut Noise,
 ) -> Frames {
@@ -515,9 +517,10 @@ fn impossible_input_is_an_error() {
         &walk(4),
         &mut Noise::new(9),
     );
-    let build = |frames: &Frames, cameras: &[RigCamera<Distortion>], options: &MarkerMapOptions| {
-        build_marker_map(frames, cameras, options).is_ok()
-    };
+    let build =
+        |frames: &Frames, cameras: &[MountedCamera<Distortion>], options: &MarkerMapOptions| {
+            build_marker_map(frames, cameras, options).is_ok()
+        };
     let good = MarkerMapOptions::new(LENGTH);
     assert!(build(&frames, &[camera()], &good));
     assert!(!build(&frames, &[camera(), camera()], &good));

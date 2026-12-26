@@ -2,7 +2,9 @@
 
 use super::adjust::{Adjustment, Eye, Rigid, Sighting};
 use super::fit::{SAME_MINIMUM, SAME_START, Seen, cauchy, fit_pose};
-use super::{MarkerBoard, RigCamera, check_length, check_threshold, pixels_of, prepare, square};
+use super::{
+    MarkerBoard, MountedCamera, check_length, check_threshold, pixels_of, prepare, square,
+};
 use crate::aruco::DetectedMarker;
 use cv_core::{Error, LensModel, Pose, Result};
 use cv_optimize::robust_kernel::RobustKernel;
@@ -124,7 +126,7 @@ impl MarkerMap {
 /// # Arguments
 /// * `frames` - what was detected at each time: `frames[t][c]` are the markers
 ///   that `cameras[c]` saw. A single moving camera has one entry per frame.
-/// * `cameras` - one camera ([`RigCamera::single`]), or several that are fixed
+/// * `cameras` - one camera ([`MountedCamera::single`]), or several that are fixed
 ///   to each other.
 ///
 /// # Errors
@@ -134,7 +136,7 @@ impl MarkerMap {
 /// ```
 /// use cv_core::{CameraIntrinsics, Distortion};
 /// use cv_objdetect::aruco::DetectedMarker;
-/// use cv_objdetect::boards::{MarkerBoard, MarkerMapOptions, RigCamera, build_marker_map};
+/// use cv_objdetect::boards::{MarkerBoard, MarkerMapOptions, MountedCamera, build_marker_map};
 ///
 /// // Three markers on a table, 8 cm wide, 20 cm apart.
 /// let table = MarkerBoard::grid(3, 1, 0.08, 0.12, 0).unwrap();
@@ -155,14 +157,14 @@ impl MarkerMap {
 ///     })
 ///     .collect();
 ///
-/// let camera = [RigCamera::single(k, Distortion::none())];
+/// let camera = [MountedCamera::single(k, Distortion::none())];
 /// let map = build_marker_map(&frames, &camera, &MarkerMapOptions::new(0.08)).unwrap();
 /// let apart = map.markers[&0].pose.translation - map.markers[&2].pose.translation;
 /// assert!((apart.norm() - 0.4).abs() < 1e-6);
 /// ```
 pub fn build_marker_map<L: LensModel>(
     frames: &[Vec<Vec<DetectedMarker>>],
-    cameras: &[RigCamera<L>],
+    cameras: &[MountedCamera<L>],
     options: &MarkerMapOptions,
 ) -> Result<MarkerMap> {
     check_options(options)?;

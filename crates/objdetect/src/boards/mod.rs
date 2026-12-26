@@ -27,8 +27,8 @@ pub use map::{MapFrame, MappedMarker, MarkerMap, MarkerMapOptions, build_marker_
 use crate::aruco::DetectedMarker;
 use crate::charuco::CharucoBoard;
 use adjust::Eye;
-pub use cv_calib3d::PlanarPose;
-use cv_core::{CameraIntrinsics, Distortion, Error, LensModel, Pose, Result};
+pub use cv_calib3d::{MountedCamera, PlanarPose};
+use cv_core::{CameraIntrinsics, Error, LensModel, Pose, Result};
 use fit::{Seen, fit_pose};
 use nalgebra::{Point2, Point3, Vector3};
 use std::collections::BTreeMap;
@@ -36,42 +36,6 @@ use std::collections::BTreeMap;
 /// Largest root mean square error of the pose of a single marker, as a fraction of the longest
 /// side of the marker in the image.
 const MAX_MARKER_ERROR: f64 = 0.25;
-
-/// One of several cameras that are fixed to each other.
-///
-/// ```
-/// use cv_core::{CameraIntrinsics, Distortion, Pose};
-/// use cv_objdetect::boards::RigCamera;
-/// use nalgebra::{Matrix3, Vector3};
-///
-/// // The right one of a pair, 12 cm beside the left one, which is the origin.
-/// let right = RigCamera {
-///     intrinsics: CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480),
-///     lens: Distortion::none(),
-///     cam_from_rig: Pose::new(Matrix3::identity(), Vector3::new(-0.12, 0.0, 0.0)),
-/// };
-/// assert_eq!(right.cam_from_rig.inverse().translation.x, 0.12);
-/// ```
-#[derive(Debug, Clone, Copy)]
-pub struct RigCamera<L = Distortion> {
-    /// Focal lengths and principal point.
-    pub intrinsics: CameraIntrinsics,
-    /// The lens distortion.
-    pub lens: L,
-    /// Takes a point from the frame of the rig to that of the camera.
-    pub cam_from_rig: Pose,
-}
-
-impl<L> RigCamera<L> {
-    /// A camera on its own: the frame of the rig is that of the camera.
-    pub fn single(intrinsics: CameraIntrinsics, lens: L) -> Self {
-        Self {
-            intrinsics,
-            lens,
-            cam_from_rig: Pose::identity(),
-        }
-    }
-}
 
 /// The pose of a marker or a board.
 #[derive(Debug, Clone)]
@@ -149,7 +113,7 @@ pub fn marker_pose<L: LensModel>(
     let side = (0..4)
         .map(|i| (corners[(i + 1) % 4] - corners[i]).norm())
         .fold(0.0, f64::max);
-    let eyes = prepare(&[RigCamera::single(*intrinsics, *lens)])?;
+    let eyes = prepare(&[MountedCamera::single(*intrinsics, *lens)])?;
     let seen = Seen {
         camera: 0,
         id: 0,
@@ -328,7 +292,7 @@ impl MarkerBoard {
     ) -> Result<BoardPose> {
         self.estimate_rig_pose(
             &[markers],
-            &[RigCamera::single(*intrinsics, *lens)],
+            &[MountedCamera::single(*intrinsics, *lens)],
             max_error,
         )
     }
@@ -348,12 +312,12 @@ impl MarkerBoard {
     /// ```
     /// use cv_core::{CameraIntrinsics, Distortion, Pose};
     /// use cv_objdetect::aruco::DetectedMarker;
-    /// use cv_objdetect::boards::{MarkerBoard, RigCamera};
+    /// use cv_objdetect::boards::{MarkerBoard, MountedCamera};
     /// use nalgebra::{Matrix3, Vector3};
     ///
     /// let k = CameraIntrinsics::new(1000.0, 1000.0, 640.0, 360.0, 1280, 720);
     /// // The second camera is 20 cm to the right of the first.
-    /// let mut cameras = [RigCamera::single(k, Distortion::none()); 2];
+    /// let mut cameras = [MountedCamera::single(k, Distortion::none()); 2];
     /// cameras[1].cam_from_rig = Pose::new(Matrix3::identity(), Vector3::new(-0.2, 0.0, 0.0));
     /// let board = MarkerBoard::grid(2, 1, 0.04, 0.3, 0).unwrap();
     /// // The board is 50 cm away. Each camera sees one marker.
@@ -369,7 +333,7 @@ impl MarkerBoard {
     pub fn estimate_rig_pose<L: LensModel>(
         &self,
         views: &[impl AsRef<[DetectedMarker]>],
-        cameras: &[RigCamera<L>],
+        cameras: &[MountedCamera<L>],
         max_error: f64,
     ) -> Result<BoardPose> {
         if views.len() != cameras.len() {
@@ -469,7 +433,7 @@ fn no_pose(why: &str) -> Error {
 }
 
 /// Checks the cameras of a rig.
-fn prepare<L: LensModel>(cameras: &[RigCamera<L>]) -> Result<Vec<Eye<L>>> {
+fn prepare<L: LensModel>(cameras: &[MountedCamera<L>]) -> Result<Vec<Eye<L>>> {
     for (i, camera) in cameras.iter().enumerate() {
         let k = &camera.intrinsics;
         let numbers = [k.fx, k.fy, k.cx, k.cy];

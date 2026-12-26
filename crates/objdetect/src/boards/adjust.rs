@@ -5,7 +5,7 @@
 //! The normal equations therefore have one 6x6 block per frame and per marker,
 //! and one for each marker in each frame.
 
-use super::RigCamera;
+use super::MountedCamera;
 use cv_core::{LensModel, Pose};
 use cv_optimize::block_cholesky::{BlockCholesky, BlockSymmetric};
 use cv_optimize::robust_kernel::RobustKernel;
@@ -89,12 +89,12 @@ impl From<Rigid> for Pose {
 
 /// A camera with its place in the rig worked out.
 pub(super) struct Eye<L> {
-    pub camera: RigCamera<L>,
+    pub camera: MountedCamera<L>,
     pub cam_from_rig: Rigid,
 }
 
 impl<L: LensModel> Eye<L> {
-    pub fn new(camera: &RigCamera<L>) -> Self {
+    pub fn new(camera: &MountedCamera<L>) -> Self {
         Self {
             camera: *camera,
             cam_from_rig: Rigid::from(&camera.cam_from_rig),

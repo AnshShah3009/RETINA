@@ -2,7 +2,7 @@
 
 use cv_core::{LensModel, Pose};
 use cv_objdetect::aruco::DetectedMarker;
-use cv_objdetect::boards::{MarkerBoard, RigCamera};
+use cv_objdetect::boards::{MarkerBoard, MountedCamera};
 use nalgebra::{Point3, Vector2};
 
 /// Gaussian noise from a fixed seed (xorshift and Box-Muller).
@@ -33,7 +33,7 @@ impl Noise {
 /// than 15 degrees and are at least 12 pixels wide.
 pub fn view<L: LensModel>(
     board: &MarkerBoard,
-    camera: &RigCamera<L>,
+    camera: &MountedCamera<L>,
     rig_from_board: &Pose,
     sigma: f64,
     noise: &mut Noise,
