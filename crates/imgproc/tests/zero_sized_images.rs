@@ -215,6 +215,11 @@ fn edges() {
                 }),
             ),
             (
+                "sobel_magnitude",
+                #[allow(deprecated)]
+                Box::new(|w, h| sobel_magnitude(&gray(w, h), &gray(w, h)).dimensions()),
+            ),
+            (
                 "gradient_magnitude",
                 Box::new(|w, h| {
                     gradient_magnitude(&gray(w, h), BorderMode::Reflect101).dimensions()

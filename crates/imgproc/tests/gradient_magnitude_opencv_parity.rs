@@ -116,3 +116,14 @@ fn sobel_is_the_positive_part() {
         assert!(image.iter().copied().eq(positive));
     }
 }
+
+/// Deprecated, but it still is the length of the vector of two images: 3-4-5
+/// and 5-12-13 triangles, 1.41 down to 1, and saturation.
+#[test]
+#[allow(deprecated)]
+fn sobel_magnitude_of_two_images() {
+    let image = |row: [u8; 6]| GrayImage::from_raw(3, 2, row.to_vec()).unwrap();
+    let (gx, gy) = (image([3, 5, 1, 255, 0, 0]), image([4, 12, 1, 255, 0, 9]));
+    let out = cv_imgproc::sobel_magnitude(&gx, &gy);
+    assert_eq!(out, image([5, 13, 1, 255, 0, 9]));
+}
