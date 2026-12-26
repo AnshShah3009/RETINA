@@ -1,3 +1,4 @@
+use crate::local_map::{Expected, Refined};
 use crate::loop_closure;
 use crate::mapping::MapExt;
 use crate::stereo::{self, StereoRig};
@@ -113,10 +114,13 @@ const SURE_AGREEMENT: f64 = 0.4;
 /// one match in ten is right, one sample in 1000 has three right ones.
 const COARSE_SAMPLES: usize = 100;
 const UNSURE_SAMPLES: usize = 1000;
-/// How many times the map points of a pose nearer to the prediction another one must see
-/// to be preferred. The counts of two searches that found the same pose often differ by a
-/// tenth, and so do those of two poses if the frame shows little but a wall far away.
-const CLEARLY_MORE: f64 = 1.2;
+/// How far a camera is from where it would be at a constant speed, as standard deviations
+/// about and along each axis: this many radians and this part of the depth of the scene...
+const SURPRISING_TURN: f64 = 0.006;
+const SURPRISING_WAY: f64 = 0.0025;
+/// ...and this part of its last step. In TUM fr1/room, a hand-held camera, the ground truth
+/// has 0.6 degrees and 3 mm in all (root mean square), at 2 m from most things.
+const SURPRISING_CHANGE: f64 = 0.25;
 /// Search radius (pixels) around a map point projected with the coarse pose.
 const REFINE_SEARCH_RADIUS: f64 = 5.0;
 /// Default [`Tracker::local_ba_window`].
@@ -212,18 +216,17 @@ struct Coarse {
     agreement: f64,
 }
 
-/// The map points a frame sees around a coarse pose, and the pose refined on them.
+/// The map points a frame sees around a coarse pose, and the pose refined on them, where
+/// those within [`TRACK_INLIER_PX`] of it are the inliers.
 struct Fit {
-    pose: Pose,
+    refined: Refined,
     /// `(map index, descriptor index)`.
     pairs: Vec<(usize, usize)>,
-    /// Which of `pairs` are within [`TRACK_INLIER_PX`] of the pose.
-    inliers: Vec<bool>,
 }
 
 impl Fit {
     fn count(&self) -> usize {
-        self.inliers.iter().filter(|ok| **ok).count()
+        self.refined.inliers.iter().filter(|ok| **ok).count()
     }
 }
 
@@ -469,6 +472,28 @@ impl Tracker {
         })
     }
 
+    /// How far the camera can be from [`Self::predicted_pose`]. Not without depth: there it
+    /// did not help on TUM fr1/desk and fr3/office (2.9 and 2.6 cm instead of 2.4 and 2.3).
+    fn expected_pose(
+        &self,
+        frame: &TrackingFrame<CpuStorage<u8>>,
+        map: &WorldMap,
+        predicted: &Pose,
+    ) -> Option<Expected> {
+        let velocity = self.velocity.filter(|_| !frame.depths.is_empty())?;
+        let last = self.current_frame.as_ref()?.pose;
+        let newest = map.keyframes.len().checked_sub(1);
+        let depth = newest.and_then(|i| local_map::keyframe_median_depth(map, i));
+        let way = SURPRISING_WAY * depth.unwrap_or(1.0);
+        let step = predicted.inverse().translation - last.inverse().translation;
+        let turn = velocity.rotation.angle();
+        Some(Expected {
+            pose: *predicted,
+            sigma_place: way.hypot(SURPRISING_CHANGE * step.norm()),
+            sigma_turn: SURPRISING_TURN.hypot(SURPRISING_CHANGE * turn),
+        })
+    }
+
     /// The points to match a frame against, or `None` for the whole map.
     fn local_points(&self, map: &WorldMap) -> Option<Vec<usize>> {
         (self.track_local_map && self.state == TrackingState::Tracking)
@@ -553,13 +578,19 @@ impl Tracker {
                 // This pose can be anywhere in the map.
                 let (coarse, found) = self.coarse_by_descriptors(device, frame, map)?;
                 part = found;
-                self.fit(frame, map, part, map.points_of(part).as_deref(), &coarse)
+                self.fit(
+                    frame,
+                    map,
+                    part,
+                    map.points_of(part).as_deref(),
+                    &coarse,
+                    None,
+                )
             }
         };
         let Fit {
-            pose,
+            refined: Refined { pose, inliers, .. },
             pairs,
-            inliers,
         } = fit;
         let (mut map_indices, mut query_indices) = (Vec::new(), Vec::new());
         for (&(mi, qi), &ok) in pairs.iter().zip(&inliers) {
@@ -590,8 +621,13 @@ impl Tracker {
     /// When the camera turned further than the search window reaches, only wrong matches
     /// are in the window, and [`MIN_TRACKED_INLIERS`] of a few hundred agree with some
     /// wrong pose. So a coarse pose is only taken at its word if many of its matches
-    /// agree. Otherwise all searches are made, and the map decides between them and the
-    /// prediction itself. If it does not decide clearly, the camera moved as before.
+    /// agree. Otherwise all searches are made, and [`Refined::score`] decides between them
+    /// and the prediction itself.
+    ///
+    /// Before a wall far away, or one with a pattern, poses that are a step and a turn
+    /// apart see about as many points. There the motion so far decides, if there is depth. A
+    /// frame that sees enough does without it: on TUM fr1/room, holding every frame back
+    /// made the error of the trajectory larger (4.5 instead of 4.0 cm).
     fn track_near_prediction(
         &self,
         frame: &TrackingFrame<CpuStorage<u8>>,
@@ -605,37 +641,34 @@ impl Tracker {
             &|| self.coarse_by_projection(frame, map, local, predicted, WIDE_SEARCH_RADIUS),
             &|| self.coarse_by_last_points(frame),
         ];
-        let fit = |pose: &Pose| self.fit(frame, map, part, local, pose);
         let first = searches[0]();
         if let Some(coarse) = first.as_ref().filter(|c| c.agreement >= SURE_AGREEMENT) {
-            return Some(fit(&coarse.pose)).filter(|fit| fit.count() >= MIN_TRACKED_INLIERS);
+            let fit = self.fit(frame, map, part, local, &coarse.pose, None);
+            return Some(fit).filter(|fit| fit.count() >= MIN_TRACKED_INLIERS);
         }
-        // All at the same time, but taken in this order.
-        let with_fit = |coarse: Coarse| (coarse.agreement >= SURE_AGREEMENT, fit(&coarse.pose));
-        let (predicted, ((first, second), third)) = rayon::join(
+        let expected = self.expected_pose(frame, map, predicted);
+        let fit = |pose: &Pose| self.fit(frame, map, part, local, pose, expected.as_ref());
+        let with_fit = |coarse: Option<Coarse>| coarse.map(|c| fit(&c.pose));
+        let (as_before, ((first, second), third)) = rayon::join(
             || fit(predicted),
             || {
                 rayon::join(
-                    || rayon::join(|| first.map(with_fit), || searches[1]().map(with_fit)),
-                    || searches[2]().map(with_fit),
+                    || rayon::join(|| with_fit(first), || with_fit(searches[1]())),
+                    || with_fit(searches[2]()),
                 )
             },
         );
-        let mut best: Option<Fit> = None;
-        let mut predicted = Some(predicted);
-        for (sure, fit) in [first, second, third].into_iter().flatten() {
-            if best.is_none() && !sure {
-                best = predicted.take();
+        let mut found = [first, second, third].into_iter().flatten().peekable();
+        found.peek()?;
+        // The first of the best, whatever the threads do.
+        let best = found.fold(as_before, |best, fit| {
+            if fit.refined.score > best.refined.score {
+                fit
+            } else {
+                best
             }
-            let clearly_more = |than: &Fit| fit.count() as f64 > CLEARLY_MORE * than.count() as f64;
-            if best.as_ref().is_none_or(clearly_more) {
-                best = Some(fit);
-            }
-            if sure {
-                break;
-            }
-        }
-        best.filter(|fit| fit.count() >= MIN_TRACKED_INLIERS)
+        });
+        Some(best).filter(|fit| fit.count() >= MIN_TRACKED_INLIERS)
     }
 
     /// Match the map points around their projection with `coarse`, and refine the pose
@@ -647,6 +680,7 @@ impl Tracker {
         part: usize,
         local: Option<&[usize]>,
         coarse: &Pose,
+        expected: Option<&Expected>,
     ) -> Fit {
         let k = &self.intrinsics;
         let pairs = local_map::match_by_projection(
@@ -657,16 +691,16 @@ impl Tracker {
             coarse,
             REFINE_SEARCH_RADIUS,
         );
-        let (pose, inliers) = if pairs.len() >= MIN_TRACKED_INLIERS {
-            fine_pose(k, frame, map, part, coarse, &pairs)
+        let refined = if pairs.len() >= MIN_TRACKED_INLIERS {
+            fine_pose(k, frame, map, part, coarse, expected, &pairs)
         } else {
-            (*coarse, vec![false; pairs.len()])
+            Refined {
+                pose: *coarse,
+                inliers: vec![false; pairs.len()],
+                score: 0.0,
+            }
         };
-        Fit {
-            pose,
-            pairs,
-            inliers,
-        }
+        Fit { refined, pairs }
     }
 
     /// Coarse pose from map points matched around their predicted projection.
@@ -1224,25 +1258,28 @@ fn fine_pose(
     map: &WorldMap,
     part: usize,
     coarse: &Pose,
+    expected: Option<&Expected>,
     pairs: &[(usize, usize)],
-) -> (Pose, Vec<bool>) {
+) -> Refined {
     let mut seen = local_map::sightings(map, &frame.descriptors, &frame.depths, pairs);
     if !frame.depths.is_empty() {
-        return local_map::refine_pose(k, coarse, &seen, TRACK_INLIER_PX);
+        return local_map::refine_pose(k, coarse, expected, &seen, TRACK_INLIER_PX);
     }
     for (sighting, &(point, _)) in seen.iter_mut().zip(pairs) {
         sighting.spread = local_map::point_spread(k, map, point);
     }
-    let (pose, inliers) = local_map::refine_pose(k, coarse, &seen, TRACK_INLIER_PX);
+    let refined = local_map::refine_pose(k, coarse, expected, &seen, TRACK_INLIER_PX);
+    let inliers = &refined.inliers;
     if inliers.iter().filter(|ok| **ok).count() < MIN_TRACKED_INLIERS {
-        return (pose, inliers);
+        return refined;
     }
     let mut mapped = vec![false; frame.descriptors.len()];
-    for (&(_, feature), _) in pairs.iter().zip(&inliers).filter(|(_, ok)| **ok) {
+    for (&(_, feature), _) in pairs.iter().zip(inliers).filter(|(_, ok)| **ok) {
         mapped[feature] = true;
     }
-    let rays = local_map::unmapped_rays(k, map, &frame.descriptors, &mapped, &pose, part);
-    local_map::refine_pose_with_rays(k, &pose, &seen, &rays, TRACK_INLIER_PX)
+    let pose = &refined.pose;
+    let rays = local_map::unmapped_rays(k, map, &frame.descriptors, &mapped, pose, part);
+    local_map::refine_pose_with_rays(k, pose, expected, &seen, &rays, TRACK_INLIER_PX)
 }
 
 /// Whether a tracked frame should become a keyframe.
@@ -2126,14 +2163,15 @@ mod prediction_tests {
     use super::*;
     use cv_core::{Descriptor, KeyPoint};
 
-    /// A map, and what a frame at `truth` sees of it, tracked from a prediction at the
-    /// origin.
+    /// A map, and what a frame at `truth` sees of it, tracked by a camera that stood still
+    /// at the origin.
     struct Scene {
         /// State of a xorshift generator.
         random: u64,
         k: CameraIntrinsics,
         map: WorldMap,
         seen: Descriptors,
+        depths: Vec<Option<FeatureDepth>>,
     }
 
     impl Scene {
@@ -2143,6 +2181,7 @@ mod prediction_tests {
                 k: CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480),
                 map: WorldMap::new(),
                 seen: Descriptors::new(),
+                depths: Vec::new(),
             }
         }
 
@@ -2169,6 +2208,8 @@ mod prediction_tests {
                 let (dx, dy) = (scatter * self.number(), scatter * self.number());
                 let seen = KeyPoint::new(uv.x + dx, uv.y + dy);
                 self.seen.push(Descriptor::new(descriptor.clone(), seen));
+                let z = (pose.rotation * at + pose.translation).z as f32;
+                self.depths.push(Some(FeatureDepth { z, weight: 0.04 }));
                 let id = self.map.points.len() as u64;
                 let point = MapPoint::new(id, at.cast::<f32>().into(), descriptor);
                 self.map.points.push(Arc::new(RwLock::new(point)));
@@ -2186,21 +2227,22 @@ mod prediction_tests {
             )
             .expect("resource group");
             let mut tracker = Tracker::new(Arc::new(group), self.k);
-            let frame = |descriptors: Descriptors| TrackingFrame {
+            let frame = |descriptors: Descriptors, depths| TrackingFrame {
                 image: Tensor::from_vec(vec![0u8; 16], cv_core::TensorShape::new(1, 4, 4))
                     .expect("image tensor"),
                 keypoints: KeyPoints {
                     keypoints: descriptors.descriptors.iter().map(|d| d.keypoint).collect(),
                 },
                 descriptors,
-                depths: Vec::new(),
+                depths,
                 pose: Pose::identity(),
             };
             tracker.state = TrackingState::Tracking;
-            tracker.current_frame = Some(frame(Descriptors::new()));
+            tracker.current_frame = Some(frame(Descriptors::new(), Vec::new()));
+            tracker.velocity = Some(Pose::identity());
             tracker.tracked_points = self.map.points[last].to_vec();
             let device = cpu_device()?;
-            tracker.track_against_map(&device, &frame(self.seen), &mut self.map)
+            tracker.track_against_map(&device, &frame(self.seen, self.depths), &mut self.map)
         }
     }
 
@@ -2235,22 +2277,29 @@ mod prediction_tests {
     /// The points of the last frame agree with a pose far from the prediction, all of
     /// them. `near` points agree with a pose near it, but they are few of the matches
     /// there.
-    fn track_between(near: usize, far: usize) -> MapTrack {
+    fn track_between(near: usize, far: usize, depth: bool) -> MapTrack {
         let mut scene = Scene::new();
         scene.add(near, &pose(0.5, 0.01), 0.0);
         scene.add(far, &pose(5.0, 0.0), 0.0);
         scene.add(2 * near, &Pose::identity(), 14.0);
+        if !depth {
+            scene.depths.clear();
+        }
         scene.track(near..near + far).expect("tracked")
     }
 
     #[test]
     fn a_weak_pose_near_the_prediction_is_kept_if_no_other_sees_more() {
-        assert_near(&track_between(40, 25).pose, &pose(0.5, 0.01));
+        for depth in [false, true] {
+            assert_near(&track_between(40, 25, depth).pose, &pose(0.5, 0.01));
+        }
     }
 
     #[test]
     fn a_pose_far_from_the_prediction_must_see_clearly_more() {
-        assert_near(&track_between(40, 44).pose, &pose(0.5, 0.01));
-        assert_near(&track_between(40, 60).pose, &pose(5.0, 0.0));
+        assert_near(&track_between(40, 44, true).pose, &pose(0.5, 0.01));
+        for depth in [false, true] {
+            assert_near(&track_between(40, 60, depth).pose, &pose(5.0, 0.0));
+        }
     }
 }

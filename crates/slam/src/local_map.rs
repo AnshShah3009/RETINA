@@ -357,27 +357,82 @@ fn projection_jacobian(k: &CameraIntrinsics, c: &Vector3<f64>) -> Matrix2x3<f64>
 /// bounds of the chi-square distribution for two and for one dimension.
 const HUBER_PIXEL: f64 = 2.447;
 const HUBER_DEPTH: f64 = 1.96;
+/// The same for [`Expected`]. In TUM fr1/room, one frame in a hundred is that far off, and
+/// in fr1/desk six are.
+const HUBER_MOTION: f64 = 3.0;
 
-/// The pose that agrees best with `sightings`: Gauss-Newton with a robust cost,
-/// from `initial`. Returns a flag for each sighting whose pixel error is within
-/// `threshold` standard deviations.
+/// Where a camera should be that goes on as before.
+#[derive(Clone, Copy)]
+pub(crate) struct Expected {
+    pub pose: Pose,
+    /// Standard deviation of the position along each axis.
+    pub sigma_place: f64,
+    /// Standard deviation of the direction about each axis, in radians.
+    pub sigma_turn: f64,
+}
+
+impl Expected {
+    /// How far away `pose` is in standard deviations, turn and way, with the gradient for
+    /// the update of [`refine_pose`] near this pose.
+    fn residual(&self, pose: &Pose) -> (Vector6<f64>, Matrix6<f64>) {
+        let turn = pose.rotation * self.pose.rotation.inverse();
+        let from = turn * self.pose.translation;
+        let (w, v) = (turn.scaled_axis(), pose.translation - from);
+        let mut j = Matrix6::identity();
+        j.fixed_view_mut::<3, 3>(3, 0).copy_from(&skew(&from));
+        let mut r = Vector6::new(w.x, w.y, w.z, v.x, v.y, v.z);
+        for i in 0..6 {
+            let sigma = [self.sigma_turn, self.sigma_place][i / 3];
+            r[i] /= sigma;
+            j.row_mut(i).scale_mut(1.0 / sigma);
+        }
+        (r, j)
+    }
+
+    /// People stop and bump into things, so a large surprise counts less than it would
+    /// under a normal distribution.
+    fn cost(&self, pose: &Pose) -> f64 {
+        huber(self.residual(pose).0.norm(), HUBER_MOTION)
+    }
+}
+
+fn huber(r: f64, at: f64) -> f64 {
+    if r <= at { r * r } else { at * (2.0 * r - at) }
+}
+
+/// What came out of [`refine_pose`].
+pub(crate) struct Refined {
+    pub pose: Pose,
+    /// Which sightings have a pixel error within the threshold.
+    pub inliers: Vec<bool>,
+    /// How much the sightings speak for the pose. Each inlier counts up to the square of the
+    /// threshold, less its squared errors in standard deviations, and what the pose is away
+    /// from the expected one is taken off.
+    pub score: f64,
+}
+
+/// The pose that agrees best with `sightings`, and with what is `expected`: Gauss-Newton
+/// with a robust cost, from `initial`. Inliers are the sightings whose pixel error is
+/// within `threshold` standard deviations.
 pub(crate) fn refine_pose(
     k: &CameraIntrinsics,
     initial: &Pose,
+    expected: Option<&Expected>,
     sightings: &[Sighting],
     threshold: f64,
-) -> (Pose, Vec<bool>) {
-    refine_pose_with_rays(k, initial, sightings, &[], threshold)
+) -> Refined {
+    refine_pose_with_rays(k, initial, expected, sightings, &[], threshold)
 }
 
 /// [`refine_pose`] that also uses features without a map point.
 pub(crate) fn refine_pose_with_rays(
     k: &CameraIntrinsics,
     initial: &Pose,
+    expected: Option<&Expected>,
     sightings: &[Sighting],
     rays: &[Ray],
     threshold: f64,
-) -> (Pose, Vec<bool>) {
+) -> Refined {
     let whiten: Vec<Matrix2<f64>> = sightings.iter().map(|s| s.whitening(k, initial)).collect();
     let error = |pose: &Pose, s: &Sighting, whiten: &Matrix2<f64>| {
         project(k, pose, &s.point).map_or(f64::INFINITY, |q| (whiten * (q - s.uv)).norm() / s.sigma)
@@ -393,11 +448,11 @@ pub(crate) fn refine_pose_with_rays(
         let within = RAY_GATES[round.min(RAY_GATES.len() - 1)];
         rays.iter().map(|r| r.error(k, pose) < within).collect()
     };
-    let huber = |r: f64, at: f64| if r <= at { r * r } else { at * (2.0 * r - at) };
     let depth_error = |c: &Vector3<f64>, d: &FeatureDepth| {
         let scale = f64::from(d.weight) * k.fx / f64::from(d.z);
         ((c.z - f64::from(d.z)) * scale, scale)
     };
+    let surprise = |pose: &Pose| expected.map_or(0.0, |e| e.cost(pose));
     // A wrong match far off must not pull at all, so only what agrees counts,
     // with some room for the pose to improve.
     let cost = |pose: &Pose, used: &[bool], used_rays: &[bool]| -> f64 {
@@ -421,7 +476,7 @@ pub(crate) fn refine_pose_with_rays(
             .filter(|(_, u)| **u)
             .map(|(r, _)| r.weight * huber(r.error(k, pose).min(1e6), HUBER_PIXEL))
             .sum();
-        points + rays
+        points + rays + surprise(pose)
     };
     let mut pose = *initial;
     let mut inliers = agree(&pose);
@@ -477,6 +532,12 @@ pub(crate) fn refine_pose_with_rays(
                     g += w * r * j;
                 }
             }
+            if let Some(expected) = expected {
+                let (r, j) = expected.residual(&pose);
+                let w = (HUBER_MOTION / r.norm()).min(1.0);
+                h += w * j.transpose() * j;
+                g += w * j.transpose() * r;
+            }
             for i in 0..6 {
                 h[(i, i)] *= 1.0 + lambda;
             }
@@ -508,7 +569,24 @@ pub(crate) fn refine_pose_with_rays(
         }
         (inliers, ray_inliers) = next;
     }
-    (pose, inliers)
+    let most = threshold * threshold;
+    let gain = |s: &Sighting, w: &Matrix2<f64>| {
+        let c = pose.rotation * s.point + pose.translation;
+        let depth = s.depth.map_or(0.0, |d| depth_error(&c, &d).0.powi(2));
+        most - error(&pose, s, w).powi(2) - depth.min(most)
+    };
+    let gains: f64 = sightings
+        .iter()
+        .zip(&whiten)
+        .zip(&inliers)
+        .filter(|(_, ok)| **ok)
+        .map(|((s, w), _)| gain(s, w))
+        .sum();
+    Refined {
+        score: gains - surprise(&pose),
+        pose,
+        inliers,
+    }
 }
 
 /// Largest [`Ray::error`] that counts, by round: far at first, because the pose may be
@@ -1966,8 +2044,8 @@ mod tests {
             let mapped: Vec<bool> = (0..frame.len()).map(|i| i < known).collect();
             let rays = unmapped_rays(&k, &room.map, &frame, &mapped, &start, 0);
             assert!(rays.len() > 200, "{} rays", rays.len());
-            without += off(refine_pose(&k, &start, &seen, 5.0).0) / 8.0;
-            with += off(refine_pose_with_rays(&k, &start, &seen, &rays, 5.0).0) / 8.0;
+            without += off(refine_pose(&k, &start, None, &seen, 5.0).pose) / 8.0;
+            with += off(refine_pose_with_rays(&k, &start, None, &seen, &rays, 5.0).pose) / 8.0;
         }
         (without, with)
     }
@@ -2005,7 +2083,7 @@ mod tests {
         let pairs: Vec<_> = (0..known).map(|i| (i, i)).collect();
         let mut seen = sightings(&room.map, &frame, &[], &pairs);
         let off = |seen: &[Sighting]| {
-            let pose = refine_pose(&k, &truth, seen, 50.0).0;
+            let pose = refine_pose(&k, &truth, None, seen, 50.0).pose;
             (pose.inverse().translation - truth.inverse().translation).norm()
         };
         let without = off(&seen);
@@ -2017,6 +2095,120 @@ mod tests {
             with < 0.01 && with < 0.3 * without,
             "{with:.4} m off, {without:.4} m if the points count as known"
         );
+    }
+
+    /// A wall is 4 m away, and the features on it are in a small part of the image. A step
+    /// to the side and a turn are then almost the same, unless the motion so far counts.
+    #[test]
+    fn the_motion_so_far_holds_the_camera_before_a_wall_far_away() {
+        let known = 30;
+        let mut room = Room::new(known, known);
+        let k = room.k;
+        for (i, x) in room.things.iter_mut().enumerate() {
+            *x = Vector3::new(0.1 * (i % 6) as f64, 0.1 * (i / 6) as f64, 4.0);
+            write_point(&room.map, i).world_pos = Point3::from(x.cast::<f32>());
+        }
+        let pairs: Vec<_> = (0..known).map(|i| (i, i)).collect();
+        let truth = moved(0.1);
+        let place = |pose: &Pose| pose.inverse().translation;
+        let expected = Expected {
+            pose: moved(0.103),
+            sigma_place: 0.005,
+            sigma_turn: 0.006,
+        };
+        let (mut without, mut with) = (0.0, 0.0);
+        for _ in 0..16 {
+            let frame = room.see(&truth, 1.0);
+            let seen = sightings(&room.map, &frame, &[], &pairs);
+            let off = |expected: Option<&Expected>| {
+                let pose = refine_pose(&k, &truth, expected, &seen, 5.0).pose;
+                (place(&pose) - place(&truth)).norm() / 16.0
+            };
+            without += off(None);
+            with += off(Some(&expected));
+        }
+        assert!(without > 0.05, "{without:.4} m off without");
+        assert!(with < 0.006, "{with:.4} m off, {without:.4} without");
+    }
+
+    /// The camera was bumped, 60 standard deviations away from where it was expected.
+    #[test]
+    fn a_surprise_does_not_hold_a_camera_that_sees_enough() {
+        let known = 200;
+        let mut room = Room::new(known, known);
+        let truth = moved(0.1);
+        let frame = room.see(&truth, 1.0);
+        let pairs: Vec<_> = (0..known).map(|i| (i, i)).collect();
+        let seen = sightings(&room.map, &frame, &[], &pairs);
+        let expected = Expected {
+            pose: moved(0.4),
+            sigma_place: 0.005,
+            sigma_turn: 0.006,
+        };
+        let off = |expected: Option<&Expected>| {
+            let pose = refine_pose(&room.k, &truth, expected, &seen, 5.0).pose;
+            (pose.inverse().translation - truth.inverse().translation).norm()
+        };
+        let (without, with) = (off(None), off(Some(&expected)));
+        assert!(without < 0.005, "{without:.4} m off without");
+        assert!(with < 0.01, "{with:.4} m off, {without:.4} without");
+    }
+
+    /// Exact sightings are worth the square of the threshold each. A pose that is expected
+    /// 2 standard deviations away costs 4, and one 13 away `3 * (2 * 13 - 3)`.
+    #[test]
+    fn the_score_is_what_the_sightings_say_less_the_surprise() {
+        let known = 200;
+        let mut room = Room::new(known, known);
+        let frame = room.see(&moved(0.1), 0.0);
+        let pairs: Vec<_> = (0..known).map(|i| (i, i)).collect();
+        let seen = sightings(&room.map, &frame, &[], &pairs);
+        let score = |expected: Option<&Expected>| {
+            refine_pose(&room.k, &moved(0.1), expected, &seen, 5.0).score
+        };
+        let at = |x: f64, y: f64| Expected {
+            pose: Pose::from_quat_translation(UnitQuaternion::identity(), Vector3::new(-x, y, 0.0)),
+            sigma_place: 1e3,
+            sigma_turn: 1.0,
+        };
+        let most = 25.0 * known as f64;
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-3, "{a} and not {b}");
+        near(score(None), most);
+        near(score(Some(&at(0.1 + 1200.0, 1600.0))), most - 4.0);
+        near(score(Some(&at(0.1 + 5e3, 12e3))), most - 69.0);
+    }
+
+    /// Beside the expected pose, for the way that [`refine_pose`] moves a pose.
+    #[test]
+    fn the_gradient_of_the_surprise_matches_finite_differences() {
+        let turned = |w: [f64; 3], t: [f64; 3]| {
+            Pose::from_quat_translation(
+                UnitQuaternion::from_scaled_axis(Vector3::from(w)),
+                Vector3::from(t),
+            )
+        };
+        let expected = Expected {
+            pose: turned([0.3, -0.5, 0.2], [1.0, 2.0, -0.5]),
+            sigma_place: 0.01,
+            sigma_turn: 0.02,
+        };
+        let pose = turned([0.3, -0.5, 0.2], [1.02, 1.97, -0.51]);
+        let (_, j) = expected.residual(&pose);
+        for i in 0..6 {
+            let at = |h: f64| {
+                let mut step = Vector6::zeros();
+                step[i] = h;
+                let turn = UnitQuaternion::from_scaled_axis(step.fixed_rows::<3>(0).into_owned());
+                let next = Pose::from_quat_translation(
+                    turn * pose.rotation,
+                    pose.translation + step.fixed_rows::<3>(3),
+                );
+                expected.residual(&next).0
+            };
+            let numeric = (at(1e-6) - at(-1e-6)) / 2e-6;
+            let off = (numeric - j.column(i)).norm();
+            assert!(off < 1e-5 * j.norm(), "{i}: {off} off");
+        }
     }
 
     /// A feature that is where the frame sees the thing has no residual, and beside it
