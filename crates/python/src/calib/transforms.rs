@@ -6,7 +6,9 @@ use super::*;
 
 /// A (4, 4) matrix that applies `[A | t]`.
 fn homogeneous(m: &SMatrix<f64, 3, 4>) -> Matrix4<f64> {
-    m.insert_row(3, 0.0) + Matrix4::from_fn(|r, c| f64::from(u8::from(r == 3 && c == 3)))
+    let mut full = m.insert_row(3, 0.0);
+    full[(3, 3)] = 1.0;
+    full
 }
 
 /// Find the affine transform between points of two images, of which some are wrong,

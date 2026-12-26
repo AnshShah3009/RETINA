@@ -445,7 +445,7 @@ pub fn rows<T: Element + Copy, const D: usize>(
     py: Python<'_>,
     rows: impl IntoIterator<Item = [T; D]>,
 ) -> PyResult<Bound<'_, PyArray2<T>>> {
-    array2(py, rows.into_iter().flatten().collect(), D)
+    array2(py, rows.into_iter().collect::<Vec<_>>().into_flattened(), D)
 }
 
 /// Indices as the int64 array NumPy uses for indexing.

@@ -241,7 +241,8 @@ pub(super) fn sampson_distances<'py>(
 ///
 /// Returns:
 ///     (points1, points2), each (N, 2) float64, with the least sum of squared distances to the
-///     input. A row is NaN if no finite move is enough, as for two points at the epipoles.
+///     input, also for wrong matches and close to the epipoles. A row is NaN if no finite move is
+///     enough, which takes a matrix that is not a fundamental matrix.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -278,8 +279,9 @@ pub(super) fn correct_matches<'py>(
 ///
 /// Returns:
 ///     (N, 3) float32, the points with the least squared distances in the images. A row is NaN
-///     if fewer than two images show the point or its rays are parallel. As in
-///     `triangulate_points`, a point may lie behind a camera if its pixels are wrong.
+///     if fewer than two images show the point, if its rays are parallel, or if the cameras that
+///     see it all stand at one place. As in `triangulate_points`, a point may lie behind a camera
+///     if its pixels are wrong.
 ///
 /// Example:
 ///     >>> import numpy as np

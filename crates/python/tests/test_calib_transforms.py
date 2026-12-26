@@ -67,8 +67,9 @@ def test_rotations_close_to_half_a_turn(gap):
     axis = np.array([2.0, -1, 2]) / 3
     vector = axis * (np.pi - gap)
     found = calib.rotation_vector(calib.rotation_matrix(vector))
-    error = min(np.abs(found - vector).max(), np.abs(found + vector).max())
-    assert error < 1e-14 if gap == 0 else np.abs(found - vector).max() < 1e-13 or gap < 1e-14
+    if gap == 0 and found @ axis < 0:
+        found = -found
+    np.testing.assert_allclose(found, vector, atol=1e-13)
 
 
 def test_rotation_of_no_poses():
@@ -90,7 +91,7 @@ def robot(noise=0.0):
         [make_pose(rng.uniform(-1, 1, 3), rng.uniform(-0.4, 0.4, 3)) for _ in range(10)]
     )
     seen = np.linalg.inv(gripper_to_base @ CAMERA_TO_GRIPPER) @ TARGET_TO_BASE
-    errors = [make_pose(*rng.normal(0, noise, (2, 3)) + [[1e-300], [0]]) for _ in seen]
+    errors = [make_pose(*rng.normal(0, noise, (2, 3))) for _ in seen]
     return gripper_to_base, seen @ np.array(errors)
 
 
@@ -402,8 +403,8 @@ def test_corrected_matches_after_a_forward_motion():
     # Both points must lie on one line through the epipole, at best the major axis.
     offsets = np.stack([first, second], 1) - [320, 240]
     best = np.linalg.svd(offsets, compute_uv=False)[:, 1] ** 2
-    assert np.median(cost / best) < 1 + 1e-9
-    assert (cost < best * (1 + 1e-6)).mean() > 0.95
+    np.testing.assert_allclose(cost, best, rtol=1e-9)
+    assert calib.sampson_distances(forward, *found).max() < 1e-10
 
 
 def test_tracks_are_the_least_squares_points():
@@ -430,8 +431,15 @@ def test_tracks_are_the_least_squares_points():
     np.testing.assert_allclose(found, calib.triangulate_points(*pair, *corrected), rtol=1e-5, atol=1e-5)
 
 
+def test_tracks_of_a_camera_that_only_turns_have_no_points():
+    turns = np.array([make_pose([0.02 * i, -0.05 * i, 0.01], [0, 0, 0]) for i in range(3)])
+    pixels = np.array([calib.project_points(SCENE, turn, CAMERA) for turn in turns])
+    pixels += np.random.default_rng(7).normal(0, 0.5, pixels.shape)
+    assert np.isnan(calib.triangulate_tracks(CAMERA @ turns[:, :3], pixels)).all()
+
+
 def test_projection_matrix_falls_apart(cv2):
-    for scale in (1.0, -2.5):
+    for scale in (1e150, 1.0, -2.5):
         camera, pose = calib.decompose_projection(scale * CAMERA @ MOTION[:3])
         np.testing.assert_allclose(camera, CAMERA, atol=1e-9)
         np.testing.assert_allclose(pose, MOTION, atol=1e-12)
@@ -496,7 +504,7 @@ def test_bad_arguments_are_named():
             call()
     with pytest.raises(TypeError, match="^gripper_to_base: .*float64"):
         calib.calibrate_hand_eye(np.float32(gripper), target)
-    with pytest.raises(TypeError, match="^threshold|threshold"):
+    with pytest.raises(TypeError, match="threshold"):
         calib.estimate_similarity_3d(SCENE, SCENE)
 
 
