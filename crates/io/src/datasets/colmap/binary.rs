@@ -50,6 +50,14 @@ const CAMERA_MODELS: [(&str, usize); 18] = [
     ("EQUIRECTANGULAR", 2),
 ];
 
+/// How many parameters a camera model has, if COLMAP knows the model.
+pub(super) fn model_params(model: &str) -> Option<usize> {
+    CAMERA_MODELS
+        .iter()
+        .find(|(name, _)| *name == model)
+        .map(|&(_, n)| n)
+}
+
 /// The id COLMAP stores for an observation without a 3-D point.
 const NO_POINT3D: u64 = u64::MAX;
 

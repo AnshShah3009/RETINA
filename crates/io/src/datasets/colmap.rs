@@ -259,6 +259,19 @@ fn pinhole_intrinsics(
     })
 }
 
+/// The number of parameters of a COLMAP camera model, or `None` if COLMAP has
+/// no model of that name.
+///
+/// ```
+/// use cv_io::datasets::colmap::camera_model_params;
+///
+/// assert_eq!(camera_model_params("OPENCV"), Some(8)); // fx fy cx cy k1 k2 p1 p2
+/// assert_eq!(camera_model_params("opencv"), None);
+/// ```
+pub fn camera_model_params(model: &str) -> Option<usize> {
+    binary::model_params(model)
+}
+
 /// Value-check the intrinsic parameters of a pinhole camera model.
 ///
 /// `entries` is the model's parameters paired with their COLMAP names.
