@@ -31,6 +31,12 @@
 //! 1305031102.175304 1.0 2.0 3.0 0.0 0.0 0.0 1.0
 //! ```
 //!
+//! ## `read_exposures` — `times.txt` of the photometric datasets
+//!
+//! ```text
+//! 00000 1446201403.180000 0.186000
+//! ```
+//!
 //! ## `associate`
 //!
 //! [`associate`] implements the same greedy nearest-timestamp rule as
@@ -47,7 +53,7 @@
 //! `max_dt` before sorting it, which is `O(n * m)` in time and memory and reaches
 //! ~20 GiB for two 30 000-entry sequences.
 
-use crate::datasets::{parse_f64, unit_quaternion_from_wxyz};
+use crate::datasets::{data_lines, parse_f64, unit_quaternion_from_wxyz};
 use cv_core::{CameraIntrinsics, Distortion, Error, Pose, Result};
 use nalgebra::Vector3;
 use std::collections::BinaryHeap;
@@ -94,6 +100,68 @@ pub struct TumPose {
     /// Pose (translation + unit-quaternion orientation) of the camera in the
     /// world frame.
     pub pose: Pose,
+}
+
+/// One image of a photometric dataset, from `times.txt`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExposureEntry {
+    /// Name of the image without folder and extension.
+    pub id: String,
+    /// Timestamp in seconds.
+    pub timestamp: f64,
+    /// Exposure time in milliseconds, or `None` where the camera did not report
+    /// it: those files leave it out or have a 0.
+    pub exposure: Option<f64>,
+}
+
+/// Read a `times.txt` with exposure times: the image list of the TUM monocular
+/// visual odometry dataset and of the DSO export of TUM-VI.
+///
+/// Every line is `id timestamp [exposure]`, as in the reader of DSO.
+///
+/// # Example
+/// ```
+/// use cv_io::datasets::tum::read_exposures;
+///
+/// # fn main() -> cv_core::Result<()> {
+/// let path = std::env::temp_dir().join(format!("times_doc_{}.txt", std::process::id()));
+/// std::fs::write(&path, "00000 1446201403.1 0.25\n00001 1446201403.2 0\n")?;
+/// let images = read_exposures(&path)?;
+/// assert_eq!(images[0].id, "00000");
+/// assert_eq!(images[0].exposure, Some(0.25));
+/// assert_eq!(images[1].exposure, None);
+/// # std::fs::remove_file(&path).ok();
+/// # Ok(())
+/// # }
+/// ```
+pub fn read_exposures<P: AsRef<Path>>(path: P) -> Result<Vec<ExposureEntry>> {
+    let path = path.as_ref();
+    let text = fs::read_to_string(path)?;
+    data_lines(&text, path)
+        .map(|(ctx, line)| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (id, time, exposure) = match *fields.as_slice() {
+                [id, time] => (id, time, 0.0),
+                [id, time, exposure] => (id, time, parse_f64(exposure, &ctx)?),
+                _ => {
+                    return Err(Error::ParseError(format!(
+                        "{ctx}: expected `id timestamp [exposure]`, found {} fields",
+                        fields.len()
+                    )));
+                }
+            };
+            if exposure < 0.0 {
+                return Err(Error::ParseError(format!(
+                    "{ctx}: negative exposure time {exposure}"
+                )));
+            }
+            Ok(ExposureEntry {
+                id: id.to_owned(),
+                timestamp: parse_f64(time, &ctx)?,
+                exposure: (exposure > 0.0).then_some(exposure),
+            })
+        })
+        .collect()
 }
 
 /// Read a TUM index file (`rgb.txt`, `depth.txt`, ...).

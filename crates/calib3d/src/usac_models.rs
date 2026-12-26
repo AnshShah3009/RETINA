@@ -271,6 +271,10 @@ struct HomographyProblem<'a>(&'a Images);
 /// three of the points are on a line.
 fn projective_basis(p: [Vector3<f64>; 4]) -> Option<(Matrix3<f64>, Vector3<f64>)> {
     let m = Matrix3::from_columns(&p[..3]);
+    // Twice the area of the triangle. Rounding leaves about 1e-16 for a line.
+    if m.determinant().abs() < 1e-12 {
+        return None;
+    }
     let weights = m.try_inverse()? * p[3];
     if !weights.iter().all(|w| w.abs() > 1e-6 && w.abs() < 1e6) {
         return None;

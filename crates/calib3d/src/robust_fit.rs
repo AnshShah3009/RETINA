@@ -353,13 +353,13 @@ pub(crate) fn within<P: Problem>(
 }
 
 /// Samples needed to draw one free of outliers with the given confidence, when
-/// `share` of the points are inliers.
+/// `share` of the points are inliers. Infinitely many when there are none.
 pub(crate) fn samples_needed(share: f64, sample: usize, confidence: f64) -> f64 {
     let clean = share.powi(sample as i32);
     if clean >= 1.0 {
         return 1.0;
     }
-    ((1.0 - confidence.clamp(0.0, 1.0 - 1e-12)).ln() / (1.0 - clean).ln()).max(1.0)
+    ((1.0 - confidence.clamp(0.0, 1.0 - 1e-12)).ln() / (-clean).ln_1p()).max(1.0)
 }
 
 /// Finds the model that `problem`'s points agree on best.
