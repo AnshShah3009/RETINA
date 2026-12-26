@@ -546,28 +546,27 @@ const DIFFUSIVITIES: &[(&str, cv_features::DiffusivityType)] = &[
 
 /// Find and describe keypoints with AKAZE.
 ///
-/// The descriptors are RETINA's own 64 byte variant: they do not match those of
-/// `cv2.AKAZE_create`, and they do not turn with the image, so use ORB or SIFT when the
-/// camera may roll.
+/// The descriptors are the binary ones of `cv2.AKAZE_create` and turn with the image. The
+/// work is done on the CPU whatever the device.
 ///
 /// Args:
 ///     image: (H, W) uint8.
 ///     threshold: smallest response of the detector; lower finds more.
-///     n_octaves: number of times the image is halved.
+///     n_octaves: number of image sizes, each half of the one before; at least 80x40 pixels.
 ///     n_sublevels: number of scales per octave.
 ///     diffusivity: "pm_g1", "pm_g2", "weickert" or "charbonnier".
 ///
 /// Returns:
-///     (keypoints, descriptors): KeyPoints and (N, 64) uint8 to match with the "hamming"
+///     (keypoints, descriptors): KeyPoints and (N, 61) uint8 to match with the "hamming"
 ///     norm.
 ///
 /// Example:
 ///     >>> import numpy as np
 ///     >>> from cv_native import features
-///     >>> image = np.zeros((64, 64), np.uint8)
-///     >>> image[20:30, 20:30], image[40:52, 38:50] = 255, 128
+///     >>> image = np.zeros((120, 120), np.uint8)
+///     >>> image[40:50, 40:50], image[70:82, 68:80] = 255, 128
 ///     >>> keypoints, descriptors = features.akaze_detect_and_compute(image)
-///     >>> descriptors.shape == (len(keypoints), 64)
+///     >>> len(keypoints) > 1 and descriptors.shape == (len(keypoints), 61)
 ///     True
 #[pyfunction]
 #[pyo3(signature = (image, threshold=0.001, n_octaves=4, n_sublevels=4, diffusivity="pm_g2"))]
@@ -595,7 +594,7 @@ fn akaze_detect_and_compute<'py>(
         threshold: positive("threshold", threshold)?,
         diffusivity: choice("diffusivity", diffusivity, DIFFUSIVITIES)?,
     });
-    detect_and_compute(py, "akaze_detect_and_compute", image, 64, |image| {
+    detect_and_compute(py, "akaze_detect_and_compute", image, 61, |image| {
         Ok(akaze.detect_and_compute_ctx(&compute_device()?, image)?)
     })
 }

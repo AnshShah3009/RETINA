@@ -6,7 +6,7 @@
 //! This crate provides implementations of common computer vision feature detection and
 //! descriptor extraction algorithms, including:
 //!
-//! - **AKAZE**: Accelerated-KAZE multi-scale feature detector with M-SURF descriptors
+//! - **AKAZE**: Accelerated-KAZE multi-scale feature detector with binary M-LDB descriptors
 //! - **BRIEF**: Binary Robust Independent Elementary Features descriptor
 //! - **FAST**: Features from Accelerated Segment Test corner detection
 //! - **GFTT**: Good Features to Track corner detection (Harris corner detector)

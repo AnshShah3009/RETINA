@@ -180,7 +180,7 @@ def describe_brief(image):
 DETECTORS = {
     "orb": (features.orb_detect_and_compute, 32, "hamming"),
     "sift": (features.sift_detect_and_compute, 128, "l2"),
-    "akaze": (features.akaze_detect_and_compute, 64, "hamming"),
+    "akaze": (features.akaze_detect_and_compute, 61, "hamming"),
     "brief": (describe_brief, 32, "hamming"),
 }
 
@@ -204,7 +204,7 @@ def test_descriptors_match_between_two_views(name, device):
     assert len(pairs) > 80 and np.mean(right) > 0.85
 
 
-@pytest.mark.parametrize("name", ["orb", "sift"])
+@pytest.mark.parametrize("name", ["orb", "sift", "akaze"])
 def test_descriptors_turn_with_the_image(name):
     detect, _, norm = DETECTORS[name]
     first, first_descriptors = detect(SCENE)
