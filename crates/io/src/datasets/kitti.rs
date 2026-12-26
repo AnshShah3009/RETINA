@@ -1,6 +1,11 @@
-//! KITTI odometry dataset loaders.
+//! KITTI dataset loaders: trajectories, calibration and GPS/IMU records.
 //!
-//! Source of the formats below: the **KITTI Vision Benchmark Suite — Odometry**
+//! [`read_calibration`] reads the calibration of the odometry, object and
+//! tracking benchmarks and [`read_raw_calibration`] that of the raw recordings.
+//! [`read_oxts`] reads the GPS/IMU records of a raw recording and
+//! [`oxts_poses`] turns them into poses.
+//!
+//! Source of the first two formats below: the **KITTI Vision Benchmark Suite — Odometry**
 //! (Karlsruhe Institute of Technology),
 //! <https://www.cvlibs.net/datasets/kitti/eval_odometry.php>. The ground-truth
 //! archive (`data_odometry_poses.zip`) contains one `poses.txt` per sequence and
@@ -24,16 +29,33 @@
 //! 1.033827e-01
 //! ```
 
-use crate::datasets::parse_f64;
+use crate::datasets::{parse_array, parse_f64, rotation_from_rows};
 use cv_core::{Error, Pose, Result};
-use nalgebra::{Matrix3, Vector3};
+use nalgebra::Vector3;
 use std::fs;
 use std::path::Path;
+
+mod calibration;
+mod oxts;
+pub use calibration::{
+    Calibration, RawCamera, read_calibration, read_raw_calibration, read_raw_cameras,
+    read_rigid_transform,
+};
+pub use oxts::{OxtsRecord, oxts_poses, read_oxts, read_oxts_file, read_timestamps};
+
+/// A pose from the 12 numbers of a row-major 3x4 `[R | t]`.
+fn pose_from_rows(m: [f64; 12], ctx: &str) -> Result<Pose> {
+    let [a, b, c, x, d, e, f, y, g, h, i, z] = m;
+    let rotation = rotation_from_rows([a, b, c, d, e, f, g, h, i], ctx)?;
+    Ok(Pose::from_quat_translation(rotation, Vector3::new(x, y, z)))
+}
 
 /// Read a KITTI `poses.txt` file into [`cv_core::Pose`] values.
 ///
 /// Each non-empty line must contain exactly 12 whitespace-separated numbers,
-/// read row-major as a 3x4 `[R | t]` matrix. All values must be finite.
+/// read row-major as a 3x4 `[R | t]` matrix. All values must be finite, and the
+/// 3x3 block a rotation up to the rounding of a file with six digits, which is
+/// taken out. Scale, shear and reflection are errors.
 pub fn read_poses<P: AsRef<Path>>(path: P) -> Result<Vec<Pose>> {
     let path = path.as_ref();
     let text = fs::read_to_string(path)?;
@@ -58,58 +80,7 @@ pub fn read_poses<P: AsRef<Path>>(path: P) -> Result<Vec<Pose>> {
         }
 
         let ctx = format!("{}: line {}", path.display(), line_no);
-        let mut m = [0.0_f64; 12];
-        for (slot, field) in m.iter_mut().zip(fields.iter()) {
-            let v = parse_f64(field, &ctx)?;
-            if !v.is_finite() {
-                return Err(Error::ParseError(format!(
-                    "{}: line {}: matrix entry {field:?} is not finite",
-                    path.display(),
-                    line_no
-                )));
-            }
-            *slot = v;
-        }
-
-        // Row-major 3x4 [R | t]:
-        //   m0  m1  m2  m3   (tx)
-        //   m4  m5  m6  m7   (ty)
-        //   m8  m9  m10 m11  (tz)
-        let rotation = Matrix3::new(m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]);
-
-        // A pose's rotation must be a rotation. A singular matrix - an all-zero
-        // row, a truncated file, a header read at the wrong offset - has no
-        // inverse and cannot be decomposed into a rotation. This branch is kept
-        // purely to name that failure, which is more specific than the general
-        // one below.
-        let det = rotation.determinant();
-        if !det.is_finite() || det.abs() < 1e-12 {
-            return Err(Error::ParseError(format!(
-                "{}: line {}: the 3x3 block is singular (determinant {det}), \
-                 so it is not a rotation",
-                path.display(),
-                line_no
-            )));
-        }
-
-        // Non-singular is not the same as being a rotation. `2 * I`, a
-        // reflection, and a 1e6-scaled block all have a perfectly good
-        // determinant, and `Pose::new` runs them through
-        // `from_rotation_matrix_unchecked`, which silently re-orthonormalises
-        // them into some *other* rotation: `2 * I` came back as
-        // `diag(1.75, 1.75, 1.75)`. Every KITTI trajectory metric computed from
-        // such a pose is then wrong with no error anywhere. `Pose::try_new`
-        // checks both `det == +1` and orthonormality, which together reject
-        // scale, shear and reflection.
-        let translation = Vector3::new(m[3], m[7], m[11]);
-        let pose = Pose::try_new(rotation, translation).map_err(|why| {
-            Error::ParseError(format!(
-                "{}: line {}: the 3x3 block is not a proper rotation (det {det}): {why}",
-                path.display(),
-                line_no
-            ))
-        })?;
-        poses.push(pose);
+        poses.push(pose_from_rows(parse_array(fields, &ctx)?, &ctx)?);
     }
 
     Ok(poses)
@@ -152,6 +123,36 @@ pub fn read_times<P: AsRef<Path>>(path: P) -> Result<Vec<f64>> {
 mod tests {
     use super::*;
     use crate::datasets::test_util::TempDir;
+    use nalgebra::Matrix3;
+
+    /// What `ofstream << value` writes by default. A quarter of all rotations
+    /// written like this were refused as "not orthonormal".
+    #[test]
+    fn kitti_read_poses_accepts_six_digits() {
+        let dir = TempDir::new("kitti_poses_digits");
+        let truth: Vec<_> = (0..200)
+            .map(|i| {
+                let a = f64::from(i);
+                nalgebra::Rotation3::from_euler_angles(1.3 * a, 0.7 * a, 2.1 * a)
+            })
+            .collect();
+        let text: String = truth
+            .iter()
+            .map(|r| {
+                let rows: Vec<_> = (r.matrix().row_iter())
+                    .map(|v| format!("{:.6} {:.6} {:.6} 1.5", v[0], v[1], v[2]))
+                    .collect();
+                rows.join(" ") + "\n"
+            })
+            .collect();
+
+        let poses = read_poses(dir.write("poses.txt", &text)).expect("six digits");
+        for (pose, r) in poses.iter().zip(&truth) {
+            let error = pose.rotation_matrix() - r.matrix();
+            assert!(error.amax() < 1e-6, "{error}");
+            assert_eq!(pose.translation, Vector3::repeat(1.5));
+        }
+    }
 
     #[test]
     fn kitti_read_poses_parses_row_major_r_t() {

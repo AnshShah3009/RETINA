@@ -1,19 +1,25 @@
 //! `cv_native.stereo`: depth from two cameras (cv-calib3d).
 
 use cv_calib3d::{
-    DisparityMap, SgmMatcher, StereoCalibrationResult, StereoMatcherCtx, StereoRectifyOptions,
+    CameraUncertainty, DisparityMap, ExtendedCalibrationOptions, FisheyeCalibrationOptions,
+    RigCalibration, RigCamera, SgmMatcher, StereoCalibrationResult, StereoMatcherCtx,
+    StereoRectifyOptions,
 };
-use cv_core::{ExtendedDistortion, FisheyeDistortion, LensModel, Rect};
+use cv_core::{CameraIntrinsics, ExtendedDistortion, FisheyeDistortion, LensModel, Pose, Rect};
 use cv_slam::Lens;
+use nalgebra::{Matrix4, Point2};
 use numpy::{PyArray1, PyArray2, PyArray3};
 use pyo3::prelude::*;
 
-use crate::calib::{read_boards, read_camera, read_images, same_points};
+use crate::calib::{
+    coefficient_count, read_boards, read_camera, read_coefficients, read_images, same_points,
+};
 use crate::errors::Error;
 use crate::functions;
 use crate::helpers::{
     Gray, array_nd, array1, array2, image_size, lens as read_lens, matrix, matrix_to_py,
-    pose as read_pose, read, require, run, size as checked_size,
+    points_or_nan, pose as read_pose, poses_to_py, positive, read, require, run, same_length,
+    size as checked_size, value_error,
 };
 use crate::runtime::runner_if;
 
@@ -35,6 +41,63 @@ fn lens(name: &str, coefficients: Option<&Bound<'_, PyAny>>, fisheye: bool) -> P
         Some(c) => read_lens(name, c, fisheye),
         None if fisheye => Ok(FisheyeDistortion::none().into()),
         None => Ok(ExtendedDistortion::none().into()),
+    }
+}
+
+/// Which coefficients of a perspective lens to fit.
+struct Choice {
+    rational: bool,
+    thin_prism: bool,
+    tilted: bool,
+    /// Those that stay as they are.
+    kept: [bool; 14],
+}
+
+impl Choice {
+    /// `None` if the caller chose nothing.
+    fn new(
+        rational: bool,
+        thin_prism: bool,
+        tilted: bool,
+        fix_coefficients: &[String],
+    ) -> PyResult<Option<Self>> {
+        let any = rational || thin_prism || tilted || !fix_coefficients.is_empty();
+        let kept = read_coefficients(fix_coefficients)?;
+        Ok(any.then_some(Self {
+            rational,
+            thin_prism,
+            tilted,
+            kept,
+        }))
+    }
+
+    /// Number of coefficients of the chosen model.
+    fn count(&self) -> usize {
+        coefficient_count(self.rational, self.thin_prism, self.tilted)
+    }
+
+    /// Improves a known camera. A coefficient that is 0 stays 0, unless its
+    /// part of the model was chosen.
+    fn improve(
+        &self,
+        k: CameraIntrinsics,
+        lens: &ExtendedDistortion,
+    ) -> ExtendedCalibrationOptions {
+        let c = lens.coefficients();
+        let chosen = |i: usize| match i {
+            0..5 => false,
+            5..8 => self.rational,
+            8..12 => self.thin_prism,
+            _ => self.tilted,
+        };
+        ExtendedCalibrationOptions {
+            rational: true,
+            thin_prism: true,
+            tilted: true,
+            initial: Some((k, *lens)),
+            fix_coefficients: std::array::from_fn(|i| self.kept[i] || (c[i] == 0.0 && !chosen(i))),
+            ..Default::default()
+        }
     }
 }
 
@@ -63,7 +126,12 @@ macro_rules! with_lenses {
 ///     left_dist_coeffs, right_dist_coeffs: float64 in OpenCV's order. None is no lens.
 ///     fisheye: the coefficients are the four of OpenCV's `fisheye` model.
 ///     refine_cameras: also improve both cameras, such that all points fit best. A
-///         coefficient that is 0 stays 0. Needs 3 views; otherwise one is enough.
+///         coefficient that is 0 stays 0, unless its model is asked for next. Needs 3 views;
+///         otherwise one is enough.
+///     rational, thin_prism, tilted: with `refine_cameras` also fit k4 to k6, s1 to s4, or the
+///         tilt of the sensor, whatever they were. Not for fisheye lenses.
+///     fix_coefficients: names of coefficients that `refine_cameras` keeps as they are, see
+///         `calib.calibrate_camera`. Not for fisheye lenses.
 ///
 /// Returns:
 ///     (pose, error, (left_camera_matrix, left_dist_coeffs), (right_camera_matrix,
@@ -85,8 +153,11 @@ macro_rules! with_lenses {
 #[pyfunction]
 #[pyo3(signature = (
     object_points, left_points, right_points, left_camera_matrix, left_dist_coeffs,
-    right_camera_matrix, right_dist_coeffs, fisheye=false, refine_cameras=false
-))]
+    right_camera_matrix, right_dist_coeffs, fisheye=false, refine_cameras=false, rational=false,
+    thin_prism=false, tilted=false, fix_coefficients=vec![]
+), text_signature = "(object_points, left_points, right_points, left_camera_matrix, \
+    left_dist_coeffs, right_camera_matrix, right_dist_coeffs, fisheye=False, \
+    refine_cameras=False, rational=False, thin_prism=False, tilted=False, fix_coefficients=())")]
 #[allow(clippy::too_many_arguments)]
 fn calibrate_stereo<'py>(
     py: Python<'py>,
@@ -99,11 +170,22 @@ fn calibrate_stereo<'py>(
     right_dist_coeffs: Option<&Bound<'py, PyAny>>,
     fisheye: bool,
     refine_cameras: bool,
+    rational: bool,
+    thin_prism: bool,
+    tilted: bool,
+    fix_coefficients: Vec<String>,
 ) -> PyResult<(Matrix<'py>, f64, Lenses<'py>, Lenses<'py>)> {
     let left_k = read_camera("left_camera_matrix", left_camera_matrix, (0, 0))?;
     let right_k = read_camera("right_camera_matrix", right_camera_matrix, (0, 0))?;
     let left_lens = lens("left_dist_coeffs", left_dist_coeffs, fisheye)?;
     let right_lens = lens("right_dist_coeffs", right_dist_coeffs, fisheye)?;
+    let choice = Choice::new(rational, thin_prism, tilted, &fix_coefficients)?;
+    if choice.is_some() && (fisheye || !refine_cameras) {
+        return Err(value_error(
+            "refine_cameras",
+            "a choice of coefficients needs refine_cameras=True and fisheye=False",
+        ));
+    }
     let least = if refine_cameras { 3 } else { 1 };
     let left = read_images("left_points", left_points, least)?;
     let right = read_images("right_points", right_points, least)?;
@@ -123,7 +205,22 @@ fn calibrate_stereo<'py>(
         Some(c) => c.len(),
         None => Ok(if fisheye { 4 } else { 5 }),
     };
-    let lengths = (length(left_dist_coeffs)?, length(right_dist_coeffs)?);
+    let mut lengths = (length(left_dist_coeffs)?, length(right_dist_coeffs)?);
+    if let (Lens::Perspective(l), Lens::Perspective(r), Some(choice)) =
+        (&left_lens, &right_lens, &choice)
+    {
+        let options = [choice.improve(left_k, l), choice.improve(right_k, r)];
+        let result = run(py, "calibrate_stereo", || {
+            let sizes = [(0, 0); 2]; // Only an estimate of the cameras would need them.
+            let options = [&options[0], &options[1]];
+            Ok::<_, Error>(cv_calib3d::stereo_calibrate_extended(
+                &boards, &left, &right, sizes, options,
+            )?)
+        })?;
+        let least = choice.count();
+        lengths = (lengths.0.max(least), lengths.1.max(least));
+        return result_to_py(py, &result, lengths);
+    }
     with_lenses!(&left_lens, &right_lens, (l, r) => {
         let result = run(py, "calibrate_stereo", || {
             let result = cv_calib3d::stereo_calibrate_lens(
@@ -152,6 +249,302 @@ fn result_to_py<'py, L: LensModel>(
         result.rms_reprojection_error,
         camera(&result.left, left)?,
         camera(&result.right, right)?,
+    ))
+}
+
+/// Camera matrix and coefficients.
+type KnownCamera<'py> = (Bound<'py, PyAny>, Option<Bound<'py, PyAny>>);
+/// Poses, error, cameras, boards, errors by view, uncertainties.
+type CameraRig<'py> = (
+    Bound<'py, PyArray3<f64>>,
+    f64,
+    Vec<Lenses<'py>>,
+    Bound<'py, PyArray3<f64>>,
+    Matrix<'py>,
+    Vec<Uncertainty<'py>>,
+);
+type Uncertainty<'py> = (
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Matrix<'py>,
+);
+
+/// Find any number of cameras that are fixed to each other from views of a flat pattern,
+/// `cv2.calibrateMultiview`.
+///
+/// Not every camera has to see every view. It is enough that common views link any two cameras,
+/// if need be through others in between. Each camera is calibrated alone, unless it is known,
+/// then poses and cameras are fitted to all points at once. OpenCV fits only the poses in this
+/// last step.
+///
+/// Args:
+///     object_points: the pattern in its own frame, (N, 3) float32 or float64 with z = 0: one
+///         array for all views, or a sequence with one for each view.
+///     image_points: for each camera a sequence with the pixels of each view, (N, 2) float32 or
+///         float64. None is a view in which the camera did not see the pattern, and a row of
+///         NaN a point that it did not see.
+///     sizes: (width, height) of the images of each camera. Only needed without `cameras`.
+///     cameras: the (camera_matrix, dist_coeffs) of each camera, for example from
+///         `calib.calibrate_camera`, where dist_coeffs may be None. If given, one common view is
+///         enough. Otherwise each camera needs 3 views, better 10 or more.
+///     fisheye: the cameras have OpenCV's `fisheye` model: one bool for all or one for each.
+///     refine_cameras: also improve `cameras`. A coefficient that is 0 stays 0, unless its model
+///         is asked for next.
+///     rational, thin_prism, tilted: also fit k4 to k6, s1 to s4, or the tilt of the sensor.
+///     fix_coefficients: names of coefficients to keep as they are, 0 without `cameras`, see
+///         `calib.calibrate_camera`. Keeping k3 is safer with few views. These four are for the
+///         cameras that are not `fisheye`, and with `cameras` they need `refine_cameras`.
+///     outlier_scale: an error of this many pixels counts half, and larger ones less, so that
+///         wrong corners do little harm. A few times the usual error is a good choice. None
+///         counts all points the same.
+///
+/// Returns:
+///     (poses, error, cameras, board_poses, view_errors, uncertainty): the transforms from the
+///     first camera to each, (C, 4, 4) float64, with the unit of `object_points`; the root mean
+///     square of the distances between seen and projected points, in pixels; a list with the
+///     (camera_matrix, dist_coeffs) of each camera; the transforms from the pattern to the first
+///     camera, (V, 4, 4) float64, NaN where no camera saw enough of it; the error of each camera
+///     in each view, (C, V) float64, NaN where it did not see the pattern; and for each camera
+///     the standard deviations of fx, fy, cx, cy and of the coefficients, and the (6, 6)
+///     covariance of its pose, first of a rotation vector in the frame of the camera, then of
+///     the translation. They are 0 for what was fixed and inf for what the views do not tell.
+///
+/// Example:
+///     >>> import numpy as np
+///     >>> from cv_native import calib, stereo
+///     >>> K = np.array([[500.0, 0, 320], [0, 500, 240], [0, 0, 1]])
+///     >>> board, view, rig = calib.chessboard_points((9, 6), 0.05), np.eye(4), np.eye(4)
+///     >>> view[:3, 3], rig[0, 3] = [-0.2, -0.1, 0.6], -0.12  # each 12 cm from the one before
+///     >>> see = lambda pose: calib.project_points(board, pose @ view, K)
+///     >>> images = [[see(np.eye(4)), None], [see(rig), see(np.eye(4))], [None, see(rig)]]
+///     >>> poses, error, *rest = stereo.calibrate_cameras(board, images, cameras=[(K, None)] * 3)
+///     >>> bool(np.allclose(poses[2], rig @ rig, atol=1e-6))
+///     True
+#[pyfunction]
+#[pyo3(signature = (
+    object_points, image_points, sizes=None, cameras=None, fisheye=None, refine_cameras=false,
+    rational=false, thin_prism=false, tilted=false, fix_coefficients=vec![], outlier_scale=None
+), text_signature = "(object_points, image_points, sizes=None, cameras=None, fisheye=None, \
+    refine_cameras=False, rational=False, thin_prism=False, tilted=False, fix_coefficients=(), \
+    outlier_scale=None)")]
+#[allow(clippy::too_many_arguments)]
+fn calibrate_cameras<'py>(
+    py: Python<'py>,
+    object_points: &Bound<'py, PyAny>,
+    image_points: &Bound<'py, PyAny>,
+    sizes: Option<Vec<(u32, u32)>>,
+    cameras: Option<Vec<KnownCamera<'py>>>,
+    fisheye: Option<&Bound<'py, PyAny>>,
+    refine_cameras: bool,
+    rational: bool,
+    thin_prism: bool,
+    tilted: bool,
+    fix_coefficients: Vec<String>,
+    outlier_scale: Option<f64>,
+) -> PyResult<CameraRig<'py>> {
+    let images = read_sightings(image_points)?;
+    let count = images.len();
+    let views = images[0].len();
+    let fisheye = one_or_each("fisheye", fisheye, count)?;
+    let choice = Choice::new(rational, thin_prism, tilted, &fix_coefficients)?;
+    if choice.is_some() && !fisheye.contains(&false) {
+        return Err(value_error(
+            "fisheye",
+            "a choice of coefficients needs a camera that is not fisheye",
+        ));
+    }
+    if choice.is_some() && cameras.is_some() && !refine_cameras {
+        return Err(value_error(
+            "refine_cameras",
+            "a choice of coefficients for known cameras needs refine_cameras=True",
+        ));
+    }
+    let cameras: Vec<(RigCamera, usize)> = match (cameras, sizes) {
+        (Some(cameras), _) => {
+            same_length("cameras", cameras.len(), count)?;
+            let cameras = cameras.iter().zip(&fisheye).enumerate();
+            cameras
+                .map(|(i, (camera, &fisheye))| {
+                    let choice = choice.as_ref();
+                    known_camera(
+                        &format!("cameras[{i}]"),
+                        camera,
+                        fisheye,
+                        refine_cameras,
+                        choice,
+                    )
+                })
+                .collect::<PyResult<_>>()?
+        }
+        (None, None) => {
+            return Err(value_error("sizes", "expected sizes or cameras, got None"));
+        }
+        (None, Some(sizes)) => {
+            same_length("sizes", sizes.len(), count)?;
+            let cameras = sizes.into_iter().zip(&fisheye);
+            cameras
+                .map(|(size, &fisheye)| unknown_camera(size, fisheye, choice.as_ref()))
+                .collect::<PyResult<_>>()?
+        }
+    };
+    if let Some(scale) = outlier_scale {
+        positive("outlier_scale", scale)?;
+    }
+    let boards = read_boards(object_points, views)?;
+    for (i, images) in images.iter().enumerate() {
+        for (j, (image, board)) in images.iter().zip(&boards).enumerate() {
+            if !image.is_empty() {
+                let name = format!("image_points[{i}][{j}]");
+                same_length(&name, image.len(), board.len())?;
+            }
+        }
+    }
+    let (cameras, lengths): (Vec<_>, Vec<_>) = cameras.into_iter().unzip();
+    let rig = run(py, "calibrate_cameras", || {
+        let rig = cv_calib3d::calibrate_cameras(&boards, &images, &cameras, outlier_scale)?;
+        Ok::<_, Error>(rig)
+    })?;
+    rig_to_py(py, &rig, &lengths)
+}
+
+/// What every camera saw in every view, empty for None.
+fn read_sightings(points: &Bound<'_, PyAny>) -> PyResult<Vec<Vec<Vec<Point2<f64>>>>> {
+    let mut cameras: Vec<Vec<Vec<Point2<f64>>>> = Vec::new();
+    for (i, views) in points.try_iter()?.enumerate() {
+        let read = |(j, image): (usize, PyResult<Bound<'_, PyAny>>)| {
+            let image = image?;
+            if image.is_none() {
+                return Ok(Vec::new());
+            }
+            points_or_nan(&format!("image_points[{i}][{j}]"), &image)
+        };
+        let camera = views?.try_iter()?.enumerate().map(read);
+        let camera = camera.collect::<PyResult<Vec<_>>>()?;
+        let expected = cameras.first().map_or(camera.len(), Vec::len);
+        let name = format!("image_points[{i}]");
+        let views = format!("{} views like the first camera", expected);
+        require(&name, camera.len(), camera.len() == expected, &views)?;
+        require(&name, 0, !camera.is_empty(), "at least 1 view")?;
+        cameras.push(camera);
+    }
+    require("image_points", 0, !cameras.is_empty(), "at least 1 camera")?;
+    Ok(cameras)
+}
+
+/// One flag for all cameras or one for each. None is False.
+fn one_or_each(name: &str, flag: Option<&Bound<'_, PyAny>>, count: usize) -> PyResult<Vec<bool>> {
+    let Some(flag) = flag else {
+        return Ok(vec![false; count]);
+    };
+    if let Ok(flag) = flag.extract::<bool>() {
+        return Ok(vec![flag; count]);
+    }
+    let flags: Vec<bool> = flag.extract()?;
+    same_length(name, flags.len(), count)?;
+    Ok(flags)
+}
+
+/// A camera that was calibrated before, and how many coefficients to return.
+fn known_camera(
+    name: &str,
+    (k, coefficients): &KnownCamera<'_>,
+    fisheye: bool,
+    refine: bool,
+    choice: Option<&Choice>,
+) -> PyResult<(RigCamera, usize)> {
+    let intrinsics = read_camera(name, k, (0, 0))?;
+    let lens = lens(name, coefficients.as_ref(), fisheye)?;
+    let given = coefficients.as_ref().map(PyAnyMethods::len).transpose()?;
+    let length = given.unwrap_or(if fisheye { 4 } else { 5 });
+    if let (Lens::Perspective(lens), Some(choice)) = (&lens, choice) {
+        let camera = RigCamera::Perspective {
+            image_size: (0, 0), // Only an estimate of the camera would need it.
+            options: choice.improve(intrinsics, lens),
+        };
+        return Ok((camera, length.max(choice.count())));
+    }
+    let camera = RigCamera::Known {
+        intrinsics,
+        lens,
+        refine,
+    };
+    Ok((camera, length))
+}
+
+/// A camera to calibrate, and how many coefficients its lens has.
+fn unknown_camera(
+    size: (u32, u32),
+    fisheye: bool,
+    choice: Option<&Choice>,
+) -> PyResult<(RigCamera, usize)> {
+    let image_size = checked_size("sizes", size)?;
+    if fisheye {
+        let options = FisheyeCalibrationOptions::default();
+        return Ok((
+            RigCamera::Fisheye {
+                image_size,
+                options,
+            },
+            4,
+        ));
+    }
+    let options = choice.map_or_else(ExtendedCalibrationOptions::default, |choice| {
+        ExtendedCalibrationOptions {
+            rational: choice.rational,
+            thin_prism: choice.thin_prism,
+            tilted: choice.tilted,
+            fix_coefficients: choice.kept,
+            ..Default::default()
+        }
+    });
+    let camera = RigCamera::Perspective {
+        image_size,
+        options,
+    };
+    Ok((camera, choice.map_or(5, Choice::count)))
+}
+
+fn rig_to_py<'py>(
+    py: Python<'py>,
+    rig: &RigCalibration,
+    lengths: &[usize],
+) -> PyResult<CameraRig<'py>> {
+    let camera = |(camera, &n): (&cv_calib3d::CalibratedCamera, &usize)| {
+        let lens = match &camera.lens {
+            Lens::Perspective(lens) => lens.coefficients()[..n].to_vec(),
+            Lens::Fisheye(lens) => lens.coefficients()[..n].to_vec(),
+        };
+        let k = matrix_to_py(py, &camera.intrinsics.matrix())?;
+        PyResult::Ok((k, array1(py, lens)))
+    };
+    let uncertainty = |(camera, &n): (&cv_calib3d::CalibratedCamera, &usize)| {
+        let CameraUncertainty {
+            intrinsics,
+            lens,
+            pose,
+        } = &camera.uncertainty;
+        PyResult::Ok((
+            array1(py, intrinsics.to_vec()),
+            array1(py, lens[..n].to_vec()),
+            matrix_to_py(py, pose)?,
+        ))
+    };
+    let cameras = || rig.cameras.iter().zip(lengths);
+    let missing = Matrix4::repeat(f64::NAN);
+    let boards = rig.board_poses.iter();
+    let boards = boards.map(|pose| pose.as_ref().map_or(missing, Pose::matrix));
+    let errors = rig.view_errors.iter().flatten();
+    Ok((
+        poses_to_py(py, rig.cameras.iter().map(|camera| camera.pose.matrix()))?,
+        rig.rms_reprojection_error,
+        cameras().map(camera).collect::<PyResult<_>>()?,
+        poses_to_py(py, boards)?,
+        array2(
+            py,
+            errors.map(|error| error.unwrap_or(f64::NAN)).collect(),
+            rig.board_poses.len(),
+        )?,
+        cameras().map(uncertainty).collect::<PyResult<_>>()?,
     ))
 }
 
@@ -414,6 +807,7 @@ fn filter_speckles<'py>(
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     functions!(
         m,
+        calibrate_cameras,
         calibrate_stereo,
         rectify_stereo,
         disparity_sgm,

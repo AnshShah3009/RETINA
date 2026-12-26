@@ -5,14 +5,19 @@
 //! evaluated on. Each submodule documents the exact layout it consumes and
 //! cites the upstream source of that layout:
 //!
-//! * [`euroc`] — EuRoC MAV / ETH ASL `data.csv`, ground-truth state and camera
-//!   image index.
+//! * [`euroc`] — EuRoC MAV / ETH ASL `data.csv`, ground-truth state, camera
+//!   image index, IMU samples and `sensor.yaml`. The export of the TUM-VI
+//!   dataset has the same layout.
+//! * [`kalibr`] — camera chains and IMU noise written by Kalibr, which is how
+//!   TUM-VI ships its calibration.
 //! * [`tum`] — TUM RGB-D benchmark `rgb.txt` / `depth.txt` / `groundtruth.txt`
-//!   plus the standard greedy timestamp association.
+//!   plus the standard greedy timestamp association, and the exposure times of
+//!   the photometric TUM datasets.
 //! * [`kitti`] — KITTI odometry `poses.txt` (row-major 3x4 `[R|t]`) and
-//!   `times.txt`.
-//! * [`colmap`] — COLMAP model, text (`cameras.txt`, `images.txt`,
-//!   `points3D.txt`) and binary (`cameras.bin`, `images.bin`, `points3D.bin`).
+//!   `times.txt`, the calibration of every KITTI benchmark, and the GPS/IMU
+//!   records of the raw recordings.
+//! * [`colmap`] — COLMAP model, text and binary: cameras, images, points, and
+//!   the rigs and frames of COLMAP 3.12 and newer.
 //!
 //! Every loader validates the structure and numerics of its input and reports a
 //! descriptive [`cv_core::Error`] on malformed data. None of them panic on bad
@@ -24,8 +29,10 @@
 
 pub mod colmap;
 pub mod euroc;
+pub mod kalibr;
 pub mod kitti;
 pub mod tum;
+mod yaml;
 
 use crate::Result;
 
@@ -83,6 +90,63 @@ pub(crate) fn unit_quaternion_from_wxyz(
     Ok(nalgebra::UnitQuaternion::from_quaternion(
         nalgebra::Quaternion::new(w / norm, x / norm, y / norm, z / norm),
     ))
+}
+
+/// The rotation closest to a row-major 3x3 block read from a file.
+///
+/// Files round the entries, many to six digits, so the block is a rotation only
+/// up to about 2e-6. Up to 1e-5 is taken as rounding and removed; scale, shear
+/// and reflection are errors.
+pub(crate) fn rotation_from_rows(m: [f64; 9], ctx: &str) -> Result<nalgebra::UnitQuaternion<f64>> {
+    const TOLERANCE: f64 = 1e-5;
+    let r = nalgebra::Matrix3::from_row_slice(&m);
+    let det = r.determinant();
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return Err(cv_core::Error::ParseError(format!(
+            "{ctx}: the 3x3 block is singular (determinant {det}), so it is not a rotation"
+        )));
+    }
+    let deviation = (r * r.transpose() - nalgebra::Matrix3::identity()).amax();
+    if (det - 1.0).abs() > TOLERANCE || deviation > TOLERANCE {
+        return Err(cv_core::Error::ParseError(format!(
+            "{ctx}: the 3x3 block is not a proper rotation: determinant {det}, \
+             rows off orthonormal by {deviation:.1e}"
+        )));
+    }
+    // One Newton step towards the orthogonal polar factor. The error is squared,
+    // so 1e-5 becomes 1e-10, and a second step takes that below rounding.
+    let step = |r: nalgebra::Matrix3<f64>| 1.5 * r - 0.5 * r * r.transpose() * r;
+    let r = nalgebra::Rotation3::from_matrix_unchecked(step(step(r)));
+    Ok(nalgebra::UnitQuaternion::new_normalize(
+        nalgebra::UnitQuaternion::from_rotation_matrix(&r).into_inner(),
+    ))
+}
+
+/// Parse exactly `N` tokens as finite numbers.
+pub(crate) fn parse_array<'a, const N: usize>(
+    fields: impl IntoIterator<Item = &'a str>,
+    ctx: &str,
+) -> Result<[f64; N]> {
+    let values = fields
+        .into_iter()
+        .map(|field| parse_f64(field, ctx))
+        .collect::<Result<Vec<_>>>()?;
+    <[f64; N]>::try_from(values).map_err(|v| {
+        cv_core::Error::ParseError(format!("{ctx}: expected {N} numbers, found {}", v.len()))
+    })
+}
+
+/// The lines of a text file that hold data, with a location for error messages.
+/// Blank lines and comments with `#` are left out.
+pub(crate) fn data_lines<'a>(
+    text: &'a str,
+    path: &'a std::path::Path,
+) -> impl Iterator<Item = (String, &'a str)> {
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| (i + 1, line.trim()))
+        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
+        .map(move |(n, line)| (format!("{}: line {n}", path.display()), line))
 }
 
 /// Test-only helpers shared by the per-format unit tests.

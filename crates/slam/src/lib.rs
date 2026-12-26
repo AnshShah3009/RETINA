@@ -19,7 +19,7 @@ pub use types::{KeyFrame, Lens, MapPoint, WorldMap};
 
 use crate::tracking::Tracker;
 use cv_core::{CameraIntrinsics, Pose, Tensor, storage::CpuStorage};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, RwLock, RwLockReadGuard, Weak};
 
 /// Frames without a pose after which [`Slam`] starts another part of the map: a third
 /// of a second. A blurred turn is over by then.
@@ -67,13 +67,38 @@ pub struct Place {
 /// moves when the map is adjusted, and takes the frame along.
 struct FramePlace {
     keyframe: Weak<RwLock<KeyFrame>>,
-    /// Keyframe camera to frame camera.
+    /// Keyframe camera to frame camera, in the unit of length that the map had around
+    /// the keyframe when that was made, see [`KeyFrame::scale`].
     from_keyframe: Pose,
 }
 
-fn keyframe_pose(keyframe: &RwLock<KeyFrame>) -> Pose {
-    let keyframe = keyframe.read().unwrap_or_else(|e| e.into_inner());
-    local_map::keyframe_world_to_camera(&keyframe.pose)
+impl FramePlace {
+    fn new(keyframe: &Arc<RwLock<KeyFrame>>, world_to_camera: &Pose) -> Self {
+        let kf = read(keyframe);
+        let origin = local_map::keyframe_world_to_camera(&kf.pose);
+        let mut from_keyframe = world_to_camera.compose(&origin.inverse());
+        from_keyframe.translation /= kf.scale;
+        Self {
+            keyframe: Arc::downgrade(keyframe),
+            from_keyframe,
+        }
+    }
+
+    /// Where it is in the map as it is now, `None` if its keyframe is gone.
+    fn now(&self) -> Option<Place> {
+        let kf = self.keyframe.upgrade()?;
+        let kf = read(&kf);
+        let mut from_keyframe = self.from_keyframe;
+        from_keyframe.translation *= kf.scale;
+        Some(Place {
+            world_to_camera: from_keyframe.compose(&local_map::keyframe_world_to_camera(&kf.pose)),
+            part: kf.part,
+        })
+    }
+}
+
+fn read(keyframe: &RwLock<KeyFrame>) -> RwLockReadGuard<'_, KeyFrame> {
+    keyframe.read().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Slam {
@@ -103,17 +128,8 @@ impl Slam {
     /// better record of the path, and what trajectory benchmarks score. After the last
     /// frame, call [`Slam::finish`] first: a loop may still be closing.
     pub fn trajectory(&self) -> Vec<Option<Place>> {
-        let pose = |frame: &FramePlace| {
-            let keyframe = frame.keyframe.upgrade()?;
-            Some(Place {
-                world_to_camera: frame.from_keyframe.compose(&keyframe_pose(&keyframe)),
-                part: keyframe.read().unwrap_or_else(|e| e.into_inner()).part,
-            })
-        };
-        self.frames
-            .iter()
-            .map(|frame| frame.as_ref().and_then(pose))
-            .collect()
+        let place = |frame: &Option<FramePlace>| frame.as_ref().and_then(FramePlace::now);
+        self.frames.iter().map(place).collect()
     }
 
     /// Wait for the work in the background and take it over into the map. Without it,
@@ -145,10 +161,7 @@ impl Slam {
         let tracked = tracked.map(|tracked| self.close_loop(tracked));
         let place = tracked.as_ref().ok().and_then(|(pose, _)| {
             let keyframe = self.map.keyframes.last()?;
-            Some(FramePlace {
-                keyframe: Arc::downgrade(keyframe),
-                from_keyframe: pose.compose(&keyframe_pose(keyframe).inverse()),
-            })
+            Some(FramePlace::new(keyframe, pose))
         });
         self.frames.push(place);
         // Clear pooled buffers to avoid accumulation

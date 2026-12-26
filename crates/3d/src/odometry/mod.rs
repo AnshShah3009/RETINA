@@ -8,6 +8,7 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 
 use cv_hal::compute::ComputeDevice;
+use cv_hal::gpu::GpuContext;
 use cv_runtime::orchestrator::RuntimeRunner;
 
 /// RGBD Odometry result
@@ -85,50 +86,13 @@ pub fn compute_rgbd_odometry_ctx(
     let source_depth = &*missing_as_zero(source_depth);
     let target_depth = &*missing_as_zero(target_depth);
 
-    // Multi-scale pyramid
-    let transformation = Matrix4::identity();
+    // The kernel solves point-to-plane and reads no colour, so Intensity and Hybrid
+    // stay on the CPU.
+    let gpu = match group.device() {
+        Ok(ComputeDevice::Gpu(gpu)) if geometric_gpu_kernel_applies(method) => Some(gpu),
+        _ => None,
+    };
 
-    // GPU path. The kernel drops both colour buffers and solves point-to-plane,
-    // so Intensity and Hybrid — the methods that read colour — stay on the CPU
-    // implementation below. A successful GPU call used to return before `method`
-    // was consulted, and those two variants then reported a geometric pose.
-    if geometric_gpu_kernel_applies(method)
-        && let Ok(ComputeDevice::Gpu(gpu)) = group.device()
-    {
-        let intrinsics_array = [intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy];
-
-        // Convert color to u32 for HAL if provided
-        let src_color_u32 = source_color.map(|c| {
-            c.iter()
-                .map(|v| (v.x as u32) | ((v.y as u32) << 8) | ((v.z as u32) << 16))
-                .collect::<Vec<_>>()
-        });
-        let dst_color_u32 = target_color.map(|c| {
-            c.iter()
-                .map(|v| (v.x as u32) | ((v.y as u32) << 8) | ((v.z as u32) << 16))
-                .collect::<Vec<_>>()
-        });
-
-        if let Ok((transform, fitness, rmse)) = cv_hal::gpu_kernels::odometry_gpu::compute_odometry(
-            gpu,
-            source_depth,
-            target_depth,
-            src_color_u32.as_deref(),
-            dst_color_u32.as_deref(),
-            &intrinsics_array,
-            width as u32,
-            height as u32,
-            &transformation,
-        ) {
-            return Some(OdometryResult {
-                transformation: transform,
-                fitness,
-                inlier_rmse: rmse,
-            });
-        }
-    }
-
-    // CPU Fallback (Rayon)
     // Multi-scale pyramid
     let scales = vec![0.125, 0.25, 0.5, 1.0];
     let mut transformation = Matrix4::identity();
@@ -160,15 +124,27 @@ pub fn compute_rgbd_odometry_ctx(
 
         // Compute odometry at this scale
         let scale_result = match method {
-            OdometryMethod::PointToPlane => compute_point_to_plane_ctx(
-                &source_scaled,
-                &target_scaled,
-                &scaled_intrinsics,
-                scaled_width,
-                scaled_height,
-                &transformation,
-                group,
-            ),
+            OdometryMethod::PointToPlane => gpu
+                .and_then(|gpu| {
+                    compute_point_to_plane_gpu(
+                        gpu,
+                        &source_scaled,
+                        &target_scaled,
+                        &scaled_intrinsics,
+                        &transformation,
+                    )
+                })
+                .or_else(|| {
+                    compute_point_to_plane_ctx(
+                        &source_scaled,
+                        &target_scaled,
+                        &scaled_intrinsics,
+                        scaled_width,
+                        scaled_height,
+                        &transformation,
+                        group,
+                    )
+                }),
             OdometryMethod::Intensity => compute_intensity(
                 &source_scaled,
                 &target_scaled,
@@ -243,6 +219,40 @@ pub fn compute_rgbd_odometry_ctx(
     })
 }
 
+/// One scale of [`compute_point_to_plane_ctx`] on the GPU, or `None` if it has too
+/// few points or the GPU fails.
+fn compute_point_to_plane_gpu(
+    gpu: &GpuContext,
+    source_depth: &[f32],
+    target_depth: &[f32],
+    k: &crate::tsdf::CameraIntrinsics,
+    init_transform: &Matrix4<f32>,
+) -> Option<OdometryResult> {
+    // The kernel cannot tell that a slice is shorter than the frame.
+    let pixels = k.width as usize * k.height as usize;
+    if pixels == 0 || source_depth.len() < pixels || target_depth.len() < pixels {
+        return None;
+    }
+    let (transformation, fitness, inlier_rmse) =
+        cv_hal::gpu_kernels::odometry_gpu::compute_odometry(
+            gpu,
+            source_depth,
+            target_depth,
+            None,
+            None,
+            &[k.fx, k.fy, k.cx, k.cy],
+            k.width,
+            k.height,
+            init_transform,
+        )
+        .ok()?;
+    Some(OdometryResult {
+        transformation,
+        fitness,
+        inlier_rmse,
+    })
+}
+
 /// Point-to-plane odometry (6-DOF: translation + rotation)
 fn compute_point_to_plane_ctx(
     source_depth: &[f32],
@@ -293,16 +303,10 @@ fn compute_point_to_plane_ctx(
                         let target_point = transformation.transform_point(&source_point);
 
                         // Project to target image
-                        let tu = (target_point.x * intrinsics.fx / target_point.z + intrinsics.cx)
-                            as i32;
-                        let tv = (target_point.y * intrinsics.fy / target_point.z + intrinsics.cy)
-                            as i32;
-
-                        if tu < 0 || tu >= width as i32 || tv < 0 || tv >= height as i32 {
+                        let Some(tidx) = nearest_pixel(&target_point, intrinsics, width, height)
+                        else {
                             continue;
-                        }
-
-                        let tidx = (tv as usize) * width + (tu as usize);
+                        };
                         let target_vertex = target_vertices[tidx];
                         let target_normal = target_normals[tidx];
 
@@ -411,13 +415,9 @@ fn compute_fitness_rmse(
                     let y = (v as f32 - intrinsics.cy) * depth / intrinsics.fy;
                     let tp = transformation.transform_point(&Point3::new(x, y, depth));
 
-                    let tu = (tp.x * intrinsics.fx / tp.z + intrinsics.cx) as i32;
-                    let tv = (tp.y * intrinsics.fy / tp.z + intrinsics.cy) as i32;
-
-                    if tu < 0 || tu >= width as i32 || tv < 0 || tv >= height as i32 {
+                    let Some(tidx) = nearest_pixel(&tp, intrinsics, width, height) else {
                         continue;
-                    }
-                    let tidx = tv as usize * width + tu as usize;
+                    };
                     if target_vertices[tidx].z <= 0.0 || target_normals[tidx].norm_squared() < 1e-6
                     {
                         continue;
@@ -486,9 +486,31 @@ pub(crate) fn exponential_map_se3(delta: &Vector6<f32>) -> Matrix4<f32> {
     transform
 }
 
+/// Index of the pixel that a point in the camera frame falls on, if it is in
+/// front of the camera and in the image.
+///
+/// Pixel `u` is backprojected through its integer coordinate, so the pixel is
+/// the rounded projection. Cutting the fraction off instead sent a point that
+/// has not moved to its left or upper neighbour whenever rounding left it at
+/// `u - 1e-6`, and all others half a pixel that way on average.
+fn nearest_pixel(
+    p: &Point3<f32>,
+    intrinsics: &crate::tsdf::CameraIntrinsics,
+    width: usize,
+    height: usize,
+) -> Option<usize> {
+    if p.z.is_nan() || p.z <= 0.0 {
+        return None;
+    }
+    let u = (p.x * intrinsics.fx / p.z + intrinsics.cx).round();
+    let v = (p.y * intrinsics.fy / p.z + intrinsics.cy).round();
+    let inside = u >= 0.0 && v >= 0.0 && u < width as f32 && v < height as f32;
+    inside.then(|| v as usize * width + u as usize)
+}
+
 /// Luminance of an RGB triple, the photometric signal direct alignment uses.
 fn luminance(c: &Vector3<u8>) -> f32 {
-    0.299 * c.x as f32 + 0.589 * c.y as f32 + 0.114 * c.z as f32
+    0.299 * c.x as f32 + 0.587 * c.y as f32 + 0.114 * c.z as f32
 }
 
 /// Bilinear sample of a single-channel image at floating coordinates;
@@ -798,10 +820,7 @@ fn compute_hybrid(
                 let mut contributed = false;
 
                 // Geometric row: point-to-plane against the target maps.
-                let tu = (tp.x * intrinsics.fx / tp.z + intrinsics.cx) as i32;
-                let tv = (tp.y * intrinsics.fy / tp.z + intrinsics.cy) as i32;
-                if tu >= 0 && tu < width as i32 && tv >= 0 && tv < height as i32 {
-                    let tidx = (tv as usize) * width + (tu as usize);
+                if let Some(tidx) = nearest_pixel(&tp, intrinsics, width, height) {
                     let (tvert, tnorm) = (target_vertices[tidx], target_normals[tidx]);
                     if tvert.z > 0.0 && tnorm.norm_squared() > 1e-6 {
                         let residual = (tp - tvert).dot(&tnorm);
@@ -1081,11 +1100,7 @@ fn evaluate_odometry_ctx(
                     let point = Point3::new(x, y, z);
 
                     let transformed = transformation.transform_point(&point);
-                    let tu = (transformed.x * intrinsics.fx / transformed.z + intrinsics.cx) as i32;
-                    let tv = (transformed.y * intrinsics.fy / transformed.z + intrinsics.cy) as i32;
-
-                    if tu >= 0 && tu < width as i32 && tv >= 0 && tv < height as i32 {
-                        let tidx = (tv as usize) * width + (tu as usize);
+                    if let Some(tidx) = nearest_pixel(&transformed, intrinsics, width, height) {
                         let Some(&target_z) = target_depth.get(tidx) else {
                             continue;
                         };
@@ -1138,6 +1153,12 @@ mod tests {
         let input: Vec<f32> = (0..16).map(|i| i as f32).collect();
         let out = downsample_depth(&input, 4, 4, 0.5);
         assert_eq!(out, vec![0.0, 2.0, 8.0, 10.0]);
+    }
+
+    /// The weights of BT.601 add up to 1; green was 0.589 instead of 0.587.
+    #[test]
+    fn white_has_full_luminance() {
+        assert!((luminance(&Vector3::repeat(255)) - 255.0).abs() < 1e-3);
     }
 
     #[test]

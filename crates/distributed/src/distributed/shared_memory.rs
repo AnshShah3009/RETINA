@@ -1,10 +1,11 @@
-use super::LoadCoordinator;
+use super::{LoadCoordinator, process};
 use cv_hal::DeviceId;
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 // --- Layout constants ---
 
@@ -24,10 +25,10 @@ const SLOT_REGION_OFFSET: usize = DEVICE_REGION_OFFSET + MAX_DEVICES * DEVICE_ST
 
 const SHM_MAGIC: u32 = 0x52455449; // "RETI"
 /// Bumped to 4 when `ProcessSlot` gained its per-device `load_count` array,
-/// and to 5 when it gained `owner_token`: the slot layout changed, so a
-/// region written by an older process must be re-initialized instead of being
-/// reinterpreted.
-const SHM_VERSION: u32 = 5;
+/// to 5 when it gained `owner_token`, and to 6 when it gained `start_time` and
+/// `pid_namespace`: the slot layout changed, so a region written by an older
+/// process must be re-initialized instead of being reinterpreted.
+const SHM_VERSION: u32 = 6;
 
 // --- Slot states ---
 
@@ -38,6 +39,10 @@ const SLOT_RELEASING: u32 = 3;
 
 /// Heartbeat staleness threshold (5 seconds in nanoseconds).
 const STALE_THRESHOLD_NS: u64 = 5_000_000_000;
+
+/// Longest single wait on the epoch. The kernel refuses a timeout whose seconds
+/// do not fit its signed type, and the caller of a wait checks its own deadline.
+const LONGEST_WAIT: Duration = Duration::from_secs(3600);
 
 // --- Shared memory structures ---
 
@@ -61,8 +66,7 @@ struct ShmHeaderV3 {
     num_slots: AtomicU32,
     num_devices: AtomicU32,
     epoch: AtomicU32,
-    refcount: AtomicU32,
-    _pad: [u8; 40],
+    _pad: [u8; 44],
 }
 
 /// Per-device state (128 bytes, cache-line aligned).
@@ -87,15 +91,16 @@ struct DeviceState {
 /// # Safety
 ///
 /// See [`ShmHeaderV3`]: this type is reinterpreted over a shared `mmap` region, so
-/// every field touched concurrently (across threads or processes) MUST be an `Atomic*`,
-/// and `_pad` is written once before publication and never mutated afterwards.
+/// every field touched concurrently (across threads or processes) MUST be an `Atomic*`.
 #[repr(C, align(64))]
 struct ProcessSlot {
     state: AtomicU32,
     pid: AtomicU32,
     generation: AtomicU64,
     heartbeat_ns: AtomicU64,
-    start_time_ms: AtomicU64,
+    /// See [`process::start_time`]: tells the owner from a later process with
+    /// the same PID.
+    start_time: AtomicU64,
     device_mask: AtomicU64,
     /// Random per-process token of the owner (see [`process_token`]). A slot
     /// is ours only if both `pid` and `owner_token` match: the PID alone is
@@ -110,7 +115,8 @@ struct ProcessSlot {
     /// `compute_budget_pct` (which `reserve_device` owns) so that publishing a
     /// load cannot overwrite a compute budget and vice versa.
     load_count: [AtomicU32; MAX_DEVICES],
-    _pad: [u8; 4],
+    /// See [`process::pid_namespace`]: where `pid` and `start_time` mean anything.
+    pid_namespace: AtomicU32,
 }
 
 // Compile-time size checks
@@ -162,6 +168,13 @@ unsafe impl Send for ShmMap {}
 unsafe impl Sync for ShmMap {}
 
 impl ShmMap {
+    /// Map the region file.
+    fn open(file: &std::fs::File) -> io::Result<Self> {
+        // SAFETY: the file is a regular file that nobody shortens; every
+        // process touches the mapping through atomics only (see above).
+        Self::new(unsafe { memmap2::MmapOptions::new().map_mut(file)? })
+    }
+
     fn new(mut mmap: memmap2::MmapMut) -> io::Result<Self> {
         let len = mmap.len();
         if len < SHM_TOTAL_SIZE {
@@ -248,8 +261,12 @@ pub struct ShmCoordinator {
     /// different, newer region).
     file: std::fs::File,
     slot_index: usize,
+    /// See [`HeldSlot::generation`].
+    generation: u64,
+    /// `None` only while dropping.
+    held: Option<Arc<HeldSlot>>,
     pid: u32,
-    path: std::path::PathBuf,
+    path: PathBuf,
     heartbeat_stop: Arc<AtomicU32>,
     heartbeat_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -270,38 +287,150 @@ fn process_token() -> u64 {
     })
 }
 
-/// Per-process reference counts keyed by `(shm path, slot_index)`.
+/// A slot that this process has taken.
 ///
 /// `acquire_slot` shares a single slot between all coordinators of the same PID,
-/// so dropping one of them must not release VRAM the others still hold. Only the
-/// last coordinator for a slot runs `cleanup`.
-fn slot_refcounts() -> &'static Mutex<HashMap<(std::path::PathBuf, usize), Arc<AtomicUsize>>> {
-    static REFS: OnceLock<Mutex<HashMap<(std::path::PathBuf, usize), Arc<AtomicUsize>>>> =
-        OnceLock::new();
-    REFS.get_or_init(|| Mutex::new(HashMap::new()))
+/// so dropping one of them must not release VRAM the others still hold. Each has
+/// an `Arc` of the slot, and the one with the last `Arc` releases it.
+struct HeldSlot {
+    index: usize,
+    /// [`ProcessSlot::generation`] when it was taken. The same process may lose
+    /// a slot and take it again, and then holds it through another `HeldSlot`.
+    generation: u64,
+    path: PathBuf,
+    /// The region file and the process that took the slot, for the exit handler.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    file: std::fs::File,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pid: u32,
+}
+
+/// The slots of this process, by region file and slot index. After a fork, those
+/// of the parent are in here too, until the child takes the same slot.
+type HeldSlots = Mutex<HashMap<(PathBuf, usize), Weak<HeldSlot>>>;
+
+fn held_slots() -> &'static HeldSlots {
+    static HELD: OnceLock<HeldSlots> = OnceLock::new();
+    HELD.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// How long the exit of the process may take to release its slots.
+#[cfg(unix)]
+const EXIT_PATIENCE: Duration = Duration::from_secs(2);
+
+/// Have the slots that are still held released when the process exits.
+///
+/// A coordinator in a static, like the one of the scheduler, is never dropped.
+/// Without this every such process looked like a crashed one when it ended, and
+/// kept its slot and its reservations until somebody reaped it.
+fn release_held_slots_at_exit() {
+    #[cfg(unix)]
+    {
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| {
+            // SAFETY: the handler is a function that lives as long as the
+            // program and does not unwind.
+            if unsafe { libc::atexit(release_slots_at_exit) } != 0 {
+                tracing::warn!("cannot register an exit handler for the shared memory region");
+            }
+        });
+    }
+}
+
+/// Gives up when something does not end in time: whoever attaches next reaps
+/// what is left, as this process does not run any more then.
+#[cfg(unix)]
+extern "C" fn release_slots_at_exit() {
+    let deadline = Instant::now() + EXIT_PATIENCE;
+    let retry = |attempt: &mut dyn FnMut() -> bool| {
+        while !attempt() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    };
+    // In a forked child, a thread that is gone may have held this mutex.
+    let mut held = HashMap::new();
+    if !retry(&mut || match held_slots().try_lock() {
+        Ok(mut slots) => {
+            held = std::mem::take(&mut *slots);
+            true
+        }
+        Err(_) => false,
+    }) {
+        return;
+    }
+    for held in held.into_values().filter_map(|slot| slot.upgrade()) {
+        // A forked child shares the open file with its parent, so it would give
+        // back the lock that the parent may have now.
+        if held.pid != std::process::id() {
+            continue;
+        }
+        let HeldSlot {
+            index,
+            generation,
+            path,
+            file,
+            ..
+        } = &*held;
+        let Ok(mmap) = ShmMap::open(file) else {
+            continue;
+        };
+        let mut lock = None;
+        if retry(&mut || {
+            lock = RegionLock::try_acquire(file).ok();
+            lock.is_some()
+        }) {
+            ShmCoordinator::release_slot(&mmap, *index, *generation);
+            ShmCoordinator::unlink_if_unused(&mmap, file, path);
+        }
+    }
 }
 
 /// Exclusive advisory `flock` on the region file, released on drop.
 ///
-/// Serializes every change to whether the region file is live: header
-/// initialization and refcount increment in `new`, refcount decrement and
-/// unlink in `Drop`.
+/// Serializes every change to whether the region file is live: initialization
+/// and taking a slot in `new`, releasing the slot and unlinking in `Drop` and at
+/// the exit of the process.
+///
+/// `flock` does not exclude two threads that use the same open file, as the
+/// heartbeat thread and its coordinator do, so a mutex does that.
 struct RegionLock<'a> {
     #[cfg_attr(not(unix), allow(dead_code))]
     file: &'a std::fs::File,
+    _process: std::sync::MutexGuard<'static, ()>,
 }
+
+static REGION_MUTEX: Mutex<()> = Mutex::new(());
 
 impl<'a> RegionLock<'a> {
     fn acquire(file: &'a std::fs::File) -> io::Result<Self> {
+        let _process = REGION_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            // SAFETY: `flock` on a valid, open file descriptor we own.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+        Self::flock(file, libc::LOCK_EX)?;
+        Ok(Self { file, _process })
+    }
+
+    /// Like [`Self::acquire`], but fails while somebody else has the lock.
+    #[cfg(unix)]
+    fn try_acquire(file: &'a std::fs::File) -> io::Result<Self> {
+        let _process = REGION_MUTEX
+            .try_lock()
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        Self::flock(file, libc::LOCK_EX | libc::LOCK_NB)?;
+        Ok(Self { file, _process })
+    }
+
+    #[cfg(unix)]
+    fn flock(file: &std::fs::File, operation: libc::c_int) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `flock` on a valid, open file descriptor we own.
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
+            return Err(io::Error::last_os_error());
         }
-        Ok(Self { file })
+        Ok(())
     }
 }
 
@@ -318,7 +447,7 @@ impl Drop for RegionLock<'_> {
 
 /// Whether `path` still names the file `file` has open (same device and
 /// inode). `false` once the path has been unlinked or replaced.
-fn path_names_file(file: &std::fs::File, path: &std::path::Path) -> io::Result<bool> {
+fn path_names_file(file: &std::fs::File, path: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -362,7 +491,7 @@ impl ShmCoordinator {
 
     /// One attach attempt. `Ok(None)` means the opened file was unlinked by a
     /// detaching process before we got the lock: the caller re-opens the path.
-    fn try_attach(path: &std::path::Path, size: usize) -> io::Result<Option<Self>> {
+    fn try_attach(path: &Path, size: usize) -> io::Result<Option<Self>> {
         // Open (or create) WITHOUT truncating: another process may already
         // hold a live mapping of this region. Initialization is serialized
         // with an advisory flock so concurrent starters re-validate the
@@ -381,7 +510,7 @@ impl ShmCoordinator {
         let lock = RegionLock::acquire(&file)?;
 
         // Between our `open` and the lock, the last attached process may have
-        // dropped the refcount to 0 and unlinked the file. Attaching to that
+        // released its slot and unlinked the file. Attaching to that
         // orphaned inode would leave us on a region nobody else can find
         // while the next starter creates a fresh one at the same path - two
         // regions handing out the same VRAM. Re-open instead.
@@ -394,9 +523,7 @@ impl ShmCoordinator {
             file.set_len(size as u64)?;
         }
 
-        // SAFETY: the file is a regular file we keep open; other processes
-        // only touch the mapping through atomics (see `ShmMap`).
-        let mmap = ShmMap::new(unsafe { memmap2::MmapOptions::new().map_mut(&file)? })?;
+        let mmap = ShmMap::open(&file)?;
 
         let needs_init = too_small || {
             let hdr = Self::header_ptr(&mmap);
@@ -418,37 +545,132 @@ impl ShmCoordinator {
                 .num_devices
                 .store(MAX_DEVICES as u32, Ordering::Release);
             header.epoch.store(0, Ordering::Release);
-            header.refcount.store(0, Ordering::Release);
+        } else if !Self::reap_all_ended(&mmap) {
+            // What is left belongs to nobody, for example the size of a device
+            // that the last user, which has crashed, had set.
+            Self::reset_devices(&mmap);
         }
 
         let pid = std::process::id();
-        let slot_index = Self::acquire_slot(&mmap, pid, process_token())?;
+        let held_file = file.try_clone()?;
+        let (slot_index, is_shared) = Self::acquire_slot(&mmap, pid, process_token())?;
+        let generation = Self::slot_ptr(&mmap, slot_index)
+            .map_or(0, |slot| slot.generation.load(Ordering::Relaxed));
 
-        // Increment the region refcount BEFORE releasing the lock: `Drop`
-        // decrements and unlinks under the same lock, so it can never see a
-        // count that misses us (it used to, when this ran after unlocking).
-        Self::header_ptr(&mmap)
-            .refcount
-            .fetch_add(1, Ordering::AcqRel);
+        // BEFORE releasing the lock: `Drop` gives up its share and releases the
+        // slot under the same lock, so it can never release the slot that we
+        // have just joined.
+        let held = {
+            let mut slots = held_slots().lock().unwrap_or_else(|e| e.into_inner());
+            slots.retain(|_, slot| slot.strong_count() > 0);
+            let known = slots.entry((path.to_path_buf(), slot_index)).or_default();
+            // An entry for a slot that was free is that of a region that used to
+            // have this path, of a slot that was lost, or of the parent process.
+            match known.upgrade().filter(|_| is_shared) {
+                Some(held) => held,
+                None => {
+                    let held = Arc::new(HeldSlot {
+                        index: slot_index,
+                        generation,
+                        path: path.to_path_buf(),
+                        file: held_file,
+                        pid,
+                    });
+                    *known = Arc::downgrade(&held);
+                    held
+                }
+            }
+        };
         drop(lock);
-
-        // Register this coordinator against its slot's per-process refcount.
-        {
-            let mut refs = slot_refcounts().lock().unwrap_or_else(|e| e.into_inner());
-            refs.entry((path.to_path_buf(), slot_index))
-                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-                .fetch_add(1, Ordering::SeqCst);
-        }
+        release_held_slots_at_exit();
 
         Ok(Some(Self {
             mmap,
             file,
             slot_index,
+            generation,
+            held: Some(held),
             pid,
             path: path.to_path_buf(),
             heartbeat_stop: Arc::new(AtomicU32::new(0)),
             heartbeat_thread: std::sync::Mutex::new(None),
         }))
+    }
+
+    /// Free the slots of processes that have ended and return whether any slot
+    /// is still in use.
+    ///
+    /// The caller holds the region lock.
+    fn reap_all_ended(mmap: &ShmMap) -> bool {
+        let namespace = process::pid_namespace();
+        let mut in_use = false;
+        for i in 0..MAX_SLOTS {
+            let Some(slot) = Self::slot_ptr(mmap, i) else {
+                continue;
+            };
+            // Slots are only taken under the region lock, so whoever was
+            // taking this one has ended half-way.
+            let _ = slot.state.compare_exchange(
+                SLOT_ACQUIRING,
+                SLOT_EMPTY,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+            if Self::owner_has_ended(slot, namespace) {
+                Self::free_slot(mmap, i);
+            }
+            in_use |= slot.state.load(Ordering::Acquire) == SLOT_ACTIVE;
+        }
+        in_use
+    }
+
+    /// Forget the devices of a region that nobody uses, and the slots that
+    /// somebody ended in the middle of releasing.
+    ///
+    /// The caller holds the region lock.
+    fn reset_devices(mmap: &ShmMap) {
+        for dev in (0..MAX_DEVICES).filter_map(|i| Self::device_ptr(mmap, i)) {
+            dev.total_memory_mb.store(0, Ordering::Release);
+            dev.used_memory_mb.store(0, Ordering::Release);
+            dev.owner_mask.store(0, Ordering::Release);
+        }
+        for slot in (0..MAX_SLOTS).filter_map(|i| Self::slot_ptr(mmap, i)) {
+            slot.state.store(SLOT_EMPTY, Ordering::Release);
+        }
+    }
+
+    /// Release the slot of this process and everything reserved through it.
+    /// Does nothing if the slot is not, or no longer, the one that was taken
+    /// with `generation`, or in a child that was forked from its owner.
+    fn release_slot(mmap: &ShmMap, i: usize, generation: u64) {
+        if Self::slot_ptr(mmap, i).is_some_and(|slot| {
+            Self::is_own_slot(slot) && slot.generation.load(Ordering::Relaxed) == generation
+        }) {
+            Self::free_slot(mmap, i);
+        }
+    }
+
+    /// Whether this process holds `slot`.
+    ///
+    /// That takes both PID and token: a slot with our PID but another token
+    /// belongs to a process in another PID namespace, or to a dead process whose
+    /// PID we inherited. A forked child has the token of its parent.
+    fn is_own_slot(slot: &ProcessSlot) -> bool {
+        slot.state.load(Ordering::Acquire) == SLOT_ACTIVE
+            && slot.pid.load(Ordering::Relaxed) == std::process::id()
+            && slot.owner_token.load(Ordering::Relaxed) == process_token()
+    }
+
+    /// Remove the region file if no process uses the region any more.
+    ///
+    /// The caller holds the region lock, which `new` holds while it validates
+    /// the file and takes a slot. Without it a starter could open the path, we
+    /// unlink, and the starter would attach to the orphaned inode while the
+    /// next one created a fresh region.
+    fn unlink_if_unused(mmap: &ShmMap, file: &std::fs::File, path: &Path) {
+        if !Self::reap_all_ended(mmap) && path_names_file(file, path).unwrap_or(false) {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     // --- Pointer helpers ---
@@ -489,6 +711,24 @@ impl ShmCoordinator {
         Self::slot_ptr(&self.mmap, self.slot_index).expect("own slot index must be valid")
     }
 
+    /// The slot to write to. An error if it was released, or was taken from this
+    /// process because it looked ended to another container.
+    ///
+    /// A forked child that goes on with the coordinator of its parent uses the
+    /// slot of the parent, so the PID is not compared.
+    fn held_slot(&self) -> io::Result<&ProcessSlot> {
+        let slot = self.my_slot();
+        if slot.state.load(Ordering::Acquire) == SLOT_ACTIVE
+            && slot.owner_token.load(Ordering::Relaxed) == process_token()
+            && slot.generation.load(Ordering::Relaxed) == self.generation
+        {
+            return Ok(slot);
+        }
+        Err(io::Error::other(
+            "This process has lost its slot in the shared memory region",
+        ))
+    }
+
     /// Owner bit for `slot_index` in the 64-bit `owner_mask`.
     ///
     /// There are `MAX_SLOTS` (128) slots but only 64 mask bits, so slots >= 64
@@ -518,8 +758,8 @@ impl ShmCoordinator {
         // Wake ALL waiters: FUTEX_WAKE with val=1 wakes exactly one waiter and
         // the kernel does not cascade. With N processes contending for VRAM on
         // the same device, wake-one leaves N-1 waiters sleeping until timeout.
-        // The double-checked condition in wait_for_device_memory prevents any
-        // thundering-herd thrash.
+        // Each waiter looks at the device again and goes back to sleep if it is
+        // still too full.
         unsafe {
             libc::syscall(
                 libc::SYS_futex,
@@ -540,25 +780,21 @@ impl ShmCoordinator {
 
     // --- Slot acquisition (lock-free CAS state machine) ---
 
-    fn acquire_slot(mmap: &ShmMap, pid: u32, token: u64) -> io::Result<usize> {
+    /// Return the index of the slot and whether this process had it already.
+    ///
+    /// The caller holds the region lock.
+    fn acquire_slot(mmap: &ShmMap, pid: u32, token: u64) -> io::Result<(usize, bool)> {
         let now_ns = ShmCoordinator::monotonic_ns();
-        let now_ms = Self::current_timestamp_ms();
 
         // First pass: share the slot another coordinator of THIS process
-        // already holds. Ownership is (pid, token), never the PID alone: a
-        // slot with our PID but another token belongs to a process in another
-        // PID namespace, or to a dead process whose PID we inherited.
+        // already holds.
         for i in 0..MAX_SLOTS {
             let slot =
                 Self::slot_ptr(mmap, i).ok_or_else(|| io::Error::other("Invalid slot offset"))?;
-            let state = slot.state.load(Ordering::Acquire);
-            if state == SLOT_ACTIVE
-                && slot.pid.load(Ordering::Relaxed) == pid
-                && slot.owner_token.load(Ordering::Relaxed) == token
-            {
+            if Self::is_own_slot(slot) {
                 // Refresh heartbeat
                 slot.heartbeat_ns.store(now_ns, Ordering::Release);
-                return Ok(i);
+                return Ok((i, true));
             }
         }
 
@@ -584,7 +820,10 @@ impl ShmCoordinator {
                 slot.pid.store(pid, Ordering::Relaxed);
                 slot.owner_token.store(token, Ordering::Relaxed);
                 slot.heartbeat_ns.store(now_ns, Ordering::Relaxed);
-                slot.start_time_ms.store(now_ms, Ordering::Relaxed);
+                slot.start_time
+                    .store(process::start_time(), Ordering::Relaxed);
+                slot.pid_namespace
+                    .store(process::pid_namespace(), Ordering::Relaxed);
                 slot.device_mask.store(0, Ordering::Relaxed);
                 for j in 0..MAX_DEVICES {
                     slot.memory_budget_mb[j].store(0, Ordering::Relaxed);
@@ -595,7 +834,7 @@ impl ShmCoordinator {
 
                 // Transition to ACTIVE
                 slot.state.store(SLOT_ACTIVE, Ordering::Release);
-                return Ok(i);
+                return Ok((i, false));
             }
         }
 
@@ -623,6 +862,8 @@ impl ShmCoordinator {
                 format!("Invalid device index: {}", device_idx),
             )
         })?;
+
+        let slot = self.held_slot()?;
 
         let total = dev.total_memory_mb.load(Ordering::Acquire);
         if total == 0 {
@@ -674,7 +915,6 @@ impl ShmCoordinator {
         dev.owner_mask.fetch_or(bit, Ordering::AcqRel);
 
         // Accumulate our slot's per-device budget
-        let slot = self.my_slot();
         slot.memory_budget_mb[idx].fetch_add(memory_mb, Ordering::AcqRel);
         slot.compute_budget_pct[idx].fetch_add(compute_pct, Ordering::AcqRel);
         slot.device_mask.fetch_or(1u64 << idx, Ordering::AcqRel);
@@ -696,7 +936,7 @@ impl ShmCoordinator {
 
         // Take the amount out of our slot first, so that two releases racing
         // for the same megabytes cannot both subtract them from the device.
-        let slot = self.my_slot();
+        let slot = self.held_slot()?;
         let budget = &slot.memory_budget_mb[idx];
         let mut held = budget.load(Ordering::Acquire);
         let released = loop {
@@ -742,7 +982,7 @@ impl ShmCoordinator {
             )
         })?;
 
-        let slot = self.my_slot();
+        let slot = self.held_slot()?;
         // Atomically swap out the budget to avoid a TOCTOU race:
         // if another thread in the same process calls reserve_device() between
         // the load and store(0), the newly-added budget would be silently lost.
@@ -771,7 +1011,7 @@ impl ShmCoordinator {
 
     /// Join an affinity group. Processes in the same group prefer co-placement on the same device.
     pub fn join_group(&self, group_id: u32) -> io::Result<()> {
-        let slot = self.my_slot();
+        let slot = self.held_slot()?;
         slot.affinity_group.store(group_id, Ordering::Release);
         self.bump_epoch();
         Ok(())
@@ -834,9 +1074,10 @@ impl ShmCoordinator {
                 }
             }
 
-            // Pick the peer device with the most peers, if it has enough free memory
+            // Pick the peer device with the most peers, if it has enough free
+            // memory; of several, the one with the lowest index.
             let mut candidates: Vec<_> = peer_device_counts.into_iter().collect();
-            candidates.sort_by(|a, b| b.1.cmp(&a.1));
+            candidates.sort_by_key(|&(device, peers)| (std::cmp::Reverse(peers), device));
             for (dev_idx, _) in candidates {
                 if let Some(dev) = Self::device_ptr(&self.mmap, dev_idx as usize) {
                     let total = dev.total_memory_mb.load(Ordering::Acquire);
@@ -902,6 +1143,8 @@ impl ShmCoordinator {
     /// so it wakes up instantly as soon as any process releases memory, with 0% CPU overhead.
     ///
     /// Returns `Ok(())` when memory is available, or `Err(TimedOut)` on timeout.
+    /// A device smaller than `needed_mb` is `Err(OutOfMemory)` at once, as no
+    /// release can help.
     pub fn wait_for_device_memory(
         &self,
         device_idx: u8,
@@ -917,13 +1160,22 @@ impl ShmCoordinator {
         })?;
 
         let header = Self::header_ptr(&self.mmap);
-        let start = std::time::Instant::now();
+        let start = Instant::now();
 
         loop {
+            // Read before the device, so that a change after our look at it
+            // ends the wait at once.
+            let last_epoch = header.epoch.load(Ordering::Acquire);
             let used = dev.used_memory_mb.load(Ordering::Acquire);
             let total = dev.total_memory_mb.load(Ordering::Acquire);
             if total > 0 && total.saturating_sub(used) >= needed_mb {
                 return Ok(());
+            }
+            if total > 0 && needed_mb > total {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!("Device {device_idx} has {total}MB, {needed_mb}MB can never be free"),
+                ));
             }
 
             let elapsed = start.elapsed();
@@ -937,16 +1189,8 @@ impl ShmCoordinator {
                 ));
             }
 
-            let last_epoch = header.epoch.load(Ordering::Acquire);
-
-            // Double check condition before waiting to avoid missed-wakeups
-            let used = dev.used_memory_mb.load(Ordering::Acquire);
-            if total > 0 && total.saturating_sub(used) >= needed_mb {
-                return Ok(());
-            }
-
-            let remaining = timeout.saturating_sub(elapsed);
-            Self::wait_on_address(&header.epoch, last_epoch, Some(remaining));
+            let wait = (timeout - elapsed).min(LONGEST_WAIT);
+            Self::wait_on_address(&header.epoch, last_epoch, Some(wait));
         }
     }
 
@@ -977,7 +1221,7 @@ impl ShmCoordinator {
     #[cfg(not(target_os = "linux"))]
     fn wait_on_address(addr: &AtomicU32, expected: u32, timeout: Option<Duration>) {
         // atomic_wait has no timeout; poll so wait_for_device_memory can expire on macOS/BSD.
-        let deadline = timeout.map(|d| std::time::Instant::now() + d);
+        let deadline = timeout.map(|d| Instant::now() + d);
         loop {
             if addr.load(Ordering::Acquire) != expected {
                 return;
@@ -988,7 +1232,7 @@ impl ShmCoordinator {
                     return;
                 }
                 Some(dl) => {
-                    let now = std::time::Instant::now();
+                    let now = Instant::now();
                     if now >= dl {
                         return;
                     }
@@ -1002,52 +1246,79 @@ impl ShmCoordinator {
 
     /// Send heartbeat. Overwrites `heartbeat_ns` with the current monotonic timestamp.
     pub fn send_heartbeat(&self) -> io::Result<()> {
-        let slot = self.my_slot();
+        let slot = self.held_slot()?;
         slot.heartbeat_ns
             .store(ShmCoordinator::monotonic_ns(), Ordering::Release);
         Ok(())
     }
 
-    /// Scan all slots and reap stale entries (heartbeat > 5s and process dead).
+    /// Scan all slots and reap stale entries (heartbeat > 5s and process ended).
+    /// A process of another container cannot be looked up; it counts as ended
+    /// when its heartbeat is stale.
     /// Releases their device reservations atomically.
     pub fn reap_dead(&self) {
-        let now = ShmCoordinator::monotonic_ns();
-        for i in 0..MAX_SLOTS {
-            if i != self.slot_index {
-                Self::try_reap_slot(&self.mmap, i, now);
-            }
+        Self::reap_stale(&self.mmap, &self.file, self.slot_index);
+    }
+
+    /// Free the slots, except `own`, that are stale (no heartbeat, or one older
+    /// than `STALE_THRESHOLD_NS`) and whose processes have ended. Shared by
+    /// [`reap_dead`] and the heartbeat thread so the two cannot drift apart again
+    /// (the thread's copy also wrapped `used_memory_mb`).
+    ///
+    /// [`reap_dead`]: Self::reap_dead
+    fn reap_stale(mmap: &ShmMap, file: &std::fs::File, own: usize) {
+        let namespace = process::pid_namespace();
+        // The heartbeat first: it costs nothing, the rest is system calls.
+        let can_go = |i: usize| {
+            i != own
+                && Self::slot_ptr(mmap, i).is_some_and(|slot| {
+                    Self::is_stale(slot) && Self::owner_has_ended(slot, namespace)
+                })
+        };
+        if !(0..MAX_SLOTS).any(can_go) {
+            return;
+        }
+        // Under the lock, so that nobody frees such a slot and takes it again
+        // between our look at its owner and our freeing it.
+        let Ok(_lock) = RegionLock::acquire(file) else {
+            return;
+        };
+        for i in (0..MAX_SLOTS).filter(|&i| can_go(i)) {
+            Self::free_slot(mmap, i);
         }
     }
 
-    /// Reap slot `i` if it is ACTIVE, stale (no heartbeat, or one older than
-    /// `STALE_THRESHOLD_NS`) and its process is dead: release its device
-    /// reservations, clear it and mark it EMPTY. Shared by [`reap_dead`] and
-    /// the heartbeat thread so the two cannot drift apart again (the thread's
-    /// copy also wrapped `used_memory_mb`).
-    ///
-    /// [`reap_dead`]: Self::reap_dead
-    fn try_reap_slot(mmap: &ShmMap, i: usize, now: u64) -> bool {
-        let Some(slot) = Self::slot_ptr(mmap, i) else {
-            return false;
-        };
+    /// Whether `slot` has no heartbeat, or one older than `STALE_THRESHOLD_NS`.
+    fn is_stale(slot: &ProcessSlot) -> bool {
+        // The clock after the heartbeat: one that comes in between would be
+        // later than `now`, and the slot of a running process look stale.
+        let hb = slot.heartbeat_ns.load(Ordering::Acquire);
+        let now = Self::monotonic_ns();
+        let is_fresh = hb > 0 && now >= hb && (now - hb) < STALE_THRESHOLD_NS;
+        !is_fresh
+    }
 
+    /// Whether `slot` is ACTIVE and its process does not run any more.
+    /// `namespace` is the [`process::pid_namespace`] of this process.
+    fn owner_has_ended(slot: &ProcessSlot, namespace: u32) -> bool {
         if slot.state.load(Ordering::Acquire) != SLOT_ACTIVE {
             return false;
         }
-
-        let hb = slot.heartbeat_ns.load(Ordering::Acquire);
-        // A slot is stale if:
-        //   - heartbeat was never sent (hb == 0), OR
-        //   - heartbeat is older than STALE_THRESHOLD_NS
-        // A slot is fresh (skip it) only if hb > 0 and recent.
-        let is_fresh = hb > 0 && now >= hb && (now - hb) < STALE_THRESHOLD_NS;
-        if is_fresh {
-            return false;
+        if slot.pid_namespace.load(Ordering::Relaxed) != namespace {
+            return Self::is_stale(slot);
         }
+        !process::is_running(
+            slot.pid.load(Ordering::Relaxed),
+            slot.start_time.load(Ordering::Relaxed),
+        )
+    }
 
-        if Self::is_process_alive(slot.pid.load(Ordering::Relaxed)) {
-            return false;
-        }
+    /// Release the device reservations of slot `i`, clear it and mark it EMPTY,
+    /// unless it is not ACTIVE. If several try, one succeeds.
+    fn free_slot(mmap: &ShmMap, i: usize) {
+        let Some(slot) = Self::slot_ptr(mmap, i) else {
+            return;
+        };
 
         // CAS ACTIVE -> RELEASING (single winner)
         if slot
@@ -1060,7 +1331,7 @@ impl ShmCoordinator {
             )
             .is_err()
         {
-            return false;
+            return;
         }
 
         // Release all device reservations for this slot. Saturating, like
@@ -1068,9 +1339,7 @@ impl ShmCoordinator {
         // `used_memory_mb` near u32::MAX and the device full forever.
         for d in 0..MAX_DEVICES {
             let budget = slot.memory_budget_mb[d].swap(0, Ordering::AcqRel);
-            if budget > 0
-                && let Some(dev) = Self::device_ptr(mmap, d)
-            {
+            if let Some(dev) = Self::device_ptr(mmap, d) {
                 saturating_sub_atomic(&dev.used_memory_mb, budget);
                 dev.owner_mask
                     .fetch_and(!Self::slot_bit(i), Ordering::AcqRel);
@@ -1084,13 +1353,13 @@ impl ShmCoordinator {
         slot.owner_token.store(0, Ordering::Relaxed);
         slot.device_mask.store(0, Ordering::Relaxed);
         slot.heartbeat_ns.store(0, Ordering::Relaxed);
-        slot.start_time_ms.store(0, Ordering::Relaxed);
+        slot.start_time.store(0, Ordering::Relaxed);
+        slot.pid_namespace.store(0, Ordering::Relaxed);
         slot.affinity_group.store(0, Ordering::Relaxed);
 
         // RELEASING -> EMPTY, and wake waiters blocked on VRAM availability.
         slot.state.store(SLOT_EMPTY, Ordering::Release);
         Self::bump_epoch_in(mmap);
-        true
     }
 
     /// Start a background thread that sends heartbeats every `interval` and reaps dead slots.
@@ -1109,7 +1378,6 @@ impl ShmCoordinator {
         // not a re-open of the path, which could reach a newer region).
         let file = self.file.try_clone().ok();
         let slot_index = self.slot_index;
-        let pid = self.pid;
 
         let thread_handle = std::thread::Builder::new()
             .name("shm-heartbeat".into())
@@ -1118,18 +1386,14 @@ impl ShmCoordinator {
                 let Some(file) = file else {
                     return;
                 };
-                // SAFETY: as in `try_attach`.
-                let mmap = match unsafe { memmap2::MmapOptions::new().map_mut(&file) }
-                    .and_then(ShmMap::new)
-                {
-                    Ok(m) => m,
-                    Err(_) => return,
+                let Ok(mmap) = ShmMap::open(&file) else {
+                    return;
                 };
 
                 while stop.load(Ordering::Relaxed) == 0 {
                     // Wait out the interval, or until `stop_heartbeat` unparks
                     // us. A park can also end early for no reason.
-                    let waiting = std::time::Instant::now();
+                    let waiting = Instant::now();
                     while stop.load(Ordering::Acquire) == 0 {
                         let left = interval.saturating_sub(waiting.elapsed());
                         if left.is_zero() {
@@ -1145,22 +1409,13 @@ impl ShmCoordinator {
                     // Send heartbeat for our slot
                     if let Some(slot) = Self::slot_ptr(&mmap, slot_index) {
                         // Only write if slot still belongs to us
-                        if slot.pid.load(Ordering::Relaxed) == pid
-                            && slot.owner_token.load(Ordering::Relaxed) == process_token()
-                            && slot.state.load(Ordering::Acquire) == SLOT_ACTIVE
-                        {
+                        if Self::is_own_slot(slot) {
                             slot.heartbeat_ns
                                 .store(ShmCoordinator::monotonic_ns(), Ordering::Release);
                         }
                     }
 
-                    // Reap dead slots
-                    let now = ShmCoordinator::monotonic_ns();
-                    for i in 0..MAX_SLOTS {
-                        if i != slot_index {
-                            Self::try_reap_slot(&mmap, i, now);
-                        }
-                    }
+                    Self::reap_stale(&mmap, &file, slot_index);
                 }
             })
             .expect("failed to spawn heartbeat thread");
@@ -1187,40 +1442,14 @@ impl ShmCoordinator {
 
     // --- Platform helpers ---
 
-    fn get_shm_path(name: &str) -> std::path::PathBuf {
+    fn get_shm_path(name: &str) -> PathBuf {
         #[cfg(target_os = "linux")]
         {
-            std::path::PathBuf::from(format!("/dev/shm/{}", name))
+            PathBuf::from(format!("/dev/shm/{}", name))
         }
         #[cfg(not(target_os = "linux"))]
         {
             std::env::temp_dir().join(format!("cv_runtime_{}", name))
-        }
-    }
-
-    fn is_process_alive(pid: u32) -> bool {
-        if pid == 0 {
-            return false;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            std::path::Path::new(&format!("/proc/{}", pid)).exists()
-        }
-        #[cfg(target_family = "unix")]
-        #[cfg(not(target_os = "linux"))]
-        {
-            // A pid read from shared memory is attacker-/corruption-controlled: a value
-            // above `i32::MAX` would wrap to a negative `i32`, and `kill(-n, 0)` probes
-            // process *group* n instead of failing. Reject non-representable pids.
-            let Ok(p) = i32::try_from(pid) else {
-                return false;
-            };
-            unsafe { libc::kill(p, 0) == 0 }
-        }
-        #[cfg(not(target_family = "unix"))]
-        {
-            let _ = pid;
-            true
         }
     }
 
@@ -1249,7 +1478,6 @@ impl ShmCoordinator {
         {
             // Fallback: use Instant elapsed from a fixed point
             use std::sync::OnceLock;
-            use std::time::Instant;
             static EPOCH: OnceLock<Instant> = OnceLock::new();
             let epoch = EPOCH.get_or_init(Instant::now);
             epoch.elapsed().as_nanos() as u64
@@ -1274,7 +1502,7 @@ impl ShmCoordinator {
 
 impl LoadCoordinator for ShmCoordinator {
     fn update_load(&self, device_load: &HashMap<DeviceId, usize>) -> io::Result<()> {
-        let slot = self.my_slot();
+        let slot = self.held_slot()?;
 
         // Publish the caller's map verbatim, device by device. The previous
         // implementation collapsed it to a single total, stored that total in
@@ -1344,11 +1572,12 @@ impl LoadCoordinator for ShmCoordinator {
 
             // Check staleness
             let hb = slot.heartbeat_ns.load(Ordering::Acquire);
-            if hb != 0 && now > hb && (now - hb) > STALE_THRESHOLD_NS * 6 {
-                // 30s equivalent
-                if !Self::is_process_alive(pid) {
-                    continue;
-                }
+            if hb != 0
+                && now > hb
+                && (now - hb) > STALE_THRESHOLD_NS * 6 // 30s equivalent
+                && Self::owner_has_ended(slot, process::pid_namespace())
+            {
+                continue;
             }
 
             // Sum every process's published per-device load. This is the same
@@ -1366,33 +1595,10 @@ impl LoadCoordinator for ShmCoordinator {
     }
 
     fn cleanup(&self) {
-        // Release all device reservations
-        for d in 0..MAX_DEVICES {
-            let _ = self.release_device(d as u8);
-        }
-
-        let slot = self.my_slot();
-        // CAS ACTIVE -> RELEASING -> EMPTY
-        if slot
-            .state
-            .compare_exchange(
-                SLOT_ACTIVE,
-                SLOT_RELEASING,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            slot.pid.store(0, Ordering::Relaxed);
-            slot.owner_token.store(0, Ordering::Relaxed);
-            slot.device_mask.store(0, Ordering::Relaxed);
-            slot.heartbeat_ns.store(0, Ordering::Relaxed);
-            slot.affinity_group.store(0, Ordering::Relaxed);
-            for d in 0..MAX_DEVICES {
-                slot.load_count[d].store(0, Ordering::Release);
-            }
-            slot.state.store(SLOT_EMPTY, Ordering::Release);
-        }
+        // Not without the lock if it can be had: a process that attaches may
+        // find the region unused in the middle of this and start it afresh.
+        let _lock = RegionLock::acquire(&self.file);
+        Self::release_slot(&self.mmap, self.slot_index, self.generation);
     }
 
     fn register(&self) -> io::Result<()> {
@@ -1443,49 +1649,25 @@ impl LoadCoordinator for ShmCoordinator {
 
 impl Drop for ShmCoordinator {
     fn drop(&mut self) {
+        // A forked child has a copy of the coordinator, but neither the slot
+        // nor the heartbeat thread, which it would wait for in vain.
+        if self.pid != std::process::id() {
+            return;
+        }
         self.stop_heartbeat();
 
-        // Only the last coordinator sharing this slot may release reservations
-        // and mark the slot EMPTY. Otherwise dropping one of several coordinators
-        // with the same PID (which share a slot) would free VRAM the others
-        // still hold.
-        let last = {
-            let key = (self.path.clone(), self.slot_index);
-            let mut refs = slot_refcounts().lock().unwrap_or_else(|e| e.into_inner());
-            match refs.get(&key).map(|rc| rc.fetch_sub(1, Ordering::AcqRel)) {
-                Some(prev) => {
-                    if prev <= 1 {
-                        refs.remove(&key);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                // No tracking entry (should not happen): clean up conservatively.
-                None => true,
-            }
-        };
-
-        if last {
-            self.cleanup();
-        }
-
-        // Decrement the region refcount and, if we were last, unlink the file -
-        // both under the lock `new` holds while it validates the file and
-        // increments. Without it a starter could open the path, then we drop
-        // 1 -> 0 and unlink, and the starter would attach to the orphaned
-        // inode while the next one created a fresh region. If locking fails
-        // we still decrement but leave the file in place (a stale file is
-        // re-validated by the next starter; an unlinked live one is not).
         let lock = RegionLock::acquire(&self.file);
-        let header = Self::header_ptr(&self.mmap);
-        if header.refcount.fetch_sub(1, Ordering::AcqRel) == 1
-            && lock.is_ok()
-            && path_names_file(&self.file, &self.path).unwrap_or(false)
-        {
-            let _ = std::fs::remove_file(&self.path);
+        // Only the last coordinator sharing this slot may release reservations
+        // and mark the slot EMPTY.
+        if self.held.take().and_then(Arc::into_inner).is_some() {
+            Self::release_slot(&self.mmap, self.slot_index, self.generation);
         }
-        drop(lock);
+
+        // If locking fails, leave the file in place: a stale file is
+        // re-validated by the next starter, an unlinked live one is not.
+        if lock.is_ok() {
+            Self::unlink_if_unused(&self.mmap, &self.file, &self.path);
+        }
     }
 }
 
@@ -1554,6 +1736,282 @@ mod tests {
         );
     }
 
+    /// Fill slot `i` as another process would, with 100 MB on device 0.
+    fn plant_slot(coord: &ShmCoordinator, i: usize, pid: u32, start_time: u64) {
+        let slot = ShmCoordinator::slot_ptr(&coord.mmap, i).unwrap();
+        slot.pid.store(pid, Ordering::Release);
+        slot.owner_token.store(1, Ordering::Release);
+        slot.start_time.store(start_time, Ordering::Release);
+        slot.pid_namespace
+            .store(process::pid_namespace(), Ordering::Release);
+        slot.heartbeat_ns.store(1, Ordering::Release); // long ago
+        slot.memory_budget_mb[0].store(100, Ordering::Release);
+        slot.state.store(SLOT_ACTIVE, Ordering::Release);
+        let dev = ShmCoordinator::device_ptr(&coord.mmap, 0).unwrap();
+        dev.used_memory_mb.fetch_add(100, Ordering::AcqRel);
+    }
+
+    #[test]
+    fn test_attach_when_ended_processes_hold_every_slot() {
+        let name = unique_name("all_slots_dead");
+        let first = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        first.init_device(0, 100_000).unwrap();
+        for i in 0..MAX_SLOTS {
+            plant_slot(&first, i, u32::MAX - 1, 1); // never a live PID
+        }
+        let second = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        assert_eq!(second.active_slot_count(), 1);
+        // Nobody was left, so the region is as good as new.
+        assert_eq!(second.device_memory_usage(), []);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_reap_when_another_process_has_the_pid_now() {
+        let name = unique_name("recycled_pid");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        coord.init_device(0, 1000).unwrap();
+        // This process stands for the one that has the PID now.
+        let (pid, start_time) = (std::process::id(), process::start_time());
+        plant_slot(&coord, 1, pid, start_time);
+        plant_slot(&coord, 2, pid, start_time - 1);
+        coord.reap_dead();
+        let state = |i| {
+            ShmCoordinator::slot_ptr(&coord.mmap, i)
+                .unwrap()
+                .state
+                .load(Ordering::Acquire)
+        };
+        assert_eq!((state(1), state(2)), (SLOT_ACTIVE, SLOT_EMPTY));
+        assert_eq!(coord.device_memory_usage(), [(0, 100, 1000)]);
+        ShmCoordinator::slot_ptr(&coord.mmap, 1)
+            .unwrap()
+            .state
+            .store(SLOT_EMPTY, Ordering::Release);
+    }
+
+    /// PIDs of another container mean nothing here: only the heartbeat counts.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_reap_in_another_pid_namespace() {
+        let name = unique_name("namespace");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        coord.init_device(0, 1000).unwrap();
+        for i in [1, 2] {
+            plant_slot(&coord, i, if i == 1 { 1 } else { u32::MAX - 1 }, 0);
+            let slot = ShmCoordinator::slot_ptr(&coord.mmap, i).unwrap();
+            slot.pid_namespace.store(1, Ordering::Release);
+        }
+        let slot = |i| ShmCoordinator::slot_ptr(&coord.mmap, i).unwrap();
+        slot(2)
+            .heartbeat_ns
+            .store(ShmCoordinator::monotonic_ns(), Ordering::Release);
+        // Attaching looks at every slot too, more eagerly.
+        drop(ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap());
+        coord.reap_dead();
+        assert_eq!(slot(1).state.load(Ordering::Acquire), SLOT_EMPTY);
+        assert_eq!(slot(2).state.load(Ordering::Acquire), SLOT_ACTIVE);
+        slot(2).state.store(SLOT_EMPTY, Ordering::Release);
+    }
+
+    /// The owner may send a heartbeat while we look, which is then newer than
+    /// any clock reading from before.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_a_busy_heartbeat_of_another_container_is_never_stale() {
+        let name = unique_name("busy_heartbeat");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        plant_slot(&coord, MAX_SLOTS - 1, 1, 0);
+        let slot = ShmCoordinator::slot_ptr(&coord.mmap, MAX_SLOTS - 1).unwrap();
+        let beat = || {
+            slot.heartbeat_ns
+                .store(ShmCoordinator::monotonic_ns(), Ordering::Release)
+        };
+        beat();
+        slot.pid_namespace.store(1, Ordering::Release);
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let state = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    beat();
+                }
+            });
+            for _ in 0..200 {
+                coord.reap_dead();
+                drop(ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap());
+            }
+            stop.store(true, Ordering::Relaxed);
+            slot.state.swap(SLOT_EMPTY, Ordering::AcqRel)
+        });
+        assert_eq!(state, SLOT_ACTIVE);
+    }
+
+    /// What a coordinator without a slot reserved would belong to nobody, or to
+    /// whoever has the slot now.
+    #[test]
+    fn test_a_coordinator_that_has_lost_its_slot_writes_nothing() {
+        let name = unique_name("lost_slot");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        coord.init_device(0, 1000).unwrap();
+        coord.reserve_device(0, 50, 0).unwrap();
+        coord.cleanup();
+        assert!(coord.reserve_device(0, 100, 0).is_err());
+        assert_eq!(coord.device_memory_usage(), [(0, 0, 1000)]);
+
+        plant_slot(&coord, coord.slot_index, 1, 0);
+        assert!(coord.reserve_device(0, 100, 0).is_err());
+        assert!(coord.release_device_memory(0, 100).is_err());
+        assert!(coord.release_device(0).is_err());
+        assert!(coord.join_group(7).is_err());
+        assert!(coord.send_heartbeat().is_err());
+        assert!(
+            coord
+                .update_load(&HashMap::from([(DeviceId(0), 9)]))
+                .is_err()
+        );
+        let slot = coord.my_slot();
+        assert_eq!(coord.device_memory_usage(), [(0, 100, 1000)]);
+        assert_eq!(slot.memory_budget_mb[0].load(Ordering::Acquire), 100);
+        assert_eq!(slot.affinity_group.load(Ordering::Acquire), 0);
+        assert_eq!(slot.heartbeat_ns.load(Ordering::Acquire), 1);
+        assert_eq!(slot.load_count[0].load(Ordering::Acquire), 0);
+        slot.state.store(SLOT_EMPTY, Ordering::Release);
+    }
+
+    /// Somebody may remove the region file while it is in use. The region that
+    /// takes its place has slots of its own.
+    #[test]
+    #[cfg(unix)]
+    fn test_slots_of_a_replaced_region_are_counted_apart() {
+        let name = unique_name("replaced_region");
+        let path = ShmCoordinator::get_shm_path(&name);
+        let old = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let first = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        let second = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        assert_eq!(old.slot_index, first.slot_index);
+        first.init_device(0, 1000).unwrap();
+        first.reserve_device(0, 900, 0).unwrap();
+
+        drop(second);
+        assert_eq!(first.device_memory_usage(), [(0, 900, 1000)]);
+        assert_eq!(first.active_slot_count(), 1);
+        drop(first);
+        assert!(!path.exists(), "nobody released the slot");
+        assert_eq!(old.active_slot_count(), 1);
+    }
+
+    /// A process that lost its slot can attach again and get the same one. That
+    /// slot is not the business of the coordinators from before.
+    #[test]
+    fn test_a_slot_that_was_taken_again_belongs_to_the_new_coordinator() {
+        let name = unique_name("taken_again");
+        let old = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        old.init_device(0, 1000).unwrap();
+        old.cleanup();
+        let new = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        assert_eq!(new.slot_index, old.slot_index);
+        new.init_device(0, 1000).unwrap();
+        new.reserve_device(0, 100, 0).unwrap();
+
+        assert!(old.release_device(0).is_err());
+        old.cleanup();
+        drop(old);
+        assert_eq!(new.device_memory_usage(), [(0, 100, 1000)]);
+        assert_eq!(new.active_slot_count(), 1);
+    }
+
+    #[test]
+    fn test_devices_with_equally_many_peers_go_by_index() {
+        let name = unique_name("equal_peers");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        for device in 0..MAX_DEVICES as u8 {
+            coord.init_device(device, 1000).unwrap();
+        }
+        coord.join_group(7).unwrap();
+        plant_slot(&coord, 1, std::process::id(), 0);
+        let peer = ShmCoordinator::slot_ptr(&coord.mmap, 1).unwrap();
+        peer.affinity_group.store(7, Ordering::Release);
+        peer.device_mask.store(0xfffc, Ordering::Release);
+        for _ in 0..8 {
+            assert_eq!(coord.best_device_for_group(10), Some(2));
+        }
+        peer.state.store(SLOT_EMPTY, Ordering::Release);
+    }
+
+    #[test]
+    fn test_waiting_for_more_than_the_device_has_fails_at_once() {
+        let name = unique_name("never_fits");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        coord.init_device(0, 1000).unwrap();
+        let start = Instant::now();
+        let error = coord
+            .wait_for_device_memory(0, 2000, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert!(error.to_string().contains("1000"), "{error}");
+        // What fits exactly is waited for.
+        coord
+            .wait_for_device_memory(0, 1000, Duration::ZERO)
+            .unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_waiting_without_a_limit_uses_no_cpu_time() {
+        fn cpu_time() -> Duration {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: writes to a local variable; the clock always exists.
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+        }
+        let name = unique_name("wait_forever");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        coord.init_device(0, 1000).unwrap();
+        coord.reserve_device(0, 1000, 0).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let start = cpu_time();
+                coord.wait_for_device_memory(0, 1, Duration::MAX).unwrap();
+                cpu_time() - start
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            coord.release_device(0).unwrap();
+            let spent = waiter.join().unwrap();
+            assert!(spent < Duration::from_millis(100), "{spent:?} of CPU time");
+        });
+    }
+
+    /// A coordinator that has lost its slot must not empty the one of whoever
+    /// has it now.
+    #[test]
+    fn test_drop_leaves_a_slot_that_somebody_else_has_taken() {
+        let name = unique_name("taken_slot");
+        let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
+        coord.init_device(0, 1000).unwrap();
+        let other = ShmCoordinator::slot_ptr(&coord.mmap, 5).unwrap();
+        other.state.store(SLOT_ACTIVE, Ordering::Release);
+        other
+            .heartbeat_ns
+            .store(ShmCoordinator::monotonic_ns(), Ordering::Release);
+
+        coord.cleanup();
+        plant_slot(&coord, coord.slot_index, 1, 0);
+        let slot = coord.my_slot();
+        slot.heartbeat_ns
+            .store(ShmCoordinator::monotonic_ns(), Ordering::Release);
+        coord.cleanup();
+        assert_eq!(slot.state.load(Ordering::Acquire), SLOT_ACTIVE);
+        assert_eq!(coord.device_memory_usage(), [(0, 100, 1000)]);
+        slot.state.store(SLOT_EMPTY, Ordering::Release);
+        other.state.store(SLOT_EMPTY, Ordering::Release);
+    }
+
     #[test]
     fn test_heartbeat_reaper_saturates_drifted_accounting() {
         let name = unique_name("hb_reap_saturate");
@@ -1561,12 +2019,9 @@ mod tests {
         let idx = plant_dead_slot_with_drift(&coord);
         coord.start_heartbeat_thread(Duration::from_millis(10));
         let slot = ShmCoordinator::slot_ptr(&coord.mmap, idx).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while slot.state.load(Ordering::Acquire) != SLOT_EMPTY {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "heartbeat thread never reaped"
-            );
+            assert!(Instant::now() < deadline, "heartbeat thread never reaped");
             std::thread::sleep(Duration::from_millis(5));
         }
         coord.stop_heartbeat();
@@ -1627,7 +2082,7 @@ mod tests {
     #[test]
     fn test_drop_racing_attach_does_not_split_the_region() {
         // Interleaving: B opens the region file while A is attached; A then
-        // drops (refcount 1 -> 0, unlink) before B takes the lock. Without
+        // drops (releases the last slot, unlinks) before B takes the lock. Without
         // locking in Drop and an inode re-check in `new`, B attaches to the
         // orphaned inode while C creates a fresh file at the path, and the two
         // hand out the same VRAM independently.
@@ -1895,7 +2350,7 @@ mod tests {
         let coord = ShmCoordinator::new(&name, SHM_TOTAL_SIZE).unwrap();
         coord.init_device(0, 2048).unwrap();
 
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         coord
             .wait_for_device_memory(0, 1024, Duration::from_secs(5))
             .unwrap();
@@ -1911,7 +2366,7 @@ mod tests {
         coord.init_device(0, 1024).unwrap();
         coord.reserve_device(0, 1024, 100).unwrap(); // fill it up
 
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let result = coord.wait_for_device_memory(0, 1, Duration::from_millis(200));
         let elapsed = start.elapsed();
 
@@ -1935,7 +2390,7 @@ mod tests {
         coord.reserve_device(0, 1024, 100).unwrap(); // full
 
         let name2 = name.clone();
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         // Barrier keeps the thread's coordinator alive until main is done
         let done = std::sync::Arc::new(std::sync::Barrier::new(2));
         let done2 = done.clone();
@@ -2034,7 +2489,7 @@ mod tests {
         // Let the thread reach its wait.
         std::thread::sleep(Duration::from_millis(100));
 
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         coord.stop_heartbeat();
         assert!(
             start.elapsed() < Duration::from_secs(1),
@@ -2051,12 +2506,9 @@ mod tests {
         coord.start_heartbeat_thread(Duration::from_millis(20));
         for _ in 0..3 {
             let last = beat();
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(10);
             while beat() == last {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the heartbeat stopped"
-                );
+                assert!(Instant::now() < deadline, "the heartbeat stopped");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
