@@ -1,7 +1,8 @@
 use cv_core::{KeyPoint, KeyPoints};
 use image::GrayImage;
+use rayon::prelude::*;
 
-use crate::gradients::{compute_sobel_gradients, gaussian_blur_f64, gaussian_kernel_1d};
+use crate::gradients::{GradientMatrix, Peak, peak_at};
 
 /// Detect corners using the Good Features to Track (Shi-Tomasi) criterion.
 ///
@@ -10,6 +11,8 @@ use crate::gradients::{compute_sobel_gradients, gaussian_blur_f64, gaussian_kern
 /// size 3. The structure tensor window is `block_size` with Gaussian weighting.
 ///
 /// Non-maximum suppression (3x3) is applied before quality and distance filtering.
+/// Neighbouring pixels with the same greatest response pass it together, as in
+/// OpenCV; a `min_distance` of 2 or more leaves one of them.
 ///
 /// Returns at most `max_corners` keypoints with a minimum quality of
 /// `quality_level` (fraction of the strongest response) and spaced at least
@@ -32,108 +35,95 @@ pub fn gftt_detect_with_params(
     block_size: i32,
     ksize: i32,
 ) -> KeyPoints {
-    let width = image.width() as usize;
-    let height = image.height() as usize;
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let response = GradientMatrix::new(image, block_size, ksize).response(|xx, yy, xy| {
+        let gap = ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt();
+        ((xx + yy - gap) * 0.5).max(0.0)
+    });
+    let strongest = response.iter().copied().fold(0.0, f64::max);
+    let threshold = strongest * quality_level;
 
-    // Step 1: Compute Sobel gradients
-    let (ix, iy) = compute_sobel_gradients(image, ksize);
+    // Of neighbours with the same greatest response all are candidates, as in
+    // OpenCV; the minimum distance then leaves one.
+    let mut candidates: Vec<(usize, f64)> = (1..height.saturating_sub(1))
+        .into_par_iter()
+        .flat_map_iter(|y| {
+            let response = &response;
+            (y * width + 1..(y * width + width).saturating_sub(1)).filter_map(move |i| {
+                let r = response[i];
+                (r > 0.0 && r >= threshold && peak_at(response, width, i) != Peak::No)
+                    .then_some((i, r))
+            })
+        })
+        .collect();
+    // Strongest first; of equal ones the last in raster order, as in OpenCV.
+    candidates.par_sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(b.0.cmp(&a.0)));
 
-    // Step 2: Compute gradient products
-    let n = width * height;
-    let mut ixx = Vec::with_capacity(n);
-    let mut iyy = Vec::with_capacity(n);
-    let mut ixy = Vec::with_capacity(n);
-    for i in 0..n {
-        ixx.push(ix[i] * ix[i]);
-        iyy.push(iy[i] * iy[i]);
-        ixy.push(ix[i] * iy[i]);
-    }
-
-    // Step 3: Gaussian blur each product image
-    let bs = (block_size.max(3) | 1) as usize;
-    let sigma = bs as f64 * 0.5;
-    let gauss = gaussian_kernel_1d(bs, sigma);
-
-    let sxx = gaussian_blur_f64(&ixx, width, height, &gauss);
-    let syy = gaussian_blur_f64(&iyy, width, height, &gauss);
-    let sxy = gaussian_blur_f64(&ixy, width, height, &gauss);
-
-    // Step 4: Compute minimum eigenvalue at each pixel
-    let mut response = vec![0.0f64; n];
-    let mut max_score = 0.0f64;
-
-    for i in 0..n {
-        let trace = sxx[i] + syy[i];
-        let term = ((sxx[i] - syy[i]).powi(2) + 4.0 * sxy[i] * sxy[i]).sqrt();
-        let lambda_min = (trace - term) * 0.5;
-
-        if lambda_min > 0.0 {
-            response[i] = lambda_min;
-            if lambda_min > max_score {
-                max_score = lambda_min;
-            }
-        }
-    }
-
-    // Step 5: Non-maximum suppression (3x3) + quality threshold
-    let threshold = max_score * quality_level;
-    let mut candidates = Vec::new();
-
-    for y in 1..height.saturating_sub(1) {
-        for x in 1..width.saturating_sub(1) {
-            let r = response[y * width + x];
-            if r < threshold {
-                continue;
-            }
-            // 3x3 NMS: must be strictly greater than all neighbours
-            let mut is_max = true;
-            'nms: for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
-                    if dy == 0 && dx == 0 {
-                        continue;
-                    }
-                    let ny = (y as i32 + dy) as usize;
-                    let nx = (x as i32 + dx) as usize;
-                    if response[ny * width + nx] >= r {
-                        is_max = false;
-                        break 'nms;
-                    }
-                }
-            }
-            if is_max {
-                candidates.push((x, y, r));
-            }
-        }
-    }
-
-    // Sort by score descending
-    candidates.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
-
-    // Step 6: Min-distance filtering and max-corners limit
     let mut corners = KeyPoints::new();
-    let min_dist_sq = min_distance * min_distance;
-
-    for (x, y, score) in candidates {
+    let mut spacing = Spacing::new(width, height, min_distance);
+    for (i, score) in candidates {
         if corners.len() >= max_corners {
             break;
         }
-
-        let mut too_close = false;
-        for kp in corners.keypoints.iter() {
-            let dx = (x as f64) - kp.x;
-            let dy = (y as f64) - kp.y;
-            if dx * dx + dy * dy < min_dist_sq {
-                too_close = true;
-                break;
-            }
+        let (x, y) = ((i % width) as f64, (i / width) as f64);
+        if spacing.accept(x, y) {
+            corners.push(KeyPoint::new(x, y).with_response(score));
         }
+    }
+    corners
+}
 
-        if !too_close {
-            corners.push(KeyPoint::new(x as f64, y as f64).with_response(score));
+/// The accepted points of an image in a grid of cells at least `min_distance`
+/// wide, so that a new point is compared with nine cells and not with all.
+struct Spacing {
+    min_distance: f64,
+    cell: f64,
+    columns: usize,
+    rows: usize,
+    /// Per cell, the last point accepted there.
+    head: Vec<Option<usize>>,
+    /// Every accepted point, and the one accepted in its cell before it.
+    points: Vec<(f64, f64, Option<usize>)>,
+}
+
+impl Spacing {
+    fn new(width: usize, height: usize, min_distance: f64) -> Self {
+        // A cell need not be larger than the image, whatever the distance.
+        let cell = min_distance.max(4.0).min(width.max(height).max(4) as f64);
+        let columns = (width as f64 / cell) as usize + 1;
+        let rows = (height as f64 / cell) as usize + 1;
+        Self {
+            min_distance,
+            cell,
+            columns,
+            rows,
+            head: vec![None; columns * rows],
+            points: Vec::new(),
         }
     }
 
-    corners
+    /// Add `(x, y)` unless it is closer than `min_distance` to a point added
+    /// before.
+    fn accept(&mut self, x: f64, y: f64) -> bool {
+        let (column, row) = ((x / self.cell) as usize, (y / self.cell) as usize);
+        for r in row.saturating_sub(1)..=(row + 1).min(self.rows - 1) {
+            for c in column.saturating_sub(1)..=(column + 1).min(self.columns - 1) {
+                let mut next = self.head[r * self.columns + c];
+                while let Some(i) = next {
+                    let (px, py, before) = self.points[i];
+                    let (dx, dy) = (x - px, y - py);
+                    if dx * dx + dy * dy < self.min_distance * self.min_distance {
+                        return false;
+                    }
+                    next = before;
+                }
+            }
+        }
+        let head = &mut self.head[row * self.columns + column];
+        self.points.push((x, y, *head));
+        *head = Some(self.points.len() - 1);
+        true
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +159,55 @@ mod tests {
         let img = create_test_image_with_corners();
         let kps = gftt_detect(&img, 100, 0.01, 5.0);
         assert!(!kps.keypoints.is_empty(), "Should detect corners");
+    }
+
+    /// Every crossing lies between pixels, so four pixels share the greatest
+    /// response. All four used to reject each other and nothing was found.
+    /// cv2 5.1 `goodFeaturesToTrack(im, 1000, 0.01, 5)` returns the lower right
+    /// one of each: 144, 81 and 49 corners at the multiples of the square.
+    #[test]
+    fn gftt_finds_every_crossing_of_a_checkerboard() {
+        for (square, count) in [(16u32, 144), (20, 81), (25, 49)] {
+            let img = GrayImage::from_fn(200, 200, |x, y| {
+                Luma([if (x / square + y / square) % 2 == 0 {
+                    0
+                } else {
+                    255
+                }])
+            });
+            let kps = gftt_detect(&img, 1000, 0.01, 5.0);
+            assert_eq!(kps.len(), count, "square {square}");
+            for kp in &kps.keypoints {
+                let on_crossing = |v: f64| v > 0.0 && v % f64::from(square) == 0.0;
+                assert!(on_crossing(kp.x) && on_crossing(kp.y), "{}, {}", kp.x, kp.y);
+            }
+        }
+    }
+
+    /// The grid must accept exactly the points that a comparison with every
+    /// accepted point does.
+    #[test]
+    fn spacing_equals_the_comparison_with_all_points() {
+        let mut state = 5u64;
+        let mut next = move |m: u64| {
+            state = (state * 1_103_515_245 + 12_345) & 0x7fff_ffff;
+            ((state >> 16) % m) as f64
+        };
+        let points: Vec<(f64, f64)> = (0..3000).map(|_| (next(97), next(61))).collect();
+        for min_distance in [0.0, 1.0, 2.5, 4.0, 7.3, 40.0, 1e300, f64::INFINITY] {
+            let mut spacing = Spacing::new(97, 61, min_distance);
+            let mut kept: Vec<(f64, f64)> = Vec::new();
+            for &(x, y) in &points {
+                let near = |p: &(f64, f64)| {
+                    (x - p.0).powi(2) + (y - p.1).powi(2) < min_distance * min_distance
+                };
+                let expect = !kept.iter().any(near);
+                assert_eq!(spacing.accept(x, y), expect, "{min_distance}: {x}, {y}");
+                if expect {
+                    kept.push((x, y));
+                }
+            }
+        }
     }
 
     #[test]
