@@ -148,3 +148,55 @@ fn icp_onto_a_tilted_plane_closes_the_gap() {
         }
     }
 }
+
+/// A pipe can turn about its axis and slide along it. Far from the origin the
+/// rounding of the f32 points must not pass for a direction that is determined.
+#[test]
+fn a_pipe_does_not_spin_or_slide() {
+    let axis = Rotation3::from_euler_angles(0.4, -0.3, 0.0) * Vector3::z();
+    let a = axis.cross(&Vector3::x()).normalize();
+    let b = axis.cross(&a);
+    for (centre, tolerance) in [
+        (Vector3::zeros(), 1e-5),
+        (Vector3::new(500.0, -300.0, 20.0), 3e-4),
+        (Vector3::new(4000.0, 3000.0, 100.0), 3e-3),
+    ] {
+        let pipe = |shift: Vector3<f64>| {
+            let (points, normals) = (0..4000)
+                .map(|i| {
+                    let angle = f64::from(i % 100) * std::f64::consts::TAU / 100.0;
+                    let n = a * angle.cos() + b * angle.sin();
+                    let along = axis * (f64::from(i / 100) / 20.0 - 1.0);
+                    let p = centre + shift + along + n * 0.5;
+                    (Point3::from(p.cast::<f32>()), n.cast::<f32>())
+                })
+                .unzip();
+            PointCloud {
+                points,
+                normals: Some(normals),
+                colors: None,
+            }
+        };
+        let (source, target) = (pipe(a * 0.01), pipe(Vector3::zeros()));
+        let init = Matrix4::identity();
+        let mut results =
+            vec![registration_icp_point_to_plane(&source, &target, 0.1, &init, 30).unwrap()];
+        if let Some(gpu) = gpu() {
+            results.push(
+                registration_icp_point_to_plane_ctx(&source, &target, 0.1, &init, 30, &gpu)
+                    .unwrap(),
+            );
+        }
+        for result in results {
+            let m = result.transformation.cast::<f64>();
+            let turn = (m.fixed_view::<3, 3>(0, 0) - nalgebra::Matrix3::identity()).norm();
+            assert!(turn < tolerance, "at {centre:?}: {m}");
+            let c = centre.push(1.0);
+            let shift = (m * c - c).xyz();
+            assert!(
+                (shift + a * 0.01).norm() < 2.0 * tolerance,
+                "at {centre:?}: {shift:?}"
+            );
+        }
+    }
+}

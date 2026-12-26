@@ -392,24 +392,13 @@ pub trait ComputeContext: Send + Sync {
 
     /// Resize with an explicit interpolation mode.
     ///
-    /// [`Self::resize`] takes no mode, so every backend picks its own default.
-    /// That is a problem wherever a result has to be reproducible across
-    /// backends: `Orb::detect_ctx` builds its pyramid through this call and the
-    /// CPU detector resamples with the `Triangle` filter, so the two produce
-    /// different corners from identical pixels no matter what happens downstream.
-    /// A caller that needs a specific resampling has no way to ask for one.
+    /// The CPU has [`Interpolation::Linear`]; the GPU has it too, and a Lanczos
+    /// filter for the two others with a wide support.
     ///
-    /// The default of [`Self::resize`] is unchanged; this is additive.
+    /// # Errors
     ///
-    /// Not yet overridden by any backend. `cv-hal` takes `image` as a
-    /// dev-dependency only, so a backend implementation would either promote it
-    /// to a runtime dependency - putting an image library into a hardware
-    /// abstraction layer, which it should not carry - or hand-roll the
-    /// convolution, which is exactly the kind of divergence this method is meant
-    /// to remove. The right resolution is for the resampling to live in
-    /// `cv-core`, where both the HAL and the feature detectors can use it; that
-    /// is a larger refactor than a missing default argument, so the method
-    /// exists and defaults to `resize` until then.
+    /// `NotSupported` for a mode the backend does not have. Another filter in
+    /// its place would give other pixels than the caller asked for.
     fn resize_with<
         T: Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,
@@ -419,10 +408,11 @@ pub trait ComputeContext: Send + Sync {
         new_shape: (usize, usize),
         interpolation: Interpolation,
     ) -> Result<Tensor<T, S>> {
-        // Backends that cannot honour the mode still have to do something, and
-        // silently substituting a different filter would reproduce the very
-        // divergence this method exists to remove.
-        let _ = interpolation;
+        if interpolation != Interpolation::Linear {
+            return Err(crate::Error::NotSupported(format!(
+                "resize: this backend has no {interpolation:?} interpolation, only Linear"
+            )));
+        }
         self.resize(input, new_shape)
     }
 
@@ -689,6 +679,32 @@ pub trait ComputeContext: Send + Sync {
         params: &StereoMatchParams,
     ) -> Result<Tensor<T, OS>>;
 
+    /// Disparities of the left image of a rectified pair by semi-global
+    /// matching, NaN where there is no trusted match.
+    ///
+    /// Without any filter: cv-calib3d's `SgmMatcher` adds a median and removes
+    /// small islands. That matcher is also the implementation for the CPU,
+    /// where this returns [`Error::NotSupported`](crate::Error::NotSupported).
+    ///
+    /// # Errors
+    ///
+    /// Images that differ in size or have more than one channel, penalties out
+    /// of range, or more than the device can take: 1024 disparities, or a
+    /// buffer beyond its limits.
+    fn stereo_sgm<
+        S: Storage<u8> + 'static,
+        OS: Storage<f32> + cv_core::StorageFactory<f32> + 'static,
+    >(
+        &self,
+        _left: &Tensor<u8, S>,
+        _right: &Tensor<u8, S>,
+        _params: &StereoSgmParams,
+    ) -> Result<Tensor<f32, OS>> {
+        Err(crate::Error::NotSupported(
+            "stereo_sgm runs on a GPU; cv-calib3d's SgmMatcher has it on the CPU".into(),
+        ))
+    }
+
     /// Triangulate 3D points from 2D correspondences
     fn triangulate_points<
         T: Float + bytemuck::Pod + 'static,
@@ -816,7 +832,7 @@ impl StereoMatchParams {
         match self.method {
             StereoMatchMethod::BlockMatching => Ok(()),
             StereoMatchMethod::SemiGlobalMatching => Err(crate::Error::NotSupported(
-                "stereo_match has no semi-global matching; cv-calib3d's SgmMatcher has it on the CPU"
+                "stereo_match has no semi-global matching; see stereo_sgm and cv-calib3d's SgmMatcher"
                     .into(),
             )),
         }
@@ -827,8 +843,84 @@ impl StereoMatchParams {
 pub enum StereoMatchMethod {
     /// Lowest sum of absolute differences over the window.
     BlockMatching,
-    /// Not implemented: `stereo_match` returns `Error::NotSupported`.
+    /// `stereo_match` returns `Error::NotSupported`, since the method has other
+    /// parameters: see [`ComputeContext::stereo_sgm`].
     SemiGlobalMatching,
+}
+
+/// Parameters of [`ComputeContext::stereo_sgm`], with the meaning that
+/// `SgmMatcher` in cv-calib3d gives them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StereoSgmParams {
+    pub min_disparity: i32,
+    /// The last disparity that is tried.
+    pub max_disparity: i32,
+    /// Penalty for a change by one between neighbours, in differing census
+    /// bits (a pixel has 32).
+    pub p1: u32,
+    /// Penalty for a larger change, at least `p1` and at most
+    /// [`Self::MAX_P2`]. An edge in the left image lowers it, down to `p1`.
+    pub p2: u32,
+    /// By how many percent the second-best match must be worse than the best.
+    pub uniqueness_ratio: u32,
+    /// Largest allowed difference between the disparities found from the left
+    /// and from the right image. `None` skips this check.
+    pub max_left_right_difference: Option<u32>,
+}
+
+impl StereoSgmParams {
+    /// Largest `p2`: eight path costs must fit a 16-bit sum.
+    pub const MAX_P2: u32 = 4000;
+    /// Rows that are matched together. The vertical and diagonal paths start
+    /// anew in each of these bands. The backends share it, since the result
+    /// depends on it.
+    pub const BAND_ROWS: usize = 32;
+    /// Rows beyond a band in which those paths settle.
+    pub const LEAD_ROWS: usize = 8;
+    /// The difference in brightness that halves `p2`.
+    const EDGE: u32 = 10;
+
+    /// Refuses penalties that do not fit.
+    pub fn validate(&self) -> Result<()> {
+        if self.p1 > self.p2 || self.p2 > Self::MAX_P2 {
+            return Err(crate::Error::InvalidInput(format!(
+                "semi-global matching needs p1 <= p2 <= {}, got {} and {}",
+                Self::MAX_P2,
+                self.p1,
+                self.p2
+            )));
+        }
+        Ok(())
+    }
+
+    /// Columns whose match stays inside the right image at every disparity of
+    /// the range, the ones `cv2.StereoSGBM` reports too.
+    pub fn testable_columns(&self, width: usize) -> std::ops::Range<usize> {
+        let first = i64::from(self.max_disparity).max(0);
+        let end = width as i64 + i64::from(self.min_disparity).min(0);
+        first as usize..end.max(first) as usize
+    }
+
+    /// How many disparities are tried. `None` for an empty range, or one that
+    /// is too long to count.
+    pub fn num_disparities(&self) -> Option<u32> {
+        let count = i64::from(self.max_disparity) - i64::from(self.min_disparity) + 1;
+        u32::try_from(count).ok().filter(|&count| count > 0)
+    }
+
+    /// The penalty for a large change of disparity, by the difference in
+    /// brightness between two neighbours. Needs valid penalties.
+    pub fn jumps(&self) -> [i16; 256] {
+        std::array::from_fn(|step| {
+            let lowered = self.p2 * Self::EDGE / (Self::EDGE + step as u32);
+            lowered.max(self.p1) as i16
+        })
+    }
+
+    /// Percent of the second-best cost that the best one must stay below.
+    pub fn kept_percent(&self) -> i32 {
+        100 - self.uniqueness_ratio.min(99) as i32
+    }
 }
 
 #[repr(C)]

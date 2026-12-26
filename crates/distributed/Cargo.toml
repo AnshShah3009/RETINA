@@ -10,10 +10,12 @@ authors.workspace = true
 
 [dependencies]
 cv-hal = { workspace = true }
-atomic-wait = { workspace = true }
 memmap2 = { workspace = true }
 libc = { workspace = true }
 tracing = { workspace = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+atomic-wait = { workspace = true }
 
 [features]
 default = []

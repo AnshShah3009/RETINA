@@ -11,11 +11,29 @@ description = "3D Rendering algorithms including Gaussian Splatting"
 
 [dependencies]
 cv-core = { workspace = true }
+cv-eval = { workspace = true }
+cv-io = { workspace = true }
+cv-math = { workspace = true }
+cv-3d = { workspace = true, optional = true }
+cv-hal = { workspace = true, optional = true }
+cv-runtime = { workspace = true, optional = true }
+image = { workspace = true }
 nalgebra = { workspace = true }
 rand = { workspace = true }
+rayon = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 
 [features]
-default = []
+default = ["tsdf"]
+# Meshes from splats. Uses the TSDF volume of cv-3d, which brings in the GPU stack.
+tsdf = ["dep:cv-3d", "dep:cv-hal", "dep:cv-runtime"]
+
+[[example]]
+name = "splat_from_colmap"
+required-features = ["tsdf"]
+
+[[test]]
+name = "surface_from_splats"
+required-features = ["tsdf"]

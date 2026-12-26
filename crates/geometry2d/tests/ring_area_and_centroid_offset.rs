@@ -62,3 +62,22 @@ fn small_polygon_far_away_keeps_its_orientation() {
         "signed area {area:e}, want -5e-7"
     );
 }
+
+/// `shapely.Polygon(square, [hole]).centroid`: a hole moves the centroid away
+/// from itself, in whichever direction its ring runs.
+#[test]
+fn a_hole_moves_the_centroid() {
+    let square = |lo: f64, hi: f64| -> Vec<Point2D> {
+        [(lo, lo), (hi, lo), (hi, hi), (lo, hi)]
+            .map(|(x, y)| Point2D::new(x + 5e5, y))
+            .to_vec()
+    };
+    let mut hole = square(1.0, 2.0);
+    for _ in 0..2 {
+        let c = Polygon::new(square(0.0, 4.0), vec![hole.clone()]).centroid();
+        let expected = (16.0 * 2.0 - 1.5) / 15.0;
+        assert!((c.x - 5e5 - expected).abs() < 1e-9, "{c:?}");
+        assert!((c.y - expected).abs() < 1e-9, "{c:?}");
+        hole.reverse();
+    }
+}

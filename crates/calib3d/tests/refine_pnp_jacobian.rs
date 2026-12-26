@@ -65,3 +65,44 @@ fn refine_pnp_converges_with_a_distant_camera() {
         "reprojection RMS {e0:.3} px -> {e4:.3e} px after 4 iterations"
     );
 }
+
+/// Points behind the camera were left out of the error, so a step that moved
+/// some there looked like an improvement: 15 of 1000 poor starts ended with
+/// points behind the camera.
+#[test]
+fn refine_pnp_keeps_the_points_in_front_of_the_camera() {
+    let mut state = 9_u64;
+    let mut vector = |size: f64| {
+        Vector3::from_fn(|_, _| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            size * ((state >> 33) as f64 / (1u64 << 30) as f64 - 1.0)
+        })
+    };
+    let model = PinholeModel::new(
+        CameraIntrinsics::new(800.0, 800.0, 320.0, 240.0, 640, 480),
+        Distortion::none(),
+    );
+    for case in 0..1000 {
+        let obj: Vec<_> = (0..10).map(|_| vector(1.0)).collect();
+        let truth = Pose {
+            rotation: UnitQuaternion::from_scaled_axis(vector(2.0)),
+            translation: Vector3::new(0.0, 0.0, 3.0) + vector(0.4),
+        };
+        let img: Vec<[f64; 2]> = obj
+            .iter()
+            .map(|p| {
+                let q = model.project(&Point3::from(truth.rotation * p + truth.translation));
+                [q.x, q.y]
+            })
+            .collect();
+        let start = Pose {
+            rotation: UnitQuaternion::from_scaled_axis(vector(1.2)) * truth.rotation,
+            translation: truth.translation + vector(1.2),
+        };
+        let refined = Triangulator::refine_pnp(&start, &obj, &img, &model, 100);
+        let off = (refined.translation - truth.translation).norm();
+        assert!(off < 1e-6, "case {case}: {off} from the true place");
+    }
+}

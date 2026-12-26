@@ -533,6 +533,35 @@ impl ComputeContext for GpuContext {
         }
     }
 
+    fn stereo_sgm<
+        S: Storage<u8> + 'static,
+        OS: Storage<f32> + cv_core::StorageFactory<f32> + 'static,
+    >(
+        &self,
+        left: &Tensor<u8, S>,
+        right: &Tensor<u8, S>,
+        params: &crate::context::StereoSgmParams,
+    ) -> crate::Result<Tensor<f32, OS>> {
+        let on_gpu = |image: &Tensor<u8, S>| {
+            let storage = image.storage.as_any();
+            storage
+                .downcast_ref::<crate::storage::GpuStorage<u8>>()
+                .map(|storage| cv_core::Tensor {
+                    storage: storage.clone(),
+                    shape: image.shape,
+                    dtype: image.dtype,
+                    _phantom: std::marker::PhantomData,
+                })
+        };
+        let (Some(left), Some(right)) = (on_gpu(left), on_gpu(right)) else {
+            return Err(crate::Error::InvalidInput(
+                "stereo_sgm needs both images on the GPU".into(),
+            ));
+        };
+        let result = crate::gpu_kernels::stereo_sgm::stereo_sgm(self, &left, &right, params)?;
+        self.downcast_storage(result)
+    }
+
     fn triangulate_points<
         T: cv_core::Float + bytemuck::Pod + 'static,
         S: Storage<T> + 'static,
@@ -1440,11 +1469,7 @@ impl ComputeContext for GpuContext {
         }
     }
 
-    /// Resize with an explicit interpolation mode.
-    ///
-    /// The plain `resize` above hard-codes bilinear, so a caller could not ask
-    /// for anything else - which is what left the ORB ctx detection path unable
-    /// to reproduce the `Triangle` filtering the CPU pyramid uses.
+    /// Linear, and Lanczos4 for `Cubic` and `Lanczos`.
     fn resize_with<
         T: cv_core::Float + bytemuck::Pod + 'static,
         S: Storage<T> + cv_core::StorageFactory<T> + 'static,

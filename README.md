@@ -164,7 +164,8 @@ The workspace ships the measurement layer used for its own claims:
 
 - **`cv-eval`** — ATE (SE(3)/Sim(3) alignment), RPE, camera-centre RMSE,
   registration rate, reprojection RMSE, Chamfer distance, F-score, recall@k, mAP.
-- **`cv-io::datasets`** — EuRoC/ASL, TUM RGB-D, KITTI odometry, COLMAP text models.
+- **`cv-io::datasets`** — EuRoC/ASL, TUM RGB-D and KITTI odometry with their IMU
+  and calibration files, Kalibr files, COLMAP text and binary models.
 - **`cv-bench`** — a CLI over both:
 
 ```bash

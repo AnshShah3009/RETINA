@@ -80,6 +80,15 @@ several times as long: `calib.find_chessboard_corners` took 19 ms instead of 3 m
 OpenCV's version 4.5 ms instead of 2.5 ms. Where that matters, set
 `OPENBLAS_NUM_THREADS=1` before NumPy is imported.
 
+Several threads may call methods of one `Slam` or `TSDFVolume`; they take turns. Changing a
+`PointCloud`, `TriangleMesh` or `FactorGraph` while another thread computes on it can raise
+`RuntimeError("Already borrowed")`.
+
+**Processes.** After `fork()`, as `multiprocessing` does by default on older Python
+versions, the functions work in the child, but on the CPU: `runtime.gpu_available()` is
+`False` there if the parent has used the package. A `Slam` made before the fork cannot be
+used in the child. Processes started with `spawn` or `forkserver` have no such limits.
+
 **Errors.** Invalid input is a `ValueError`, I/O an `OSError`, an unsupported operation
 a `NotImplementedError`, everything else a `RuntimeError`. A panic inside RETINA becomes
 `RuntimeError("<function>: internal error: ...")`; please report it.

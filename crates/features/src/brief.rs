@@ -3,6 +3,7 @@ use cv_core::KeyPoints;
 use image::GrayImage;
 use rand::RngExt;
 use rand::SeedableRng;
+use rayon::prelude::*;
 
 /// BRIEF binary descriptor extractor.
 ///
@@ -18,7 +19,7 @@ impl BriefDescriptor {
     /// Create a new BRIEF extractor with randomly sampled pixel-pair patterns.
     ///
     /// * `descriptor_size` - Number of bytes in the output descriptor (bits = `descriptor_size × 8`)
-    /// * `patch_size` - Side length in pixels of the patch sampled around each keypoint
+    /// * `patch_size` - Side length in pixels of the patch sampled around each keypoint, at least 2
     pub fn new(descriptor_size: usize, patch_size: i32) -> Self {
         let num_pairs = descriptor_size * 8;
         // Deterministic seeded RNG (rand 0.9): BRIEF requires ONE fixed
@@ -27,6 +28,7 @@ impl BriefDescriptor {
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x5deece66d);
         let mut pairs = Vec::with_capacity(num_pairs);
 
+        let patch_size = patch_size.max(2);
         let half_size = patch_size / 2;
 
         for _ in 0..num_pairs {
@@ -44,7 +46,8 @@ impl BriefDescriptor {
         }
     }
 
-    fn compute_brief(&self, image: &GrayImage, x: i32, y: i32, angle: f64) -> Descriptor {
+    /// The bits of the patch around pixel `(x, y)`, turned by `angle`.
+    fn compute_brief(&self, image: &GrayImage, x: i32, y: i32, angle: f64) -> Vec<u8> {
         let width = image.width() as i32;
         let height = image.height() as i32;
 
@@ -87,31 +90,33 @@ impl BriefDescriptor {
             }
         }
 
-        Descriptor::new(descriptor_data, cv_core::KeyPoint::new(x as f64, y as f64))
+        descriptor_data
     }
 }
 
 impl DescriptorExtractor for BriefDescriptor {
+    /// Describe the patch around the pixel nearest to each keypoint. One whose
+    /// patch reaches outside the image is left out, so pair the result with the
+    /// descriptors' own keypoints.
     fn extract(&self, image: &GrayImage, keypoints: &KeyPoints) -> Descriptors {
-        let mut descriptors = Descriptors::with_capacity(keypoints.len());
         let half_size = self.patch_size / 2;
 
-        for kp in keypoints.iter() {
-            let x = kp.x as i32;
-            let y = kp.y as i32;
+        let (width, height) = (image.width() as i32, image.height() as i32);
 
-            if x >= half_size
-                && x < (image.width() as i32 - half_size)
-                && y >= half_size
-                && y < (image.height() as i32 - half_size)
-            {
-                // Bug 7 fix: pass keypoint angle for rotation support
-                let desc = self.compute_brief(image, x, y, kp.angle);
-                descriptors.push(desc);
-            }
-        }
-
-        descriptors
+        let descriptors = keypoints
+            .keypoints
+            .par_iter()
+            .filter_map(|kp| {
+                let x = kp.x.round() as i32;
+                let y = kp.y.round() as i32;
+                let inside = x >= half_size
+                    && x < width - half_size
+                    && y >= half_size
+                    && y < height - half_size;
+                inside.then(|| Descriptor::new(self.compute_brief(image, x, y, kp.angle), *kp))
+            })
+            .collect();
+        Descriptors { descriptors }
     }
 }
 
@@ -235,6 +240,41 @@ mod tests {
         let descriptors = brief.extract(&img, &kps);
 
         assert!(descriptors.descriptors.len() <= 3);
+    }
+
+    /// Truncating described the pixel up to a whole one away from the keypoint.
+    /// OpenCV's BRIEF rounds as well.
+    #[test]
+    fn a_sub_pixel_keypoint_is_described_on_the_nearest_pixel() {
+        let img = GrayImage::from_fn(100, 100, |x, y| Luma([(x * x + 7 * y * y + x * y) as u8]));
+        let describe = |x: f64, y: f64| {
+            let keypoints = vec![KeyPoint::new(x, y).with_size(5.0)];
+            extract_brief(&img, &KeyPoints { keypoints }, 32)
+        };
+        let found = describe(49.6, 30.4);
+        assert_eq!(
+            found.descriptors[0].data,
+            describe(50.0, 30.0).descriptors[0].data
+        );
+        assert_ne!(
+            found.descriptors[0].data,
+            describe(49.0, 30.0).descriptors[0].data
+        );
+        // The descriptor names the keypoint it was given, not the pixel.
+        let kp = found.descriptors[0].keypoint;
+        assert_eq!((kp.x, kp.y, kp.size), (49.6, 30.4, 5.0));
+        // The patch of pixel 15 fits, that of 14 does not.
+        assert_eq!(describe(14.5, 50.0).len(), 1);
+        assert_eq!(describe(14.4, 50.0).len(), 0);
+        assert_eq!(describe(84.6, 50.0).len(), 0);
+        assert_eq!(describe(f64::NAN, 50.0).len(), 0);
+    }
+
+    #[test]
+    fn a_patch_too_small_for_a_pattern_is_enlarged() {
+        for patch_size in [-3, 0, 1, 2] {
+            assert_eq!(BriefDescriptor::new(16, patch_size).patch_size, 2);
+        }
     }
 
     #[test]

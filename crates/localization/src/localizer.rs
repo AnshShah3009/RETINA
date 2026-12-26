@@ -478,6 +478,10 @@ impl<'a> Localizer<'a> {
     }
 
     /// Retrieve up to `k` candidate image ids, best first.
+    ///
+    /// By cosine similarity: the plain inner product (`BowDatabase::query`)
+    /// prefers images with repeated features. With SIFT it finds half as many
+    /// places, and less than half as many queries get a pose.
     fn retrieve_candidates(&self, query: &Descriptors, k: usize) -> Vec<usize> {
         if k == 0 || self.database.is_empty() {
             return Vec::new();
@@ -488,7 +492,7 @@ impl<'a> Localizer<'a> {
         {
             let bytes = descriptors_to_bytes(query);
             let bow_query = BowVector::from_descriptors(vocabulary, &bytes);
-            let hits = bow.query(&bow_query, k);
+            let hits = bow.search(&bow_query, k);
             if !hits.is_empty() {
                 return hits.into_iter().map(|(id, _)| id).collect();
             }

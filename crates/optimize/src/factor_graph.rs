@@ -4,7 +4,11 @@
 //! Levenberg-Marquardt solvers. Variables live on manifolds (SE(3), R^n, etc.)
 //! and are updated via the retract/local operations.
 
+use crate::block_cholesky::dense_cholesky_solve;
+use crate::differences::derivative;
+use crate::variable_cholesky::{MIN_PIVOT, VariableCholesky};
 use nalgebra::{DMatrix, DVector, Isometry3, Point3, Vector3};
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 // ── Key ──────────────────────────────────────────────────────────────────────
@@ -14,7 +18,7 @@ use std::collections::HashMap;
 /// The upper 8 bits store an ASCII character symbol, the lower 56 bits store
 /// a numeric index.  For example `Key::symbol('x', 0)` produces a unique key
 /// for the first pose variable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key(pub u64);
 
 impl Key {
@@ -134,6 +138,25 @@ impl Variable {
             _ => other.to_vector() - self.to_vector(),
         }
     }
+
+    /// How many of the tangent directions, which come first, are not angles.
+    fn num_lengths(&self) -> usize {
+        match self {
+            Variable::Pose2(_) => 2,
+            Variable::Pose3(_) => 3,
+            _ => self.dim(),
+        }
+    }
+
+    /// How large the value is in each tangent direction, to judge the size of a step: the
+    /// length of a position or vector, and 1 for an angle.
+    fn sizes(&self) -> DVector<f64> {
+        let mut sizes = DVector::from_element(self.dim(), 1.0);
+        let lengths = self.num_lengths();
+        let length = self.to_vector().rows(0, lengths).norm();
+        sizes.rows_mut(0, lengths).fill(length);
+        sizes
+    }
 }
 
 // ── NoiseModel ───────────────────────────────────────────────────────────────
@@ -232,6 +255,9 @@ pub trait Factor: Send + Sync {
 }
 
 /// Numerical Jacobians via central differences.
+///
+/// The step is 1e-5, or less where that is not small beside the values, as for
+/// positions of micrometres in metres.
 pub fn numerical_jacobians(factor: &dyn Factor, values: &Values) -> Vec<DMatrix<f64>> {
     numerical_jacobians_in(factor, &mut values.clone())
 }
@@ -239,37 +265,30 @@ pub fn numerical_jacobians(factor: &dyn Factor, values: &Values) -> Vec<DMatrix<
 /// [`numerical_jacobians`] on a set of values it may change: each variable is
 /// perturbed in place and put back, so `values` is the same afterwards.
 ///
-/// A solver makes one copy of its values and passes it for every factor. A copy
-/// per perturbation made one linearisation cost factors x variables.
+/// A solver makes one copy of the values it needs and passes it for every factor. A
+/// copy of all per perturbation made one linearisation cost factors x variables.
 pub(crate) fn numerical_jacobians_in(
     factor: &dyn Factor,
     values: &mut Values,
 ) -> Vec<DMatrix<f64>> {
-    let eps = 1e-5;
     let keys = factor.keys().to_vec();
-    let r0 = factor.error(values);
-    let m = r0.len();
+    let m = factor.error(values).len();
 
     let mut jacobians = Vec::with_capacity(keys.len());
     for key in &keys {
         let var = values.get(key).expect("variable not found for key").clone();
         let n = var.dim();
+        let sizes = var.sizes();
         let mut jac = DMatrix::zeros(m, n);
 
         for j in 0..n {
-            let mut delta_plus = DVector::zeros(n);
-            let mut delta_minus = DVector::zeros(n);
-            delta_plus[j] = eps;
-            delta_minus[j] = -eps;
-
-            values.insert(*key, var.retract(&delta_plus));
-            let r_plus = factor.error(values);
-
-            values.insert(*key, var.retract(&delta_minus));
-            let r_minus = factor.error(values);
-
-            let col = (r_plus - r_minus) / (2.0 * eps);
-            jac.set_column(j, &col);
+            let moved = |step: f64| {
+                let mut delta = DVector::zeros(n);
+                delta[j] = step;
+                values.insert(*key, var.retract(&delta));
+                factor.error(values)
+            };
+            jac.set_column(j, &derivative(moved, sizes[j]));
         }
         values.insert(*key, var);
         jacobians.push(jac);
@@ -364,6 +383,9 @@ impl Values {
 /// Configuration for Gauss-Newton optimization.
 pub struct GNConfig {
     pub max_iters: usize,
+    /// The solver ends with a step whose length, in standard deviations of the
+    /// measurements, is at most this share of the length of the residual. This does not
+    /// depend on the units of the variables.
     pub tolerance: f64,
 }
 
@@ -378,9 +400,14 @@ impl Default for GNConfig {
 
 /// Configuration for Levenberg-Marquardt optimization.
 pub struct LMParams {
+    /// Most steps that are tried, whether they are taken or not.
     pub max_iters: usize,
+    /// As in [`GNConfig::tolerance`].
     pub tolerance: f64,
+    /// Damping of the first step, as a share of the diagonal of the normal equations.
     pub initial_lambda: f64,
+    /// The damping is divided by this after a step was taken and multiplied by it when
+    /// the step did not lower the cost.
     pub lambda_factor: f64,
 }
 
@@ -423,22 +450,31 @@ impl FactorGraph {
 
     /// Total (squared) whitened error: sum of ||whitened_error||^2.
     ///
-    /// Factors naming a variable that has no value are skipped, exactly as
-    /// [`FactorGraph::linearize`] skips them. The two must agree: `total_error`
-    /// is the cost that the `H`/`b` built by `linearize` minimises, and the
-    /// factors that contribute to one are the factors that contribute to the
-    /// other. Evaluating an unevaluable factor panicked on the ready-made
-    /// factors' `Values::get(..).expect(..)`, so `optimize_gn` succeeded on a
-    /// graph that `optimize_lm` and `total_error` aborted on.
+    /// Factors naming a variable that has no value are skipped, exactly as the
+    /// solvers skip them. The two must agree: `total_error` is the cost that the
+    /// normal equations of a step minimise, and the factors that contribute to one
+    /// are the factors that contribute to the other. Evaluating an unevaluable
+    /// factor panicked on the ready-made factors' `Values::get(..).expect(..)`, so
+    /// `optimize_gn` succeeded on a graph that `optimize_lm` and `total_error`
+    /// aborted on.
     pub fn total_error(&self, values: &Values) -> f64 {
+        // Summed in the order of the factors, so the threads do not change the result.
+        self.costs(values).iter().sum()
+    }
+
+    /// The share of each factor in [`Self::total_error`].
+    fn costs(&self, values: &Values) -> Vec<f64> {
         self.factors
-            .iter()
-            .filter(|f| values.contains_all(f.keys()))
+            .par_iter()
+            .with_min_len(MIN_FACTORS)
             .map(|f| {
-                let we = f.whitened_error(values);
-                we.dot(&we)
+                if values.contains_all(f.keys()) {
+                    f.whitened_error(values).norm_squared()
+                } else {
+                    0.0
+                }
             })
-            .sum()
+            .collect()
     }
 
     /// Build variable ordering from factor keys (deterministic, sorted).
@@ -448,91 +484,64 @@ impl FactorGraph {
         keys
     }
 
-    /// Linearise all factors and assemble the normal equations H*dx = -b.
-    fn linearize(&self, values: &Values, ordering: &[Key]) -> (DMatrix<f64>, DVector<f64>) {
-        // Build offset map
-        let mut offsets: HashMap<Key, usize> = HashMap::new();
-        let mut total_dim = 0;
-        for key in ordering {
-            offsets.insert(*key, total_dim);
-            total_dim += values.get(key).unwrap().dim();
+    /// Linearises all factors that can be evaluated, and hands them to `add` in order.
+    /// `position` numbers the variables.
+    fn for_each_term(
+        &self,
+        values: &Values,
+        position: &HashMap<Key, usize>,
+        mut add: impl FnMut(&Term),
+    ) {
+        for chunk in self.factors.chunks(4096) {
+            let terms: Vec<Option<Term>> = chunk
+                .par_iter()
+                .with_min_len(MIN_FACTORS)
+                .map(|factor| Term::new(factor.as_ref(), values, position))
+                .collect();
+            terms.iter().flatten().for_each(&mut add);
         }
+    }
 
-        let mut h = DMatrix::zeros(total_dim, total_dim);
-        let mut b = DVector::zeros(total_dim);
-        // Copied only once a factor has no analytic Jacobians.
-        let mut scratch: Option<Values> = None;
-
-        for factor in &self.factors {
-            let keys = factor.keys();
-            // A factor may legally reference a variable that has no value; skip
-            // it so the `offsets` lookups below cannot panic on a missing key.
-            if keys.iter().any(|k| !values.contains(k)) {
-                continue;
-            }
-
-            let sqrt_info = factor.noise_model().sqrt_information();
-            let raw_jacs = factor.jacobians(values).unwrap_or_else(|| {
-                let scratch = scratch.get_or_insert_with(|| values.clone());
-                numerical_jacobians_in(factor.as_ref(), scratch)
-            });
-            let r = factor.error(values);
-
-            // Whiten Jacobians and residual
-            let jacs: Vec<DMatrix<f64>> = raw_jacs.iter().map(|j| &sqrt_info * j).collect();
-            let wr = &sqrt_info * &r;
-
-            for (i, ki) in keys.iter().enumerate() {
-                let oi = offsets[ki];
-                let di = jacs[i].ncols();
-
-                // b -= Ji^T * wr
-                let jt_r = jacs[i].transpose() * &wr;
-                b.rows_mut(oi, di).add_assign(&jt_r);
-
-                for (j, kj) in keys.iter().enumerate() {
-                    let oj = offsets[kj];
-                    let dj = jacs[j].ncols();
-
-                    // H += Ji^T * Jj
-                    let jt_j = jacs[i].transpose() * &jacs[j];
-                    h.view_mut((oi, oj), (di, dj)).add_assign(&jt_j);
-                }
-            }
-        }
-
-        (h, b)
+    /// Standard deviations of a variable at the minimum `values`, one per tangent
+    /// direction. `None` when the graph does not determine it.
+    pub(crate) fn standard_deviations(&self, values: &Values, key: &Key) -> Option<DVector<f64>> {
+        let dim = values.get(key)?.dim();
+        let ordering = self.build_ordering(values);
+        let mut system = NormalEquations::new(self, values, &ordering);
+        system.linearize(values);
+        let offset = system.offsets[*system.position.get(key)?];
+        let mut unit = DMatrix::zeros(system.b.len(), dim);
+        unit.view_mut((offset, 0), (dim, dim)).fill_with_identity();
+        // Not `damping(0.0)`, which would hold directions that no factor depends on.
+        let covariance = system.solve_for(&DVector::zeros(system.b.len()), unit)?;
+        Some(DVector::from_fn(dim, |k, _| {
+            covariance[(offset + k, k)].sqrt()
+        }))
     }
 
     /// Gauss-Newton optimization.
+    ///
+    /// The part of the variables that the factors leave open, such as the origin of a
+    /// chain without a prior, stays near its initial value.
     pub fn optimize_gn(&self, initial: &Values, config: &GNConfig) -> Result<Values, String> {
         let ordering = self.build_ordering(initial);
         let mut values = initial.clone();
+        let mut system = NormalEquations::new(self, initial, &ordering);
 
         for _iter in 0..config.max_iters {
-            let (h, b) = self.linearize(&values, &ordering);
-
-            // Solve H * dx = -b
-            let neg_b = -&b;
-            let dx = match h.clone().cholesky() {
-                Some(chol) => chol.solve(&neg_b),
-                None => {
-                    // Fall back: add small regularization
-                    let n = h.nrows();
-                    let mut h_reg = h;
-                    for i in 0..n {
-                        h_reg[(i, i)] += 1e-6;
-                    }
-                    match h_reg.cholesky() {
-                        Some(chol) => chol.solve(&neg_b),
-                        None => return Err("Cholesky decomposition failed".into()),
-                    }
-                }
+            system.linearize(&values);
+            let dx = system.solve(&system.damping(0.0)).or_else(|| {
+                // For a matrix that is not positive definite.
+                let scale = system.diagonal_by_unit(&values);
+                let mut shares = [1e-10, 1e-7, 1e-4].iter();
+                shares.find_map(|&share| system.solve(&(share * &scale)))
+            });
+            let Some(dx) = dx else {
+                return Err("Cholesky decomposition failed".into());
             };
-
+            let settled = system.is_negligible(&dx, 0.0, config.tolerance);
             values = values.retract(&dx, &ordering);
-
-            if dx.norm() < config.tolerance {
+            if settled {
                 break;
             }
         }
@@ -541,43 +550,66 @@ impl FactorGraph {
     }
 
     /// Levenberg-Marquardt optimization.
+    ///
+    /// # Errors
+    /// When the cost of the initial values is not finite, or no step can be computed.
     pub fn optimize_lm(&self, initial: &Values, config: &LMParams) -> Result<Values, String> {
         let ordering = self.build_ordering(initial);
         let mut values = initial.clone();
         let mut lambda = config.initial_lambda;
-        let mut current_error = self.total_error(&values);
+        let mut costs = self.costs(&values);
+        if !costs.iter().sum::<f64>().is_finite() {
+            return Err("the cost of the initial values is not finite".into());
+        }
+        let mut system = NormalEquations::new(self, initial, &ordering);
+        let mut moved = true;
+        // Whether the least damping was tried since the last step worth having.
+        let mut freed = false;
 
         for _iter in 0..config.max_iters {
-            let (h, b) = self.linearize(&values, &ordering);
-            let n = h.nrows();
-
-            // Damped normal equations: (H + lambda * diag(H)) * dx = -b
-            let mut h_damped = h;
-            for i in 0..n {
-                h_damped[(i, i)] += lambda * h_damped[(i, i)].max(1e-10);
+            if costs.iter().all(|&c| c == 0.0) {
+                break;
             }
-
-            let neg_b = -&b;
-            let dx = match h_damped.cholesky() {
-                Some(chol) => chol.solve(&neg_b),
-                None => {
-                    lambda *= config.lambda_factor;
-                    continue;
+            if std::mem::take(&mut moved) {
+                system.linearize(&values);
+            }
+            let step = system.solve(&system.damping(lambda));
+            let mut settled = false;
+            if let Some(dx) = &step {
+                settled = system.is_negligible(dx, lambda, config.tolerance);
+                let candidate = values.retract(dx, &ordering);
+                let candidate_costs = self.costs(&candidate);
+                // Factor by factor: beside the sum of all, a small decrease would drown in
+                // the rounding of a large cost that does not change.
+                let changes = candidate_costs
+                    .iter()
+                    .zip(&costs)
+                    .map(|(new, old)| new - old);
+                if changes.sum::<f64>() < 0.0 {
+                    values = candidate;
+                    costs = candidate_costs;
+                    moved = true;
                 }
-            };
-
-            let candidate = values.retract(&dx, &ordering);
-            let candidate_error = self.total_error(&candidate);
-
-            if candidate_error < current_error {
-                values = candidate;
-                current_error = candidate_error;
-                lambda /= config.lambda_factor;
-                if dx.norm() < config.tolerance {
+            }
+            if settled {
+                // The damping may be what makes the step short: a share of the strong
+                // information in a variable can hide a direction with little of it.
+                if freed || lambda <= MIN_LAMBDA {
                     break;
                 }
+                freed = true;
+                lambda = MIN_LAMBDA;
+            } else if moved {
+                freed = false;
+                lambda /= config.lambda_factor;
             } else {
-                lambda *= config.lambda_factor;
+                if lambda > MAX_LAMBDA {
+                    match step {
+                        Some(_) => break,
+                        None => return Err("Cholesky decomposition failed".into()),
+                    }
+                }
+                lambda = lambda.max(MIN_LAMBDA) * config.lambda_factor;
             }
         }
 
@@ -585,7 +617,257 @@ impl FactorGraph {
     }
 }
 
-use std::ops::AddAssign;
+/// Bounds of the damping in [`FactorGraph::optimize_lm`]: less makes no difference, and
+/// with more there is no step left.
+const MIN_LAMBDA: f64 = 1e-12;
+const MAX_LAMBDA: f64 = 1e16;
+
+/// Fewest factors that are worth a parallel task.
+const MIN_FACTORS: usize = 32;
+
+/// Where each variable starts in a stacked vector, and the length of that at the end.
+fn offsets<'a>(variables: impl Iterator<Item = &'a Variable>) -> Vec<usize> {
+    let mut out = vec![0];
+    for variable in variables {
+        out.push(out[out.len() - 1] + variable.dim());
+    }
+    out
+}
+
+/// What one factor adds to the normal equations.
+struct Term {
+    /// Numbers of its variables.
+    variables: Vec<usize>,
+    /// `J'J` and `J'r` of the whitened Jacobian and residual, and `r'r`.
+    h: DMatrix<f64>,
+    b: DVector<f64>,
+    cost: f64,
+}
+
+impl Term {
+    /// `None` for a factor that names a variable without a value.
+    fn new(factor: &dyn Factor, values: &Values, position: &HashMap<Key, usize>) -> Option<Self> {
+        let keys = factor.keys();
+        if !values.contains_all(keys) {
+            return None;
+        }
+        let variables: Option<Vec<usize>> = keys.iter().map(|k| position.get(k).copied()).collect();
+        let jacobians = factor.jacobians(values).unwrap_or_else(|| {
+            let mut own = Values::new();
+            for key in keys {
+                own.insert(*key, values.values[key].clone());
+            }
+            numerical_jacobians_in(factor, &mut own)
+        });
+        let error = factor.error(values);
+        let columns = jacobians.iter().map(DMatrix::ncols).sum();
+        let mut jacobian = DMatrix::zeros(error.len(), columns);
+        let mut column = 0;
+        for j in &jacobians {
+            jacobian.columns_mut(column, j.ncols()).copy_from(j);
+            column += j.ncols();
+        }
+        let whitening = factor.noise_model().sqrt_information();
+        let jacobian = &whitening * jacobian;
+        let error = whitening * error;
+        Some(Self {
+            variables: variables?,
+            h: jacobian.tr_mul(&jacobian),
+            b: jacobian.tr_mul(&error),
+            cost: error.norm_squared(),
+        })
+    }
+
+    /// Row in the stacked vector for each row of `h`.
+    fn rows(&self, offsets: &[usize]) -> Vec<usize> {
+        let ranges = self.variables.iter().map(|&v| offsets[v]..offsets[v + 1]);
+        ranges.flatten().collect()
+    }
+}
+
+enum Hessian {
+    Sparse(Box<VariableCholesky>),
+    Dense(DMatrix<f64>),
+}
+
+/// The normal equations `H dx = -b` of a graph. The order of elimination is found once
+/// and serves every linearisation.
+struct NormalEquations<'a> {
+    graph: &'a FactorGraph,
+    ordering: &'a [Key],
+    position: HashMap<Key, usize>,
+    offsets: Vec<usize>,
+    h: Hessian,
+    diagonal: DVector<f64>,
+    b: DVector<f64>,
+    /// `r'r` where the factors were linearised, without those that no step can change,
+    /// such as the observation of a point behind the camera.
+    cost: f64,
+    /// For each variable the squared length of `J x` of all its factors. The rounding of
+    /// their residuals is proportional to its root.
+    reach: Vec<f64>,
+}
+
+impl<'a> NormalEquations<'a> {
+    fn new(graph: &'a FactorGraph, values: &Values, ordering: &'a [Key]) -> Self {
+        let position: HashMap<Key, usize> =
+            ordering.iter().enumerate().map(|(i, k)| (*k, i)).collect();
+        let offsets = offsets(ordering.iter().filter_map(|k| values.get(k)));
+        let dims: Vec<usize> = offsets.windows(2).map(|w| w[1] - w[0]).collect();
+        let cliques: Vec<Vec<usize>> = graph
+            .factors
+            .iter()
+            .filter_map(|f| f.keys().iter().map(|k| position.get(k).copied()).collect())
+            .collect();
+        let sparse = VariableCholesky::new(&dims, cliques.iter().map(Vec::as_slice));
+        let h = if sparse.is_dense() {
+            Hessian::Dense(DMatrix::zeros(0, 0))
+        } else {
+            Hessian::Sparse(Box::new(sparse))
+        };
+        let n = offsets[ordering.len()];
+        Self {
+            graph,
+            ordering,
+            position,
+            offsets,
+            h,
+            diagonal: DVector::zeros(n),
+            b: DVector::zeros(n),
+            cost: 0.0,
+            reach: vec![0.0; ordering.len()],
+        }
+    }
+
+    fn linearize(&mut self, values: &Values) {
+        let n = self.b.len();
+        match &mut self.h {
+            Hessian::Dense(h) => *h = DMatrix::zeros(n, n),
+            Hessian::Sparse(h) => h.set_zero(),
+        }
+        self.b.fill(0.0);
+        self.diagonal.fill(0.0);
+        self.cost = 0.0;
+        self.reach.fill(0.0);
+        let variables = self.ordering.iter().filter_map(|k| values.get(k));
+        let sizes: Vec<f64> = variables
+            .flat_map(|v| v.sizes().data.as_vec().clone())
+            .collect();
+        self.graph.for_each_term(values, &self.position, |term| {
+            let rows = term.rows(&self.offsets);
+            let mut reach = 0.0;
+            for (c, &column) in rows.iter().enumerate() {
+                self.b[column] += term.b[c];
+                reach += term.h[(c, c)] * sizes[column] * sizes[column];
+                for (r, &row) in rows.iter().enumerate() {
+                    // A factor may name a variable twice.
+                    if row == column {
+                        self.diagonal[row] += term.h[(r, c)];
+                    }
+                }
+            }
+            for &v in &term.variables {
+                self.reach[v] += reach;
+            }
+            if term.h.diagonal().iter().any(|&d| d != 0.0) {
+                self.cost += term.cost;
+            }
+            match &mut self.h {
+                Hessian::Sparse(h) => h.add(&term.variables, &term.h),
+                Hessian::Dense(h) => {
+                    for (c, &column) in rows.iter().enumerate() {
+                        for (r, &row) in rows.iter().enumerate() {
+                            h[(row, column)] += term.h[(r, c)];
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// `lambda diag(H)`.
+    fn damping(&self, lambda: f64) -> DVector<f64> {
+        // Any number keeps a direction where it is that no factor depends on.
+        self.diagonal
+            .map(|d| if d == 0.0 { 1.0 } else { lambda * d })
+    }
+
+    /// The largest diagonal entry of `H` among the coordinates of each variable that have
+    /// the same unit. A little of it holds open directions, while no unit or axis is
+    /// preferred.
+    fn diagonal_by_unit(&self, values: &Values) -> DVector<f64> {
+        let mut out = DVector::zeros(self.diagonal.len());
+        for (key, start) in self.ordering.iter().zip(&self.offsets) {
+            let Some(var) = values.get(key) else { continue };
+            let angles = start + var.num_lengths();
+            for group in [*start..angles, angles..start + var.dim()] {
+                let largest = group.clone().map(|i| self.diagonal[i]).fold(0.0, f64::max);
+                for i in group {
+                    out[i] = if largest == 0.0 { 1.0 } else { largest };
+                }
+            }
+        }
+        out
+    }
+
+    /// The step for `H` with `damping` added to its diagonal, or `None` when that is not
+    /// positive definite.
+    fn solve(&mut self, damping: &DVector<f64>) -> Option<DVector<f64>> {
+        let b = DMatrix::from_column_slice(self.b.len(), 1, (-&self.b).as_slice());
+        let dx = self.solve_for(damping, b)?.column(0).into_owned();
+        dx.iter().all(|v| v.is_finite()).then_some(dx)
+    }
+
+    /// As [`Self::solve`], for the columns of another right-hand side.
+    fn solve_for(&mut self, damping: &DVector<f64>, mut x: DMatrix<f64>) -> Option<DMatrix<f64>> {
+        match &mut self.h {
+            Hessian::Sparse(h) => {
+                if !h.factor(damping) {
+                    return None;
+                }
+                for mut column in x.column_iter_mut() {
+                    let solution = h.solve(&column.clone_owned());
+                    column.copy_from(&solution);
+                }
+            }
+            Hessian::Dense(h) => {
+                let mut l = h.clone();
+                let diagonal = &self.diagonal + damping;
+                l.set_diagonal(&diagonal);
+                if !dense_cholesky_solve(&mut l, &mut x) {
+                    return None;
+                }
+                let pivots = l.diagonal();
+                let mut pivots = pivots.iter().zip(&diagonal);
+                if !pivots.all(|(l, d)| l * l > MIN_PIVOT * d) {
+                    return None;
+                }
+            }
+        }
+        Some(x)
+    }
+
+    /// Whether a step is too short to matter: the decrease of the cost it promises is at
+    /// most `tolerance^2` of the cost, or it is the rounding error of every variable.
+    fn is_negligible(&self, dx: &DVector<f64>, lambda: f64, tolerance: f64) -> bool {
+        const ROUNDING: f64 = 1e-12;
+        // In the metric of the diagonal, which has no units.
+        let square = |i: usize| self.diagonal[i] * dx[i] * dx[i];
+        let step: f64 = (0..dx.len()).map(square).sum();
+        // r'r - |r + J dx|^2, with (H + lambda diag(H)) dx = -b put in.
+        let decrease = lambda * step - self.b.dot(dx);
+        if decrease <= tolerance * tolerance * self.cost {
+            return true;
+        }
+        // Each variable on its own: the rounding of one with much information says nothing
+        // about the others.
+        let mut variables = self.offsets.windows(2).zip(&self.reach);
+        variables.all(|(range, reach)| {
+            let step: f64 = (range[0]..range[1]).map(square).sum();
+            step <= ROUNDING * ROUNDING * reach
+        })
+    }
+}
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 

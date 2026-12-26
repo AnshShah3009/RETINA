@@ -3,13 +3,6 @@
 use cv_runtime::pipeline::{BufferId, KernelFuser, PipelineNode};
 
 #[test]
-fn test_kernel_fuser_creation() {
-    let _fuser = KernelFuser::new();
-    // Should be created with default rules
-    assert!(true, "KernelFuser created");
-}
-
-#[test]
 fn test_fusion_rule_node_match() {
     // Create nodes that would match a sobel+threshold pattern
     let nodes = [

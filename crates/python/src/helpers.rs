@@ -22,6 +22,7 @@
 //! functions take an owned `GrayImage` in any case.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Mutex, PoisonError};
 
 use cv_core::tensor::{CpuTensor, TensorShape};
 use cv_core::{ExtendedDistortion, FisheyeDistortion, Pose};
@@ -32,10 +33,11 @@ use numpy::{
     Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayDescrMethods, PyArrayDyn,
     PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods, dtype,
 };
-use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::errors::Result;
+use crate::fork::on_live_threads;
 
 // ── Running Rust code ────────────────────────────────────────────────────────
 
@@ -46,6 +48,33 @@ use crate::errors::Result;
 /// `RuntimeError("<what>: internal error: ...")` and never as `PanicException`,
 /// which `except Exception` does not catch.
 pub fn run<T: Send>(
+    py: Python<'_>,
+    what: &str,
+    f: impl FnOnce() -> Result<T> + Send,
+) -> PyResult<T> {
+    detached(py, what, || on_live_threads(f))
+}
+
+/// Like [`run`], with the state of an object that several Python threads may use.
+///
+/// Its class is `frozen` and keeps the state in a [`Mutex`]: a second thread then
+/// waits for its turn. With `&mut self` it would get `RuntimeError: Already borrowed`,
+/// because the borrow of PyO3 lasts as long as `f`, while other threads run.
+/// The lock is taken without the GIL, so the two cannot block each other.
+pub fn run_locked<S: Send, T: Send>(
+    py: Python<'_>,
+    what: &str,
+    state: &Mutex<S>,
+    f: impl FnOnce(&mut S) -> Result<T> + Send,
+) -> PyResult<T> {
+    detached(py, what, || {
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *state;
+        on_live_threads(|| f(state))
+    })
+}
+
+fn detached<T: Send>(
     py: Python<'_>,
     what: &str,
     f: impl FnOnce() -> Result<T> + Send,
@@ -129,6 +158,23 @@ pub fn size(name: &str, (width, height): (u32, u32)) -> PyResult<(u32, u32)> {
     Ok((width, height))
 }
 
+/// Check that `count` items of `item_bytes` each can be allocated.
+///
+/// For results whose size the caller chooses. An allocation that fails inside a
+/// Rust function is not a panic: it ends the process.
+pub fn fits_in_memory(name: &str, count: usize, item_bytes: usize) -> PyResult<()> {
+    let bytes = count.saturating_mul(item_bytes);
+    let mut probe = Vec::<u8>::new();
+    let reserved = probe.try_reserve_exact(bytes);
+    // Without this the compiler may leave out an allocation that nobody uses.
+    std::hint::black_box(&mut probe);
+    reserved.map_err(|_| {
+        PyMemoryError::new_err(format!(
+            "{name}: the result does not fit into memory, it needs {bytes} bytes"
+        ))
+    })
+}
+
 // ── Reading arrays ───────────────────────────────────────────────────────────
 
 /// An input array, copied out of Python in row-major order.
@@ -201,21 +247,29 @@ pub fn read<T: Element + Copy>(
     }
 
     let mut array = obj.cast::<PyArrayDyn<T>>()?.clone();
-    if !array.is_aligned() {
-        // Rust may not even form a reference to unaligned elements; let NumPy
-        // make the aligned copy.
+    if !(array.is_aligned() && array.is_c_contiguous()) {
+        // Rust may not even form a reference to unaligned elements, and it walks
+        // strided ones far slower than NumPy, which makes an ordered copy here.
         array = array.call_method1("copy", ("C",))?.cast_into()?;
     }
     let shape = array.shape().to_vec();
     let view = array
         .try_readonly()
         .map_err(|e| PyRuntimeError::new_err(format!("{name}: {e}")))?;
-    let data = if array.is_c_contiguous() {
-        view.as_slice()?.to_vec()
-    } else {
-        view.as_array().iter().copied().collect()
-    };
+    let data = view.as_slice()?.to_vec();
     Ok(Input { data, shape })
+}
+
+/// Like [`read`], for values that must be finite.
+pub fn read_finite(name: &str, obj: &Bound<'_, PyAny>, shape: &str) -> PyResult<Input<f64>> {
+    let input = read::<f64>(name, obj, shape)?;
+    match input.data.iter().find(|v| !v.is_finite()) {
+        Some(bad) => Err(value_error(
+            name,
+            format!("expected finite values, got {bad}"),
+        )),
+        None => Ok(input),
+    }
 }
 
 /// Whether `obj` is an array of exactly this dtype, for functions that accept
@@ -256,26 +310,36 @@ pub fn points2(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<[f64; 2]>> {
     Ok(input.data.as_chunks::<2>().0.to_vec())
 }
 
+/// A float32 or float64 array, computed with as `f64`.
+pub fn read_f64(name: &str, obj: &Bound<'_, PyAny>, shape: &str) -> PyResult<Input<f64>> {
+    if has_dtype::<f32>(obj) {
+        let input = read::<f32>(name, obj, shape)?;
+        return Ok(Input {
+            data: input.data.into_iter().map(f64::from).collect(),
+            shape: input.shape,
+        });
+    }
+    read::<f64>(name, obj, shape)
+}
+
 /// An `(N, D)` array of finite points, float32 or float64, computed with as `f64`.
 pub fn points_f64<const D: usize>(
     name: &str,
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<Vec<Point<f64, D>>> {
-    let shape = format!("(N, {D})");
-    let data: Vec<f64> = if has_dtype::<f32>(obj) {
-        let input = read::<f32>(name, obj, &shape)?;
-        input.data.into_iter().map(f64::from).collect()
-    } else {
-        read::<f64>(name, obj, &shape)?.data
-    };
-    let points: Vec<Point<f64, D>> = data
-        .as_chunks::<D>()
-        .0
-        .iter()
-        .map(|&p| Point::from(p))
-        .collect();
+    let points = points_or_nan(name, obj)?;
     finite(name, &points)?;
     Ok(points)
+}
+
+/// [`points_f64`] where a NaN marks a point that is missing.
+pub fn points_or_nan<const D: usize>(
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Vec<Point<f64, D>>> {
+    let data = read_f64(name, obj, &format!("(N, {D})"))?.data;
+    let points = data.as_chunks::<D>().0.iter();
+    Ok(points.map(|&p| Point::from(p)).collect())
 }
 
 /// Check that a per-item array has one row per item.
@@ -298,27 +362,38 @@ pub fn matrix<const R: usize, const C: usize>(
     name: &str,
     obj: &Bound<'_, PyAny>,
 ) -> PyResult<SMatrix<f64, R, C>> {
-    let input = read::<f64>(name, obj, &format!("({R}, {C})"))?;
-    if let Some(bad) = input.data.iter().find(|v| !v.is_finite()) {
-        return Err(value_error(
-            name,
-            format!("expected finite values, got {bad}"),
-        ));
-    }
+    let input = read_finite(name, obj, &format!("({R}, {C})"))?;
     Ok(SMatrix::from_row_slice(&input.data))
 }
 
 /// A `(4, 4)` float64 rigid transform.
 pub fn pose(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Pose> {
-    let m = matrix::<4, 4>(name, obj)?;
+    to_pose(&matrix::<4, 4>(name, obj)?).map_err(|e| value_error(name, e))
+}
+
+/// An `(N, 4, 4)` float64 array of rigid transforms.
+pub fn poses(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<Pose>> {
+    let data = read::<f64>(name, obj, "(N, 4, 4)")?.data;
+    let poses = data.as_chunks::<16>().0.iter().enumerate();
+    poses
+        .map(|(i, m)| {
+            to_pose(&Matrix4::from_row_slice(m))
+                .map_err(|e| value_error(name, format!("transform {i}: {e}")))
+        })
+        .collect()
+}
+
+fn to_pose(m: &Matrix4<f64>) -> std::result::Result<Pose, String> {
+    if !m.iter().all(|v| v.is_finite()) {
+        return Err("expected finite values".into());
+    }
     if m.row(3) != nalgebra::RowVector4::new(0.0, 0.0, 0.0, 1.0) {
-        return Err(value_error(name, "expected [0, 0, 0, 1] as the last row"));
+        return Err("expected [0, 0, 0, 1] as the last row".into());
     }
     Pose::try_new(
         m.fixed_view::<3, 3>(0, 0).into(),
         m.fixed_view::<3, 1>(0, 3).into(),
     )
-    .map_err(|e| value_error(name, e))
 }
 
 /// The `[fx, fy, cx, cy]` of a `(3, 3)` float64 pinhole camera matrix.
@@ -339,9 +414,16 @@ pub fn lens(name: &str, coefficients: &Bound<'_, PyAny>, fisheye: bool) -> PyRes
     if fisheye {
         return Ok(fisheye_lens(name, coefficients)?.into());
     }
+    Ok(perspective_lens(name, coefficients)?.into())
+}
+
+/// The lens with these coefficients of OpenCV's perspective model.
+pub fn perspective_lens(
+    name: &str,
+    coefficients: &Bound<'_, PyAny>,
+) -> PyResult<ExtendedDistortion> {
     let c = read::<f64>(name, coefficients, "(N,)")?.data;
-    let lens = ExtendedDistortion::from_slice(&c);
-    Ok(lens.map_err(|e| value_error(name, e.to_string()))?.into())
+    ExtendedDistortion::from_slice(&c).map_err(|e| value_error(name, e.to_string()))
 }
 
 /// The lens with these four coefficients of OpenCV's `fisheye` model.
@@ -422,7 +504,7 @@ pub fn rows<T: Element + Copy, const D: usize>(
     py: Python<'_>,
     rows: impl IntoIterator<Item = [T; D]>,
 ) -> PyResult<Bound<'_, PyArray2<T>>> {
-    array2(py, rows.into_iter().flatten().collect(), D)
+    array2(py, rows.into_iter().collect::<Vec<_>>().into_flattened(), D)
 }
 
 /// Indices as the int64 array NumPy uses for indexing.

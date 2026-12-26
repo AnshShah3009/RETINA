@@ -139,8 +139,8 @@ fn adaptive_threshold<'py>(
     require(
         "block_size",
         block_size,
-        block_size >= 3 && block_size % 2 == 1,
-        "an odd number of at least 3",
+        (3..=65535).contains(&block_size) && block_size % 2 == 1,
+        "an odd number from 3 to 65535",
     )?;
     require("c", c, c.is_finite(), "a finite number")?;
     Gray::read("image", image)?.filter(py, "adaptive_threshold", |src| {

@@ -1,5 +1,6 @@
 use nalgebra::{Point3, Vector3};
-use rand::RngExt;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 use super::rasterize::{DifferentiableRasterizer, GaussianGradient};
 use super::types::{Gaussian, GaussianCloud, unit_quaternion};
@@ -145,6 +146,8 @@ pub struct GaussianOptimizer {
     pub config: TrainingConfig,
     iteration: usize,
     state: Vec<GaussianState>,
+    /// Draws the positions of split Gaussians.
+    rng: StdRng,
 }
 
 const ADAM_BETA1: f32 = 0.9;
@@ -167,7 +170,15 @@ impl GaussianOptimizer {
             config,
             iteration: 0,
             state: Vec::new(),
+            rng: StdRng::seed_from_u64(0),
         }
+    }
+
+    /// The same optimizer with another seed for the positions of split
+    /// Gaussians. Equal seeds and inputs give equal results.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.rng = StdRng::seed_from_u64(seed);
+        self
     }
 
     fn sync_state(&mut self, n: usize) {
@@ -320,7 +331,7 @@ impl GaussianOptimizer {
         let size_threshold = cfg.size_threshold;
         let factor = cfg.density_factor;
 
-        let mut rng = rand::rng();
+        let rng = &mut self.rng;
         let mut normal = || {
             // Box-Muller; `1 - u` keeps the logarithm's argument in (0, 1].
             let u1: f32 = 1.0 - rng.random::<f32>();
@@ -499,6 +510,13 @@ impl GaussianTrainer {
     /// Run up to `config.iterations` steps, stopping early when the loss
     /// reaches zero ([`TrainingStatus::Converged`]) or when the gradient is
     /// identically zero with a positive loss ([`TrainingStatus::Stalled`]).
+    ///
+    /// Densification and opacity resets happen in the first half of the
+    /// iterations only, as in the reference (`densify_until_iter`). Both spoil
+    /// the image and need the steps after them to repair it: a reset in the last
+    /// step, which the default intervals ask for, would return a cloud of
+    /// opacity 0.01. Call [`train_step`](Self::train_step) in a loop of your own
+    /// for another schedule.
     pub fn train_with_report(
         &mut self,
         cloud: &mut GaussianCloud,
@@ -507,7 +525,13 @@ impl GaussianTrainer {
         let mut losses = Vec::new();
         let mut status = TrainingStatus::Completed;
 
-        for _ in 0..self.optimizer.config.iterations {
+        let iterations = self.optimizer.config.iterations;
+        let densification = self.optimizer.config.densification.enabled;
+        let opacity_reset = self.optimizer.config.opacity_reset.enabled;
+        for step in 1..=iterations {
+            let growing = step < iterations / 2;
+            self.optimizer.config.densification.enabled = densification && growing;
+            self.optimizer.config.opacity_reset.enabled = opacity_reset && growing;
             let loss = self.train_step(cloud, target);
             losses.push(loss);
             if loss == 0.0 {
@@ -520,6 +544,8 @@ impl GaussianTrainer {
                 break;
             }
         }
+        self.optimizer.config.densification.enabled = densification;
+        self.optimizer.config.opacity_reset.enabled = opacity_reset;
 
         TrainingReport {
             losses,

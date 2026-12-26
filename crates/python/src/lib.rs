@@ -8,10 +8,14 @@ mod calib;
 mod dnn;
 pub mod errors;
 mod features;
+mod fork;
 mod geometry;
 pub mod helpers;
 mod imgproc;
+mod imu;
+mod io;
 mod localization;
+mod objdetect;
 mod optimize;
 mod photo;
 mod runtime;
@@ -42,10 +46,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     submodule(m, "stereo", stereo::register)?;
     submodule(m, "sfm", sfm::register)?;
     submodule(m, "localization", localization::register)?;
+    submodule(m, "objdetect", objdetect::register)?;
     submodule(m, "optimize", optimize::register)?;
     submodule(m, "signal", signal::register)?;
     submodule(m, "photo", photo::register)?;
     submodule(m, "video", video::register)?;
+    submodule(m, "io", io::register)?;
     submodule(m, "dnn", dnn::register)?;
     submodule(m, "runtime", runtime::register)?;
     Ok(())

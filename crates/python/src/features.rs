@@ -7,8 +7,9 @@ use cv_features::{BriefDescriptor, MatchType, Matcher};
 use cv_imgproc::hough::LineSegment;
 use image::GrayImage;
 use numpy::{Element, PyArray1, PyArray2, PyArrayMethods};
+use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
-use rayon::prelude::*;
+use pyo3::types::PyBool;
 
 use crate::errors::Result;
 use crate::helpers::{
@@ -185,16 +186,34 @@ impl PyKeyPoints {
         self.0.keypoints.len()
     }
 
-    /// NumPy interprets the index, so every form of array indexing works.
+    /// NumPy interprets every index that is not a plain integer, so all forms of
+    /// array indexing work.
     fn __getitem__<'py>(&self, index: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         let py = index.py();
         let points = &self.0.keypoints;
-        let picked = index_array(py, 0..points.len()).as_any().get_item(index)?;
-        if let Ok(i) = picked.extract::<usize>() {
-            let point = PyKeyPoint::from(&points[i]);
-            return Ok(Bound::new(py, point)?.into_any());
+        // Loops ask for one keypoint at a time. For NumPy a bool is a mask.
+        if !index.is_instance_of::<PyBool>()
+            && let Ok(i) = index.extract::<isize>()
+        {
+            let from_start = if i < 0 {
+                i.checked_add_unsigned(points.len())
+            } else {
+                Some(i)
+            };
+            let point = from_start
+                .and_then(|i| points.get(usize::try_from(i).ok()?))
+                .ok_or_else(|| {
+                    let count = points.len();
+                    PyIndexError::new_err(format!(
+                        "index {i} is out of bounds for {count} keypoints"
+                    ))
+                })?;
+            return Ok(Bound::new(py, PyKeyPoint::from(point))?.into_any());
         }
-        let picked = picked.cast_into::<PyArray1<i64>>()?;
+        let picked = index_array(py, 0..points.len()).as_any().get_item(index)?;
+        let picked = picked.cast_into::<PyArray1<i64>>().map_err(|_| {
+            PyIndexError::new_err("expected an index that gives a one-dimensional selection")
+        })?;
         let keypoints = picked
             .readonly()
             .as_array()
@@ -518,7 +537,13 @@ fn sift_detect_and_compute<'py>(
             (1..=16).contains(&n_layers),
             "1 to 16",
         )?,
-        sigma: positive("sigma", sigma)?,
+        // The filters grow with sigma until they do not fit into memory.
+        sigma: require(
+            "sigma",
+            positive("sigma", sigma)?,
+            sigma <= 1e4,
+            "at most 10000",
+        )?,
         contrast_threshold: positive("contrast_threshold", contrast_threshold)?,
         edge_threshold: positive("edge_threshold", edge_threshold)?,
         upsample,
@@ -547,28 +572,27 @@ const DIFFUSIVITIES: &[(&str, cv_features::DiffusivityType)] = &[
 
 /// Find and describe keypoints with AKAZE.
 ///
-/// The descriptors are RETINA's own 64 byte variant: they do not match those of
-/// `cv2.AKAZE_create`, and they do not turn with the image, so use ORB or SIFT when the
-/// camera may roll.
+/// The descriptors are the binary ones of `cv2.AKAZE_create` and turn with the image. The
+/// work is done on the CPU whatever the device.
 ///
 /// Args:
 ///     image: (H, W) uint8.
 ///     threshold: smallest response of the detector; lower finds more.
-///     n_octaves: number of times the image is halved.
+///     n_octaves: number of image sizes, each half of the one before; at least 80x40 pixels.
 ///     n_sublevels: number of scales per octave.
 ///     diffusivity: "pm_g1", "pm_g2", "weickert" or "charbonnier".
 ///
 /// Returns:
-///     (keypoints, descriptors): KeyPoints and (N, 64) uint8 to match with the "hamming"
+///     (keypoints, descriptors): KeyPoints and (N, 61) uint8 to match with the "hamming"
 ///     norm.
 ///
 /// Example:
 ///     >>> import numpy as np
 ///     >>> from cv_native import features
-///     >>> image = np.zeros((64, 64), np.uint8)
-///     >>> image[20:30, 20:30], image[40:52, 38:50] = 255, 128
+///     >>> image = np.zeros((120, 120), np.uint8)
+///     >>> image[40:50, 40:50], image[70:82, 68:80] = 255, 128
 ///     >>> keypoints, descriptors = features.akaze_detect_and_compute(image)
-///     >>> descriptors.shape == (len(keypoints), 64)
+///     >>> len(keypoints) > 1 and descriptors.shape == (len(keypoints), 61)
 ///     True
 #[pyfunction]
 #[pyo3(signature = (image, threshold=0.001, n_octaves=4, n_sublevels=4, diffusivity="pm_g2"))]
@@ -596,7 +620,7 @@ fn akaze_detect_and_compute<'py>(
         threshold: positive("threshold", threshold)?,
         diffusivity: choice("diffusivity", diffusivity, DIFFUSIVITIES)?,
     });
-    detect_and_compute(py, "akaze_detect_and_compute", image, 64, |image| {
+    detect_and_compute(py, "akaze_detect_and_compute", image, 61, |image| {
         Ok(akaze.detect_and_compute_ctx(&compute_device()?, image)?)
     })
 }
@@ -636,23 +660,10 @@ fn brief_compute<'py>(
         "16, 32 or 64",
     )?;
     let (kept, descriptors) = run(py, "brief_compute", || {
-        // The extractor drops keypoints near the border without saying which, so
-        // describe them one by one.
-        let brief = BriefDescriptor::new(n_bytes, 31);
-        let described: Vec<(KeyPoint, Descriptor)> = keypoints
-            .0
-            .keypoints
-            .par_iter()
-            .filter_map(|&keypoint| {
-                let one = KeyPoints {
-                    keypoints: vec![keypoint],
-                };
-                let descriptor = brief.extract(&image, &one).descriptors.pop()?;
-                Some((keypoint, descriptor))
-            })
-            .collect();
-        let (keypoints, descriptors) = described.into_iter().unzip();
-        Ok((KeyPoints { keypoints }, Descriptors { descriptors }))
+        // The extractor drops keypoints near the border.
+        let descriptors = BriefDescriptor::new(n_bytes, 31).extract(&image, &keypoints.0);
+        let keypoints = descriptors.iter().map(|d| d.keypoint).collect();
+        Ok((KeyPoints { keypoints }, descriptors))
     })?;
     Ok((
         PyKeyPoints(kept),
@@ -666,7 +677,7 @@ fn brief_compute<'py>(
 ///     image: (H, W) uint8.
 ///     segments: (N, 4) float32 of (x1, y1, x2, y2), for example from
 ///         `imgproc.hough_lines_p`.
-///     bandwidth: width of the band around the line in samples, 1 to 8.
+///     bandwidth: number of samples on each side of the line, 1 to 8.
 ///
 /// Returns:
 ///     (N, 32) uint8 to match with the "hamming" norm.
@@ -702,7 +713,6 @@ fn lbd_compute<'py>(
             .collect();
         let lbd = cv_features::Lbd::new(cv_features::LbdParams {
             n_bandwidth: bandwidth,
-            ..Default::default()
         });
         Ok(lbd
             .compute(&image, &segments)
@@ -854,10 +864,11 @@ fn knn_match<'py>(
     Ok((array2(py, indices, k)?, array2(py, distances, k)?))
 }
 
-/// Find a close train descriptor for every query descriptor with random k-d trees.
+/// Find a close train descriptor for every query descriptor with random clustering trees.
 ///
-/// Faster than `match_descriptors` for thousands of descriptors, but it often returns another
-/// one than the closest: about half the time for ORB descriptors of two photos.
+/// Faster than `match_descriptors` for thousands of descriptors, but it may return another one
+/// than the closest: about 1 time in 20 for ORB descriptors of two photos, and mostly for those
+/// without a good match.
 ///
 /// Args:
 ///     query: (N, B) uint8, binary descriptors.

@@ -6,15 +6,23 @@
 /// * `f` - Function whose root is sought.
 /// * `fprime` - Derivative of `f`.
 /// * `x0` - Initial guess.
-/// * `tol` - Convergence tolerance (on `|f(x)|`).
+/// * `tol` - Tolerance on `x`, to which `4 eps |x|` is added, as in [`brentq`].
 /// * `max_iter` - Maximum iterations.
 ///
 /// # Errors
-/// `Err` when the derivative vanishes, and — importantly — when `max_iter`
-/// iterations are used up without `|f(x)| < tol`. An iteration cap is not
-/// convergence: returning the iterate as `Ok` would hand the caller a point
-/// that is not a root (Newton oscillates between 0 and 1 forever on
+/// `Err` when the derivative vanishes, when `max_iter` steps were not enough, and when the
+/// steps die down at a point that is not a root. Such a point is told from a root by the
+/// sign of `f`, which does not change within the tolerance, and by `|f| >= tol`. An
+/// iteration cap is not convergence: returning the iterate as `Ok` would hand the caller a
+/// point that is not a root (Newton oscillates between 0 and 1 forever on
 /// `x^3 - 2x + 2` from `x0 = 0`, for example) with no way to tell.
+///
+/// ```
+/// let root = cv_optimize::general::newton(|x| x * x - 2e10, |x| 2.0 * x, 1e5, 1e-12, 50);
+/// assert!((root.unwrap() / 2e10_f64.sqrt() - 1.0).abs() < 1e-15);
+/// ```
+///
+/// [`brentq`]: crate::general::brentq
 pub fn newton(
     f: impl Fn(f64) -> f64,
     fprime: impl Fn(f64) -> f64,
@@ -23,40 +31,42 @@ pub fn newton(
     max_iter: usize,
 ) -> Result<f64, String> {
     let mut x = x0;
-    for _ in 0..max_iter {
+    for iteration in 0..=max_iter {
         let fx = f(x);
-        if fx.abs() < tol {
+        if fx == 0.0 {
             return Ok(x);
         }
         let fp = fprime(x);
-        if fp.abs() < 1e-30 {
+        if fp == 0.0 {
             return Err("Derivative is zero; Newton's method cannot continue".into());
         }
         let x_new = x - fx / fp;
-        if (x_new - x).abs() < tol {
-            // The step stopped moving. That is only a root if the residual
-            // agrees, so verify rather than assume.
-            return if f(x_new).abs() < tol {
+        let reach = tol + 4.0 * f64::EPSILON * x_new.abs();
+        if (x_new - x).abs() <= reach {
+            // The step stopped moving. That is only a root if `f` agrees, so verify
+            // rather than assume.
+            let f_new = f(x_new);
+            let (below, above) = (f(x_new - reach), f(x_new + reach));
+            let changes_sign = below.min(above) <= 0.0 && below.max(above) >= 0.0;
+            return if f_new.abs() < tol || changes_sign {
                 Ok(x_new)
             } else {
                 Err(format!(
-                    "Newton's method stalled at x = {x_new}: step size {} < tol {tol} but |f(x)| = {}",
+                    "Newton's method stalled at x = {x_new}: step size {} but |f(x)| = {}",
                     (x_new - x).abs(),
-                    f(x_new).abs()
+                    f_new.abs()
                 ))
             };
         }
-        x = x_new;
+        if iteration < max_iter {
+            x = x_new;
+        }
     }
 
-    let residual = f(x).abs();
-    if residual < tol {
-        Ok(x)
-    } else {
-        Err(format!(
-            "Newton's method did not converge in {max_iter} iterations: |f({x})| = {residual:e} > tol {tol:e}"
-        ))
-    }
+    Err(format!(
+        "Newton's method did not converge in {max_iter} iterations: |f({x})| = {:e}, tol {tol:e}",
+        f(x).abs()
+    ))
 }
 
 #[cfg(test)]
@@ -134,5 +144,26 @@ mod tests {
                 "{e}"
             ),
         }
+    }
+
+    /// The tolerance used to be on `|f|`, in whose units it means something else for every
+    /// function: rounding keeps `x^2 - 2e10` above 1e-12 at its root, which came back as
+    /// an error, and `1e-13 (x - 1.5)` was below it at the start, 0.5 away from the root.
+    #[test]
+    fn newton_tolerance_is_in_x_not_in_f() {
+        let root = newton(|x| x * x - 2e10, |x| 2.0 * x, 1e5, 1e-12, 100).unwrap();
+        assert!((root - 141_421.356_237_309_5).abs() < 1e-10, "{root}");
+        let root = newton(|x| 1e-13 * (x - 1.5), |_| 1e-13, 1.0, 1e-12, 100).unwrap();
+        assert!((root - 1.5).abs() < 1e-12, "{root}");
+        let root = newton(|x| 1e-40 * (x - 1.5), |_| 1e-40, 1.0, 1e-12, 100).unwrap();
+        assert!((root - 1.5).abs() < 1e-12, "{root}");
+    }
+
+    /// A double root has no change of sign. The steps halve the distance.
+    #[test]
+    fn newton_finds_a_double_root() {
+        let f = |x: f64| 3.0 * (x - 1.0).powi(2);
+        let root = newton(f, |x| 6.0 * (x - 1.0), 2.0, 1e-8, 100).unwrap();
+        assert!((root - 1.0).abs() < 2e-8, "{root}");
     }
 }

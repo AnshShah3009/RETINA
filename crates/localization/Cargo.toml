@@ -47,3 +47,8 @@ required-features = ["synthetic"]
 [[example]]
 name = "tum_benchmark"
 required-features = ["synthetic"]
+
+# Recall of the retrieval methods on TUM RGB-D sequences.
+[[example]]
+name = "place_recognition"
+required-features = ["synthetic"]

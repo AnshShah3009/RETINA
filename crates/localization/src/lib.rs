@@ -7,8 +7,11 @@
 //! * **Retrieval** ([`Database`]) keeps a set of database images with their
 //!   keypoints, descriptors and (world-frame) camera poses, plus the 3D
 //!   [`Landmark`]s those images observe. When a BoW [`Vocabulary`] is supplied
-//!   the images are indexed in a [`cv_features::retrieval::BowDatabase`];
-//!   otherwise candidate images are ranked by raw descriptor-match counts.
+//!   the images are indexed in a [`cv_features::retrieval::BowDatabase`] and
+//!   ranked by [`BowDatabase::search`](cv_features::retrieval::BowDatabase::search);
+//!   otherwise candidate images are ranked by raw descriptor-match counts. Some
+//!   thousand words are a good size, and [`Vocabulary::train_tree`] is the fast
+//!   way to them.
 //! * **Mapping** ([`Triangulation`]) makes the landmarks from images whose poses are
 //!   known: it matches neighbouring views along their epipolar lines and triangulates.
 //! * **Matching + PnP** ([`Localizer`]) retrieves the top candidates, matches

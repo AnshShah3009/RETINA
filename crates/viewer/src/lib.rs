@@ -9,9 +9,7 @@ use cv_core::point_cloud::PointCloud;
 /// `None` and the window says so rather than pretending.
 ///
 /// This replaced a Rerun-based logger, which was removed over a wasm-bindgen
-/// version conflict (rerun pins 0.2.100, eframe needs 0.2.101). "Replaced" is
-/// the right word for the removal and the wrong one for what replaced it, since
-/// nothing visual took its place.
+/// version conflict (rerun pins 0.2.100, eframe needs 0.2.101).
 pub struct PointCloudLogger {
     /// The application id. Kept for API compatibility; nothing reads it, and
     /// `PointCloudLogger::new` would otherwise warn.

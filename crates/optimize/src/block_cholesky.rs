@@ -145,46 +145,25 @@ impl<const N: usize> BlockSymmetric<N> {
     }
 }
 
-/// Where an input block goes in the factor.
-#[derive(Debug, Clone, Copy)]
-struct Scatter {
-    source: usize,
-    row: usize,
-    transpose: bool,
-}
-
-/// Sparse block Cholesky factorisation `P A P' = L L'`.
-///
-/// [`BlockCholesky::analyze`] depends only on the pattern, so one analysis
-/// serves every [`BlockCholesky::factor`] of a matrix whose values change.
+/// Order of elimination and pattern of the factor of a symmetric block matrix.
 #[derive(Debug, Clone)]
-pub struct BlockCholesky<const N: usize> {
-    /// `order[k]` is the input row eliminated `k`-th.
-    order: Vec<usize>,
+pub(crate) struct Structure {
+    /// `order[k]` is the input row eliminated `k`-th, and `position` its inverse.
+    pub order: Vec<usize>,
+    pub position: Vec<usize>,
     /// Block rows of each column of `L`: ascending, the diagonal first.
-    rows: Vec<Vec<usize>>,
+    pub rows: Vec<Vec<usize>>,
     /// Earlier columns that update column `j`: `(k, position of j in rows[k])`.
-    updates: Vec<Vec<(usize, usize)>>,
+    pub updates: Vec<Vec<(usize, usize)>>,
     /// Columns that can be computed together once the previous group is done.
-    levels: Vec<Vec<usize>>,
-    scatter: Vec<Vec<Scatter>>,
-    columns: Vec<Vec<Columns<N>>>,
-    input_blocks: usize,
-    block_ops: usize,
+    pub levels: Vec<Vec<usize>>,
 }
 
-impl<const N: usize> BlockCholesky<N> {
-    /// Choose the elimination order and the pattern of the factor.
-    pub fn analyze(a: &BlockSymmetric<N>) -> Self {
-        let n = a.len();
-        let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for i in 0..n {
-            for &j in &a.cols[a.row_ptr[i]..a.row_ptr[i + 1] - 1] {
-                neighbours[i].push(j);
-                neighbours[j].push(i);
-            }
-        }
-        let order = minimum_degree(&neighbours);
+impl Structure {
+    /// `neighbours[i]` are the rows other than `i` that share a block with row `i`.
+    pub fn new(neighbours: &[Vec<usize>]) -> Self {
+        let n = neighbours.len();
+        let order = minimum_degree(neighbours);
         let mut position = vec![0; n];
         for (k, &v) in order.iter().enumerate() {
             position[v] = k;
@@ -233,6 +212,62 @@ impl<const N: usize> BlockCholesky<N> {
         for (j, &h) in height.iter().enumerate() {
             levels[h].push(j);
         }
+        Self {
+            order,
+            position,
+            rows,
+            updates,
+            levels,
+        }
+    }
+}
+
+/// Where an input block goes in the factor.
+#[derive(Debug, Clone, Copy)]
+struct Scatter {
+    source: usize,
+    row: usize,
+    transpose: bool,
+}
+
+/// Sparse block Cholesky factorisation `P A P' = L L'`.
+///
+/// [`BlockCholesky::analyze`] depends only on the pattern, so one analysis
+/// serves every [`BlockCholesky::factor`] of a matrix whose values change.
+#[derive(Debug, Clone)]
+pub struct BlockCholesky<const N: usize> {
+    /// `order[k]` is the input row eliminated `k`-th.
+    order: Vec<usize>,
+    /// Block rows of each column of `L`: ascending, the diagonal first.
+    rows: Vec<Vec<usize>>,
+    /// Earlier columns that update column `j`: `(k, position of j in rows[k])`.
+    updates: Vec<Vec<(usize, usize)>>,
+    /// Columns that can be computed together once the previous group is done.
+    levels: Vec<Vec<usize>>,
+    scatter: Vec<Vec<Scatter>>,
+    columns: Vec<Vec<Columns<N>>>,
+    input_blocks: usize,
+    block_ops: usize,
+}
+
+impl<const N: usize> BlockCholesky<N> {
+    /// Choose the elimination order and the pattern of the factor.
+    pub fn analyze(a: &BlockSymmetric<N>) -> Self {
+        let n = a.len();
+        let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for i in 0..n {
+            for &j in &a.cols[a.row_ptr[i]..a.row_ptr[i + 1] - 1] {
+                neighbours[i].push(j);
+                neighbours[j].push(i);
+            }
+        }
+        let Structure {
+            order,
+            position,
+            rows,
+            updates,
+            levels,
+        } = Structure::new(&neighbours);
         let block_ops = updates
             .iter()
             .flatten()
