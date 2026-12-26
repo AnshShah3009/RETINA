@@ -106,6 +106,24 @@ fn segments_match_opencv() {
     );
 }
 
+/// An accumulator too large to allocate used to abort the process.
+#[test]
+fn resolutions_too_fine_for_the_memory_are_an_error() {
+    let img = GrayImage::from_fn(10, 10, |_, y| image::Luma([if y == 5 { 255 } else { 0 }]));
+    for (rho, theta) in [(1e-6, 0.01), (1.0, 1e-9), (1e-8, 0.001), (1e-45, 1e-45)] {
+        let lines = hough_lines(&img, rho, theta, 3);
+        assert!(
+            matches!(lines, Err(cv_core::Error::InvalidInput(_))),
+            "hough_lines at {rho}, {theta}"
+        );
+        let segments = hough_lines_p(&img, rho, theta, 3, 0.0, 0.0);
+        assert!(
+            matches!(segments, Err(cv_core::Error::InvalidInput(_))),
+            "hough_lines_p at {rho}, {theta}"
+        );
+    }
+}
+
 #[test]
 fn empty_and_zero_sized_inputs_give_no_lines() {
     let blank = GrayImage::new(30, 20);
