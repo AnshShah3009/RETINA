@@ -183,14 +183,123 @@ pub fn svd(a: &DMatrix<f64>) -> Result<(DMatrix<f64>, DVector<f64>, DMatrix<f64>
         return Err("SVD input holds a non-finite entry".into());
     }
 
+    // Work on a matrix whose largest entry is 1, so that no square overflows.
+    let largest = a.amax();
+    if largest == 0.0 {
+        let k = m.min(n);
+        return Ok((
+            DMatrix::identity(m, k),
+            DVector::zeros(k),
+            DMatrix::identity(k, n),
+        ));
+    }
+    let a = a.unscale(largest);
+
+    // nalgebra 0.35 gives wrong singular values with the vectors of some
+    // matrices that lack full rank, up to half of the largest one off: its
+    // `compute_2x2_uptrig_svd` divides rounding errors by a tiny value. Its
+    // rotations are right, so putting the product together shows it.
     let decomp = a.clone().svd(true, true);
-    let u = decomp.u.ok_or("SVD failed to compute U")?;
-    let vt = decomp.v_t.ok_or("SVD failed to compute V^T")?;
-    Ok((u, decomp.singular_values, vt))
+    let (mut u, mut sigma, mut vt) = (
+        decomp.u.ok_or("SVD failed to compute U")?,
+        decomp.singular_values,
+        decomp.v_t.ok_or("SVD failed to compute V^T")?,
+    );
+    let mut product = u.clone();
+    for (mut column, s) in product.column_iter_mut().zip(sigma.iter()) {
+        column *= *s;
+    }
+    let error = (product * &vt - &a).norm();
+    if !(error <= 20.0 * m.max(n) as f64 * f64::EPSILON * a.norm()) {
+        (u, sigma, vt) = if m >= n {
+            jacobi_svd(a)
+        } else {
+            let (v, sigma, ut) = jacobi_svd(a.transpose());
+            (ut.transpose(), sigma, v.transpose())
+        };
+    }
+    Ok((u, sigma * largest, vt))
+}
+
+/// The thin decomposition of a matrix with at least as many rows as columns by
+/// one-sided Jacobi rotations: slower than the usual method, but simple and
+/// accurate for every singular value.
+fn jacobi_svd(a: DMatrix<f64>) -> (DMatrix<f64>, DVector<f64>, DMatrix<f64>) {
+    let (m, n) = a.shape();
+    // Turns the columns of `a` until they are orthogonal: `a v = u sigma`.
+    let mut u = a;
+    let mut v = DMatrix::<f64>::identity(n, n);
+    let noise = f64::EPSILON * f64::EPSILON * u.norm_squared();
+    // About log2(n) + 5 sweeps are needed.
+    for _ in 0..60 {
+        let mut turned = false;
+        for p in 0..n {
+            for q in p + 1..n {
+                let (pp, qq) = (u.column(p).norm_squared(), u.column(q).norm_squared());
+                let pq = u.column(p).dot(&u.column(q));
+                // Columns that are nothing but rounding errors stay as they are.
+                if pq.abs() <= f64::EPSILON * (pp * qq).sqrt() || pp.min(qq) <= noise {
+                    continue;
+                }
+                turned = true;
+                let cot = (qq - pp) / (2.0 * pq);
+                let t = 1f64.copysign(cot) / (cot.abs() + cot.hypot(1.0));
+                let c = 1.0 / t.hypot(1.0);
+                let s = c * t;
+                for matrix in [&mut u, &mut v] {
+                    for i in 0..matrix.nrows() {
+                        let (x, y) = (matrix[(i, p)], matrix[(i, q)]);
+                        matrix[(i, p)] = c * x - s * y;
+                        matrix[(i, q)] = s * x + c * y;
+                    }
+                }
+            }
+        }
+        if !turned {
+            break;
+        }
+    }
+
+    let norms: Vec<f64> = u.column_iter().map(|c| c.norm()).collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| norms[j].total_cmp(&norms[i]));
+    let sigma = DVector::from_fn(n, |k, _| norms[order[k]]);
+    let v = v.select_columns(&order);
+    let mut u = u.select_columns(&order);
+    // The columns of U for singular values at rounding level carry no
+    // direction of their own: any that complete the basis will do.
+    let small = f64::EPSILON * m as f64 * sigma[0];
+    for k in 0..n {
+        let mut column = u.column(k) / sigma[k];
+        if sigma[k] <= small {
+            let mut best = 0.0;
+            for i in 0..m {
+                let mut e = DVector::from_fn(m, |row, _| f64::from(u8::from(row == i)));
+                for _ in 0..2 {
+                    for j in 0..k {
+                        let along = u.column(j).dot(&e);
+                        e.axpy(-along, &u.column(j), 1.0);
+                    }
+                }
+                let norm = e.norm();
+                if norm > best {
+                    best = norm;
+                    column = e / norm;
+                }
+                // Some axis is at least this far from the k others.
+                if best * best >= (m - k) as f64 / m as f64 {
+                    break;
+                }
+            }
+        }
+        u.set_column(k, &column);
+    }
+    (u, sigma, v.transpose())
 }
 
 /// The singular values: none for an empty matrix, all NaN for one with a
-/// non-finite entry, on which nalgebra's iteration does not end.
+/// non-finite entry, on which nalgebra's iteration does not end. Without the
+/// vectors, nalgebra does not have the error that [`svd`] corrects.
 fn singular_values(a: &DMatrix<f64>) -> DVector<f64> {
     let count = a.nrows().min(a.ncols());
     if count == 0 || !is_finite(a) {
@@ -385,11 +494,181 @@ fn null_vector_3x3<T: Float>(m: [[T; 3]; 3], eigenvalue: T) -> [T; 3] {
     })
 }
 
+/// The eigenvalues `(real, imaginary)` of a square matrix, in the order in
+/// which the QR iteration leaves them on the diagonal. The two of a complex pair
+/// are neighbours, the one with the positive imaginary part first.
+///
+/// Use this and not nalgebra's `complex_eigenvalues`, `eigenvalues` or `schur`,
+/// which never return for some harmless matrices, like the one below, and for
+/// many with a repeated eigenvalue: their QR iteration has no exceptional
+/// shifts, and stands still where the usual shift reproduces the matrix.
+///
+/// # Errors
+/// For a matrix that is not square or has a non-finite entry, and if the
+/// iteration does not converge.
+///
+/// ```
+/// use nalgebra::Matrix3;
+///
+/// // The path of three nodes: -sqrt(2), 0 and sqrt(2).
+/// let path = Matrix3::new(0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0);
+/// let path = nalgebra::DMatrix::from_column_slice(3, 3, path.as_slice());
+/// let mut values = cv_math::linalg::eigenvalues(&path).unwrap();
+/// values.sort_by(|a, b| a.0.total_cmp(&b.0));
+/// assert!((values[2].0 - 2f64.sqrt()).abs() < 1e-14 && values[2].1 == 0.0);
+/// ```
+pub fn eigenvalues(a: &DMatrix<f64>) -> Result<Vec<(f64, f64)>, String> {
+    let (m, n) = a.shape();
+    if m != n {
+        return Err(format!("Matrix must be square, got {m}x{n}"));
+    }
+    if !is_finite(a) {
+        return Err("eigenvalues: the matrix holds a non-finite entry".into());
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    hessenberg_eigenvalues(a.clone().hessenberg().unpack_h())
+        .ok_or_else(|| "eigenvalues: the QR iteration did not converge".into())
+}
+
+/// Eigenvalues of an upper Hessenberg matrix by the double-shift QR iteration
+/// of Francis, as in EISPACK's `hqr`; `None` if it does not converge.
+fn hessenberg_eigenvalues(mut h: DMatrix<f64>) -> Option<Vec<(f64, f64)>> {
+    let n = h.nrows();
+    let norm = h.norm();
+    let mut values = vec![(0.0, 0.0); n];
+    // What the exceptional shifts have taken off the diagonal.
+    let mut shift = 0.0;
+    let mut steps = 0;
+    // The rows from `size` on are done.
+    let mut size = n;
+    while size > 0 {
+        let end = size - 1;
+        // The part that is left, `start..=end`, begins below a negligible entry.
+        // One that is small next to its neighbours has always been neglected;
+        // after some steps, small next to the matrix will do.
+        let start = (1..=end)
+            .rev()
+            .find(|&i| {
+                let local = h[(i - 1, i - 1)].abs() + h[(i, i)].abs();
+                let size = if local == 0.0 || steps > 10 {
+                    norm
+                } else {
+                    local
+                };
+                h[(i, i - 1)].abs() <= f64::EPSILON * size
+            })
+            .unwrap_or(0);
+        if start > 0 {
+            // For good: the rows above are not updated from here on.
+            h[(start, start - 1)] = 0.0;
+        }
+
+        let x = h[(end, end)];
+        if start == end {
+            values[end] = (x + shift, 0.0);
+            (size, steps) = (end, 0);
+            continue;
+        }
+        let y = h[(end - 1, end - 1)];
+        let w = h[(end, end - 1)] * h[(end - 1, end)];
+        if start + 1 == end {
+            (values[end - 1], values[end]) = eigenvalue_pair(y + shift, x + shift, w);
+            (size, steps) = (end - 1, 0);
+            continue;
+        }
+
+        if steps == 60 {
+            return None;
+        }
+        steps += 1;
+        // The shifts are the eigenvalues of the last 2x2 block, by their sum
+        // and product. Some regular matrices are reproduced by that, so that
+        // every tenth step takes another one.
+        let (sum, product) = if steps % 10 == 0 {
+            for i in 0..=end {
+                h[(i, i)] -= x;
+            }
+            shift += x;
+            let s = h[(end, end - 1)].abs() + h[(end - 1, end - 2)].abs();
+            (1.5 * s, s * s)
+        } else {
+            (x + y, x * y - w)
+        };
+        double_shift_step(&mut h, start, end, sum, product);
+    }
+    Some(values)
+}
+
+/// The eigenvalues of `[[a, b], [c, d]]` with `bc = b * c`.
+fn eigenvalue_pair(a: f64, d: f64, bc: f64) -> ((f64, f64), (f64, f64)) {
+    let half_diff = (a - d) / 2.0;
+    let disc = half_diff * half_diff + bc;
+    let root = disc.abs().sqrt();
+    if disc < 0.0 {
+        let mean = (a + d) / 2.0;
+        return ((mean, root), (mean, -root));
+    }
+    // The two are d + z and d - bc / z, where nothing cancels in z.
+    let z = half_diff + root.copysign(half_diff);
+    let other = if z == 0.0 { d } else { d - bc / z };
+    ((d + z, 0.0), (other, 0.0))
+}
+
+/// One implicit QR step on the rows and columns `start..=end` of `h`, at least
+/// three, with two shifts of this sum and product.
+fn double_shift_step(h: &mut DMatrix<f64>, start: usize, end: usize, sum: f64, product: f64) {
+    for k in start..end {
+        let rows = if k + 1 < end { 3 } else { 2 };
+        // The column to turn onto its first entry: of (H^2 - sum H + product)
+        // at first, then the bulge that this has left below the subdiagonal.
+        let column = if k == start {
+            let (h00, h10) = (h[(k, k)], h[(k + 1, k)]);
+            Vector3::new(
+                h00 * (h00 - sum) + product + h[(k, k + 1)] * h10,
+                h10 * (h00 + h[(k + 1, k + 1)] - sum),
+                h10 * h[(k + 2, k + 1)],
+            )
+        } else {
+            let last = if rows == 3 { h[(k + 2, k - 1)] } else { 0.0 };
+            Vector3::new(h[(k, k - 1)], h[(k + 1, k - 1)], last)
+        };
+        let largest = column.amax();
+        if largest == 0.0 {
+            continue;
+        }
+        // I - v v^T / v[0] mirrors `column` onto -alpha e_0.
+        let mut v = column / largest;
+        let alpha = v.norm().copysign(v[0]);
+        v /= alpha;
+        v[0] += 1.0;
+        if k > start {
+            h[(k, k - 1)] = -alpha * largest;
+            for i in 1..rows {
+                h[(k + i, k - 1)] = 0.0;
+            }
+        }
+        // Only this block is needed, as no eigenvectors are taken from `h`.
+        for j in k..=end {
+            let dot: f64 = (0..rows).map(|i| v[i] * h[(k + i, j)]).sum();
+            for i in 0..rows {
+                h[(k + i, j)] -= dot * v[i] / v[0];
+            }
+        }
+        for i in start..=end.min(k + 3) {
+            let dot: f64 = (0..rows).map(|j| v[j] * h[(i, k + j)]).sum();
+            for j in 0..rows {
+                h[(i, k + j)] -= dot * v[j] / v[0];
+            }
+        }
+    }
+}
+
 /// General eigendecomposition (eigenvalues may be complex).
 ///
 /// Returns `(eigenvalue_pairs, eigenvector_matrix)` where each eigenvalue pair
-/// is `(real_part, imaginary_part)`. Eigenvalues come from the real Schur
-/// decomposition; column `j` of the matrix is a unit eigenvector for
+/// is `(real_part, imaginary_part)`, from [`eigenvalues`]; column `j` of the matrix is a unit eigenvector for
 /// eigenvalue `j`, packed like LAPACK's `dgeev`: for a complex-conjugate pair
 /// at `j, j+1` the eigenvector of `λ_j` is `V[:, j] + i·V[:, j+1]` (and its
 /// conjugate belongs to `λ_{j+1}`).
@@ -397,8 +676,8 @@ fn null_vector_3x3<T: Float>(m: [[T; 3]; 3], eigenvalue: T) -> [T; 3] {
 /// The eigenvectors used to be the Schur vectors `Q` themselves. Those are
 /// eigenvectors only for normal matrices: for `[[1, 1], [0, 2]]` the column
 /// returned for `λ = 2` was `[0, 1]`, with `‖Av − λv‖ = 1`. Each eigenvector is
-/// now the null vector of `A − λI` (smallest right singular vector of a
-/// complex SVD); a repeated eigenvalue takes successive singular vectors, so a
+/// now the null vector of `A − λI` (its smallest right singular vector); a
+/// repeated eigenvalue takes different vectors of the null space, so a
 /// non-defective repeated eigenvalue gets independent vectors.
 ///
 /// Every tolerance is relative to the size of `A`: `eig(s A)` has the
@@ -424,44 +703,23 @@ pub fn eig(a: &DMatrix<f64>) -> Result<(Vec<(f64, f64)>, DMatrix<f64>), String> 
         return Ok((vec![(0.0, 0.0); n], DMatrix::identity(n, n)));
     }
     let a = a.unscale(largest);
-    let (_, t) = a.clone().schur().unpack();
-
-    // Extract eigenvalues from the quasi-upper-triangular T.
-    // 1x1 diagonal blocks are real eigenvalues; 2x2 blocks give complex pairs.
-    let mut eigenvalues = Vec::new();
-    let mut i = 0;
-    while i < m {
-        // The iteration sets a negligible subdiagonal entry to exactly zero.
-        if i + 1 < m && t[(i + 1, i)] != 0.0 {
-            // 2x2 block
-            let mean = (t[(i, i)] + t[(i + 1, i + 1)]) / 2.0;
-            let half_diff = (t[(i, i)] - t[(i + 1, i + 1)]) / 2.0;
-            let disc = half_diff * half_diff + t[(i, i + 1)] * t[(i + 1, i)];
-            let root = disc.abs().sqrt();
-            if disc < 0.0 {
-                eigenvalues.push((mean, root));
-                eigenvalues.push((mean, -root));
-            } else {
-                eigenvalues.push((mean + root, 0.0));
-                eigenvalues.push((mean - root, 0.0));
-            }
-            i += 2;
-        } else {
-            eigenvalues.push((t[(i, i)], 0.0));
-            i += 1;
+    let mut eigenvalues = eigenvalues(&a)?;
+    // Rounding splits a repeated real eigenvalue into a complex pair at times,
+    // which would have one eigenvector instead of two.
+    let rounding = n as f64 * f64::EPSILON * a.norm();
+    for (_, im) in &mut eigenvalues {
+        if im.abs() <= rounding {
+            *im = 0.0;
         }
     }
-
-    let vectors = eigenvectors_from_eigenvalues(&a, &eigenvalues);
     // A defective matrix (the Jordan block [[1, 1], [0, 1]]) has only one
-    // eigenvector. The second singular vector is not a null vector and its
-    // residual is 1; reporting that as Ok is a wrong success. A diagonal
-    // matrix, and any non-defective one, stays well under this tolerance.
+    // eigenvector for two equal eigenvalues.
+    let vectors = eigenvectors_from_eigenvalues(&a, &eigenvalues)
+        .ok_or("eig: the matrix is defective: a repeated eigenvalue lacks eigenvectors")?;
     let residual = eigen_residual(&a, &eigenvalues, &vectors) / a.norm();
     if !(residual.is_finite() && residual <= 1e-10) {
         return Err(format!(
-            "eig: eigenvector residual {residual} * ||A|| is too large; \
-             the matrix is defective or the eigenbasis is not a full basis"
+            "eig: eigenvector residual {residual} * ||A|| is too large"
         ));
     }
     for (re, im) in &mut eigenvalues {
@@ -496,62 +754,72 @@ fn eigen_residual(a: &DMatrix<f64>, eigenvalues: &[(f64, f64)], vectors: &DMatri
 }
 
 /// Unit null vectors of `A − λI` for each eigenvalue, packed `dgeev`-style
-/// (see [`eig`]).
-fn eigenvectors_from_eigenvalues(a: &DMatrix<f64>, eigenvalues: &[(f64, f64)]) -> DMatrix<f64> {
+/// (see [`eig`]); `None` if a repeated eigenvalue has fewer null vectors than
+/// it is repeated.
+fn eigenvectors_from_eigenvalues(
+    a: &DMatrix<f64>,
+    eigenvalues: &[(f64, f64)],
+) -> Option<DMatrix<f64>> {
     use nalgebra::Complex;
+    type Vector = DVector<Complex<f64>>;
     let n = a.nrows();
-    let ac: DMatrix<Complex<f64>> = a.map(|x| Complex::new(x, 0.0));
     let norm = a.norm();
-    // Rounding in the Schur form moves an eigenvalue by a few of these.
+    // Rounding in the QR iteration moves an eigenvalue by a few of these.
     let rounding = 100.0 * n as f64 * f64::EPSILON * norm;
+    let mut done: Vec<(Complex<f64>, Vector)> = Vec::with_capacity(n);
     let mut out = DMatrix::<f64>::zeros(n, n);
     let mut j = 0;
     while j < n {
         let (re, im) = eigenvalues[j];
         let lambda = Complex::new(re, im);
-        let shifted = &ac - DMatrix::<Complex<f64>>::identity(n, n) * lambda;
-        let svd = shifted.svd(false, true);
-        let vt = svd.v_t.expect("v_t requested");
-        // Singular values are sorted descending: the null space is at the end.
-        // An earlier eigenvalue equal to this one has used the last vector, so
-        // take the next one down: a repeated eigenvalue gets independent
-        // vectors. Eigenvalues that only lie close together count as repeated
-        // if that next vector is a null vector as well.
-        let row_after = |tol: f64| {
-            let used = eigenvalues[..j]
-                .iter()
-                .filter(|&&(r, i)| (Complex::new(r, i) - lambda).norm() <= tol)
-                .count();
-            n - 1 - used.min(n - 1)
+        let (sigma, vt) = if im == 0.0 {
+            let (_, sigma, vt) = svd(&(a - DMatrix::identity(n, n) * re)).ok()?;
+            (sigma, vt.map(Complex::from))
+        } else {
+            let shifted = a.map(Complex::from) - DMatrix::identity(n, n) * lambda;
+            let vt = shifted.clone().svd(false, true).v_t?;
+            // Not the values from the decomposition, for the reason given in
+            // `svd`: its vectors are right.
+            let images = shifted * vt.adjoint();
+            (DVector::from_fn(n, |i, _| images.column(i).norm()), vt)
         };
-        let mut row = row_after(1e-8 * norm);
-        if svd.singular_values[row] > rounding {
-            row = row_after(rounding);
-        }
-        let mut v: Vec<Complex<f64>> = (0..n).map(|k| vt[(row, k)].conj()).collect();
+
+        // Singular values are sorted descending: the null space is at the end.
+        // For an eigenvalue that is not alone it is the space of all vectors
+        // that serve as eigenvectors, and the one farthest from the vectors
+        // already found is taken, so that a repeated eigenvalue gets
+        // independent ones.
+        let near = |tol: f64| done.iter().filter(move |(l, _)| (l - lambda).norm() <= tol);
+        let earlier: Vec<&Vector> = near(1e-8 * norm).map(|(_, v)| v).collect();
+        let v = if earlier.is_empty() {
+            vt.row(n - 1).adjoint()
+        } else {
+            let null = |s: &&f64| **s <= rounding.max(1e-11 * norm);
+            let dimension = sigma.iter().rev().take_while(null).count().max(1);
+            if near(rounding).count() >= dimension {
+                return None;
+            }
+            let basis = vt.rows(n - dimension, dimension).adjoint();
+            let overlaps = DMatrix::from_columns(&earlier.into_iter().cloned().collect::<Vec<_>>())
+                .adjoint()
+                * &basis;
+            let eigen = (overlaps.adjoint() * &overlaps).symmetric_eigen();
+            basis * eigen.eigenvectors.column(eigen.eigenvalues.imin())
+        };
+
         // Fix the arbitrary complex phase: make the largest component real
         // and positive, which also makes real eigenvectors exactly real.
-        let (kmax, _) = v.iter().enumerate().fold((0, -1.0), |acc, (k, c)| {
-            if c.norm() > acc.1 { (k, c.norm()) } else { acc }
-        });
-        let phase = v[kmax] / v[kmax].norm();
-        for c in &mut v {
-            *c /= phase;
-        }
+        let largest = v[v.map(|c| c.norm()).imax()];
+        let v = v * (largest.conj() / largest.norm());
+        out.set_column(j, &v.map(|c| c.re));
         if im != 0.0 && j + 1 < n {
-            for k in 0..n {
-                out[(k, j)] = v[k].re;
-                out[(k, j + 1)] = v[k].im;
-            }
-            j += 2;
-        } else {
-            for k in 0..n {
-                out[(k, j)] = v[k].re;
-            }
+            out.set_column(j + 1, &v.map(|c| c.im));
             j += 1;
         }
+        j += 1;
+        done.push((lambda, v));
     }
-    out
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -715,9 +983,9 @@ pub fn null_space(a: &DMatrix<f64>, tol: f64) -> DMatrix<f64> {
     } else {
         a.clone()
     };
-    let decomp = a.clone().svd(false, true);
-    let vt = decomp.v_t.unwrap();
-    let sv = &decomp.singular_values;
+    let Ok((_, sv, vt)) = svd(&a) else {
+        return DMatrix::zeros(a.ncols(), 0);
+    };
 
     let mut null_cols = Vec::new();
     for i in 0..sv.len() {

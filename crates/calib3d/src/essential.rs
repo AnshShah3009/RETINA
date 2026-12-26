@@ -619,16 +619,12 @@ impl EssentialSolver {
             for i in 0..10 {
                 comp[(i, 9)] = -c[i] / c[10];
             }
-            // The eigenvalue iteration does not return either.
-            if comp.iter().any(|v| !v.is_finite()) {
-                return Err(cv_core::Error::AlgorithmError(
-                    "the 5-point polynomial is not finite".into(),
-                ));
-            }
-            let eigs = comp.complex_eigenvalues();
-            for ev in eigs.iter() {
-                if ev.im.abs() <= 1e-10 {
-                    roots.push(ev.re);
+            let eigs = cv_math::linalg::eigenvalues(&comp).map_err(|e| {
+                cv_core::Error::AlgorithmError(format!("roots of the 5-point polynomial: {e}"))
+            })?;
+            for (re, im) in eigs {
+                if im.abs() <= 1e-10 {
+                    roots.push(re);
                 }
             }
         }
