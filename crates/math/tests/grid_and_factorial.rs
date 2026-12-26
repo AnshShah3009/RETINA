@@ -1,8 +1,10 @@
-//! Input that panicked: a grid axis that does not ascend, and the double
-//! factorial of a large number.
+//! Input that panicked or was dropped: a grid axis that does not ascend, the
+//! double factorial of a large number, and NaN in a sparse matrix product.
 
 use cv_math::interpolate::interp2d_linear;
+use cv_math::sparse::CsrMatrix;
 use cv_math::special::double_factorial;
+use nalgebra::DVector;
 
 const Z: [f64; 4] = [0.0, 1.0, 2.0, 3.0];
 
@@ -31,4 +33,13 @@ fn double_factorial_of_small_and_huge_numbers() {
         assert_eq!(double_factorial(n), want, "{n}!!");
     }
     assert_eq!(double_factorial(100_000_000), f64::INFINITY);
+}
+
+/// A NaN in a product was left out of the result, which then looked finite.
+#[test]
+fn sparse_products_keep_nan() {
+    let a = CsrMatrix::from_triplets(2, 2, &[(0, 0, f64::NAN), (1, 1, 2.0)]);
+    let b = CsrMatrix::from_triplets(2, 2, &[(0, 0, 1.0), (1, 0, 3.0)]);
+    let c = a.spmm(&b).spmv(&DVector::from_vec(vec![1.0, 1.0]));
+    assert!(c[0].is_nan() && c[1] == 6.0, "{c}");
 }

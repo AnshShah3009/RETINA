@@ -313,12 +313,30 @@ pub fn gamma(x: f64) -> f64 {
 /// assert!((cv_math::special::beta(-0.5, 2.0) + 4.0).abs() < 1e-9);
 /// ```
 pub fn beta(x: f64, y: f64) -> f64 {
+    if let Some((moved, integer)) = without_poles(x, y) {
+        let size = beta(moved, integer);
+        return if integer % 2.0 == 0.0 { size } else { -size };
+    }
     let size = log_beta(x, y).exp();
     if size == f64::INFINITY {
         // A pole has no sign; SciPy returns +inf as well.
         return size;
     }
     gamma_sign(x) * gamma_sign(y) * gamma_sign(x + y) * size
+}
+
+/// Whether `Gamma` has a pole at `x`: at 0, -1, -2, ...
+fn is_gamma_pole(x: f64) -> bool {
+    x <= 0.0 && x.fract() == 0.0
+}
+
+/// Arguments `(1 - x - y, n)` with `B(x, y) = (-1)^n B(1 - x - y, n)`, if one of
+/// `x` and `y` is a pole of `Gamma`, the other is an integer `n > 0`, and the
+/// pole of `Gamma(x + y)` cancels the first one.
+fn without_poles(x: f64, y: f64) -> Option<(f64, f64)> {
+    let (pole, n) = if is_gamma_pole(x) { (x, y) } else { (y, x) };
+    let cancels = is_gamma_pole(pole) && n > 0.0 && n.fract() == 0.0 && is_gamma_pole(pole + n);
+    cancels.then_some((1.0 - pole - n, n))
 }
 
 /// The sign of `Gamma(x)`, which `log_gamma` drops: negative on (-1, 0),
@@ -333,6 +351,12 @@ fn gamma_sign(x: f64) -> f64 {
 
 /// `ln |B(x, y)|`; [`beta`] also has the sign.
 pub fn log_beta(x: f64, y: f64) -> f64 {
+    if let Some((moved, integer)) = without_poles(x, y) {
+        return log_beta(moved, integer);
+    }
+    if (is_gamma_pole(x) || is_gamma_pole(y)) && !(x + y).is_nan() {
+        return f64::INFINITY;
+    }
     log_gamma(x) + log_gamma(y) - log_gamma(x + y)
 }
 

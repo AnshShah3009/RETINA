@@ -1,7 +1,7 @@
 //! Special functions against `scipy.special`, on both sides of every point
 //! where the implementation changes its method.
 
-use cv_math::special::{bessel_k0, bessel_yn, beta, expi, spherical_jn, spherical_yn};
+use cv_math::special::{bessel_k0, bessel_yn, beta, expi, log_beta, spherical_jn, spherical_yn};
 use std::f64::consts::PI;
 
 fn assert_close(name: &str, got: f64, want: f64, tolerance: f64) {
@@ -98,6 +98,31 @@ fn beta_has_the_sign_of_its_gamma_functions() {
         assert_close(&format!("beta({x}, {y})"), beta(x, y), want, 1e-9);
         assert_close(&format!("beta({y}, {x})"), beta(y, x), want, 1e-9);
     }
+    // Poles above and below the line that cancel, as scipy.special.beta and
+    // betaln have them: B(-2, 1) is the limit of B(-2 + e, 1) = 1 / (-2 + e).
+    for (x, y, want) in [
+        (-2.0, 1.0, -0.5),
+        (-2.0, 2.0, 0.5),
+        (-3.0, 2.0, 1.0 / 6.0),
+        (-6.0, 3.0, -1.0 / 60.0),
+        (-6.0, 6.0, 1.0 / 6.0),
+    ] {
+        assert_close(&format!("beta({x}, {y})"), beta(x, y), want, 1e-12);
+        assert_close(&format!("beta({y}, {x})"), beta(y, x), want, 1e-12);
+        assert!((log_beta(x, y) - want.abs().ln()).abs() < 1e-12);
+    }
+    // Poles that do not cancel.
+    for (x, y) in [
+        (-2.0, 3.0),
+        (0.0, 0.0),
+        (0.0, 2.0),
+        (-2.0, -2.0),
+        (-3.0, -4.0),
+    ] {
+        assert_eq!(beta(x, y), f64::INFINITY, "beta({x}, {y})");
+        assert_eq!(log_beta(x, y), f64::INFINITY, "log_beta({x}, {y})");
+    }
+    assert!(beta(f64::NAN, -1.0).is_nan() && beta(-1.0, f64::NAN).is_nan());
     // A pole of the denominator only, and one of the numerator only.
     assert_eq!(beta(-0.5, 0.5), 0.0);
     assert_eq!(beta(-1.0, 0.5), f64::INFINITY);

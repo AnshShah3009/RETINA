@@ -187,7 +187,8 @@ impl CsrMatrix {
                 }
             }
             for &c in &touched {
-                if acc[c].abs() > 0.0 {
+                // Also true for NaN, which must not vanish.
+                if acc[c] != 0.0 {
                     triplets.push((r, c, acc[c]));
                 }
                 acc[c] = 0.0; // reset for next row
