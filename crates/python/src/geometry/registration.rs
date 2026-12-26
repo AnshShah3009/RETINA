@@ -1,5 +1,6 @@
-//! Rigid registration of two point clouds (cv-registration).
+//! Rigid registration of two point clouds (cv-registration) or RGB-D images (cv-3d).
 
+use cv_3d::{OdometryMethod, OdometryOptions};
 use cv_core::point_cloud::PointCloud;
 use cv_registration::registration::{RobustLossType, global::FPFHFeature};
 use cv_registration::{
@@ -13,8 +14,8 @@ use pyo3::prelude::*;
 use super::cloud::{read_cloud, read_cloud_with_normals};
 use crate::errors::Error;
 use crate::helpers::{
-    array2, finite, indices, matrix, matrix_to_py, points, positive, read, require, rows, run,
-    value_error,
+    array2, choice, finite, image_size, indices, matrix, matrix_to_py, pinhole, points, positive,
+    read, read_rgb, require, rows, run, value_error,
 };
 use crate::runtime;
 
@@ -26,7 +27,7 @@ use crate::runtime;
 ///         distance. 1 is best.
 ///     inlier_rmse: root mean square distance of those pairs.
 ///     correspondences: (M, 2) int64 pairs of source and target indices that global
-///         registration matched, None for ICP.
+///         registration matched, None for ICP and odometry.
 #[pyclass(module = "cv_native.geometry", frozen, get_all)]
 pub struct RegistrationResult {
     transformation: Py<PyArray2<f64>>,
@@ -634,6 +635,111 @@ fn registration_information<'py>(
     matrix_to_py(py, &information)
 }
 
+const ODOMETRY_METHODS: &[(&str, OdometryMethod)] = &[
+    ("point_to_plane", OdometryMethod::PointToPlane),
+    ("intensity", OdometryMethod::Intensity),
+    ("hybrid", OdometryMethod::Hybrid),
+];
+
+/// The motion of a depth camera between two images, `open3d.t.pipelines.odometry`.
+///
+/// Args:
+///     source_depth, target_depth: (H, W) float32, in metres; a pixel without a measurement is
+///         0 or NaN.
+///     camera_matrix: (3, 3) of both images.
+///     source_color, target_color: (H, W, 3) uint8, as seen by the depth camera. "intensity"
+///         and "hybrid" need them.
+///     method: "point_to_plane" compares the surfaces, "intensity" the brightness and "hybrid"
+///         both. A flat wall holds the camera only by its texture.
+///     max_distance: a point farther than this from the surface that it falls on was hidden or
+///         has moved, and does not count.
+///
+/// Returns:
+///     A RegistrationResult. Its transformation takes points of the source camera to the target
+///     camera; the fitness is the fraction of the source points that lie within `max_distance`.
+///
+/// Raises:
+///     RuntimeError: too few points of the images fit together.
+///
+/// Note:
+///     The motion must be small, as between neighbouring images of a video. "point_to_plane" runs
+///     on the GPU if there is one.
+///
+/// Example:
+///     >>> import numpy as np
+///     >>> from cv_native import geometry
+///     >>> v, u = np.mgrid[:120, :160].astype(np.float32)
+///     >>> depth = 2 + 0.1 * np.sin(u / 9) * np.cos(v / 9)
+///     >>> K = np.array([[150.0, 0, 79.5], [0, 150, 59.5], [0, 0, 1]])
+///     >>> closer = geometry.rgbd_odometry(depth - 0.02, depth, K)
+///     >>> bool(abs(closer.transformation[2, 3] - 0.02) < 0.002)
+///     True
+#[pyfunction]
+#[pyo3(signature = (
+    source_depth, target_depth, camera_matrix, source_color=None, target_color=None,
+    method="point_to_plane", max_distance=0.07
+))]
+fn rgbd_odometry(
+    py: Python<'_>,
+    source_depth: &Bound<'_, PyAny>,
+    target_depth: &Bound<'_, PyAny>,
+    camera_matrix: &Bound<'_, PyAny>,
+    source_color: Option<&Bound<'_, PyAny>>,
+    target_color: Option<&Bound<'_, PyAny>>,
+    method: &str,
+    max_distance: f32,
+) -> PyResult<RegistrationResult> {
+    let source = read::<f32>("source_depth", source_depth, "(H, W)")?;
+    let target = read::<f32>("target_depth", target_depth, "(H, W)")?;
+    let (height, width) = image_size("source_depth", &source.shape)?;
+    let same_size = |name: &str, shape: [usize; 2]| {
+        if shape == source.shape[..] {
+            return Ok(());
+        }
+        let problem = format!(
+            "expected the size of source_depth, {:?}, got {shape:?}",
+            source.shape
+        );
+        Err(value_error(name, problem))
+    };
+    same_size("target_depth", [target.shape[0], target.shape[1]])?;
+    let [fx, fy, cx, cy] = pinhole("camera_matrix", camera_matrix)?.map(|v| v as f32);
+    let options = OdometryOptions {
+        method: choice("method", method, ODOMETRY_METHODS)?,
+        max_distance: positive("max_distance", max_distance)?,
+    };
+    let colors = |name: &str, image: Option<&Bound<'_, PyAny>>| -> PyResult<Option<Vec<_>>> {
+        if matches!(options.method, OdometryMethod::PointToPlane) {
+            return Ok(None);
+        }
+        let image =
+            image.ok_or_else(|| value_error(name, format!("{method} needs the colours")))?;
+        let image = read_rgb(name, image)?;
+        same_size(name, [image.height() as usize, image.width() as usize])?;
+        Ok(Some(image.pixels().map(|p| p.0.into()).collect()))
+    };
+    let source_color = colors("source_color", source_color)?;
+    let target_color = colors("target_color", target_color)?;
+    let camera = cv_3d::tsdf::CameraIntrinsics::new(fx, fy, cx, cy, width, height);
+    let found = run(py, "rgbd_odometry", || {
+        cv_3d::compute_rgbd_odometry_with(
+            &source.data,
+            &target.data,
+            source_color.as_deref(),
+            target_color.as_deref(),
+            &camera,
+            width as usize,
+            height as usize,
+            &options,
+            &runtime::runner()?,
+        )
+        .ok_or_else(|| {
+            Error::Runtime("odometry failed: too few points of the two images fit together".into())
+        })
+    })?;
+    RegistrationResult::new(py, &found.transformation, found.fitness, found.inlier_rmse)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RegistrationResult>()?;
     crate::functions!(
@@ -647,6 +753,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         registration_fgr,
         evaluate_registration,
         registration_information,
+        rgbd_odometry,
     );
     Ok(())
 }

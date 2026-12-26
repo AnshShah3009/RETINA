@@ -13,8 +13,8 @@ python -c "import cv_native; print(cv_native.__version__)"
 |---|---|
 | `imgproc` | filters, edges, morphology, resize and warps, thresholds, histograms, contours, Hough lines and circles |
 | `features` | FAST, Harris, Shi-Tomasi, ORB, SIFT, AKAZE, BRIEF, LBD; matching |
-| `geometry` | `PointCloud`, `TriangleMesh`, `KDTree`, `TSDFVolume`; normals, registration, segmentation, reconstruction |
-| `objdetect` | ArUco and AprilTag markers, ChArUco boards, QR codes |
+| `geometry` | `PointCloud`, `TriangleMesh`, `KDTree`, `TSDFVolume`; normals, registration, RGB-D odometry, segmentation, reconstruction |
+| `objdetect` | ArUco and AprilTag markers, ChArUco boards, QR codes, barcodes |
 | `calib` | chessboards, camera and fisheye calibration, undistortion, PnP, camera rigs, hand-eye calibration, homography, epipolar geometry, triangulation |
 | `stereo` | calibration and rectification of two cameras, disparity maps, points from disparities |
 | `slam` | RGB-D, stereo and monocular SLAM |

@@ -37,6 +37,7 @@ __all__ = [
     "registration_ransac",
     "remove_radius_outliers",
     "remove_statistical_outliers",
+    "rgbd_odometry",
     "segment_plane",
     "simplify_edge_collapse",
     "simplify_vertex_clustering",
@@ -175,6 +176,15 @@ def registration_multi_scale_icp(
     max_correspondence_distances: Sequence[float],
     init: _F64 | None = None,
     max_iterations: int = 30,
+) -> RegistrationResult: ...
+def rgbd_odometry(
+    source_depth: _F32,
+    target_depth: _F32,
+    camera_matrix: _F64,
+    source_color: NDArray[np.uint8] | None = None,
+    target_color: NDArray[np.uint8] | None = None,
+    method: str = "point_to_plane",
+    max_distance: float = 0.07,
 ) -> RegistrationResult: ...
 def registration_colored_icp(
     source: PointCloud,
