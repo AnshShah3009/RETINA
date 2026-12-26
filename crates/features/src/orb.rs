@@ -368,7 +368,8 @@ impl Orb {
                 let scaled: &GrayImage = &pyramid_level.image;
                 let scale = f64::from(pyramid_level.scale);
                 let on_image = |kp: &KeyPoint| {
-                    KeyPoint::new(kp.x * scale, kp.y * scale)
+                    let (x, y) = to_image(kp.x, kp.y, pyramid_level.step);
+                    KeyPoint::new(x, y)
                         .with_size(f64::from(self.patch_size) * scale)
                         .with_octave(level as i32)
                 };
@@ -748,6 +749,11 @@ pub fn detect_and_compute_ctx<S: Storage<u8> + cv_core::StorageFactory<u8> + 'st
             // patch leaves the level has no descriptor and is not returned.
             let half_patch = (orb.patch_size / 2) as f32;
             let (level_h, level_w) = scaled_img.shape.hw();
+            let (image_h, image_w) = image.shape.hw();
+            let step = pixel_step(
+                (image_w as u32, image_h as u32),
+                (level_w as u32, level_h as u32),
+            );
             kps_f32.retain(|kp| {
                 kp.x >= half_patch
                     && kp.y >= half_patch
@@ -806,14 +812,12 @@ pub fn detect_and_compute_ctx<S: Storage<u8> + cv_core::StorageFactory<u8> + 'st
             // Collect
             for (i, kp_f32) in kps_f32.into_iter().enumerate() {
                 // Rescale to original image coordinates
-                let kp = KeyPoint::new(
-                    kp_f32.x as f64 * scale as f64,
-                    kp_f32.y as f64 * scale as f64,
-                )
-                .with_size(orb.patch_size as f64 * scale as f64)
-                .with_angle((kp_f32.angle as f64).to_degrees())
-                .with_response(kp_f32.response as f64)
-                .with_octave(level as i32);
+                let (x, y) = to_image(f64::from(kp_f32.x), f64::from(kp_f32.y), step);
+                let kp = KeyPoint::new(x, y)
+                    .with_size(orb.patch_size as f64 * scale as f64)
+                    .with_angle((kp_f32.angle as f64).to_degrees())
+                    .with_response(kp_f32.response as f64)
+                    .with_octave(level as i32);
 
                 let desc_data = descriptors_u8[i * 32..(i + 1) * 32].to_vec();
                 found[level].push(Descriptor::new(desc_data, kp));
@@ -914,7 +918,7 @@ impl Orb {
                     &kernel,
                     cv_imgproc::BorderMode::Reflect101,
                 )),
-                scale: level.scale,
+                ..*level
             })
             .collect();
 
@@ -970,13 +974,17 @@ impl Orb {
         scales
             .par_iter()
             .enumerate()
-            .map(|(level, &scale)| Level {
-                image: if level == 0 {
+            .map(|(level, &scale)| {
+                let shrunk = if level == 0 {
                     Cow::Borrowed(image)
                 } else {
                     Cow::Owned(scale_image(image, scale))
-                },
-                scale,
+                };
+                Level {
+                    scale,
+                    step: pixel_step(image.dimensions(), shrunk.dimensions()),
+                    image: shrunk,
+                }
             })
             .collect()
     }
@@ -986,17 +994,30 @@ impl Orb {
 struct Level<'a> {
     image: Cow<'a, GrayImage>,
     scale: f32,
+    /// Width and height of a pixel of this level in pixels of the image.
+    step: (f64, f64),
 }
 
 impl Level<'_> {
     /// The pixel of this level a keypoint (in base-image coordinates) sits on.
     fn centre(&self, kp: &KeyPoint) -> (i32, i32) {
-        if self.scale == 1.0 {
-            return (kp.x as i32, kp.y as i32);
-        }
-        let scale = self.scale as f64;
-        ((kp.x / scale).round() as i32, (kp.y / scale).round() as i32)
+        let on_level = |v: f64, step: f64| ((v + 0.5) / step - 0.5).round() as i32;
+        (on_level(kp.x, self.step.0), on_level(kp.y, self.step.1))
     }
+}
+
+/// Width and height of a pixel of a level in pixels of the image. A level has a
+/// whole number of pixels, so this is not exactly its scale; far from the origin
+/// the difference comes to several pixels.
+fn pixel_step(image: (u32, u32), level: (u32, u32)) -> (f64, f64) {
+    let ratio = |a: u32, b: u32| f64::from(a) / f64::from(b);
+    (ratio(image.0, level.0), ratio(image.1, level.1))
+}
+
+/// Where the centre of pixel `(x, y)` of a level lies in the image. OpenCV only
+/// multiplies by the scale, which on level 7 is 1.3 pixels less.
+fn to_image(x: f64, y: f64, step: (f64, f64)) -> (f64, f64) {
+    ((x + 0.5) * step.0 - 0.5, (y + 0.5) * step.1 - 0.5)
 }
 
 /// The level a keypoint was found on. A keypoint of another detector, whose
@@ -1158,8 +1179,8 @@ fn compute_orb_descriptor(
 }
 
 fn scale_image(image: &GrayImage, scale: f32) -> GrayImage {
-    let new_width = (image.width() as f32 / scale) as u32;
-    let new_height = (image.height() as f32 / scale) as u32;
+    let shrunk = |side: u32| (side as f32 / scale).round_ties_even() as u32;
+    let (new_width, new_height) = (shrunk(image.width()), shrunk(image.height()));
 
     // Byte-identical to `image::imageops::resize(.., FilterType::Triangle)`,
     // which is serial and was most of `Orb::detect`'s time; see `resize`.
@@ -1373,6 +1394,7 @@ mod tests {
         Level {
             image: Cow::Borrowed(image),
             scale: 1.0,
+            step: (1.0, 1.0),
         }
     }
 
@@ -2214,14 +2236,18 @@ mod tests {
             } else {
                 image::imageops::resize(
                     image,
-                    (image.width() as f32 / scale) as u32,
-                    (image.height() as f32 / scale) as u32,
+                    (image.width() as f32 / scale).round_ties_even() as u32,
+                    (image.height() as f32 / scale).round_ties_even() as u32,
                     image::imageops::FilterType::Triangle,
                 )
             };
             let kps = fast::fast_detect_opencv(&scaled, orb.fast_threshold, true);
             let half = f64::from(orb.patch_size / 2);
             let (right, bottom) = (scaled.width() as f64 - half, scaled.height() as f64 - half);
+            let step = (
+                image.width() as f64 / scaled.width() as f64,
+                image.height() as f64 / scaled.height() as f64,
+            );
             for kp in kps.keypoints {
                 if kp.x < half || kp.y < half || kp.x >= right || kp.y >= bottom {
                     continue;
@@ -2233,7 +2259,7 @@ mod tests {
                     }
                 };
                 all.push(
-                    KeyPoint::new(kp.x * scale as f64, kp.y * scale as f64)
+                    KeyPoint::new((kp.x + 0.5) * step.0 - 0.5, (kp.y + 0.5) * step.1 - 0.5)
                         .with_size(orb.patch_size as f64 * scale as f64)
                         .with_octave(level as i32)
                         .with_response(response),
@@ -2266,6 +2292,37 @@ mod tests {
         chosen.extend(rest);
         chosen.sort_by(|a: &KeyPoint, b: &KeyPoint| b.response.total_cmp(&a.response));
         chosen
+    }
+
+    /// Turned by half a circle, pixel `(x, y)` is `(w - 1 - x, h - 1 - y)`, and
+    /// every level is the turned level of the first image. A keypoint must obey
+    /// that on all of them. On level 7 the two used to be 6 pixels apart: the
+    /// level's coordinates were only multiplied by the scale, which forgets that
+    /// pixels are areas, and by a scale the level did not have, because its
+    /// size was cut to whole pixels.
+    #[test]
+    fn keypoints_of_every_level_are_where_the_corner_is() {
+        let img = shapes_scene(463, 341, 0x51ab);
+        let turned = image::imageops::rotate180(&img);
+        let orb = Orb::new().with_n_features(3000);
+        let (first, second) = (orb.detect(&img), orb.detect(&turned));
+        for octave in 0..8 {
+            let on_level = |kps: &KeyPoints| -> Vec<KeyPoint> {
+                let kps = kps.iter().filter(|kp| kp.octave == octave);
+                kps.copied().collect()
+            };
+            let (first, second) = (on_level(&first), on_level(&second));
+            let found = first.iter().filter(|a| {
+                second
+                    .iter()
+                    .any(|b| (462.0 - a.x - b.x).abs() < 1e-3 && (340.0 - a.y - b.y).abs() < 1e-3)
+            });
+            let (found, all) = (found.count(), first.len());
+            assert!(
+                all > 5 && found * 10 >= all * 9,
+                "octave {octave}: {found} of {all}"
+            );
+        }
     }
 
     /// cv2 5.1, `ORB_create(2000)` on a photo with enough corners on every
@@ -2379,8 +2436,9 @@ mod tests {
     fn reference_orientation(image: &GrayImage, kp: &KeyPoint, patch_size: i32) -> f64 {
         let half_patch = patch_size / 2;
         let half_widths = circular_patch_half_widths(half_patch);
-        let x = kp.x as i32;
-        let y = kp.y as i32;
+        // The nearest pixel, as in OpenCV.
+        let x = kp.x.round() as i32;
+        let y = kp.y.round() as i32;
         let mut m01 = 0.0f64;
         let mut m10 = 0.0f64;
         for dy in -half_patch..=half_patch {
