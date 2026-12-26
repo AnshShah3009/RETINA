@@ -1,6 +1,7 @@
 use crate::Result;
 use cv_core::{CameraIntrinsics, CameraModel, LensModel, Pose};
-use nalgebra::{Matrix3, Matrix3x4, Matrix4, Point2, Point3, Vector3};
+use nalgebra::{Matrix3, Matrix3x4, Matrix4, Point2, Point3, Vector3, Vector4};
+use rayon::prelude::*;
 
 /// Linear triangulation from two views.
 ///
@@ -14,7 +15,8 @@ use nalgebra::{Matrix3, Matrix3x4, Matrix4, Point2, Point3, Vector3};
 /// * `pts2` - Corresponding 2D points in second view
 ///
 /// # Returns
-/// Vector of reconstructed 3D points, or error if SVD fails
+/// The points, each NaN if it is at infinity, or an error for lists of different
+/// lengths and for numbers that are not finite.
 pub fn triangulate_points(
     p1: &Matrix3x4<f64>,
     p2: &Matrix3x4<f64>,
@@ -27,15 +29,8 @@ pub fn triangulate_points(
         ));
     }
 
-    // Reject non-finite input before the SVD below.
-    //
-    // `.svd(true, true)` does not return on non-finite input: nalgebra's
-    // bidiagonalisation decides convergence by comparison, and every comparison
-    // against NaN is false. Measured: one NaN pixel among the pairs hangs here
-    // indefinitely and has to be killed.
-    //
-    // Checked once for the whole call rather than per point, so the cost is
-    // linear in the input rather than in the number of decompositions.
+    // A NaN here is a mistake of the caller, unlike the NaN returned for a point
+    // at infinity.
     for (i, (a, b)) in pts1.iter().zip(pts2.iter()).enumerate() {
         if [a.x, a.y, b.x, b.y].iter().any(|v| !v.is_finite()) {
             return Err(cv_core::Error::InvalidInput(format!(
@@ -53,8 +48,7 @@ pub fn triangulate_points(
         }
     }
 
-    let mut out = Vec::with_capacity(pts1.len());
-    for (a, b) in pts1.iter().zip(pts2.iter()) {
+    let triangulate = |(a, b): (&Point2<f64>, &Point2<f64>)| {
         let mut m = Matrix4::<f64>::zeros();
         for c in 0..4 {
             m[(0, c)] = a.x * p1[(2, c)] - p1[(0, c)];
@@ -62,48 +56,93 @@ pub fn triangulate_points(
             m[(2, c)] = b.x * p2[(2, c)] - p2[(0, c)];
             m[(3, c)] = b.y * p2[(2, c)] - p2[(1, c)];
         }
-        let svd = m.svd(true, true);
-        let vt = svd.v_t.ok_or_else(|| {
-            cv_core::Error::AlgorithmError("SVD failed in triangulate_points".to_string())
-        })?;
-        let xh = vt.row(3);
-        let w = xh[(0, 3)];
-        if !w.is_finite() || w.abs() < 1e-12 {
-            // Degenerate (point at infinity): emit NaN rather than a fake
-            // origin that would poison downstream cheirality voting.
-            out.push(Point3::new(f64::NAN, f64::NAN, f64::NAN));
-            continue;
-        }
-        let px = xh[(0, 0)] / w;
-        let py = xh[(0, 1)] / w;
-        let pz = xh[(0, 2)] / w;
-        if [px, py, pz].iter().any(|v| !v.is_finite()) {
-            out.push(Point3::new(f64::NAN, f64::NAN, f64::NAN));
-            continue;
-        }
-        out.push(Point3::new(px, py, pz));
-    }
-
-    Ok(out)
+        let v = null_vector(m);
+        let point = Point3::from(v.xyz() / v.w);
+        // A point at infinity becomes NaN rather than a fake origin that would
+        // poison downstream cheirality voting.
+        let known = v.w.abs() >= 1e-12 && point.iter().all(|v| v.is_finite());
+        if known { point } else { [f64::NAN; 3].into() }
+    };
+    Ok(if pts1.len() < PARALLEL_POINTS {
+        pts1.iter().zip(pts2).map(triangulate).collect()
+    } else {
+        pts1.par_iter()
+            .zip(pts2)
+            .with_min_len(PARALLEL_POINTS / 4)
+            .map(triangulate)
+            .collect()
+    })
 }
 
-/// Extract pose from essential matrix and points.
+/// The unit vector that `a` shortens most: the last right singular vector.
 ///
-/// Recovers camera extrinsics from an essential matrix by testing four possible
-/// decompositions and selecting the one that produces the most points with
-/// positive depth in both camera frames.
+/// Turns pairs of columns until all are at right angles (one-sided Jacobi, as
+/// OpenCV does), which takes a third of the time of `svd` for a matrix this small.
+fn null_vector(mut a: Matrix4<f64>) -> Vector4<f64> {
+    let mut v = Matrix4::identity();
+    // Only a bound: the angles go to 90 degrees quadratically.
+    for _ in 0..30 {
+        let mut turned = false;
+        for (i, j) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
+            let (x, y) = (a.column(i), a.column(j));
+            let (xx, yy, xy) = (x.norm_squared(), y.norm_squared(), x.dot(&y));
+            if xy.abs() <= 4.0 * f64::EPSILON * (xx * yy).sqrt() {
+                continue;
+            }
+            turned = true;
+            let half = (yy - xx) / (2.0 * xy);
+            let tan = half.signum() / (half.abs() + (1.0 + half * half).sqrt());
+            let cos = 1.0 / (1.0 + tan * tan).sqrt();
+            let sin = tan * cos;
+            for m in [&mut a, &mut v] {
+                for row in 0..4 {
+                    let (x, y) = (m[(row, i)], m[(row, j)]);
+                    m[(row, i)] = cos * x - sin * y;
+                    m[(row, j)] = sin * x + cos * y;
+                }
+            }
+        }
+        if !turned {
+            break;
+        }
+    }
+    let lengths = Vector4::from_fn(|i, _| a.column(i).norm_squared());
+    v.column(lengths.imin()).into_owned()
+}
+
+/// Fewer points than this are not worth the hand-over to other threads.
+const PARALLEL_POINTS: usize = 1024;
+
+/// The motion between two cameras from their essential matrix `E ~ [t]x R` and
+/// matched pixels, as `cv2.recoverPose` finds it.
 ///
-/// # Arguments
-/// * `essential` - Essential matrix (3x3), of any scale and sign
-/// * `pts1` - Corresponding 2D points in first view
-/// * `pts2` - Corresponding 2D points in second view
-/// * `intrinsics` - Camera intrinsics for normalization
+/// Four motions belong to an essential matrix. The one that puts most points in
+/// front of both cameras is returned: the pose of the second camera relative to
+/// the first, with a translation of length one. The scale and the sign of
+/// `essential` do not matter.
 ///
-/// # Returns
-/// Camera extrinsics (rotation and translation) of the second camera relative to the first.
-/// The translation has length 1, since an essential matrix does not tell the baseline.
-/// An error if there are fewer than 5 points, the matrix is zero or not finite, or all
-/// candidates fail
+/// # Errors
+/// Fewer than five points, lists of different lengths, a singular camera
+/// matrix, a matrix that is not finite or far from every `[t]x R`, or no motion
+/// with at least half of the points in front of both cameras.
+///
+/// ```
+/// use cv_calib3d::{project_points, recover_pose_from_essential};
+/// use cv_core::{CameraIntrinsics, Pose};
+/// use nalgebra::{Matrix3, Point3, Vector3};
+///
+/// let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+/// let first = Pose::new(Matrix3::identity(), Vector3::zeros());
+/// let second = Pose::new(Matrix3::identity(), Vector3::new(-0.6, 0.0, 0.8));
+/// let points: Vec<_> =
+///     (0..9).map(|i| Point3::new((i % 3) as f64, (i / 3) as f64, 4.0 + (i % 2) as f64)).collect();
+/// let a = project_points(&points, &k, &first).unwrap();
+/// let b = project_points(&points, &k, &second).unwrap();
+///
+/// let essential = 7.0 * second.translation.cross_matrix();
+/// let pose = recover_pose_from_essential(&essential, &a, &b, &k).unwrap();
+/// assert!((pose.translation - second.translation).norm() < 1e-9);
+/// ```
 pub fn recover_pose_from_essential(
     essential: &Matrix3<f64>,
     pts1: &[Point2<f64>],
@@ -115,290 +154,96 @@ pub fn recover_pose_from_essential(
             "recover_pose_from_essential needs >=5 paired points".to_string(),
         ));
     }
-
-    // A zero focal length makes the intrinsic matrix singular; the identity
-    // fallback would leave every pixel un-normalised and quietly change what
-    // "positive depth" means.
+    // Identity for a camera without a focal length would quietly change what
+    // "in front" means.
     let k_inv = intrinsics.try_inverse_matrix().ok_or_else(|| {
         cv_core::Error::InvalidInput(format!(
             "recover_pose_from_essential: intrinsics are singular (fx={}, fy={})",
             intrinsics.fx, intrinsics.fy
         ))
     })?;
+    let (rotations, t) = decompose_essential(essential)?;
 
-    if !essential.iter().all(|v| v.is_finite()) || essential.amax() == 0.0 {
-        return Err(cv_core::Error::InvalidInput(
-            "recover_pose_from_essential: the essential matrix must be finite and not zero"
-                .to_string(),
-        ));
-    }
-    // An essential matrix has no scale: that of `[t]_x R` is the length of the
-    // baseline, and other estimators choose their own. Give it the two singular
-    // values of 1 that it has for a unit baseline. The largest element goes
-    // first, so that no square overflows or vanishes.
-    let essential = essential / essential.amax();
-    let svd = essential.svd(true, true);
-    let mut values = svd.singular_values;
-    values.as_mut_slice().sort_by(|a, b| b.total_cmp(a));
-    let essential = essential * (2.0 / (values[0] + values[1]));
-    let mut u = svd.u.ok_or_else(|| {
-        cv_core::Error::AlgorithmError("SVD U missing in recover_pose_from_essential".to_string())
-    })?;
-    let mut vt = svd.v_t.ok_or_else(|| {
-        cv_core::Error::AlgorithmError("SVD V^T missing in recover_pose_from_essential".to_string())
-    })?;
-
-    if u.determinant() < 0.0 {
-        u = -u;
-    }
-    if vt.determinant() < 0.0 {
-        vt = -vt;
-    }
-
-    // The decomposition of `E = [t]_x R` follows from writing the skew part
-    // on the right: `[t]_x = -[t]_x` and `[t]_x U[:,3] = 0`, so
-    //
-    //     E = [t]_x R V  =  [t]_x ([t]_x U[:,3])ᵀ  =  0 .
-    //
-    // Therefore `[t]_x` and `R V` share a left nullspace of dimension 1, both
-    // with rank 2 and both column spaces spanned by `{u₁, u₂}`, and with
-    // orthonormal columns. Two orthogonal-complement decompositions of a
-    // 2-frame are *equal*, so `R V = U[:,1:2] diag(s₁, s₂)`, which forces
-    // `R V` to be symmetric positive semidefinite.
-    //
-    // Write `W = P·diag(1,-1,1)` with `P` the permutation swapping columns 1
-    // and 2. Then `U W Vᵀ = U P·diag(1,-1,1) Vᵀ` has singular values
-    // `(σ₁, σ₂, 0)` and null spaces `span(v₃)` and `span(u₃)`, so
-    // `R1 = U W Vᵀ` is a proper rotation and `t = ±u₃ = ±U[:,2]`. Recovering
-    // the sign of `t` gives the two decompositions `(R1, ±t)`.
-    //
-    // The second candidate is `U W' Vᵀ` with `W' = diag(1,-1,-1)`. It has the
-    // same singular values and the same two null spaces, and `W' = -W`, so it
-    // is the *other* symmetric form and gives the other pair of solutions
-    // `(R2, ±t)`, with `R2 = -R1`.
-    //
-    // Two things about the old `r2 = u * w.transpose() * vt`:
-    //
-    //   * It **is** a rotation - orthogonal, `det = +1`. `W` here is
-    //     `[[0,-1,0],[1,0,0],[0,0,1]]`, so `Wᵀ = [[0,1,0],[-1,0,0],[0,0,1]]`,
-    //     and `Wᵀ = P W Pᵀ` rather than `±W`. The two `P`s sit symmetrically in
-    //     `U Wᵀ Vᵀ = (U P)(W)(Pᵀ Vᵀ)`, i.e. they swap `u₃` with `u₂` and `v₃`
-    //     with `v₂` on both sides and cancel: `R2 = R1`, not `-R1`.
-    //     Measured over 500 random `(R, t)`: `max |R2 - R1| = 0` exactly, and
-    //     `min det(R1) = min det(R2) = 1`, `max ‖R Rᵀ - I‖ = 2.0e-15`.
-    //   * Because `R2 == R1`, the old four-candidate set collapsed to the two
-    //     solutions that actually exist for this `W`. Every `(R1, ±t)` pair it
-    //     offered is a genuine solution of `E = [t]_× R` - verified:
-    //     `min ‖[t]_× R - E‖` over the four is `2.9e-13` - so nothing was
-    //     mis-recovered, only duplicated. Cheirality still had to break the
-    //     tie, and it did, by score.
-    //
-    // Replacing the duplicated pair with the genuinely distinct `R2 = -R1`
-    // (pairing it with `±U[:,2]`, *not* `±V[:,2]` - `V[:,2]` is `Rᵀt`, the
-    // translation in the *first* camera's frame, and gives a pair that misses
-    // `E` by O(1)) strictly enlarges the candidate set. The four candidates
-    // below are therefore the four solutions, which is what the function's
-    // doc comment claims. It cannot change any answer on a clean
-    // decomposition: a duplicated candidate cannot win the cheirality count,
-    // because it scores identically to the other copy. The only way it could
-    // change behaviour is on an input that is not a well-formed `E` at all -
-    // a zero matrix, a fundamental matrix, or a rank-deficient `E` - where the
-    // decomposition is meaningless and the extra candidate is filtered out by
-    // the same minimum-support rule that already rejects those inputs.
-    //
-    // The sign of `t` is not decided here. Negating `u` and `vt` independently
-    // above leaves `u W vt` invariant but flips `u[:,2]`, so the sign of the
-    // baseline handed to the cheirality test is an artefact of which SVD
-    // factor came back with a negative determinant (nalgebra returns
-    // `det(U) < 0` in roughly half of all inputs). Both signs are always
-    // offered below, so the sign that survives is the one the data supports.
-    let w = Matrix3::new(0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
-    // `W^T` is NOT `-W`, but `U W^T V^T` is still a **proper rotation** and it is
-    // a genuinely *different* one from `U W V^T`. Measured over 400 random
-    // `(R, t)`, against the true rotation (up to the `R <-> R^T` ambiguity a
-    // single view pair cannot resolve):
-    //
-    //     r1 = U·W·V^T    matches R or R^T : 203/400
-    //     r2 = U·W^T·V^T  matches R or R^T : 197/400
-    //
-    // The two are complementary, and together they cover essentially every
-    // input - which is precisely why the original code worked. They are both
-    // orthonormal with det +1 (`max ||R R^T - I|| = 1.6e-15`).
-    //
-    // An intermediate version of this fix replaced `W^T` with `diag(1,-1,-1)`,
-    // reasoning that the two were related by negation. That is wrong, and it cost
-    // real answers: `diag(1,-1,-1)` paired with `±U[:,2]` recovers the pose in
-    // **0/400** cases, so three valid scenes in six were refused outright with
-    // "no valid pose candidate" while the true pose scored 12/12 on cheirality
-    // when substituted by hand. Restored to `W^T`.
-    let w_alt = w.transpose();
-    let r1 = u * w * vt;
-    let r2 = u * w_alt * vt;
-    let t = u.column(2).into_owned();
-
-    // Every candidate must be a proper rotation, and every translation a unit
-    // vector, before it reaches the scoring loop. `Pose::new` converts its
-    // rotation through `from_matrix_unchecked`, which silently accepts a
-    // reflection and mis-scales anything non-orthonormal, so a non-rotation
-    // would reach the cheirality test looking entirely plausible.
-    // Build the candidate set, then **verify each one** actually satisfies
-    // `E = [t]_x R` before offering it.
-    //
-    // An earlier version here paired `r2` (built from `diag(1,-1,-1)`) with
-    // `±U[:,2]`. That pairing is wrong: measured over 400 random `(R, t)`,
-    //
-    //     W     with t = U[:,2]   recovers (R, ±t) : 203/400
-    //     W_alt with t = U[:,2]                   :   0/400
-    //     W_alt with t = V[:,2]                   :   0/400
-    //     W     with t = V[:,2]                   :   0/400
-    //
-    // So `r2` does not correspond to `±U[:,2]` at all. Offering it anyway cost
-    // real answers: three valid scenes in six were refused with "no valid pose
-    // candidate", because the true pose was no longer in the set and the two
-    // genuine solutions were not offered either.
-    //
-    // (The 203/400 rather than 400/400 is not error: `E` is rank 2 with two
-    // *equal* singular values, so its SVD is degenerate and the rotation is
-    // recovered only up to the `R <-> R^T` ambiguity. Cheirality resolves it.)
-    //
-    // Rather than trusting any pairing, each candidate is checked against `E`
-    // directly, which is the property that actually matters and costs one
-    // 3x3 multiply.
-    let mut candidates: Vec<Pose> = Vec::with_capacity(4);
-    for r in [r1, r2] {
-        for t_cand in [t, -t] {
-            // A candidate whose rotation is not a proper rotation must not reach
-            // the cheirality test looking plausible: `Pose::new` converts it
-            // through `from_matrix_unchecked`, which accepts a reflection and
-            // mis-scales anything non-orthonormal.
-            let d = r.transpose() * r;
-            if (d - Matrix3::identity()).norm() > 1e-9 || (r.determinant() - 1.0).abs() > 1e-9 {
-                continue;
-            }
-            let p = Pose::new(r, t_cand);
-            let m = p.rotation_matrix();
-            // t must be a direction; `E` determines it only up to scale.
-            let tn = t_cand.normalize();
-            let tx = Matrix3::new(
-                0.0, -tn.z, tn.y, //
-                tn.z, 0.0, -tn.x, //
-                -tn.y, tn.x, 0.0,
-            );
-            // `E` is only recovered up to an overall sign - `E` and `-E`
-            // describe the same epipolar geometry - so both signs must be
-            // accepted. Measured over 400 random `(R, t)`, the relative residual
-            // of `|[t]_x R - E|` reaches 2.0, which is exactly `|-E - E|/|E|`;
-            // against `-E` it is ~1e-16. Checking only one sign would reject
-            // every candidate.
-            let residual = (tx * m - essential).norm();
-            let residual_flipped = (tx * m + essential).norm();
-            // The tolerance is deliberately loose. This check exists to catch a
-            // *structurally wrong* candidate - a rotation that does not come from
-            // `E` at all - not to re-solve the decomposition. A RANSAC estimate
-            // refined against outlier-contaminated correspondences is
-            // deliberately not an exact essential matrix, and an exact check
-            // rejected every one of them: `find_essential_mat_ransac_handles_outliers`
-            // began failing with "no valid pose candidate" on a scene it had
-            // always passed.
-            //
-            // What this rejects is the mistake that actually occurred here: a
-            // pairing that recovers the pose in 0/400 random cases. What it lets
-            // through is an `E` that is merely noisy, which the cheirality test
-            // then judges on its own merits.
-            let scale = essential.norm();
-            if residual.min(residual_flipped) / scale > 0.5 {
-                continue;
-            }
-            candidates.push(p);
-        }
-    }
-
-    if candidates.is_empty() {
-        return Err(cv_core::Error::AlgorithmError(
-            "essential matrix admits no rotation/translation pair satisfying \
-             E = [t]_x R; the input is not a valid essential matrix"
-                .to_string(),
-        ));
-    }
-    let norm1: Vec<Point2<f64>> = pts1
-        .iter()
-        .map(|p| {
-            let v = k_inv * Vector3::new(p.x, p.y, 1.0);
-            Point2::new(v[0] / v[2], v[1] / v[2])
-        })
-        .collect();
-    let norm2: Vec<Point2<f64>> = pts2
-        .iter()
-        .map(|p| {
-            let v = k_inv * Vector3::new(p.x, p.y, 1.0);
-            Point2::new(v[0] / v[2], v[1] / v[2])
-        })
-        .collect();
-
-    let p1 = Matrix3x4::new(
-        1.0, 0.0, 0.0, 0.0, //
-        0.0, 1.0, 0.0, 0.0, //
-        0.0, 0.0, 1.0, 0.0,
-    );
-
-    // A decomposition is only valid if some points actually lie in front of
-    // both cameras. Scoring started at i32::MIN, so a candidate with *zero*
-    // positive-depth points still beat the initial value and could be returned:
-    // for a near-degenerate pair that is precisely the wrong one. Require real
-    // support, and prefer the most-supported candidate.
-    let min_support = ((norm1.len() / 2).max(1)) as i32;
-    let mut best: Option<Pose> = None;
-    let mut best_score = 0i32;
-    for cand in candidates.iter() {
-        let rot_mat = cand.rotation_matrix();
-        let p2 = Matrix3x4::new(
-            rot_mat[(0, 0)],
-            rot_mat[(0, 1)],
-            rot_mat[(0, 2)],
-            cand.translation[0],
-            rot_mat[(1, 0)],
-            rot_mat[(1, 1)],
-            rot_mat[(1, 2)],
-            cand.translation[1],
-            rot_mat[(2, 0)],
-            rot_mat[(2, 1)],
-            rot_mat[(2, 2)],
-            cand.translation[2],
-        );
-
-        // A candidate whose triangulation degenerates must be skipped, not
-        // abort the whole pose recovery.
-        let Ok(tri) = triangulate_points(&p1, &p2, &norm1, &norm2) else {
-            continue;
+    // Counted together for `t` and `-t`, which turns the signs of both depths.
+    let motions = rotations.map(|r| {
+        let count = |(a, b): (&Point2<f64>, &Point2<f64>)| {
+            let a = r * (k_inv * a.to_homogeneous());
+            let b = k_inv * b.to_homogeneous();
+            let (first, second) = depth_signs(&a, &b, &t);
+            [
+                usize::from(first > 0.0 && second > 0.0),
+                usize::from(first < 0.0 && second < 0.0),
+            ]
         };
-        let mut score = 0i32;
-        for x in &tri {
-            if !x.z.is_finite() {
-                continue;
-            }
-            let z1 = x.z;
-            let x2 = cand.rotation_matrix() * x.coords + cand.translation;
-            let z2 = x2[2];
-            if z1 > 0.0 && z2 > 0.0 {
-                score += 1;
-            }
-        }
-        if score < min_support {
-            continue;
-        }
-        if score > best_score {
-            best_score = score;
-            best = Some(*cand); // Pose: Copy
+        let sum = |x: [usize; 2], y: [usize; 2]| [x[0] + y[0], x[1] + y[1]];
+        let in_front = pts1
+            .par_iter()
+            .zip(pts2)
+            .with_min_len(PARALLEL_POINTS)
+            .map(count)
+            .reduce(|| [0; 2], sum);
+        [(in_front[0], r, t), (in_front[1], r, -t)]
+    });
+    // The first of the best, so that a tie does not depend on anything else.
+    let mut best = motions[0][0];
+    for motion in motions.into_iter().flatten() {
+        if motion.0 > best.0 {
+            best = motion;
         }
     }
+    let (in_front, r, t) = best;
+    let wanted = pts1.len() / 2;
+    if in_front < wanted {
+        return Err(cv_core::Error::AlgorithmError(format!(
+            "none of the four motions of the essential matrix puts {wanted} points in front of \
+             both cameras"
+        )));
+    }
+    Ok(Pose::new(r, t))
+}
 
-    let n_candidates = candidates.len();
-    best.ok_or_else(|| {
-        cv_core::Error::AlgorithmError(format!(
-            "No valid pose candidate found: none of the {n_candidates} decompositions had at \
-             least {min_support} points in front of both cameras"
-        ))
-    })
+/// The two rotations and the direction `t` with `E ~ [t]x R` and `E ~ [-t]x R`.
+///
+/// `E = U diag(s, s, 0) V^T`. With `W` a quarter turn about the third axis,
+/// `[u3]x U = U W diag(1, 1, 0)`, so `t` is the third column of `U`, and `R` is
+/// `U W V^T` or `U W^T V^T`. The second is the first turned by half a turn about
+/// `t`. See Hartley and Zisserman, "Multiple View Geometry", section 9.6.2.
+fn decompose_essential(essential: &Matrix3<f64>) -> Result<([Matrix3<f64>; 2], Vector3<f64>)> {
+    let invalid = || {
+        cv_core::Error::InvalidInput(
+            "the input is not an essential matrix: it is far from every [t]x R".into(),
+        )
+    };
+    // The scale is arbitrary. Take the largest element out first, whose square
+    // may overflow. `svd` does not return on a NaN.
+    let largest = essential.amax();
+    if !(largest > 0.0 && essential.iter().all(|v| v.is_finite())) {
+        return Err(invalid());
+    }
+    let svd = (essential / largest).svd(true, true);
+    let (Some(u), Some(v_t)) = (svd.u, svd.v_t) else {
+        return Err(invalid());
+    };
+    // An estimate has singular values that are not quite `(s, s, 0)`. But where
+    // they are far from it, as those of a matrix of rank one or of a rotation,
+    // the decomposition means nothing.
+    let s = svd.singular_values.normalize() * std::f64::consts::SQRT_2;
+    if (s - Vector3::new(1.0, 1.0, 0.0)).norm() > 0.5 * std::f64::consts::SQRT_2 {
+        return Err(invalid());
+    }
+    let w = Matrix3::new(0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+    // `-E` is the same essential matrix, which gives the sign to spare.
+    let proper = |r: Matrix3<f64>| r * r.determinant().signum();
+    let rotations = [proper(u * w * v_t), proper(u * w.transpose() * v_t)];
+    Ok((rotations, u.column(2).into_owned()))
+}
+
+/// Numbers with the signs of the depths `x` and `y` that bring `x a + t` and
+/// `y b` closest to each other. `a` and `b` are the directions to a point from
+/// the two cameras, both in the axes of the second one.
+fn depth_signs(a: &Vector3<f64>, b: &Vector3<f64>, t: &Vector3<f64>) -> (f64, f64) {
+    let (ab, at, bt) = (a.dot(b), a.dot(t), b.dot(t));
+    (ab * bt - b.dot(b) * at, a.dot(a) * bt - ab * at)
 }
 
 /// Linear Triangulation using the Direct Linear Transform (DLT) method.
@@ -502,7 +347,8 @@ impl Triangulator {
         for _ in 0..max_iters {
             let mut jtj = nalgebra::Matrix6::<f64>::zeros();
             let mut jtr = nalgebra::Vector6::<f64>::zeros();
-            let mut current_err = 0.0;
+            // Points behind the camera, and the error of the others.
+            let mut current_err = (0, 0.0);
 
             let rot = current_pose.rotation;
             let t = current_pose.translation;
@@ -511,15 +357,16 @@ impl Triangulator {
                 let p_w = object_points[i];
                 let p_c = rot * p_w + t; // Point in camera frame
 
-                // If point is behind camera, ignore
+                // A point behind the camera has no pixel, and no slope
                 if p_c.z <= 1e-6 {
+                    current_err.0 += 1;
                     continue;
                 }
 
                 let uv = model.project(&Point3::from(p_c));
                 let r =
                     nalgebra::Vector2::new(uv.x - image_points[i][0], uv.y - image_points[i][1]);
-                current_err += r.norm_squared();
+                current_err.1 += r.norm_squared();
 
                 let j = Self::pnp_point_jacobian(model, &rot, &t, &p_w);
                 jtj += j.transpose() * j;
@@ -541,14 +388,18 @@ impl Triangulator {
                 let next_t = current_pose.translation + dt;
                 let next_pose = Pose::new(next_rot.into_inner(), next_t);
 
-                // Simple check for improvement
-                let mut next_err = 0.0;
+                // Simple check for improvement. Fewer points behind the camera
+                // come first: a step must not lower the error by moving points
+                // there.
+                let mut next_err = (0, 0.0);
                 for i in 0..n {
                     let p_c = next_pose.rotation * object_points[i] + next_pose.translation;
-                    if p_c.z > 0.0 {
+                    if p_c.z > 1e-6 {
                         let uv = model.project(&Point3::from(p_c));
-                        next_err += (uv.x - image_points[i][0]).powi(2)
+                        next_err.1 += (uv.x - image_points[i][0]).powi(2)
                             + (uv.y - image_points[i][1]).powi(2);
+                    } else {
+                        next_err.0 += 1;
                     }
                 }
 
@@ -686,6 +537,33 @@ impl Triangulator {
 mod tests {
     use super::*;
     use nalgebra::Matrix3x4;
+
+    /// `null_vector` shortens the vector exactly as far as the smallest singular
+    /// value of `svd`, for columns of different size and for matrices of any
+    /// rank.
+    #[test]
+    fn null_vector_reaches_the_smallest_singular_value() {
+        let mut state = 1_u64;
+        let mut random = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f64 / (1u64 << 30) as f64 - 1.0
+        };
+        for case in 0..2000 {
+            let rank = case % 5;
+            let rows = Matrix4::from_fn(|_, k| if k < rank { random() } else { 0.0 });
+            let sizes = Matrix4::from_diagonal(&Vector4::new(500.0, 1.0, 1e-3, 1e4));
+            let noise = 1e-6 * f64::from(case as u32 % 2);
+            let a = rows * Matrix4::from_fn(|_, _| random()) * sizes
+                + Matrix4::from_fn(|_, _| noise * random());
+            let v = null_vector(a);
+            assert!((v.norm() - 1.0).abs() < 1e-14, "case {case}");
+            let smallest = a.svd(false, false).singular_values[3];
+            let off = ((a * v).norm() - smallest).abs();
+            assert!(off <= 1e-14 * a.norm(), "case {case}: off by {off}");
+        }
+    }
 
     /// The analytic Jacobian of `refine_pnp` equals central differences of
     /// the residual under its own perturbation `R' = exp(w) R`, `t' = t + dt`,

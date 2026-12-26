@@ -66,6 +66,7 @@ pub use affine::{
     fit_similarity_3d,
 };
 
+mod p3p;
 pub mod pnp;
 pub use pnp::{
     solve_pnp_dlt, solve_pnp_lens, solve_pnp_ransac, solve_pnp_ransac_lens, solve_pnp_refine,
