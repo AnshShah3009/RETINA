@@ -282,6 +282,8 @@ pub struct TaskScheduler {
     groups: Mutex<HashMap<String, Arc<ResourceGroup>>>,
     mode: OrchestratorMode,
     coordinator: Option<Box<dyn LoadCoordinator>>,
+    /// Why there is no coordinator although one was asked for.
+    coordinator_error: Option<String>,
     global_load_cache: Mutex<(Arc<HashMap<DeviceId, usize>>, Instant)>,
     /// Maps failed devices to the time of failure. Devices are considered recovered
     /// after DEVICE_RECOVERY_TIMEOUT has elapsed.
@@ -541,7 +543,11 @@ impl Default for TaskScheduler {
 impl TaskScheduler {
     /// Create a new scheduler, optionally enabling distributed coordination
     /// if `CV_RUNTIME_COORDINATOR` or `CV_RUNTIME_SHM` is set.
+    ///
+    /// If the shared memory cannot be used, that is logged and the scheduler
+    /// works without a coordinator; the methods that need one name the reason.
     pub fn new() -> Self {
+        let mut coordinator_error = None;
         let (mode, coordinator): (OrchestratorMode, Option<Box<dyn LoadCoordinator>>) =
             if let Ok(path) = std::env::var("CV_RUNTIME_COORDINATOR") {
                 let path_buf = std::path::PathBuf::from(path);
@@ -565,7 +571,12 @@ impl TaskScheduler {
                             Some(Box::new(c)),
                         )
                     }
-                    Err(_) => (OrchestratorMode::Local, None),
+                    Err(e) => {
+                        let error = format!("CV_RUNTIME_SHM='{name}' cannot be used: {e}");
+                        tracing::warn!("no coordination with other processes: {error}");
+                        coordinator_error = Some(error);
+                        (OrchestratorMode::Local, None)
+                    }
                 }
             } else {
                 (OrchestratorMode::Local, None)
@@ -575,6 +586,7 @@ impl TaskScheduler {
             groups: Mutex::new(HashMap::new()),
             mode,
             coordinator,
+            coordinator_error,
             global_load_cache: Mutex::new((
                 Arc::new(HashMap::new()),
                 Instant::now() - Duration::from_secs(3600),
@@ -1070,9 +1082,7 @@ impl TaskScheduler {
         needed_mb: u32,
         timeout: Option<Duration>,
     ) -> Result<()> {
-        let coord = self.coordinator.as_ref().ok_or_else(|| {
-            crate::Error::RuntimeError("No coordinator available for VRAM waiting".into())
-        })?;
+        let coord = self.coordinator()?;
         let wait = timeout.unwrap_or_else(|| *self.gpu_wait_timeout.lock());
         coord
             .wait_for_device_memory(device_idx, needed_mb, wait)
@@ -1098,6 +1108,19 @@ impl TaskScheduler {
 
     // --- Coordinator delegation ---
 
+    fn coordinator(&self) -> Result<&dyn LoadCoordinator> {
+        self.coordinator
+            .as_deref()
+            .ok_or_else(|| crate::Error::RuntimeError(self.no_coordinator()))
+    }
+
+    fn no_coordinator(&self) -> String {
+        match &self.coordinator_error {
+            Some(error) => format!("No coordinator available: {error}"),
+            None => "No coordinator available".into(),
+        }
+    }
+
     /// Query per-device memory usage from the coordinator, if available.
     pub fn coordinator_device_usage(&self) -> Option<Vec<(u8, u32, u32)>> {
         self.coordinator.as_ref().map(|c| c.device_memory_usage())
@@ -1108,58 +1131,40 @@ impl TaskScheduler {
         if let Some(ref coord) = self.coordinator {
             coord.init_device(device_idx, total_mb)
         } else {
-            Err(std::io::Error::other("No coordinator"))
+            Err(std::io::Error::other(self.no_coordinator()))
         }
     }
 
     /// Join an affinity group via the coordinator.
     pub fn join_affinity_group(&self, group_id: u32) -> Result<()> {
-        match self.coordinator.as_ref() {
-            Some(c) => c
-                .join_group(group_id)
-                .map_err(|e| crate::Error::RuntimeError(format!("Failed to join group: {}", e))),
-            None => Err(crate::Error::RuntimeError(
-                "No coordinator available".into(),
-            )),
-        }
+        self.coordinator()?
+            .join_group(group_id)
+            .map_err(|e| crate::Error::RuntimeError(format!("Failed to join group: {}", e)))
     }
 
     /// Reserve a device via the coordinator.
     pub fn reserve_device(&self, device_idx: u8, memory_mb: u32) -> Result<()> {
-        match self.coordinator.as_ref() {
-            Some(c) => c.reserve_device(device_idx, memory_mb, 0).map_err(|e| {
-                crate::Error::RuntimeError(format!("Failed to reserve device: {}", e))
-            }),
-            None => Err(crate::Error::RuntimeError(
-                "No coordinator available".into(),
-            )),
-        }
+        self.coordinator()?
+            .reserve_device(device_idx, memory_mb, 0)
+            .map_err(|e| crate::Error::RuntimeError(format!("Failed to reserve device: {}", e)))
     }
 
     /// Release `memory_mb` of this process's reservation on a device, keeping
     /// what the rest of the process holds there.
     pub fn release_device_memory(&self, device_idx: u8, memory_mb: u32) -> Result<()> {
-        match self.coordinator.as_ref() {
-            Some(c) => c.release_device_memory(device_idx, memory_mb).map_err(|e| {
+        self.coordinator()?
+            .release_device_memory(device_idx, memory_mb)
+            .map_err(|e| {
                 crate::Error::RuntimeError(format!("Failed to release device memory: {}", e))
-            }),
-            None => Err(crate::Error::RuntimeError(
-                "No coordinator available".into(),
-            )),
-        }
+            })
     }
 
     /// Release a device reservation via the coordinator: everything this
     /// process reserved on the device, not only the caller's share.
     pub fn release_device(&self, device_idx: u8) -> Result<()> {
-        match self.coordinator.as_ref() {
-            Some(c) => c.release_device(device_idx).map_err(|e| {
-                crate::Error::RuntimeError(format!("Failed to release device: {}", e))
-            }),
-            None => Err(crate::Error::RuntimeError(
-                "No coordinator available".into(),
-            )),
-        }
+        self.coordinator()?
+            .release_device(device_idx)
+            .map_err(|e| crate::Error::RuntimeError(format!("Failed to release device: {}", e)))
     }
 
     /// Find the best device considering affinity group via the coordinator.
