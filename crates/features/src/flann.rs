@@ -1,132 +1,159 @@
-//! FLANN-based approximate nearest neighbor search
+//! Approximate nearest neighbour search for binary descriptors
 //!
-//! FLANN (Fast Library for Approximate Nearest Neighbors) uses hierarchical
-//! k-means trees and randomized kd-trees for fast approximate matching.
+//! FLANN (Fast Library for Approximate Nearest Neighbors) searches binary
+//! descriptors with several hierarchical clustering trees; see [`FlannIndex`].
 
 use crate::descriptor::Descriptors;
 use cv_core::{FeatureMatch, Matches, hamming_distance};
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-/// FLANN index for fast approximate nearest neighbor search
+/// Index for fast approximate nearest neighbor search under the Hamming distance.
+///
+/// The index holds several trees over the same points. A node draws
+/// `branching_factor` of its points at random as centres and gives every point
+/// to the nearest one, until a node has no more points than that. A search
+/// follows the nearest centres down to one leaf of every tree. It then continues
+/// at the centres it passed by, nearest first over all trees, until it has
+/// compared the number of points set by [`FlannIndex::with_checks`]. This is the
+/// method of Muja and Lowe, "Fast matching of binary features" (2012), FLANN's
+/// index for binary data. The random numbers are seeded, so the results are
+/// reproducible.
+///
+/// Byte values are no use for a split here, unlike in the k-d trees for real
+/// vectors: 127 and 128 are neighbours as numbers and differ in all 8 bits.
+///
+/// An exact copy of the query is always found.
+///
+/// # Example
+///
+/// ```
+/// use cv_features::{Descriptor, Descriptors, FlannIndex, KeyPoint};
+///
+/// let descriptors = (0..200u8)
+///     .map(|i| Descriptor::new(vec![i, i ^ 0x5a], KeyPoint::new(0.0, 0.0)))
+///     .collect();
+/// let mut index = FlannIndex::new(8, 4);
+/// index.build(&Descriptors { descriptors });
+/// assert_eq!(index.search_knn(&[7, 7 ^ 0x5a], 1), [(7, 0)]);
+/// ```
 pub struct FlannIndex {
-    trees: Vec<KdTree>,
+    trees: Vec<ClusterTree>,
+    points: Points,
     branching_factor: usize,
     num_trees: usize,
     num_checks: usize,
 }
 
-/// KD-Tree node for spatial partitioning
-enum KdTreeNode {
-    Leaf(Vec<usize>), // Indices of points in this leaf
-    Internal {
-        dimension: usize,
-        threshold: u8,
-        left: Box<KdTreeNode>,
-        right: Box<KdTreeNode>,
-    },
+/// Descriptors of one length, one after the other.
+#[derive(Default)]
+struct Points {
+    length: usize,
+    bytes: Vec<u8>,
+    /// The place of each in the list the index was built from.
+    ids: Vec<usize>,
 }
 
-/// KD-Tree for efficient nearest neighbor search
-struct KdTree {
-    root: KdTreeNode,
-    points: Vec<Vec<u8>>, // Copy of points for distance computation
-}
+impl Points {
+    fn distance(&self, point: u32, query: &[u8]) -> u32 {
+        let start = point as usize * self.length;
+        hamming_distance(&self.bytes[start..start + self.length], query)
+    }
 
-/// Search result with distance
-#[derive(Clone, Copy)]
-struct SearchResult {
-    index: usize,
-    distance: u32,
-}
-
-impl Ord for SearchResult {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.distance.cmp(&self.distance) // Reverse for min-heap
+    fn get(&self, point: u32) -> &[u8] {
+        &self.bytes[point as usize * self.length..][..self.length]
     }
 }
 
-impl PartialOrd for SearchResult {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+/// A tree of clusters; node 0 is the root.
+struct ClusterTree {
+    nodes: Vec<ClusterNode>,
 }
 
-impl PartialEq for SearchResult {
-    fn eq(&self, other: &Self) -> bool {
-        self.distance == other.distance
-    }
+enum ClusterNode {
+    Leaf(Vec<u32>),
+    /// The point at the centre of each child, and the child's node.
+    Inner(Vec<(u32, u32)>),
 }
 
-impl Eq for SearchResult {}
+/// What one search needs besides the index. Reused between searches.
+#[derive(Default)]
+struct SearchSpace {
+    /// Whether a point was compared, and the list of those that were.
+    seen: Vec<bool>,
+    compared: Vec<u32>,
+    /// Centres passed by: distance, tree, node.
+    branches: BinaryHeap<Reverse<(u32, u32, u32)>>,
+    /// The nearest points yet, the farthest of them on top.
+    best: BinaryHeap<(u32, u32)>,
+}
 
 impl FlannIndex {
-    /// Create a new FLANN index
+    /// Create a new FLANN index of `num_trees` trees. `branching_factor` is the
+    /// number of children of a node and the largest number of points in a leaf.
     pub fn new(branching_factor: usize, num_trees: usize) -> Self {
         Self {
             trees: Vec::new(),
-            branching_factor,
-            num_trees,
-            num_checks: 32, // Number of leaf nodes to check
+            points: Points::default(),
+            branching_factor: branching_factor.max(2),
+            num_trees: num_trees.max(1),
+            num_checks: 256,
         }
     }
 
-    /// Set the number of checks during search (trade-off between speed and accuracy)
+    /// Set the number of points a search compares before it stops (trade-off
+    /// between speed and accuracy, 256 by default).
+    ///
+    /// It compares more if `k` neighbors need more, or if one leaf of every tree
+    /// has more. In a set of up to twice this many points it compares all, which
+    /// takes no longer than the trees.
     pub fn with_checks(mut self, num_checks: usize) -> Self {
         self.num_checks = num_checks;
         self
     }
 
-    /// Build the index from descriptors
+    /// Build the index from descriptors.
+    ///
+    /// The first one decides on the length. One of another length is a neighbor
+    /// of nothing.
     pub fn build(&mut self, descriptors: &Descriptors) {
-        self.trees.clear();
-
-        // Convert descriptors to byte vectors
-        let points: Vec<Vec<u8>> = descriptors.iter().map(|d| d.data.clone()).collect();
-
-        // Build multiple randomized KD-trees
-        for tree_id in 0..self.num_trees {
-            let tree = KdTree::build(&points, self.branching_factor, tree_id);
-            self.trees.push(tree);
+        let length = descriptors.iter().next().map_or(0, |d| d.data.len());
+        let mut points = Points {
+            length,
+            ..Points::default()
+        };
+        for (id, d) in descriptors.iter().enumerate() {
+            if d.data.len() == length {
+                points.bytes.extend_from_slice(&d.data);
+                points.ids.push(id);
+            }
         }
+        self.trees = if self.compares_all(&points) {
+            Vec::new()
+        } else {
+            (0..self.num_trees as u64)
+                .into_par_iter()
+                .map(|seed| ClusterTree::build(&points, self.branching_factor, seed))
+                .collect()
+        };
+        self.points = points;
     }
 
-    /// Search for k nearest neighbors.
+    fn compares_all(&self, points: &Points) -> bool {
+        points.ids.len() <= self.num_checks.saturating_mul(2)
+    }
+
+    /// Search for k nearest neighbors, as pairs of index and distance, nearest
+    /// first and the lower index first at the same distance.
     ///
     /// A query whose length differs from the indexed descriptors is not a
     /// neighbor of any of them. Returning them at distance 0 is how a short
     /// query used to match a longer descriptor on the shared prefix alone.
     pub fn search_knn(&self, query: &[u8], k: usize) -> Vec<(usize, u32)> {
-        if let Some(stored) = self.trees.first().and_then(|t| t.points.first())
-            && stored.len() != query.len()
-        {
-            return Vec::new();
-        }
-        let mut candidates = BinaryHeap::new();
-
-        // Search all trees
-        for tree in &self.trees {
-            tree.search_knn(&tree.root, query, k, self.num_checks, &mut candidates);
-        }
-
-        // Convert to sorted results (closest first). into_sorted_vec sorts
-        // ascending by Ord, and SearchResult's Ord is distance-REVERSED
-        // (min-heap semantics) — sorting by it yields the FARTHEST points.
-        // Sort explicitly by raw distance (then index) instead.
-        let mut results: Vec<SearchResult> = candidates.into_iter().collect();
-        results.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.index.cmp(&b.index)));
-        // Every KD-tree indexes the same points, so a neighbor appears once per
-        // tree in the merged heap. Collapse duplicate indices before truncating,
-        // otherwise k-NN can return the same neighbor twice and the ratio test
-        // then rejects an otherwise valid match.
-        results.dedup_by_key(|s| s.index);
-        results.truncate(k);
-
-        results
-            .into_iter()
-            .map(|sr| (sr.index, sr.distance))
-            .collect()
+        self.search(query, k, &mut SearchSpace::default())
     }
 
     /// Find approximate nearest neighbors for all query descriptors
@@ -137,173 +164,144 @@ impl FlannIndex {
         queries
             .descriptors
             .par_iter()
-            .map(|desc| self.search_knn(&desc.data, k))
+            .map_init(SearchSpace::default, |space, desc| {
+                self.search(&desc.data, k, space)
+            })
             .collect()
+    }
+
+    fn search(&self, query: &[u8], k: usize, space: &mut SearchSpace) -> Vec<(usize, u32)> {
+        let count = self.points.ids.len();
+        if k == 0 || count == 0 || query.len() != self.points.length {
+            return Vec::new();
+        }
+        space.seen.resize(count, false);
+        if self.trees.is_empty() {
+            (0..count as u32).for_each(|point| self.compare(point, query, k, space));
+        } else {
+            for tree in 0..self.trees.len() as u32 {
+                self.descend(tree, 0, query, k, space);
+            }
+            while space.compared.len() < self.num_checks || space.best.len() < k {
+                let Some(Reverse((_, tree, node))) = space.branches.pop() else {
+                    break;
+                };
+                self.descend(tree, node, query, k, space);
+            }
+        }
+
+        for point in space.compared.drain(..) {
+            space.seen[point as usize] = false;
+        }
+        space.branches.clear();
+        let mut found: Vec<(u32, u32)> = space.best.drain().collect();
+        found.sort_unstable();
+        found
+            .into_iter()
+            .map(|(distance, point)| (self.points.ids[point as usize], distance))
+            .collect()
+    }
+
+    /// Follow the nearest centres from `node` to a leaf and compare its points.
+    fn descend(&self, tree: u32, node: u32, query: &[u8], k: usize, space: &mut SearchSpace) {
+        let mut node = node;
+        loop {
+            match &self.trees[tree as usize].nodes[node as usize] {
+                ClusterNode::Leaf(points) => {
+                    for &point in points {
+                        self.compare(point, query, k, space);
+                    }
+                    return;
+                }
+                ClusterNode::Inner(children) => {
+                    let mut nearest = (u32::MAX, 0);
+                    for &(centre, child) in children {
+                        let mut other = (self.points.distance(centre, query), child);
+                        // The first of equally near ones, as when the tree was
+                        // built: a copy of the query is in that child.
+                        if other.0 < nearest.0 {
+                            std::mem::swap(&mut nearest, &mut other);
+                        }
+                        if other.0 < u32::MAX {
+                            space.branches.push(Reverse((other.0, tree, other.1)));
+                        }
+                    }
+                    node = nearest.1;
+                }
+            }
+        }
+    }
+
+    fn compare(&self, point: u32, query: &[u8], k: usize, space: &mut SearchSpace) {
+        if std::mem::replace(&mut space.seen[point as usize], true) {
+            return;
+        }
+        space.compared.push(point);
+        let candidate = (self.points.distance(point, query), point);
+        if space.best.len() < k {
+            space.best.push(candidate);
+        } else if let Some(mut farthest) = space.best.peek_mut()
+            && candidate < *farthest
+        {
+            *farthest = candidate;
+        }
     }
 }
 
-impl KdTree {
-    /// Build a KD-tree from points
-    fn build(points: &[Vec<u8>], branching_factor: usize, tree_id: usize) -> Self {
-        let indices: Vec<usize> = (0..points.len()).collect();
-        let root = Self::build_recursive(points, &indices, 0, branching_factor, tree_id);
-
-        Self {
-            root,
-            points: points.to_vec(),
-        }
-    }
-
-    fn build_recursive(
-        points: &[Vec<u8>],
-        indices: &[usize],
-        depth: usize,
-        branching_factor: usize,
-        tree_id: usize,
-    ) -> KdTreeNode {
-        if indices.len() <= branching_factor {
-            return KdTreeNode::Leaf(indices.to_vec());
-        }
-
-        // `value < median` is an empty side whenever the median equals the
-        // minimum (more than half the points share that value). The old
-        // code then stored the whole set as one leaf, and search stopped
-        // after `num_checks` points, missing an exact copy later in the
-        // leaf. Walk dimensions until one splits both sides, and if the
-        // median is the minimum pick the first strictly greater value so
-        // the `<` side is non-empty.
-        let num_dims = points[indices[0]].len();
-        for attempt in 0..num_dims {
-            let dimension = (depth + tree_id + attempt) % num_dims;
-            let mut order: Vec<usize> = indices.to_vec();
-            order.sort_by_key(|&i| points[i][dimension]);
-
-            let min_val = points[order[0]][dimension];
-            let max_val = points[order[order.len() - 1]][dimension];
-            if min_val == max_val {
-                continue;
-            }
-
-            let mid = order.len() / 2;
-            let split_idx = if points[order[mid]][dimension] == min_val {
-                order
-                    .iter()
-                    .position(|&i| points[i][dimension] > min_val)
-                    .unwrap_or(mid)
-            } else {
-                mid
-            };
-            let threshold = points[order[split_idx]][dimension];
-            // Keep the caller's index order. Sorting was only to find the cut.
-            let left_indices: Vec<usize> = indices
-                .iter()
-                .copied()
-                .filter(|&i| points[i][dimension] < threshold)
-                .collect();
-            let right_indices: Vec<usize> = indices
-                .iter()
-                .copied()
-                .filter(|&i| points[i][dimension] >= threshold)
-                .collect();
-            if left_indices.is_empty() || right_indices.is_empty() {
-                continue;
-            }
-
-            return KdTreeNode::Internal {
-                dimension,
-                threshold,
-                left: Box::new(Self::build_recursive(
-                    points,
-                    &left_indices,
-                    depth + 1,
-                    branching_factor,
-                    tree_id,
-                )),
-                right: Box::new(Self::build_recursive(
-                    points,
-                    &right_indices,
-                    depth + 1,
-                    branching_factor,
-                    tree_id,
-                )),
-            };
-        }
-
-        KdTreeNode::Leaf(indices.to_vec())
-    }
-
-    fn search_knn(
-        &self,
-        node: &KdTreeNode,
-        query: &[u8],
-        k: usize,
-        max_checks: usize,
-        results: &mut BinaryHeap<SearchResult>,
-    ) {
-        self.search_knn_limited(node, query, k, max_checks, results, &mut 0);
-    }
-
-    fn search_knn_limited(
-        &self,
-        node: &KdTreeNode,
-        query: &[u8],
-        k: usize,
-        max_checks: usize,
-        results: &mut BinaryHeap<SearchResult>,
-        checks: &mut usize,
-    ) {
-        // Enforce backtrack budget: stop searching once we have visited max_checks nodes.
-        if *checks >= max_checks {
-            return;
-        }
-
-        match node {
-            KdTreeNode::Leaf(indices) => {
-                for &idx in indices {
-                    if *checks >= max_checks {
-                        return;
+impl ClusterTree {
+    fn build(points: &Points, branching_factor: usize, seed: u64) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let all: Vec<u32> = (0..points.ids.len() as u32).collect();
+        let mut nodes = vec![ClusterNode::Leaf(all)];
+        // Nodes before `at` are final; the others are leaves still to be split.
+        let mut at = 0;
+        while at < nodes.len() {
+            if let ClusterNode::Leaf(members) = &mut nodes[at]
+                && members.len() > branching_factor
+            {
+                let members = std::mem::take(members);
+                nodes[at] = match Self::centres(points, &members, branching_factor, &mut rng) {
+                    None => ClusterNode::Leaf(members),
+                    Some(centres) => {
+                        let mut clusters = vec![Vec::new(); centres.len()];
+                        for member in members {
+                            let member_bytes = points.get(member);
+                            let nearest = (0..centres.len())
+                                .min_by_key(|&c| points.distance(centres[c], member_bytes));
+                            clusters[nearest.unwrap_or(0)].push(member);
+                        }
+                        let first = nodes.len() as u32;
+                        nodes.extend(clusters.into_iter().map(ClusterNode::Leaf));
+                        ClusterNode::Inner(centres.into_iter().zip(first..).collect())
                     }
-                    *checks += 1;
-                    let dist = hamming_distance(query, &self.points[idx]);
-                    results.push(SearchResult {
-                        index: idx,
-                        distance: dist,
-                    });
-                }
-            }
-            KdTreeNode::Internal {
-                dimension,
-                threshold,
-                left,
-                right,
-            } => {
-                *checks += 1;
-
-                // Choose which side to search first
-                let query_val = query[*dimension];
-                let (first, second) = if query_val < *threshold {
-                    (left, right)
-                } else {
-                    (right, left)
                 };
+            }
+            at += 1;
+        }
+        Self { nodes }
+    }
 
-                // Search the closer side first
-                self.search_knn_limited(first, query, k, max_checks, results, checks);
-
-                // Check if we need to search the other side (within budget)
-                if *checks < max_checks
-                    && (results.len() < k
-                        || results.peek().map(|r| r.distance).unwrap_or(u32::MAX) > 0)
-                {
-                    let diff = query_val.abs_diff(*threshold);
-
-                    // Simple heuristic: if dimension difference is small, check other side
-                    if diff < 128 {
-                        self.search_knn_limited(second, query, k, max_checks, results, checks);
-                    }
-                }
+    /// Up to `count` of `members` with different values, drawn at random, or
+    /// `None` if all members are the same.
+    fn centres(
+        points: &Points,
+        members: &[u32],
+        count: usize,
+        rng: &mut StdRng,
+    ) -> Option<Vec<u32>> {
+        let mut centres: Vec<u32> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let drawn = members[rng.random_range(0..members.len())];
+            if centres.iter().all(|&c| points.get(c) != points.get(drawn)) {
+                centres.push(drawn);
             }
         }
+        if centres.len() == 1 {
+            // Many copies of one descriptor hide the others from the draw.
+            let first = points.get(centres[0]);
+            centres.extend(members.iter().find(|&&m| points.get(m) != first));
+        }
+        (centres.len() > 1).then_some(centres)
     }
 }
 
@@ -320,7 +318,7 @@ impl Default for FlannMatcher {
 }
 
 impl FlannMatcher {
-    /// Create a new `FlannMatcher` with default FLANN index parameters (4 trees, branching factor 32).
+    /// Create a new `FlannMatcher` with the default index: 4 trees, branching factor 32, 256 checks.
     pub fn new() -> Self {
         Self {
             index: FlannIndex::new(32, 4), // 4 trees, branching factor 32
@@ -420,8 +418,6 @@ mod tests {
         let results = index.search_knn(&query, 3);
 
         assert!(!results.is_empty(), "Should find nearest neighbors");
-        // Note: Due to approximate nature, might not find exact match.
-        // The contract that must hold is the request size and the ordering.
         assert_eq!(results.len(), 3, "k-nearest must return exactly k results");
         assert!(
             results.windows(2).all(|w| w[0].1 <= w[1].1),
@@ -431,12 +427,10 @@ mod tests {
 
     #[test]
     fn test_search_knn_dedups_across_trees() {
-        // All KD-trees index the same points, so the merged candidate heap can
-        // contain one index per tree. Those duplicates must be collapsed before
-        // truncating to k, otherwise the same neighbor is returned more than
-        // once and the k=2 ratio test rejects valid matches.
+        // All trees index the same points. A neighbor that several of them reach
+        // must be returned once, or the k=2 ratio test rejects valid matches.
         let train = create_test_descriptors(64);
-        let mut index = FlannIndex::new(8, 4);
+        let mut index = FlannIndex::new(8, 4).with_checks(16);
         index.build(&train);
 
         let query: Vec<u8> = (0..32).map(|j| ((7 + j * 3) % 256) as u8).collect();
@@ -449,7 +443,7 @@ mod tests {
         assert_eq!(
             indices.len(),
             results.len(),
-            "duplicate neighbor indices leaked from the merged KD-tree candidates"
+            "duplicate neighbor indices leaked from the trees"
         );
         // Distances must be non-decreasing.
         for pair in results.windows(2) {
@@ -505,12 +499,10 @@ mod tests {
         assert_eq!(hamming_distance(&[0b1111_0000], &[0b1111_1111]), 4);
     }
 
-    /// 32 copies of `[0, 255]` then one `[0, 0]`. Dim 0 is constant, so a
-    /// `value < median` split is empty and the old tree stored every point
-    /// in one leaf. With 4 checks the scan stopped on index 0 (distance 8)
-    /// and never reached the exact copy at index 32.
+    /// 32 copies of `[0, 255]` then one `[0, 0]`: a random centre is nearly
+    /// always one of the copies, and one centre does not split a node.
     #[test]
-    fn exact_copy_after_unbalanced_median_is_found() {
+    fn exact_copy_among_many_equal_points_is_found() {
         let mut descs = Descriptors::new();
         for i in 0..32 {
             descs.push(Descriptor::new(vec![0, 255], KeyPoint::new(i as f64, 0.0)));
@@ -520,6 +512,62 @@ mod tests {
         let mut index = FlannIndex::new(4, 1).with_checks(4);
         index.build(&descs);
         assert_eq!(index.search_knn(&[0, 0], 1), vec![(32, 0)]);
+        assert_eq!(index.search_knn(&[0, 0], 40).len(), 33);
+    }
+
+    /// The k-d trees over byte values this replaces compared some 26 points per
+    /// tree and missed the copy of every tenth descriptor.
+    #[test]
+    fn every_descriptor_finds_its_copy() {
+        let mut state = 0x5eed_u64;
+        let mut descs = Descriptors::new();
+        for _ in 0..2000 {
+            let data = random_bytes(32, &mut state);
+            descs.push(Descriptor::new(data, KeyPoint::new(0.0, 0.0)));
+        }
+        let mut index = FlannIndex::new(32, 4).with_checks(1);
+        index.build(&descs);
+        for (i, found) in index.knn_search(&descs, 1).iter().enumerate() {
+            assert_eq!(found, &[(i, 0)]);
+        }
+    }
+
+    /// Views of the same points: each query is a train descriptor with 16 of
+    /// its 256 bits changed, and there are two descriptors at about twice that
+    /// distance, as in repeated texture.
+    #[test]
+    fn changed_descriptors_find_their_nearest() {
+        let mut state = 0xfade_u64;
+        let flip = |data: &[u8], bits: usize, state: &mut u64| {
+            let mut data = data.to_vec();
+            for at in random_bytes(bits, state) {
+                data[at as usize / 8] ^= 1 << (at % 8);
+            }
+            Descriptor::new(data, KeyPoint::new(0.0, 0.0))
+        };
+        let (mut train, mut queries) = (Descriptors::new(), Descriptors::new());
+        for _ in 0..2000 {
+            let base = random_bytes(32, &mut state);
+            queries.push(flip(&base, 16, &mut state));
+            train.push(flip(&base, 32, &mut state));
+            train.push(flip(&base, 0, &mut state));
+            train.push(flip(&base, 32, &mut state));
+        }
+        let mut index = FlannIndex::new(32, 4);
+        index.build(&train);
+        let found = index.knn_search(&queries, 1);
+        let right = found
+            .iter()
+            .zip(queries.iter())
+            .filter(|(f, q)| {
+                let nearest = train
+                    .iter()
+                    .map(|t| hamming_distance(&t.data, &q.data))
+                    .min();
+                Some(f[0].1) == nearest
+            })
+            .count();
+        assert!(right > 1900, "{right} of 2000");
     }
 
     fn random_bytes(len: usize, state: &mut u64) -> Vec<u8> {
@@ -555,7 +603,7 @@ mod tests {
     fn knn_search_equals_per_query_search() {
         let mut state = 0xfeed_beef_u64;
         let mut train = Descriptors::new();
-        for i in 0..400 {
+        for i in 0..1400 {
             train.push(Descriptor::new(
                 random_bytes(32, &mut state),
                 KeyPoint::new(i as f64, 0.0),

@@ -116,8 +116,9 @@ def test_the_lens_is_corrected():
         return worst
 
     known = error(dist_coeffs=np.array([-0.4, 0, 0, 0, 0]))
-    assert known < 0.02
-    assert error() > 2 * known
+    # From 32 different starts the error is at most 0.022, and about 0.41 without the lens.
+    assert known < 0.03
+    assert error() > 10 * known
 
 
 def test_a_lens_needs_the_right_coefficients():

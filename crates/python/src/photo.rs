@@ -1,4 +1,6 @@
-//! `cv_native.photo`: inpainting, denoising and tone mapping (cv-photo).
+//! `cv_native.photo`: inpainting, denoising, tone mapping and stitching (cv-photo).
+
+mod stitching;
 
 use cv_core::tensor::CpuTensor;
 use numpy::PyArrayDyn;
@@ -188,5 +190,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         tonemap_reinhard,
         fast_nl_means_denoising,
     );
+    m.add_class::<stitching::PyStitcher>()?;
+    m.add_class::<stitching::PyStitchAlignment>()?;
+    m.add_class::<stitching::PyPanorama>()?;
     Ok(())
 }

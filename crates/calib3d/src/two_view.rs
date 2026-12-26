@@ -521,7 +521,9 @@ impl Motion {
             for (a, b) in pairs {
                 let (x1, x2) = (a.push(1.0), b.push(1.0));
                 let (value, weight) = epipolar_residual(&e, &x1, &x2);
-                if value * value * weight > threshold {
+                // Also skips the NaN of a match far outside every image.
+                let error = value * value * weight;
+                if error.is_nan() || error > threshold {
                     continue;
                 }
                 // d(x2' [t] R x1).
@@ -729,7 +731,7 @@ fn ransac_motion(pairs: &[Pair], threshold: f64, config: &TwoViewConfig) -> Opti
             .iter()
             .filter(|&&m| m)
             .count();
-        needed = samples_needed(inliers, n, 5, config.confidence);
+        needed = samples_needed(inliers as f64 / n as f64, 5, config.confidence);
     }
     for (_, e) in &finalists {
         try_model(e);
@@ -778,7 +780,7 @@ fn ransac_homography(
     let mut sampler = Sampler(config.seed ^ 0xd1b5_4a32_d192_ed03);
     let mut best: Option<Matrix3<f64>> = None;
     let mut best_cost = f64::INFINITY;
-    let mut needed = samples_needed(wanted_inliers, n, 4, config.confidence);
+    let mut needed = samples_needed(wanted_inliers as f64 / n as f64, 4, config.confidence);
     let mut iteration = 0usize;
     while (iteration as f64) < needed.min(config.homography_iterations as f64) {
         iteration += 1;
@@ -812,7 +814,11 @@ fn ransac_homography(
             .iter()
             .filter(|&&m| m)
             .count();
-        needed = needed.min(samples_needed(inliers, n, 4, config.confidence));
+        needed = needed.min(samples_needed(
+            inliers as f64 / n as f64,
+            4,
+            config.confidence,
+        ));
     }
     best
 }

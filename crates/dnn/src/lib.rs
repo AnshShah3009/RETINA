@@ -11,6 +11,8 @@
 //! - [`blob_from_images`] turns images into network input, like
 //!   `cv2.dnn.blobFromImages`: plane order, mean, scale, standard deviation,
 //!   crop or letterbox, and batches.
+//! - [`features`] finds and matches keypoints with ALIKED, DISK, XFeat and
+//!   LightGlue networks.
 //! - [`DnnNet::preprocess`] and [`DnnNet::forward`] are the short way for a
 //!   network with one image input and float outputs. They use
 //!   [`cv_core::Tensor`], which has no batch axis, so they only take a batch
@@ -38,6 +40,7 @@
 
 mod backend;
 pub mod blob;
+pub mod features;
 mod preprocess;
 mod tensor;
 

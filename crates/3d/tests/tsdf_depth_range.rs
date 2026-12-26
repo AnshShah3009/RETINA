@@ -122,3 +122,22 @@ fn no_block_along_a_ray_is_missed() {
         assert!(nearest < 1.5 * voxel, "pixel ({u}, {v}): {nearest}");
     }
 }
+
+/// Missing depth is often marked with the largest number of the format. Every such
+/// pixel had voxel blocks of its own, which took gigabytes for one frame.
+#[test]
+fn a_frame_of_missing_depth_marks_is_an_error_and_leaves_the_volume_alone() {
+    let (width, height) = (320, 240);
+    let k = CameraIntrinsics::new(262.0, 262.0, 159.5, 119.5, width, height);
+    let pixels = (width * height) as usize;
+    let mut volume = TSDFVolume::new(0.004, 0.02);
+    let mut integrate = |depth: &[f32]| {
+        let pose = Matrix4::identity();
+        volume.integrate(depth, None, &k, &pose, width as usize, height as usize)?;
+        Ok::<_, cv_core::Error>(volume.extract_mesh().len())
+    };
+    let good = integrate(&vec![1000.0; pixels]).unwrap();
+    let error = integrate(&vec![65535.0; pixels]).unwrap_err().to_string();
+    assert!(error.contains("with_max_depth"), "{error}");
+    assert_eq!(integrate(&vec![1000.0; pixels]).unwrap(), good);
+}

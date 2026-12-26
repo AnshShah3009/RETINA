@@ -415,6 +415,9 @@ impl FactorGraph {
 
     /// Find the values that fit the measurements best.
     ///
+    /// What no measurement fixes, such as the position of a graph without a prior, stays
+    /// near its initial value.
+    ///
     /// Args:
     ///     initial: first estimate of every variable, a dict from key to (D,) or (4, 4) float64.
     ///     method: "lm" (Levenberg-Marquardt) or "gn" (Gauss-Newton).
@@ -424,8 +427,8 @@ impl FactorGraph {
     ///     A dict from key to (D,) or (4, 4) float64.
     ///
     /// Raises:
-    ///     RuntimeError: the problem cannot be solved, for example because nothing fixes the
-    ///         position of the whole graph.
+    ///     RuntimeError: the problem cannot be solved, for example because the errors of the
+    ///         initial values are not finite.
     #[pyo3(signature = (initial, method="lm", max_iters=100))]
     fn optimize<'py>(
         &self,
