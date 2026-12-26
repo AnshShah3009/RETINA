@@ -165,6 +165,22 @@ fn images_matched_in_parts_are_the_same() {
     assert_same(gpu, &matcher, &images);
 }
 
+/// Images as wide and as high as one dispatch can take. The GPU refuses larger
+/// ones, instead of failing in the middle, and the matcher turns to the CPU.
+#[test]
+fn very_long_images_are_the_same_or_refused() {
+    let Some(gpu) = gpu() else { return };
+    let matcher = SgmMatcher::new().with_disparity_range(0, 4);
+    for (width, height) in [(65_503, 5), (13, 524_280)] {
+        assert_same(gpu, &matcher, &pair(width, height, 2));
+    }
+    for (width, height) in [(65_504, 5), (13, 524_281)] {
+        let (left, right) = pair(width, height, 2);
+        let result = match_on_gpu(gpu, &matcher.params(), &left, &right);
+        assert!(matches!(result, Err(cv_hal::Error::NotSupported(_))));
+    }
+}
+
 /// With filters, and with a range that only the CPU can do.
 #[test]
 fn the_matcher_gives_one_answer_on_every_device() {

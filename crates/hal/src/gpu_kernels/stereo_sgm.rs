@@ -114,7 +114,8 @@ impl Plan {
         let Some(count) = options.num_disparities().filter(|_| !columns.is_empty()) else {
             return Ok(None);
         };
-        // Lines and columns must fit a dispatch, and a column 16 bits.
+        // The lines of a band and the 8x8 blocks of an image must fit a
+        // dispatch, and a column 16 bits.
         let limits = ctx.device.limits();
         let most = MAX_WORKGROUPS_PER_DIM as usize;
         let lanes = limits
@@ -122,14 +123,18 @@ impl Plan {
             .min(limits.max_compute_workgroup_size_x);
         if count > MAX_DISPARITIES.min(lanes.saturating_mul(4))
             || width + StereoSgmParams::BAND_ROWS > most
+            || height.div_ceil(8) > most
         {
             return Err(Error::NotSupported(format!(
-                "stereo_sgm: {count} disparities in {width} columns"
+                "stereo_sgm: {width} x {height} pixels and {count} disparities"
             )));
         }
+        // The pool rounds up to whole megabytes.
         let largest = limits
             .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
+            .min(limits.max_buffer_size)
+            >> 20
+            << 20;
         let band = StereoSgmParams::BAND_ROWS as u64;
         let quads = count.div_ceil(4);
         let row_bytes = columns.len() as u64 * u64::from(quads) * 8;
@@ -205,13 +210,15 @@ impl Plan {
             &format!("const QUADS: u32 = {}u;", self.quads),
         );
         let kernel = |entry: &str| ctx.create_compute_pipeline(&shader, entry);
+        // Compiled once, since they do not depend on the number of disparities.
+        let [take_census, check] =
+            ["census", "check"].map(|entry| ctx.create_compute_pipeline(SHADER, entry));
         let mut launches = Launches {
             ctx,
             batch: ctx.kernel_batch(),
         };
 
         let over = |width: u32, rows: u32| (width.div_ceil(8), rows.div_ceil(8), 1);
-        let take_census = kernel("census");
         for (image, target_offset) in [(left, 0), (right, pixels as u32)] {
             let params = SgmGpuParams {
                 target_offset,
@@ -227,8 +234,7 @@ impl Plan {
             );
         }
 
-        let [rows, bands] = ["rows", "bands"].map(kernel);
-        let [select_best, check] = ["select_best", "check"].map(kernel);
+        let [rows, bands, select_best] = ["rows", "bands", "select_best"].map(kernel);
         for first_row in (0..all.height).step_by(rows_at_once as usize) {
             let part = SgmGpuParams {
                 first_row,
