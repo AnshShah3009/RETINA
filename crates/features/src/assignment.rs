@@ -3,15 +3,19 @@
 //! Given a matrix of costs, find the pairs of rows and columns with the lowest
 //! total cost such that each row and each column is used at most once.
 
+use std::ops::{Add, Sub};
+
 /// Solves the assignment problem for a square or rectangular cost matrix.
 ///
 /// Returns `min(rows, columns)` pairs `(row, column)` in row order. The costs
 /// may have any scale and sign.
 ///
-/// A cost that is not finite forbids its pair: such a pair is never returned,
-/// and rows (or columns, if there are fewer of them) that cannot be served
-/// without one are left out. So is an entry that a row is too short to have;
-/// the first row says how many columns there are.
+/// A cost that is not finite forbids its pair, for example one outside the gate
+/// of a tracker. Such a pair is never returned. If that leaves too few pairs to
+/// serve every row (or column, if there are fewer of them), the result has as
+/// many pairs as possible, and of all such choices the lowest total cost. An
+/// entry that a row is too short to have is forbidden too; the first row says how
+/// many columns there are.
 ///
 /// This is the shortest augmenting path method of Jonker and Volgenant in the
 /// rectangular form of Crouse ("On implementing 2D rectangular assignment
@@ -34,57 +38,109 @@ pub fn hungarian_matching(cost_matrix: &[Vec<f64>]) -> Vec<(usize, usize)> {
         let value = cost_matrix[row].get(column).copied();
         value.filter(|c| c.is_finite()).unwrap_or(f64::INFINITY)
     };
-    if columns < rows {
-        let transposed = (0..columns * rows).map(|i| cost(i % rows, i / rows));
-        let mut pairs: Vec<(usize, usize)> = assign_rows(&transposed.collect::<Vec<_>>(), rows)
-            .into_iter()
-            .map(|(column, row)| (row, column))
-            .collect();
-        pairs.sort_unstable();
-        pairs
+    let transposed = columns < rows;
+    let (few, many) = if transposed {
+        (columns, rows)
     } else {
-        let flat: Vec<f64> = (0..rows)
-            .flat_map(|r| (0..columns).map(move |c| cost(r, c)))
-            .collect();
-        assign_rows(&flat, columns)
+        (rows, columns)
+    };
+    let flat: Vec<f64> = (0..few * many)
+        .map(|i| match (i / many, i % many) {
+            (column, row) if transposed => cost(row, column),
+            (row, column) => cost(row, column),
+        })
+        .collect();
+
+    let mut pairs = assign_rows(&flat, many);
+    if pairs.len() < few {
+        // Fewest forbidden pairs first, then the lowest sum of the others.
+        let allow_all = |c: &f64| match c.is_finite() {
+            true => Counted(0.0, *c),
+            false => Counted(1.0, 0.0),
+        };
+        let counted: Vec<Counted> = flat.iter().map(allow_all).collect();
+        pairs = assign_rows(&counted, many);
+        pairs.retain(|&(row, column)| flat[row * many + column].is_finite());
+    }
+    if transposed {
+        pairs = pairs.into_iter().map(|(a, b)| (b, a)).collect();
+        pairs.sort_unstable();
+    }
+    pairs
+}
+
+/// What a pair costs, and the length of a path.
+trait Cost: Copy + PartialOrd + Add<Output = Self> + Sub<Output = Self> {
+    const ZERO: Self;
+    const INFINITY: Self;
+}
+
+impl Cost for f64 {
+    const ZERO: Self = 0.0;
+    const INFINITY: Self = Self::INFINITY;
+}
+
+/// The number of forbidden pairs and the cost of the allowed ones. The first
+/// decides, whatever the scale of the second, as no large number standing for
+/// "forbidden" could.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+struct Counted(f64, f64);
+
+impl Add for Counted {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Self(self.0 + other.0, self.1 + other.1)
     }
 }
 
+impl Sub for Counted {
+    type Output = Self;
+    fn sub(self, other: Self) -> Self {
+        Self(self.0 - other.0, self.1 - other.1)
+    }
+}
+
+impl Cost for Counted {
+    const ZERO: Self = Self(0.0, 0.0);
+    const INFINITY: Self = Self(f64::INFINITY, 0.0);
+}
+
 /// The assignment for a row-major matrix with no more rows than `columns`;
-/// infinite costs are forbidden pairs.
+/// infinite costs are forbidden pairs. A row that cannot be served in addition to
+/// those before it is left out.
 ///
 /// Rows are added one after the other. Each looks for the cheapest path of
 /// alternating free and assigned pairs to a free column, by Dijkstra's method
 /// on the reduced costs `cost - row_price - column_price`, which stay >= 0.
-fn assign_rows(cost: &[f64], columns: usize) -> Vec<(usize, usize)> {
+fn assign_rows<C: Cost>(cost: &[C], columns: usize) -> Vec<(usize, usize)> {
     if columns == 0 {
         return Vec::new();
     }
     let rows = cost.len() / columns;
-    let mut row_price = vec![0.0; rows];
-    let mut column_price = vec![0.0; columns];
+    let mut row_price = vec![C::ZERO; rows];
+    let mut column_price = vec![C::ZERO; columns];
     let mut column_of: Vec<Option<usize>> = vec![None; rows];
     let mut row_of: Vec<Option<usize>> = vec![None; columns];
 
     // Per column, the length of the shortest path to it and the row before it.
-    let mut length = vec![0.0; columns];
+    let mut length = vec![C::INFINITY; columns];
     let mut previous = vec![0usize; columns];
     let mut open: Vec<usize> = Vec::with_capacity(columns);
     let mut closed: Vec<usize> = Vec::with_capacity(columns);
 
     for start in 0..rows {
-        length.fill(f64::INFINITY);
+        length.fill(C::INFINITY);
         open.clear();
         open.extend((0..columns).rev());
         closed.clear();
 
         let mut row = start;
-        let mut shortest = 0.0;
+        let mut shortest = C::ZERO;
         let end = loop {
             let costs = &cost[row * columns..][..columns];
             let base = shortest - row_price[row];
             let mut nearest = None;
-            shortest = f64::INFINITY;
+            shortest = C::INFINITY;
             for (at, &column) in open.iter().enumerate() {
                 let through = base + costs[column] - column_price[column];
                 if through < length[column] {
@@ -93,7 +149,7 @@ fn assign_rows(cost: &[f64], columns: usize) -> Vec<(usize, usize)> {
                 }
                 // Of equally near columns a free one ends the search.
                 let l = length[column];
-                if l < shortest || (l == shortest && l.is_finite() && row_of[column].is_none()) {
+                if l < shortest || (l == shortest && l < C::INFINITY && row_of[column].is_none()) {
                     shortest = l;
                     nearest = Some(at);
                 }
@@ -109,12 +165,12 @@ fn assign_rows(cost: &[f64], columns: usize) -> Vec<(usize, usize)> {
         // Every path meets a forbidden pair. This row stays without a column.
         let Some(end) = end else { continue };
 
-        row_price[start] += shortest;
+        row_price[start] = row_price[start] + shortest;
         for &column in &closed {
             let slack = shortest - length[column];
-            column_price[column] -= slack;
+            column_price[column] = column_price[column] - slack;
             if let Some(row) = row_of[column] {
-                row_price[row] += slack;
+                row_price[row] = row_price[row] + slack;
             }
         }
 
@@ -235,7 +291,69 @@ mod tests {
         assert!(hungarian_matching(&[vec![x]]).is_empty());
         assert!(hungarian_matching(&[]).is_empty());
         assert!(hungarian_matching(&[vec![], vec![]]).is_empty());
-        // A short row, as if padded with forbidden pairs.
+    }
+
+    /// Row 0 came first and kept the only column at twice the cost.
+    #[test]
+    fn rows_that_must_do_without_are_the_expensive_ones() {
+        let x = f64::INFINITY;
+        let cost = [vec![2.0, x], vec![1.0, x]];
+        assert_eq!(hungarian_matching(&cost), [(1, 0)]);
+        assert_eq!(hungarian_matching(&transpose(&cost)), [(0, 1)]);
+    }
+
+    /// As many pairs as the forbidden ones allow, and of those the cheapest.
+    #[test]
+    fn forbidden_pairs_leave_the_cheapest_of_the_largest_assignments() {
+        // The most pairs from `row` on and their lowest cost, by trying all.
+        fn best(cost: &[Vec<f64>], row: usize, used: &mut Vec<bool>) -> (usize, f64) {
+            if row == cost.len() {
+                return (0, 0.0);
+            }
+            let mut found = best(cost, row + 1, used);
+            for column in 0..used.len() {
+                if !used[column] && cost[row][column].is_finite() {
+                    used[column] = true;
+                    let (count, rest) = best(cost, row + 1, used);
+                    let with = (count + 1, rest + cost[row][column]);
+                    if with.0 > found.0 || (with.0 == found.0 && with.1 < found.1) {
+                        found = with;
+                    }
+                    used[column] = false;
+                }
+            }
+            found
+        }
+        let mut state = 11u64;
+        let mut next = move || {
+            state = (state * 1_103_515_245 + 12_345) & 0x7fff_ffff;
+            state >> 16
+        };
+        let mut incomplete = 0;
+        for round in 0..300 {
+            let (rows, columns) = [(3, 3), (4, 6), (5, 5)][round % 3];
+            let cost: Vec<Vec<f64>> = (0..rows)
+                .map(|_| {
+                    let mut entry = || match next() % 10 {
+                        0..7 => f64::INFINITY,
+                        _ => (next() % 100) as f64 - 30.0,
+                    };
+                    (0..columns).map(|_| entry()).collect()
+                })
+                .collect();
+            let (count, lowest) = best(&cost, 0, &mut vec![false; columns]);
+            incomplete += usize::from(count < rows);
+            for cost in [transpose(&cost), cost] {
+                let pairs = hungarian_matching(&cost);
+                assert_eq!(pairs.len(), count, "{cost:?}");
+                assert_eq!(total(&cost, &pairs), lowest, "{cost:?}");
+            }
+        }
+        assert!(incomplete > 100, "{incomplete}");
+    }
+
+    #[test]
+    fn a_short_row_is_padded_with_forbidden_pairs() {
         let ragged = [vec![1.0, 2.0], vec![3.0]];
         assert_eq!(hungarian_matching(&ragged), [(0, 1), (1, 0)]);
     }
