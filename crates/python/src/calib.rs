@@ -7,7 +7,7 @@ use cv_calib3d::{
 use cv_core::{CameraIntrinsics, ExtendedDistortion, FisheyeDistortion, LensModel, Pose};
 use cv_imgproc::{BorderMode, Interpolation};
 use cv_slam::Lens;
-use nalgebra::{Matrix3, Point2, Point3};
+use nalgebra::{Matrix3, Point, Point2, Point3};
 use numpy::{PyArray1, PyArray2, PyArray3, PyArrayDyn, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 
@@ -41,6 +41,12 @@ macro_rules! with_lens {
         }
     };
 }
+
+// After the macro, which `pose` needs.
+mod epipolar;
+mod hand_eye;
+mod pose;
+mod transforms;
 
 fn camera(obj: &Bound<'_, PyAny>, size: (u32, u32)) -> PyResult<CameraIntrinsics> {
     read_camera("camera_matrix", obj, size)
@@ -913,19 +919,28 @@ fn solve_pnp_ransac<'py>(
 
 // ── Two views ────────────────────────────────────────────────────────────────
 
-type Pairs = (Vec<Point2<f64>>, Vec<Point2<f64>>);
+type Pairs<const D: usize = 2> = (Vec<Point<f64, D>>, Vec<Point<f64, D>>);
 
 /// Matching points of two images.
 fn read_pairs(
+    first: (&str, &Bound<'_, PyAny>),
+    second: (&str, &Bound<'_, PyAny>),
+    least: usize,
+) -> PyResult<Pairs> {
+    read_matches::<2>(first, second, least)
+}
+
+/// As many points of the first list as of the second, and at least `least`.
+fn read_matches<const D: usize>(
     (name1, points1): (&str, &Bound<'_, PyAny>),
     (name2, points2): (&str, &Bound<'_, PyAny>),
     least: usize,
-) -> PyResult<Pairs> {
-    let first = points_f64::<2>(name1, points1)?;
+) -> PyResult<Pairs<D>> {
+    let first = points_f64::<D>(name1, points1)?;
     let count = first.len();
     let expected = format!("at least {least} points");
     require(name1, count, count >= least, &expected)?;
-    let second = points_f64::<2>(name2, points2)?;
+    let second = points_f64::<D>(name2, points2)?;
     same_length(name2, second.len(), count)?;
     Ok((first, second))
 }
@@ -1186,6 +1201,24 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         find_essential_matrix,
         recover_pose,
         triangulate_points,
+        pose::refine_pose,
+        pose::solve_p3p,
+        pose::rotation_matrix,
+        pose::rotation_vector,
+        hand_eye::calibrate_hand_eye,
+        hand_eye::calibrate_robot_world_hand_eye,
+        transforms::estimate_affine_2d,
+        transforms::estimate_similarity_2d,
+        transforms::estimate_affine_3d,
+        transforms::estimate_similarity_3d,
+        transforms::fit_similarity_3d,
+        epipolar::decompose_homography,
+        epipolar::two_view_geometry,
+        epipolar::epipolar_lines,
+        epipolar::sampson_distances,
+        epipolar::correct_matches,
+        epipolar::triangulate_tracks,
+        epipolar::decompose_projection,
     );
     Ok(())
 }
