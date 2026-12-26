@@ -570,10 +570,9 @@ impl Tracker {
 
     /// Take the last frames along when the map around them moves.
     fn move_frames(&mut self, motion: &Similarity3<f64>) {
-        for frame in [&mut self.current_frame, &mut self.last_frame] {
-            if let Some(f) = frame {
-                f.pose = loop_closure::moved(&f.pose, motion);
-            }
+        let frames = [&mut self.current_frame, &mut self.last_frame];
+        for frame in frames.into_iter().flatten() {
+            frame.pose = loop_closure::moved(&frame.pose, motion);
         }
         if let Some(v) = &mut self.velocity {
             v.translation *= motion.scaling();
