@@ -533,12 +533,12 @@ mod tests {
                 } else {
                     0
                 };
-                for direction in 0..4 {
+                for (direction, capacity) in capacity[i].iter().enumerate() {
                     if let Some(j) = graph.neighbor(i, direction)
                         && !graph.is_sink(i)
                         && graph.is_sink(j)
                     {
-                        cost += capacity[i][direction];
+                        cost += capacity;
                     }
                 }
             }
