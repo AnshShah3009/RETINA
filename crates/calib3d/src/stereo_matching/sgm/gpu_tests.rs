@@ -1,4 +1,8 @@
 //! The GPU writes the disparities of the CPU, bit for bit.
+//!
+//! With the feature `cubecl` the CubeCL kernels are held to them as well: on
+//! CUDA if the feature `cubecl-cuda` links it and the machine has a device,
+//! otherwise on wgpu.
 
 use super::*;
 use image::Luma;
@@ -58,23 +62,66 @@ fn on_cpu(matcher: &SgmMatcher, left: &GrayImage, right: &GrayImage) -> Vec<f32>
     out
 }
 
+/// What the CubeCL kernels find. `None` without the feature `cubecl`.
+#[cfg(not(feature = "cubecl"))]
+fn in_cubecl(
+    _params: &StereoSgmParams,
+    _left: &GrayImage,
+    _right: &GrayImage,
+) -> Option<cv_hal::Result<Vec<f32>>> {
+    None
+}
+
+#[cfg(feature = "cubecl")]
+fn in_cubecl(
+    params: &StereoSgmParams,
+    left: &GrayImage,
+    right: &GrayImage,
+) -> Option<cv_hal::Result<Vec<f32>>> {
+    use cv_hal::gpu_kernels::cubecl_advanced::AdvancedContext;
+    use cv_hal::gpu_kernels::cubecl_proto as proto;
+    use cv_hal::gpu_kernels::cubecl_stereo_sgm::{gray_image, stereo_sgm};
+    let ctx = AdvancedContext::from_device(&proto::default_device().unwrap());
+    let upload = |image: &GrayImage| {
+        let (width, height) = image.dimensions();
+        gray_image(
+            ctx.client(),
+            image.as_raw(),
+            height as usize,
+            width as usize,
+        )
+    };
+    let run = || {
+        let map = stereo_sgm(&ctx, &upload(left)?, &upload(right)?, params)?;
+        proto::tensor_to_slice(ctx.client(), &map)
+    };
+    Some(run())
+}
+
 /// Asserts equal bits, and returns the share of pixels with a disparity.
 fn assert_same(gpu: &GpuContext, matcher: &SgmMatcher, images: &(GrayImage, GrayImage)) -> f64 {
     let (left, right) = images;
     let cpu = on_cpu(matcher, left, right);
-    let gpu = match_on_gpu(gpu, &matcher.params(), left, right).unwrap();
+    let wgsl = match_on_gpu(gpu, &matcher.params(), left, right).unwrap();
+    assert_equal("WGSL", &cpu, &wgsl, matcher, left);
+    if let Some(cubecl) = in_cubecl(&matcher.params(), left, right) {
+        assert_equal("CubeCL", &cpu, &cubecl.unwrap(), matcher, left);
+    }
+    cpu.iter().filter(|d| !d.is_nan()).count() as f64 / cpu.len().max(1) as f64
+}
+
+fn assert_equal(name: &str, cpu: &[f32], gpu: &[f32], matcher: &SgmMatcher, left: &GrayImage) {
     assert_eq!(cpu.len(), gpu.len());
     let same = |(a, b): (&f32, &f32)| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
-    let differing = cpu.iter().zip(&gpu).filter(|&pair| !same(pair)).count();
-    let first = cpu.iter().zip(&gpu).position(|pair| !same(pair));
+    let differing = cpu.iter().zip(gpu).filter(|&pair| !same(pair)).count();
+    let first = cpu.iter().zip(gpu).position(|pair| !same(pair));
     assert_eq!(
         differing,
         0,
-        "{:?}: {matcher:?}, first at {first:?}: {:?}",
+        "{name}, {:?}: {matcher:?}, first at {first:?}: {:?}",
         left.dimensions(),
         first.map(|i| (cpu[i], gpu[i]))
     );
-    cpu.iter().filter(|d| !d.is_nan()).count() as f64 / cpu.len().max(1) as f64
 }
 
 /// Sizes around those of a band, of its lead and of the census window, and
@@ -178,6 +225,9 @@ fn very_long_images_are_the_same_or_refused() {
         let (left, right) = pair(width, height, 2);
         let result = match_on_gpu(gpu, &matcher.params(), &left, &right);
         assert!(matches!(result, Err(cv_hal::Error::NotSupported(_))));
+        if let Some(result) = in_cubecl(&matcher.params(), &left, &right) {
+            assert!(matches!(result, Err(cv_hal::Error::NotSupported(_))));
+        }
     }
 }
 
@@ -235,6 +285,13 @@ fn time_on_both_devices() {
         let on_gpu = median(&|| {
             match_on_gpu(gpu, &matcher.params(), left, right).unwrap();
         });
+        let mut cubecl = String::new();
+        if cfg!(feature = "cubecl") {
+            let ms = median(&|| {
+                in_cubecl(&matcher.params(), left, right).unwrap().unwrap();
+            });
+            cubecl = format!("CubeCL {ms:.2} ms, ");
+        }
         let on_cpu = median(&|| {
             on_cpu(&matcher, left, right);
         });
@@ -247,8 +304,8 @@ fn time_on_both_devices() {
         });
         let volume = u64::from((width - count as u32 + 1) * height) * count as u64;
         println!(
-            "{width}x{height}x{count} ({:.1} M): GPU {on_gpu:.2} ms, CPU {on_cpu:.2} ms, \
-             filters on the CPU {filters:.2} ms",
+            "{width}x{height}x{count} ({:.1} M): WGSL {on_gpu:.2} ms, {cubecl}\
+             CPU {on_cpu:.2} ms, filters on the CPU {filters:.2} ms",
             volume as f64 / 1e6
         );
     }

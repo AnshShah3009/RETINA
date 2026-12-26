@@ -201,6 +201,8 @@ pub mod cubecl_optimized;
 #[cfg(feature = "cubecl")]
 pub mod cubecl_proto;
 #[cfg(feature = "cubecl")]
+pub mod cubecl_stereo_sgm;
+#[cfg(feature = "cubecl")]
 pub mod cubecl_volume;
 pub mod fast;
 pub mod hough;

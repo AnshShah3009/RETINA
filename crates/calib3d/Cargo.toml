@@ -38,3 +38,6 @@ harness = false
 [features]
 default = []
 gpu = ["wgpu", "bytemuck", "tokio"]
+# The CubeCL kernels of cv-hal, for the tests that hold them to the CPU.
+cubecl = ["cv-hal/cubecl"]
+cubecl-cuda = ["cubecl", "cv-hal/cubecl-cuda"]
