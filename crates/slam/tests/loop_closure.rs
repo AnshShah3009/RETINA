@@ -556,6 +556,26 @@ fn depth_that_comes_later_makes_the_whole_map_metric() {
     assert!(off < 0.02 && live < 0.04, "{off} m, live {live} m");
 }
 
+/// The next frame is predicted from the motion between the last two, so the one before the
+/// map became metric gets its unit too. It was 4.3 m off without.
+#[test]
+fn the_last_frame_gets_the_unit_of_the_map() {
+    let seq = short_walk();
+    let mut slam = Slam::new(tracker().group, intrinsics());
+    for (image, _) in &seq.frames[..15] {
+        // The first ones have no pose.
+        let _ = slam.process_image(image);
+    }
+    let (image, depth) = &seq.frames[15];
+    slam.process_image_with_depth(image, depth).expect("lost");
+    let last = slam.tracker.last_frame.as_ref().expect("no last frame");
+    let off = (last.pose.inverse().translation - seq.truth[14].translation).norm();
+    assert!(off < 0.03, "{off} m");
+    // The keyframe with the depths is how the map remembers that it is metric.
+    let newest = slam.map.keyframes.last().expect("no keyframe");
+    assert!(newest.read().unwrap().depths.iter().any(Option::is_some));
+}
+
 /// Depth that has nothing to do with the image cannot tell the unit. It is left out, and
 /// the camera is tracked as without it.
 #[test]
@@ -623,6 +643,45 @@ fn a_correction_in_an_old_unit_is_not_taken_over() {
         let off = error_in_metres(&run, &seq);
         println!("{off} m");
         assert!(off < 0.12, "{off} m");
+    }
+}
+
+/// A camera with depth finds itself in a part of the map that was begun without. The metres
+/// of its depth image mean nothing there until the unit of that part is known.
+#[test]
+fn depth_makes_a_part_metric_that_the_camera_returns_to() {
+    let (seq, dark) = interrupted_walk();
+    let mut slam = Slam::new(tracker().group, intrinsics());
+    slam.loop_closer = None;
+    slam.tracker.restart_after = Some(1);
+    let blank = &seq.frames[dark.start];
+    let mut feed = |frame: &(image::GrayImage, Vec<f32>), with_depth: bool| {
+        let (image, depth) = frame;
+        let tracked = if with_depth {
+            slam.process_image_with_depth(image, depth)
+        } else {
+            slam.process_image(image)
+        };
+        let place = slam.trajectory().pop().flatten();
+        assert_eq!(place.is_some(), tracked.is_ok());
+        place
+    };
+    for frame in &seq.frames[..dark.start] {
+        feed(frame, false);
+    }
+    feed(blank, true);
+    feed(blank, true);
+    for frame in &seq.frames[dark.end..dark.end + 5] {
+        assert_eq!(feed(frame, true).map(|p| p.part), Some(1));
+    }
+    feed(blank, true);
+    for i in 15..20 {
+        let place = feed(&seq.frames[i], true).expect("lost");
+        assert_eq!(place.part, 0);
+        // The first camera is at the origin and has not moved.
+        let off = place.world_to_camera.inverse().translation - seq.truth[i].translation;
+        println!("frame {i}: {} m", off.norm());
+        assert!(off.norm() < 0.02, "frame {i}: {} m", off.norm());
     }
 }
 

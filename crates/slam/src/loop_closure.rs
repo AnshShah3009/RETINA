@@ -138,7 +138,7 @@ const POSE_GRAPH_ITERATIONS: usize = 10;
 /// cost. What remains then is far below the error of the map.
 const REFINE_TOLERANCE: f64 = 1e-4;
 /// Spread of the logarithm of the depth of a triangulated point.
-const LOG_DEPTH_SIGMA: f64 = 0.05;
+pub(crate) const LOG_DEPTH_SIGMA: f64 = 0.05;
 /// A point closer than this part of the median depth says nothing about a pose.
 const NEAREST: f64 = 0.1;
 /// Stiffness of a pose graph edge in a direction its points do not fix, as a
@@ -1460,6 +1460,7 @@ fn mostly_without_depth(map: &WorldMap, query: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mapping::MapExt;
     use nalgebra::{Isometry3, Matrix3, SVector, Vector6};
 
     #[test]
@@ -1508,6 +1509,58 @@ mod tests {
         let cost = present.dot(&(information * present));
         let got = own.dot(&(in_units_of(scale, information) * own));
         assert!((got / cost - 1.0).abs() < 1e-12, "{got} {cost}");
+    }
+
+    /// Images alone do not tell the scale of a map. If a few of its points were measured, they
+    /// tell it, however long the map has become since.
+    #[test]
+    fn adjusting_a_map_with_a_few_depths_ends_in_metres() {
+        const TOO_LONG: f64 = 1.25;
+        let k = CameraIntrinsics::new(300.0, 280.0, 160.0, 120.0, 320, 240);
+        let descriptor = cv_core::Descriptor::new;
+        let mut map = WorldMap::new();
+        let point = |i: usize| {
+            let (column, row) = ((i % 8) as f64, (i / 8) as f64);
+            let z = 3.0 + 0.4 * ((3 * i) % 7) as f64;
+            Point3::new((column - 3.5) * 0.4, (row - 2.0) * 0.4, z)
+        };
+        for i in 0..40 {
+            let place = (point(i) * TOO_LONG).cast();
+            let mut p = crate::MapPoint::new(i as u64, place, vec![0; 32]);
+            // Seen from the first keyframe, at the origin.
+            p.depth_m = (i % 3 == 0).then_some(point(i).z as f32);
+            p.observations = (0..3).map(|kf| (kf, i)).collect();
+            map.add_point(p);
+            write(&map.points[i]).born_kf = 0;
+        }
+        let truth = |kf: u64| Vector3::new(-0.3 * kf as f64, 0.1 * kf as f64, 0.0);
+        for id in 0..3 {
+            let mut seen = cv_features::Descriptors::new();
+            for i in 0..40 {
+                let p = point(i) + truth(id);
+                let (u, v) = (k.fx * p.x / p.z + k.cx, k.fy * p.y / p.z + k.cy);
+                seen.push(descriptor(vec![0; 32], cv_core::KeyPoint::new(u, v)));
+            }
+            // The last two are a little off, so that there is something to adjust.
+            let off = Vector3::new(0.0, 0.0, 0.01 * id as f64);
+            let pose = Pose::new(Matrix3::identity(), truth(id) * TOO_LONG + off);
+            let pose = crate::tracking::keyframe_pose(&pose);
+            let mut kf = KeyFrame::new(id, pose, cv_core::KeyPoints::default(), seen);
+            kf.map_points = (0..40).map(Some).collect();
+            map.keyframes.push(Arc::new(RwLock::new(kf)));
+        }
+
+        let unit = refine_map(&k, &map, 2, 50).expect("nothing changed");
+        assert!(
+            unit.iter().all(|u| (u * TOO_LONG - 1.0).abs() < 0.02),
+            "{unit:?}"
+        );
+        for id in 0..3 {
+            let off = world_to_camera(&map, id as usize).translation - truth(id);
+            assert!(off.norm() < 1e-3, "keyframe {id}: {off}");
+        }
+        let off = read(&map.points[39]).world_pos.cast::<f64>() - point(39);
+        assert!(off.norm() < 5e-3, "{off}");
     }
 
     /// A loop that was closed counts as much after the map has got another unit as if it

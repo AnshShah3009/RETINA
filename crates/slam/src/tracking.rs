@@ -137,8 +137,11 @@ const LOCAL_BA_ITERATIONS: usize = 15;
 /// The first depth image of a map tells its unit of length if so many of the tracked
 /// points have a depth...
 const MIN_UNIT_POINTS: usize = 10;
-/// ...and most of them agree on the unit about so well (standard deviation of its logarithm).
+/// ...and most of them agree on the unit about so well (standard deviation of its logarithm)...
 const MAX_UNIT_SPREAD: f64 = 0.25;
+/// ...and there are enough of them to tell it this well (standard error of its logarithm). The
+/// part of the map keeps that error for good.
+const MAX_UNIT_ERROR: f64 = 0.02;
 /// Reprojection error (pixels) of a tracked map point in the final pose.
 const TRACK_INLIER_PX: f64 = 2.0;
 
@@ -1038,9 +1041,9 @@ impl Tracker {
     ///   the measurement that placed it.
     /// * Map begun without depth: the points this frame tracks tell how many
     ///   metres its unit of length is. This part of the map becomes metric, with
-    ///   its first keyframe where it was, and the frame a keyframe. If fewer than
-    ///   ten points have a depth, or they do not agree, the depth is left out and
-    ///   the next frame with depth is asked.
+    ///   its first keyframe where it was, and the frame a keyframe. If too few
+    ///   points have a depth to tell the unit to about 2%, or they do not agree, the
+    ///   depth is left out and the next frame with depth is asked.
     ///
     /// If the resource group is on a GPU, one dense ICP step then aligns the depth
     /// with that of the previous frame and refines the returned pose relative to
@@ -1351,8 +1354,12 @@ fn metres_per_unit(
         let metres = f64::from(frame.depths.get(feature).copied().flatten()?.z);
         Some(metres / loop_closure::depth_from(map, &tracked.pose, point))
     };
-    let (metres, spread, _) = loop_closure::common_ratio(pairs.filter_map(ratio), MIN_UNIT_POINTS)?;
-    (spread <= MAX_UNIT_SPREAD).then_some(metres)
+    let (metres, spread, n) = loop_closure::common_ratio(pairs.filter_map(ratio), MIN_UNIT_POINTS)?;
+    // Of the median of n numbers with a normal distribution. A few that agree by accident
+    // are not better than a depth can be.
+    let variance =
+        std::f64::consts::FRAC_PI_2 * spread.max(loop_closure::LOG_DEPTH_SIGMA).powi(2) / n as f64;
+    (spread <= MAX_UNIT_SPREAD && variance.sqrt() <= MAX_UNIT_ERROR).then_some(metres)
 }
 
 /// The keyframe that shows the same as a tracked frame: the last one, or else one of the
@@ -2100,6 +2107,43 @@ mod two_view_map_tests {
                 );
             }
         }
+    }
+
+    /// The map keeps the unit that its first depth image tells, so few points that agree only
+    /// roughly are not asked. As many as this one image has are.
+    #[test]
+    fn the_unit_is_told_by_enough_points_only() {
+        const METRES: f64 = 3.0;
+        // Points 2 units away whose measured depths are up to 17% off, evenly spread.
+        let unit = |n: usize| {
+            let mut map = WorldMap::new();
+            let mut frame = frame(&vec![(0.0, 0.0, 0); n]);
+            for i in 0..n {
+                let off = 0.17 * ((2 * i + 1) as f64 / n as f64 - 1.0);
+                map.add_point(MapPoint::new(
+                    i as u64,
+                    Point3::new(0.0, 0.0, 2.0),
+                    vec![0; 32],
+                ));
+                frame.depths.push(Some(FeatureDepth {
+                    z: (2.0 * METRES * off.exp()) as f32,
+                    weight: 1.0,
+                }));
+            }
+            let tracked = MapTrack {
+                pose: Pose::identity(),
+                part: 0,
+                map_indices: (0..n).collect(),
+                query_indices: (0..n).collect(),
+            };
+            metres_per_unit(&frame, &tracked, &map)
+        };
+        // The logarithms have a standard deviation of 0.126 by their median distance from
+        // the median, so the median of n has an error of 1.25 * 0.126 / sqrt(n).
+        assert_eq!(unit(12), None);
+        assert_eq!(unit(55), None);
+        let found = unit(70).expect("1.9%");
+        assert!((found / METRES - 1.0).abs() < 0.02, "{found}");
     }
 
     /// One reference feature can only be one landmark.

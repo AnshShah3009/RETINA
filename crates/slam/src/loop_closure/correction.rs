@@ -284,4 +284,23 @@ mod tests {
             }
         }
     }
+
+    /// The camera may be at an old keyframe, and goes where that one goes.
+    #[test]
+    fn the_camera_follows_the_keyframe_it_is_at() {
+        let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+        let mut map = WorldMap::new();
+        for id in 0..2 {
+            let at = keyframe_pose(&pose([0.0; 3], [id as f64, 0.0, 0.0]));
+            let kf = KeyFrame::new(id, at, KeyPoints::default(), Descriptors::new());
+            map.keyframes.push(Arc::new(RwLock::new(kf)));
+        }
+        let motions: Vec<_> = [2.0, 3.0]
+            .map(|x| Similarity3::from_parts(Vector3::x().scale(x).into(), Default::default(), x))
+            .into();
+        for (current, motion) in motions.iter().enumerate() {
+            let correction = Correction::new(Before::new(&map), &map, motions.clone(), None);
+            assert_eq!(correction.apply(&k, &mut map, current).0, *motion);
+        }
+    }
 }
