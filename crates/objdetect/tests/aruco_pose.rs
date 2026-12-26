@@ -23,7 +23,8 @@
 //! `[R|t]` reproject identically.
 //!
 //! Measured on that exact case before the fix, where the answer is known
-//! analytically (`rvec = 0`, `t = [0, 0, 0.4]`):
+//! analytically (`rvec = 0`, `t = [0, 0, 0.4]` with the Y-down object points
+//! used then):
 //!
 //! ```text
 //! rvec = [0.0004, 2.2213, 2.2213]   rotation error 2.22 rad
@@ -38,6 +39,10 @@
 //! a proper rotation, and then re-projected through the recovered pose. If the
 //! pose does not reproduce the four corners, the solve is not a pose and the
 //! function reports that it cannot solve instead of returning it.
+//!
+//! The marker's axes are those of OpenCV's `estimatePoseSingleMarkers`: Y up on
+//! the marker, Z out of it. They used to be Y down and Z into the marker, so
+//! everything placed in front of a marker landed behind it.
 
 use cv_objdetect::aruco::{DetectedMarker, estimate_marker_pose};
 
@@ -46,17 +51,20 @@ const F: f64 = 200.0;
 const CX: f64 = 640.0;
 const CY: f64 = 480.0;
 const NONE: [f64; 5] = [0.0; 5];
+/// A marker upright and parallel to the image: its Y points up, the camera's
+/// down.
+const FRONTAL: [f64; 3] = [std::f64::consts::PI, 0.0, 0.0];
 
 fn cam() -> [[f64; 3]; 3] {
     [[F, 0.0, CX], [0.0, F, CY], [0.0, 0.0, 1.0]]
 }
 
 /// The four marker corners in the documented order:
-/// top-left, top-right, bottom-right, bottom-left, matching the object points
-/// `[-h,-h,0], [h,-h,0], [h,h,0], [-h,h,0]` at `aruco.rs:259-264`.
+/// top-left, top-right, bottom-right, bottom-left (the object points of
+/// OpenCV's `estimatePoseSingleMarkers` and `SOLVEPNP_IPPE_SQUARE`).
 fn object_points() -> [[f64; 3]; 4] {
     let h = MARKER * 0.5;
-    [[-h, -h, 0.0], [h, -h, 0.0], [h, h, 0.0], [-h, h, 0.0]]
+    [[-h, h, 0.0], [h, h, 0.0], [h, -h, 0.0], [-h, -h, 0.0]]
 }
 
 /// Project the object points through a known (Rodrigues, translation) pose.
@@ -93,6 +101,14 @@ fn rotation_from_rodrigues(rvec: [f64; 3]) -> nalgebra::Matrix3<f64> {
     nalgebra::Matrix3::identity()
         + (theta.sin() / theta) * k
         + ((1.0 - theta.cos()) / (theta * theta)) * (k * k)
+}
+
+/// About 30 degrees away from [`FRONTAL`].
+const TILTED: [f64; 3] = [2.9, 0.4, -0.3];
+
+/// Norm of the difference of the two rotation matrices.
+fn rotation_error(rvec: &nalgebra::Vector3<f64>, truth: [f64; 3]) -> f64 {
+    (rotation_from_rodrigues([rvec.x, rvec.y, rvec.z]) - rotation_from_rodrigues(truth)).norm()
 }
 
 fn marker(corners: [[f64; 2]; 4]) -> DetectedMarker {
@@ -148,7 +164,7 @@ fn reproj_px(
 /// must (i) reproject the four corners and (ii) reproduce the known pose.
 #[test]
 fn a_frontal_marker_at_known_pose_is_recovered() {
-    let corners = project([0.0, 0.0, 0.0], [0.0, 0.0, 0.4]);
+    let corners = project(FRONTAL, [0.0, 0.0, 0.4]);
     let (rvec, tvec) = estimate_marker_pose(&marker(corners), MARKER, &cam(), &NONE)
         .expect("an exact 4-point planar case is solvable and must not be refused");
 
@@ -158,7 +174,7 @@ fn a_frontal_marker_at_known_pose_is_recovered() {
         "the returned pose does not reproject its own four corners: worst error \
          is {px:.3e} px ({frac:.3e} of the marker's projected side; before the \
          fix 8.389e7 px / 11.59).\n  returned rvec = [{:.4}, {:.4}, {:.4}] \
-         (truth [0, 0, 0])\n  returned t    = [{:.4e}, {:.4e}, {:.4e}] \
+         (truth [pi, 0, 0])\n  returned t    = [{:.4e}, {:.4e}, {:.4e}] \
          (truth [0, 0, 0.4])",
         rvec.x,
         rvec.y,
@@ -168,11 +184,11 @@ fn a_frontal_marker_at_known_pose_is_recovered() {
         tvec.z,
     );
 
-    let rot_err = rvec.norm();
+    let rot_err = rotation_error(&rvec, FRONTAL);
     let depth = tvec.z;
     assert!(
         rot_err < 1e-6,
-        "rotation error {rot_err:.3e} rad (truth 0; before the fix 2.22 rad)"
+        "rotation error {rot_err:.3e} (truth 0; before the fix 2.22 rad)"
     );
     assert!(
         (depth - 0.4).abs() < 1e-6,
@@ -195,7 +211,7 @@ fn a_frontal_marker_at_known_pose_is_recovered() {
 /// cannot pass. Same scale, oblique pose, still noise-free.
 #[test]
 fn a_tilted_marker_at_known_pose_is_recovered() {
-    let corners = project([0.15, -0.25, 0.10], [0.05, -0.03, 0.6]);
+    let corners = project(TILTED, [0.05, -0.03, 0.6]);
     let (rvec, tvec) = estimate_marker_pose(&marker(corners), MARKER, &cam(), &NONE)
         .expect("an exact 4-point planar case is solvable and must not be refused");
 
@@ -207,10 +223,10 @@ fn a_tilted_marker_at_known_pose_is_recovered() {
     );
     // And the recovered pose must be the tilted pose, not merely a
     // reprojection of them.
-    let expected = project([0.15, -0.25, 0.10], [0.05, -0.03, 0.6]);
+    let expected = project(TILTED, [0.05, -0.03, 0.6]);
     assert!(
-        (rvec - nalgebra::Vector3::new(0.15, -0.25, 0.10)).norm() < 1e-6,
-        "rotation error: rvec = {:?}, truth [0.15, -0.25, 0.10]",
+        rotation_error(&rvec, TILTED) < 1e-6,
+        "rotation error: rvec = {:?}, truth {TILTED:?}",
         rvec.as_slice()
     );
     assert!(
@@ -235,8 +251,8 @@ fn control_a_distorted_frontal_marker_is_still_solved() {
     let h = MARKER * 0.5;
     let mut corners = [[0.0f64; 2]; 4];
     for (i, p) in object_points().iter().enumerate() {
-        // Camera-space: identity rotation, marker centre 0.4 m in front.
-        let c = nalgebra::Vector3::new(p[0], p[1], 0.4);
+        // Camera-space: upright, marker centre 0.4 m in front.
+        let c = nalgebra::Vector3::new(p[0], -p[1], 0.4);
         let xn = c.x / c.z;
         let yn = c.y / c.z;
         let r2 = xn * xn + yn * yn;
@@ -267,8 +283,8 @@ fn control_a_distorted_frontal_marker_is_still_solved() {
         tvec.z
     );
     assert!(
-        rvec.norm() < 1e-3,
-        "distorted frontal marker is viewed head-on, so rvec should be ~0, got {:?}",
+        rotation_error(&rvec, FRONTAL) < 1e-3,
+        "distorted frontal marker is viewed head-on, so rvec should be ~(pi, 0, 0), got {:?}",
         rvec.as_slice()
     );
 }
@@ -279,7 +295,7 @@ fn control_a_distorted_frontal_marker_is_still_solved() {
 /// one - behind it.
 #[test]
 fn a_degenerate_marker_is_reported_not_solved() {
-    let mut corners = project([0.0, 0.0, 0.0], [0.0, 0.0, 0.4]);
+    let mut corners = project(FRONTAL, [0.0, 0.0, 0.4]);
     // Collapse two corners onto each other: three distinct observations of a
     // square. A rigid plane pose exists, but this correspondence set does not
     // determine one.
@@ -307,10 +323,10 @@ fn a_degenerate_marker_is_reported_not_solved() {
 /// vacuously.
 #[test]
 fn the_true_pose_scores_zero_on_the_same_corners() {
-    let corners = project([0.0, 0.0, 0.0], [0.0, 0.0, 0.4]);
+    let corners = project(FRONTAL, [0.0, 0.0, 0.4]);
     let (px, frac) = reproj_px(
         &corners,
-        &nalgebra::Vector3::zeros(),
+        &nalgebra::Vector3::from(FRONTAL),
         &nalgebra::Vector3::new(0.0, 0.0, 0.4),
     );
     assert!(
