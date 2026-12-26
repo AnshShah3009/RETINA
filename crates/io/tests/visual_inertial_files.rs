@@ -233,6 +233,40 @@ fn camera_chain_of_kalibr() {
     assert_maps(&cameras[1].sensor.pose, [0.0; 3], [0.1, 0.0, 0.0]);
 }
 
+/// The same chain as PyYAML 5.1 and newer writes it by default: no brackets.
+#[test]
+fn camera_chain_without_brackets() {
+    let mut text = String::new();
+    for line in CHAIN.lines() {
+        let Some((start, row)) = line.strip_suffix(']').and_then(|l| l.split_once('[')) else {
+            text += &format!("{line}\n");
+            continue;
+        };
+        // `- [1, 2]` becomes `- - 1` and `  - 2`; `key: [1, 2]` one item a line.
+        let (first, other) = match start.strip_suffix("- ") {
+            Some(indent) => (format!("{start}- "), format!("{indent}  - ")),
+            None => (format!("{}\n  - ", start.trim_end()), "  - ".into()),
+        };
+        text += &format!("{first}{}\n", row.replace(", ", &format!("\n{other}")));
+    }
+    assert!(
+        text.contains("  T_cam_imu:\n  - - 1.0\n    - 0.0\n    - 0.0\n    - -0.1\n  - - 0.0\n")
+    );
+    assert!(text.contains("  resolution:\n  - 512\n  - 512\n"));
+
+    let expected = kalibr::read_camera_chain(&TempFile::new(CHAIN).0).unwrap();
+    let cameras = kalibr::read_camera_chain(&TempFile::new(&text).0).unwrap();
+    assert_eq!(cameras.len(), 2);
+    for (got, expected) in cameras.iter().zip(&expected) {
+        let (got, expected) = (&got.sensor, &expected.sensor);
+        assert_eq!(got.pose.rotation, expected.pose.rotation);
+        assert_eq!(got.pose.translation, expected.pose.translation);
+        assert_eq!(got.params, expected.params);
+        assert_eq!(got.distortion, expected.distortion);
+        assert_eq!((got.width, got.height), (512, 512));
+    }
+}
+
 #[test]
 fn imu_noise_of_kalibr() {
     let input = "\

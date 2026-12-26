@@ -1,9 +1,9 @@
 //! The part of YAML that calibration files use.
 //!
 //! Mappings nested by indentation, lists in brackets over any number of lines,
-//! lists of `- ` items, quoted strings, comments, and the header and tags of
-//! OpenCV's files. Anchors, block strings and mappings in braces are not
-//! understood; a value of that kind stays a string, so it only matters if it is
+//! lists of `- ` items (also `- - ` for a list in a list), quoted strings,
+//! comments, and the header and tags of OpenCV's files. Anchors, block strings
+//! and mappings in braces or within an item are not understood; a value of that kind stays a string, so it only matters if it is
 //! asked for.
 
 use crate::datasets::parse_f64;
@@ -137,15 +137,13 @@ fn parse(text: &str) -> std::result::Result<Value, Failure> {
             text: content,
         });
     }
-    let mut parser = Parser {
-        lines: &lines,
-        next: 0,
-    };
-    let value = match lines.first() {
-        Some(first) => parser.block(first.indent, 0)?,
+    let first = lines.first().map(|line| line.indent);
+    let mut parser = Parser { lines, next: 0 };
+    let value = match first {
+        Some(indent) => parser.block(indent, 0)?,
         None => Value::Map(Vec::new()),
     };
-    match lines.get(parser.next) {
+    match parser.lines.get(parser.next) {
         Some(line) => Err((line.number, "the indentation fits no line above".into())),
         None => Ok(value),
     }
@@ -196,7 +194,7 @@ fn list_item(text: &str) -> Option<&str> {
 }
 
 struct Parser<'a> {
-    lines: &'a [Line<'a>],
+    lines: Vec<Line<'a>>,
     next: usize,
 }
 
@@ -240,8 +238,21 @@ impl Parser<'_> {
             let Some(item) = list_item(line.text) else {
                 break;
             };
+            let number = line.number;
+            if list_item(item).is_some() {
+                // A list that begins behind the dash: go on as if it stood there
+                // in a line of its own.
+                let indent = indent + line.text.len() - item.len();
+                self.lines[self.next] = Line {
+                    number,
+                    indent,
+                    text: item,
+                };
+                items.push(self.block(indent, depth + 1)?);
+                continue;
+            }
             self.next += 1;
-            items.push(self.value(line.number, item, indent + 1, depth)?);
+            items.push(self.value(number, item, indent + 1, depth)?);
         }
         Ok(Value::List(items))
     }
@@ -383,6 +394,11 @@ mod tests {
             "  er:\n",
             "    - 7\n",
             "    - 'q'\n",
+            "columns:\n",
+            "- - 1\n",
+            "  - -2\n",
+            "- -   - 3\n",
+            "      - 4\n",
             "last: /cam0/image\n",
         ));
         let expected = map(&[
@@ -403,6 +419,13 @@ mod tests {
             ("nested", Value::List(vec![list(&["a", "b"]), list(&["c"])])),
             ("below", list(&["x", "y"])),
             ("deep", map(&[("er", list(&["7", "q"]))])),
+            (
+                "columns",
+                Value::List(vec![
+                    list(&["1", "-2"]),
+                    Value::List(vec![list(&["3", "4"])]),
+                ]),
+            ),
             ("last", text("/cam0/image")),
         ]);
         assert_eq!(parsed, Ok(expected));
@@ -433,5 +456,6 @@ mod tests {
         assert!(parse(&"[".repeat(1_000_000)).is_err());
         let staircase: String = (0..3000).map(|i| " ".repeat(i) + "a:\n").collect();
         assert!(parse(&staircase).is_err());
+        assert!(parse(&"- ".repeat(100_000)).is_err());
     }
 }
