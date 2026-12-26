@@ -20,7 +20,8 @@
 
 use cv_core::CameraIntrinsics;
 use cv_io::datasets::tum;
-use cv_localization::benchmark::{BenchmarkConfig, run};
+use cv_localization::TriangulationConfig;
+use cv_localization::benchmark::{BenchmarkConfig, RECALL_LIMITS, run};
 use std::path::PathBuf;
 
 fn usage() -> String {
@@ -41,18 +42,19 @@ OPTIONS:
     --db-frames <N>        database frames to select  [default: 20]
     --query-frames <M>     query frames to select      [default: 50]
     --stride <S>           index stride within each sequence [default: 1]
-    --features <K>         ORB features per frame      [default: 1000]
+    --features <K>         features per frame          [default: 1000]
     --ratio <R>            Lowe ratio-test threshold   [default: 0.75]
     --hit-radius <D>       retrieval hit radius, metres [default: 1.0]
     --max-dt <T>           timestamp association tolerance, seconds [default: 0.02]
     --tri-reproj <P>       triangulation reprojection tolerance, pixels [default: 3.0]
-    --match-window <W>     temporal window for the track-based map: frame i is
-                           matched against i+1..=i+W before tracks are formed
-                           [default: 5]
+    --min-parallax <A>     smallest angle between two rays to a landmark, degrees [default: 1.5]
+    --neighbors <N>        each database frame is matched with this many of the
+                           nearest ones that look in a similar direction [default: 30]
     --vocab <K>            train a BoW vocabulary of K words on the database
                            descriptors (default: no vocabulary)
     --seed <S>             deterministic vocabulary seed [default: 0]
     --candidates <C>       retrieval candidates the localizer tries per query [default: 10]
+    --detector <D>         orb or sift                [default: orb]
     --even-spread         spread the features over the image instead of taking
                           the strongest corners
     --ignore-lens         do not correct the features for the lens
@@ -110,17 +112,14 @@ fn parse_args(args: &[String]) -> Result<BenchmarkConfig, String> {
     let mut ratio = 0.75f32;
     let mut hit_radius = 1.0f64;
     let mut max_dt = 0.02f64;
-    let mut tri_reproj = 3.0f64;
-    // Five comes from the measured sweep recorded in docs/localization.md: a
-    // wider window builds longer tracks (better landmark geometry, better
-    // poses) but loses coverage, and cross-sequence success peaks here.
-    let mut match_window = 5usize;
+    let mut triangulation = TriangulationConfig::default();
     let mut vocab: Option<usize> = None;
     let mut seed = 0u64;
     let mut candidates = 10usize;
     let (mut fx, mut fy, mut cx, mut cy) = (None, None, None, None);
     let mut use_lens = true;
     let mut even_spread = false;
+    let mut sift = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -139,15 +138,28 @@ fn parse_args(args: &[String]) -> Result<BenchmarkConfig, String> {
             "--ratio" => ratio = parse_f32(&take_value(args, &mut i, flag)?, flag)?,
             "--hit-radius" => hit_radius = parse_f64(&take_value(args, &mut i, flag)?, flag)?,
             "--max-dt" => max_dt = parse_f64(&take_value(args, &mut i, flag)?, flag)?,
-            "--tri-reproj" => tri_reproj = parse_f64(&take_value(args, &mut i, flag)?, flag)?,
-            "--match-window" => {
-                match_window = parse_usize(&take_value(args, &mut i, flag)?, flag)?;
+            "--tri-reproj" => {
+                triangulation.reprojection_threshold =
+                    parse_f64(&take_value(args, &mut i, flag)?, flag)?;
+            }
+            "--min-parallax" => {
+                triangulation.min_parallax_deg = parse_f64(&take_value(args, &mut i, flag)?, flag)?;
+            }
+            "--neighbors" => {
+                triangulation.neighbors = parse_usize(&take_value(args, &mut i, flag)?, flag)?;
             }
             "--vocab" => vocab = Some(parse_usize(&take_value(args, &mut i, flag)?, flag)?),
             "--seed" => seed = parse_u64(&take_value(args, &mut i, flag)?, flag)?,
             "--candidates" => candidates = parse_usize(&take_value(args, &mut i, flag)?, flag)?,
             "--ignore-lens" => use_lens = false,
             "--even-spread" => even_spread = true,
+            "--detector" => {
+                sift = match take_value(args, &mut i, flag)?.as_str() {
+                    "orb" => false,
+                    "sift" => true,
+                    other => return Err(format!("unknown detector {other:?}")),
+                }
+            }
             "--fx" => fx = Some(parse_f64(&take_value(args, &mut i, flag)?, flag)?),
             "--fy" => fy = Some(parse_f64(&take_value(args, &mut i, flag)?, flag)?),
             "--cx" => cx = Some(parse_f64(&take_value(args, &mut i, flag)?, flag)?),
@@ -179,11 +191,16 @@ fn parse_args(args: &[String]) -> Result<BenchmarkConfig, String> {
     if !(max_dt.is_finite() && max_dt > 0.0) {
         return Err("--max-dt must be positive".to_string());
     }
+    let tri_reproj = triangulation.reprojection_threshold;
     if !(tri_reproj.is_finite() && tri_reproj > 0.0) {
         return Err("--tri-reproj must be positive".to_string());
     }
-    if match_window == 0 {
-        return Err("--match-window must be at least 1".to_string());
+    let parallax = triangulation.min_parallax_deg;
+    if !(parallax.is_finite() && parallax >= 0.0) {
+        return Err("--min-parallax must be at least 0".to_string());
+    }
+    if triangulation.neighbors == 0 {
+        return Err("--neighbors must be at least 1".to_string());
     }
     if vocab == Some(0) {
         return Err("--vocab must be at least 1".to_string());
@@ -217,14 +234,14 @@ fn parse_args(args: &[String]) -> Result<BenchmarkConfig, String> {
         ratio,
         hit_radius,
         max_dt,
-        tri_reproj,
-        match_window,
+        triangulation,
         vocab,
         seed,
         candidates,
         intrinsics,
         lens,
         even_spread,
+        sift,
     })
 }
 
@@ -300,12 +317,23 @@ fn print_report(config: &BenchmarkConfig, report: &cv_localization::benchmark::B
     println!("  db-frames          : {}", config.db_frames);
     println!("  query-frames       : {}", config.query_frames);
     println!("  stride             : {}", config.stride);
-    println!("  features           : {}", config.features);
+    println!(
+        "  features           : {} {}",
+        config.features,
+        if config.sift { "SIFT" } else { "ORB" }
+    );
     println!("  ratio              : {:.3}", config.ratio);
     println!("  hit-radius         : {:.3} m", config.hit_radius);
     println!("  max-dt             : {:.4} s", config.max_dt);
-    println!("  tri-reproj         : {:.3} px", config.tri_reproj);
-    println!("  match-window       : {}", config.match_window);
+    println!(
+        "  tri-reproj         : {:.3} px",
+        config.triangulation.reprojection_threshold
+    );
+    println!(
+        "  min-parallax       : {:.2} deg",
+        config.triangulation.min_parallax_deg
+    );
+    println!("  neighbors          : {}", config.triangulation.neighbors);
     println!("  vocab              : {vocab_description}");
     println!("  candidates         : {}", config.candidates);
     println!("  seed               : {}", config.seed);
@@ -359,6 +387,14 @@ fn print_report(config: &BenchmarkConfig, report: &cv_localization::benchmark::B
         "  success rate       : {:.2} %",
         localization.success_rate * 100.0
     );
+    for ((metres, degrees), count) in RECALL_LIMITS.iter().zip(localization.within) {
+        println!(
+            "  within {:3.0} cm, {:2.0} deg: {count}",
+            metres * 100.0,
+            degrees
+        );
+    }
+    println!("  wrong poses        : {}", localization.wrong);
     println!(
         "  translation error  : median {}, mean {}",
         metric(localization.median_translation_m, 4, "m"),

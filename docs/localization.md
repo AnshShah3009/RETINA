@@ -10,16 +10,18 @@ and adds the database, the retrieval-to-pose flow, and the evaluation hook.
 ```
 query keypoints + descriptors
         │
-        ├─ retrieve candidates        vocabulary + BoW inverted index, or
-        │                             descriptor-match ranking, or LSH
-        ├─ match to the best candidate ratio test (default 0.75)
-        ├─ lift to 2D–3D               via the candidate's landmark indices
-        ├─ solve                       PnP + RANSAC, then refine on inliers
-        └─ LocalizationResult          pose, inliers, matches, candidates, reprojection RMSE
+        ├─ retrieve candidates         vocabulary + bag of words, or descriptor matches
+        ├─ match with their landmarks  ratio test, several views together
+        ├─ solve                       PnP + RANSAC
+        ├─ match again around the pose landmarks near their projection
+        ├─ refine                      robust weights; a landmark of uncertain depth
+        │                              counts less
+        └─ LocalizationResult          pose, inlier pairs, standard deviations, candidates
 ```
 
-`Localizer::localize` returns `None` rather than a confident wrong pose: too few
-matches or a failed solve is a failure, not a guess.
+`Localizer::localize` returns `None` rather than a doubtful pose. At least 12 matches
+found in the whole image have to agree, in at least 5 cells of an 8 x 6 grid over the
+image, and no other pose may have two thirds as many.
 
 ## Building a database
 
@@ -38,6 +40,19 @@ for (id, point) in landmarks {
     db.add_landmark(Landmark { position: point.position, descriptors: point.descriptors });
 }
 db.build();                       // BoW inverted index + LSH index
+```
+
+For images with known poses, `Triangulation` makes the landmarks: it matches each view
+with its neighbours along their epipolar lines, joins the matches to tracks and
+triangulates them robustly. In Python this is `cv_native.localization.build_map`, and
+`map_from_reconstruction` takes the result of `cv_native.sfm.map_views`:
+
+```python
+from cv_native import localization
+
+found = landmark_map.localize(keypoints, descriptors, (width, height), camera_matrix)
+if found is not None:
+    print(found.pose, len(found.inliers))
 ```
 
 ## Retrieval
@@ -71,94 +86,38 @@ translation error 3.245e-16, rotation error 0.000e0 deg, success rate 1.00
 
 ## Measured results
 
-Real-data measurements on the TUM RGB-D sequences below. Single runs on one
-machine, reported with the exact command so they can be reproduced or
-contradicted. Dataset root: `/home/Phoenix/RUST/datasets`.
-
-Sequence sizes: `rgbd_dataset_freiburg1_desk` 613 RGB frames,
-`rgbd_dataset_freiburg1_xyz` 798 RGB frames, both with ground truth.
+On TUM RGB-D, December 2026. The map is 120 images of the first half of a sequence at
+their true poses, every third image. The queries are 60 images of the second half.
 
 ```bash
-cargo build --release -p cv-localization --features synthetic --example tum_benchmark
-
-# same sequence: database from the first half, queries from the second half
-./target/release/examples/tum_benchmark \
-    --db-dir  datasets/rgbd_dataset_freiburg1_desk \
-    --db-frames 120 --query-frames 60 --stride 3 --features 1200
-
-# cross sequence: database from one traverse, queries from another
-./target/release/examples/tum_benchmark \
-    --db-dir  datasets/rgbd_dataset_freiburg1_desk \
-    --query-dir datasets/rgbd_dataset_freiburg1_xyz \
-    --db-frames 120 --query-frames 60 --stride 3 --features 1200
+cargo run --release -p cv-localization --features synthetic --example tum_benchmark -- \
+    --db-dir <sequence> --db-frames 120 --query-frames 60 --stride 3 --features 2000 \
+    --even-spread            # for ORB; for SIFT: --detector sift
 ```
 
-### Track-merged map (current default, `--match-window 5`)
+Queries of 60 that get a pose, and in brackets those within 5 cm and 5°, 10 cm and 10°,
+and 25 cm and 10°; then the wrong ones, which are farther off than that:
 
-| Metric | same sequence | cross sequence |
-| --- | ---: | ---: |
-| landmarks | 11,458 | 11,315 |
-| observations per landmark (mean / median) | 2.75 / 2.00 | 2.52 / 2.00 |
-| **hit rate @1** | **75.0%** | **93.3%** |
-| hit rate @5 / @10 | 98.3% / 100% | 100% / 100% |
-| localization success | 21.7% (13/60) | 21.7% (13/60) |
-| translation error (median) | 0.044 m | 0.036 m |
-| rotation error (median) | 1.69° | 2.28° |
-| mean inliers | 23.4 | 19.3 |
+| | fr1/desk | fr1/room | fr3/long_office_household |
+| --- | --- | --- | --- |
+| ORB | 60 (60, 60, 60), 0 wrong | 38 (32, 34, 37), 1 wrong | 34 (30, 34, 34), 0 wrong |
+| SIFT | 60 (60, 60, 60), 0 wrong | 38 (33, 37, 38), 0 wrong | 36 (35, 36, 36), 0 wrong |
+| COLMAP, SIFT | 60 (60, 60, 60), 0 wrong | 40 (30, 36, 39), 1 wrong | 40 (38, 39, 39), 1 wrong |
+| ORB, before December 2026 | 50 (49, 50, 50), 0 wrong | 37 (32, 35, 37), 0 wrong | 34 (31, 33, 34), 0 wrong |
 
-### Before track merging (per-pair triangulation, kept for comparison)
+COLMAP is pycolmap 4.2.1 on the same images and poses, with a limit of 30 inliers, run by
+us. SIFT on fr1/desk was measured shortly before the last repairs. The median errors are
+1.0 to 2.0 cm and 0.4 to 1.3 degrees. With images of fr3/long_office_household against the
+map of fr1/room, none of 60 gets a pose.
 
-| Metric | same sequence | cross sequence |
-| --- | ---: | ---: |
-| landmarks | 25,849 | 23,277 |
-| observations per landmark | 1.52 | 1.56 |
-| hit rate @1 | 75.0% | 93.3% |
-| localization success | 25.0% (15/60) | 21.7% (13/60) |
-| translation error (median) | 0.066 m | 0.054 m |
-| rotation error (median) | 2.63° | 3.04° |
+**What limits it.** On fr1/room some twenty queries show people, a bare cabinet or
+overexposed areas, where neither ORB nor SIFT finds a right match. Retrieval is no limit:
+a map image near the query is among the first ten for 97 % of the queries. On
+fr3/long_office_household COLMAP places four more queries than we do.
 
-The old map looked bigger only because every frame pair produced its own
-triangulation of the same physical point. Merging matches into tracks (union-find
-over `(frame, keypoint)` links inside a temporal window, triangulated from the
-widest-baseline pair and verified by reprojection in **every** observing view)
-roughly halves the pose error on both configurations at a smaller landmark count,
-because each landmark now carries the descriptors of all the views that saw it.
-
-### Match-window sweep (cross sequence)
-
-Wider windows build longer tracks: better geometry per landmark, fewer landmarks
-overall. There is no dominant setting, so the trade-off is published rather than
-hidden behind a default.
-
-| `--match-window` | landmarks | obs/landmark | success | translation (median) | rotation (median) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 13,168 | 2.38 | 15.0% | 0.038 m | 1.46° |
-| **5 (default)** | **11,315** | **2.52** | **21.7%** | **0.036 m** | **2.28°** |
-| 8 | 10,570 | 2.62 | 16.7% | 0.032 m | 1.46° |
-
-Same-sequence success, for contrast, is higher at window 2 (28.3%) than at
-window 5 (21.7%). Window 5 is the default because the cross-sequence case — a
-different traverse of the same room — is the more representative task, and it is
-the setting that keeps success at the pre-merge level while gaining the accuracy.
-
-The hit radius for a correct retrieval is 1.0 m, and hit rate uses the
-localization convention: a query counts when *any* of its top-k candidates is
-within that radius. The same runs report `recall@1 = 1.4-1.6%` under the
-information-retrieval convention (fraction of *all* frames within the radius
-retrieved); on a database this dense dozens of frames qualify per query, so that
-number says nothing about retrieval quality — both are printed side by side in
-the report for exactly that reason.
-
-**How to read this.** Retrieval is the part that works: across a different
-traverse of the same room, the correct place is ranked first 93% of the time.
-Localization success (21.7%) is the bottleneck, and it is a coverage problem,
-not a matching problem: the poses that are recovered are accurate to 3.6-4.4 cm
-and 1.7-2.3°, and mean inliers on successes are 19-23 against the 12 required.
-The map is built from a single traversal with a temporal matching window, so a
-query view often has too few correspondences to reach the inlier floor. Building
-the map from more viewpoints — or estimating the database poses instead of
-taking them from ground truth, which is what a real system must do — is the next
-piece of work. These numbers are the baseline it has to beat.
+**What is still weak.** A query takes 1.4 to 5 s, as without a vocabulary it is matched
+with every image of the map. The limit of 5 cells was chosen on these sequences, and no
+other data set was used to check it.
 
 ## Mapping results
 
@@ -296,8 +255,8 @@ Proven by the test suite, on a deterministic synthetic scene:
 - a query with no overlap returns `None` instead of a wrong pose;
 - repeated queries are bit-identical.
 
-Not proven here, and therefore not claimed: any result on EuRoC, KITTI or OpenLORIS,
-because none has been measured. When one is, it must come with the command, the dataset
+Measured on real images: the three TUM sequences above. Not claimed: any result on EuRoC,
+KITTI or OpenLORIS, because none has been measured. When one is, it must come with the command, the dataset
 revision, the hardware and the raw output — see
 [docs/evaluation.md](evaluation.md).
 

@@ -33,11 +33,13 @@ impl Before {
         }
     }
 
-    /// Bring `motions` up to date after the keyframes of `map` have been adjusted.
-    pub fn refined(&self, map: &WorldMap, motions: &mut [Similarity3<f64>]) {
+    /// Bring `motions` up to date after the keyframes of `map` have been adjusted, and its
+    /// scale by `unit` on top.
+    pub fn refined(&self, map: &WorldMap, motions: &mut [Similarity3<f64>], unit: &[f64]) {
         for (i, (motion, before)) in motions.iter_mut().zip(&self.nodes).enumerate() {
             let refined = to_node(&world_to_camera(map, i)).isometry;
-            *motion = Similarity3::from_isometry(refined, motion.scaling()) * before.inverse();
+            let scale = motion.scaling() * unit[i];
+            *motion = Similarity3::from_isometry(refined, scale) * before.inverse();
         }
     }
 }
@@ -121,8 +123,8 @@ impl Correction {
         self.keyframes.len()
     }
 
-    /// Correct `map`, from which the copy was made. Returns the motion of its newest
-    /// keyframe, and the loop.
+    /// Correct `map`, from which the copy was made. Returns the motion of the keyframe
+    /// `current`, and the loop.
     ///
     /// What has been adjusted since keeps that on top of the correction. A keyframe that
     /// has been added follows the last one of its part that the copy had, and a new point
@@ -131,6 +133,7 @@ impl Correction {
         self,
         k: &CameraIntrinsics,
         map: &mut WorldMap,
+        current: usize,
     ) -> (Similarity3<f64>, Option<LoopClosure>) {
         let known = self.keyframes.len();
         let mut motions = Vec::with_capacity(map.keyframes.len());
@@ -169,11 +172,12 @@ impl Correction {
             };
         }
 
-        let motion = motions.last().copied().unwrap_or(Similarity3::identity());
+        let of = |motion: Option<&Similarity3<f64>>| motion.copied().unwrap_or_default();
+        let newest = of(motions.last());
         let closure = self
             .closed
-            .map(|closed| closed.link_in(k, map, &now_at, known, motion));
-        (motion, closure)
+            .map(|closed| closed.link_in(k, map, &now_at, known, newest));
+        (of(motions.get(current)), closure)
     }
 }
 
@@ -252,7 +256,7 @@ mod tests {
     fn correct(map: &mut WorldMap, motion: Similarity3<f64>) {
         let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
         let before = Before::new(map);
-        Correction::new(before, map, vec![motion], None).apply(&k, map);
+        Correction::new(before, map, vec![motion], None).apply(&k, map, 0);
     }
 
     /// A frame next to a keyframe goes where the similarity takes it, to the last digits
@@ -278,6 +282,25 @@ mod tests {
                 let off = (now.matrix() - truth.matrix()).abs().max();
                 assert!(off < 1e-5, "{off} off after a change of scale by {scale}");
             }
+        }
+    }
+
+    /// The camera may be at an old keyframe, and goes where that one goes.
+    #[test]
+    fn the_camera_follows_the_keyframe_it_is_at() {
+        let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+        let mut map = WorldMap::new();
+        for id in 0..2 {
+            let at = keyframe_pose(&pose([0.0; 3], [id as f64, 0.0, 0.0]));
+            let kf = KeyFrame::new(id, at, KeyPoints::default(), Descriptors::new());
+            map.keyframes.push(Arc::new(RwLock::new(kf)));
+        }
+        let motions: Vec<_> = [2.0, 3.0]
+            .map(|x| Similarity3::from_parts(Vector3::x().scale(x).into(), Default::default(), x))
+            .into();
+        for (current, motion) in motions.iter().enumerate() {
+            let correction = Correction::new(Before::new(&map), &map, motions.clone(), None);
+            assert_eq!(correction.apply(&k, &mut map, current).0, *motion);
         }
     }
 }

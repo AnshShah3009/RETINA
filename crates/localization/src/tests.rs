@@ -226,6 +226,9 @@ fn evaluation_reduces_synthetic_results() {
         matches: 60,
         candidates: vec![0],
         reprojection_rmse: 0.5,
+        inlier_pairs: vec![],
+        position_std: 0.0,
+        rotation_std_deg: 0.0,
     };
 
     // Query 1: 1.0 m translation error and a 0.2 rad (11.46°) rotation error.
@@ -239,6 +242,9 @@ fn evaluation_reduces_synthetic_results() {
         matches: 40,
         candidates: vec![1],
         reprojection_rmse: 0.7,
+        inlier_pairs: vec![],
+        position_std: 0.0,
+        rotation_std_deg: 0.0,
     };
 
     let results = vec![Some(exact), Some(offset), None];
@@ -544,6 +550,9 @@ fn evaluation_statistics_are_exact_on_hand_checked_batches() {
         matches: 40,
         candidates: vec![0],
         reprojection_rmse: 0.4,
+        inlier_pairs: vec![],
+        position_std: 0.0,
+        rotation_std_deg: 0.0,
     };
     let stats = evaluate_localization(&[Some(hit)], &truth[..1]);
     assert_eq!(stats.succeeded, 1);

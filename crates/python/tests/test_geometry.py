@@ -648,3 +648,73 @@ BAD_ARGUMENTS = [
 def test_bad_arguments(name, arguments, message):
     with pytest.raises(ValueError, match=f"^{message}"):
         getattr(geometry, name)(*arguments)
+
+
+ODOMETRY_K = np.array([[250.0, 0, 159.5], [0, 250, 119.5], [0, 0, 1]])
+
+
+def textured_view(motion):
+    """Depth and colour of a wavy, textured wall for a camera at `motion`."""
+    u, v = np.meshgrid(np.arange(320.0), np.arange(240.0))
+    rays = np.stack([(u - 159.5) / 250, (v - 119.5) / 250, np.ones_like(u)], axis=-1)
+    rays = rays @ motion[:3, :3].T
+    centre = motion[:3, 3]
+
+    def surface(x, y):
+        return 2 + 0.15 * np.sin(2.1 * x + 0.3) * np.cos(2.7 * y)
+
+    distance = np.full(u.shape, 2.0)
+    for _ in range(60):
+        x, y, z = np.moveaxis(centre + distance[..., None] * rays, -1, 0)
+        distance += (surface(x, y) - z) / rays[..., 2]
+    x, y, _ = np.moveaxis(centre + distance[..., None] * rays, -1, 0)
+    colour = 127 + 60 * np.sin(17 * x) * np.cos(13 * y)
+    # The depth is the distance along the axis of the camera, and `rays` had z = 1.
+    return distance.astype(np.float32), np.repeat(colour[..., None], 3, -1).astype(np.uint8)
+
+
+@pytest.mark.parametrize("method", ["point_to_plane", "intensity", "hybrid"])
+def test_rgbd_odometry_finds_the_motion(method):
+    motion = np.eye(4)
+    angle = 0.01
+    motion[:3, :3] = [
+        [np.cos(angle), 0, np.sin(angle)],
+        [0, 1, 0],
+        [-np.sin(angle), 0, np.cos(angle)],
+    ]
+    motion[:3, 3] = [0.015, -0.01, 0.02]
+    target_depth, target_colour = textured_view(np.eye(4))
+    source_depth, source_colour = textured_view(motion)
+    colours = {}
+    if method != "point_to_plane":
+        colours = {"source_color": source_colour, "target_color": target_colour}
+    found = geometry.rgbd_odometry(
+        source_depth, target_depth, ODOMETRY_K, method=method, **colours
+    )
+    assert found.fitness > 0.9
+    assert found.correspondences is None
+    np.testing.assert_allclose(found.transformation, motion, atol=2e-3)
+
+
+def test_rgbd_odometry_arguments():
+    depth, colour = textured_view(np.eye(4))
+    odometry = geometry.rgbd_odometry
+    with pytest.raises(ValueError, match="target_depth"):
+        odometry(depth, depth[:-1], ODOMETRY_K)
+    with pytest.raises(ValueError, match="source_color"):
+        odometry(depth, depth, ODOMETRY_K, method="hybrid", target_color=colour)
+    with pytest.raises(ValueError, match="target_color"):
+        odometry(
+            depth, depth, ODOMETRY_K, colour, colour[:, :-1], method="hybrid"
+        )
+    with pytest.raises(ValueError, match="method"):
+        odometry(depth, depth, ODOMETRY_K, method="icp")
+    with pytest.raises(ValueError, match="max_distance"):
+        odometry(depth, depth, ODOMETRY_K, max_distance=0.0)
+    with pytest.raises(TypeError, match="source_depth"):
+        odometry(depth.astype(np.uint16), depth, ODOMETRY_K)
+    missing = np.full_like(depth, np.nan)
+    with pytest.raises(RuntimeError, match="odometry"):
+        odometry(missing, depth, ODOMETRY_K)
+    with pytest.raises(ValueError):
+        odometry(depth[:0], depth[:0], ODOMETRY_K)

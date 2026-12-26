@@ -21,7 +21,7 @@ How to read the tables:
 
 1. Structure from motion needs one known, fixed camera and images in order, and it gives no dense model.
 2. Most image filters take 8-bit images only.
-3. The Python package has no trackers, optical flow, background subtraction, odometry, plotting or splat training.
+3. The Python package has no trackers, optical flow, background subtraction, plotting or splat training.
 4. Several functions that take a GPU context, or sit in a module named `gpu`, do the work on the CPU.
 5. Webcams work only on Linux, only with a build feature, and only in the YUYV format.
 
@@ -135,7 +135,7 @@ here.
 | Where | What is missing or different | How you notice | Severity |
 |---|---|---|---|
 | `cv_native.video` | It contains `VideoCapture` only. Optical flow, background subtraction, trackers, Kalman filters, image alignment, writing videos and cameras exist in Rust only. | The name does not exist. | High |
-| `cv_native` | Not bound: RGB-D odometry, plotting, localization, evaluation, splat rendering and training. | The name does not exist. | High |
+| `cv_native` | Not bound: plotting, evaluation, splat rendering and training. | The name does not exist. | High |
 | `cv_native.photo`, `cv_native.imgproc` | Not bound: HDR merging, BM3D, Drago and Mantiuk tone mapping, watershed, GrabCut, flood fill, drawing of shapes and text. | The name does not exist. | Medium |
 | `cv_native.signal`, `cv_native.optimize` | Signal has six functions (`fft`, `ifft`, `welch`, `butter_lowpass`, `filtfilt`, `find_peaks`). The general optimisers other than Nelder-Mead are not bound. | Use SciPy next to it. | Medium |
 | `crates/cli` | The program has only `trajectory`, `model` and `retrieval`, which evaluate results. | There is no command for reconstruction, calibration or localization. | Low |

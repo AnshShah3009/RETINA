@@ -1,17 +1,21 @@
+from collections.abc import Sequence
 from typing import TypeAlias, final
 
 import numpy as np
 from numpy.typing import NDArray
 
 __all__ = [
+    "Barcode",
     "CharucoBoard",
     "QrCode",
     "detect_markers",
     "detect_qr_codes",
+    "draw_barcode",
     "draw_marker",
     "draw_qr_code",
     "estimate_marker_poses",
     "marker_dictionaries",
+    "read_barcodes",
     "read_qr_codes",
 ]
 
@@ -19,6 +23,19 @@ _U8: TypeAlias = NDArray[np.uint8]
 _I64: TypeAlias = NDArray[np.int64]
 _F32: TypeAlias = NDArray[np.float32]
 _F64: TypeAlias = NDArray[np.float64]
+
+@final
+class Barcode:
+    @property
+    def text(self) -> str: ...
+    @property
+    def symbology(self) -> str: ...
+    @property
+    def gs1(self) -> bool: ...
+    @property
+    def corners(self) -> _F64: ...
+    @property
+    def code39_full_ascii(self) -> str | None: ...
 
 @final
 class CharucoBoard:
@@ -78,4 +95,13 @@ def draw_qr_code(
     quiet_zone: int = 4,
     version: int | None = None,
     mask: int | None = None,
+) -> _U8: ...
+def read_barcodes(image: _U8, symbologies: Sequence[str] | None = None) -> list[Barcode]: ...
+def draw_barcode(
+    text: str,
+    symbology: str,
+    module_size: int = 2,
+    height: int = 60,
+    quiet_zone: int = 11,
+    gs1: bool = False,
 ) -> _U8: ...

@@ -1,9 +1,10 @@
 //! The landmark database that a [`crate::Localizer`] queries against.
 
-use cv_core::{Descriptor, Descriptors, KeyPoint, Pose};
+use cv_core::{Descriptor, Descriptors, FeatureMatch, KeyPoint, Pose};
 use cv_features::matcher::{DescriptorKind, Matcher};
 use cv_features::retrieval::{BowDatabase, LshIndex, Vocabulary};
-use nalgebra::Point3;
+use nalgebra::{Matrix3, Point3};
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 /// A 3D point together with the descriptors of the keypoints that observed it.
@@ -65,6 +66,8 @@ pub struct Database {
     bow: Option<BowDatabase>,
     /// Approximate nearest-neighbour index over the flat descriptors.
     lsh: Option<LshIndex>,
+    /// One per landmark after a build, see [`Database::landmark_spread`].
+    spreads: Vec<Matrix3<f64>>,
     built: bool,
 }
 
@@ -83,6 +86,7 @@ impl Database {
             descriptor_index: Vec::new(),
             bow: None,
             lsh: None,
+            spreads: Vec::new(),
             built: false,
         }
     }
@@ -130,6 +134,7 @@ impl Database {
         self.lsh = None;
         self.descriptors = Descriptors::new();
         self.descriptor_index.clear();
+        self.spreads.clear();
         self.built = false;
     }
 
@@ -180,6 +185,7 @@ impl Database {
 
         self.descriptors = flat;
         self.descriptor_index = index;
+        self.spreads = landmark_spreads(&self.landmarks, &self.images);
         self.built = true;
     }
 
@@ -225,6 +231,13 @@ impl Database {
         self.landmarks.get(index)
     }
 
+    /// The covariance of a landmark's position if each ray that sees it were off by one
+    /// radian: along the rays it is large where they are nearly parallel. Zero before a build,
+    /// and for landmarks whose images leave it open or have no pose.
+    pub(crate) fn landmark_spread(&self, index: usize) -> Matrix3<f64> {
+        self.spreads.get(index).copied().unwrap_or_default()
+    }
+
     /// Every landmark, in insertion order.
     pub fn landmarks(&self) -> &[Landmark] {
         &self.landmarks
@@ -258,11 +271,10 @@ impl Database {
 
     /// Rank images by how many query descriptors each one can match.
     ///
-    /// For binary descriptors the count is the number of query descriptors whose
-    /// nearest descriptor *within that image* lies within a Hamming threshold of
-    /// `25%` of the descriptor length. No such fixed threshold separates SIFT
-    /// descriptors, so for those it is the number that pass Lowe's ratio test at
-    /// 0.8, by L2 distance. Images with a non-zero count are returned
+    /// The count is the number of query descriptors that pass Lowe's ratio test at
+    /// 0.8 against the descriptors of that image, by Hamming distance or, for SIFT,
+    /// by L2 distance. A binary descriptor must also differ from its match in no
+    /// more than 25 % of the bits. Images with a non-zero count are returned
     /// best-first with ties broken by ascending image id, truncated to `k`.
     ///
     /// This is the fallback retrieval path used when no vocabulary is available.
@@ -281,29 +293,17 @@ impl Database {
             .unwrap_or(0);
         let threshold = ((dim_bytes * 8) / 4) as u32;
         let kind = DescriptorKind::of(query);
-        let ratio_matcher = Matcher::new(kind.match_type()).with_ratio_test(0.8);
+        let matcher = Matcher::new(kind.match_type()).with_ratio_test(0.8);
 
         let mut ranked: Vec<(usize, usize)> = self
             .images
-            .iter()
+            .par_iter()
             .map(|image| {
-                if kind == DescriptorKind::Float {
-                    let matches = ratio_matcher.match_descriptors(query, &image.descriptors);
-                    return (image.id, matches.matches.len());
-                }
-                let count = query
-                    .iter()
-                    .filter(|qd| {
-                        image
-                            .descriptors
-                            .iter()
-                            .map(|d| qd.hamming_distance(d))
-                            .min()
-                            .map(|dist| dist <= threshold)
-                            .unwrap_or(false)
-                    })
-                    .count();
-                (image.id, count)
+                let matches = matcher.match_descriptors(query, &image.descriptors).matches;
+                let near = |m: &&FeatureMatch| {
+                    kind == DescriptorKind::Float || m.distance <= threshold as f32
+                };
+                (image.id, matches.iter().filter(near).count())
             })
             .collect();
 
@@ -312,6 +312,42 @@ impl Database {
         ranked.truncate(k);
         ranked.into_iter().map(|(id, _)| id).collect()
     }
+}
+
+/// Below this ratio between what is known of a landmark in its least and in its most certain
+/// direction, the first is open. Two rays reach it at an angle of 0.004 degrees.
+const LEAST_RATIO: f64 = 1e-9;
+
+/// The covariance of each landmark for ray errors of one radian. A ray from `c` with the
+/// direction `d` fixes the point across it, `I - d d^T`, the less the farther it is.
+fn landmark_spreads(landmarks: &[Landmark], images: &[DatabaseImage]) -> Vec<Matrix3<f64>> {
+    let mut information = vec![Matrix3::zeros(); landmarks.len()];
+    for image in images {
+        let Some(pose) = &image.pose else { continue };
+        let centre = -(pose.rotation.inverse() * pose.translation);
+        for &index in image.landmarks.iter().flatten() {
+            let Some(landmark) = landmarks.get(index) else {
+                continue;
+            };
+            let ray = landmark.position.coords - centre;
+            let squared = ray.norm_squared();
+            if squared > 0.0 {
+                information[index] +=
+                    (Matrix3::identity() - ray * ray.transpose() / squared) / squared;
+            }
+        }
+    }
+    information
+        .into_iter()
+        .map(|m| {
+            // Rounding makes the depth from one ray, or from several with the same
+            // direction, look known: the inverse would be noise.
+            let sizes = m.symmetric_eigenvalues();
+            let known = sizes.min() > LEAST_RATIO * sizes.max();
+            let inverse = if known { m.cholesky() } else { None };
+            inverse.map_or(Matrix3::zeros(), |c| c.inverse())
+        })
+        .collect()
 }
 
 /// Build a [`DatabaseImage`] skeleton from a COLMAP text-model image.
@@ -355,5 +391,62 @@ pub fn database_image_from_colmap(
         keypoints,
         descriptors: Descriptors::new(),
         landmarks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nalgebra::Vector3;
+
+    fn seen_from(centres: &[Vector3<f64>]) -> Matrix3<f64> {
+        let mut database = Database::new(None);
+        database.add_landmark(Landmark {
+            position: Point3::new(0.0, 0.0, 4.0),
+            descriptors: vec![],
+        });
+        for (id, centre) in centres.iter().enumerate() {
+            database.add_image(DatabaseImage {
+                id,
+                pose: Some(Pose::new(Matrix3::identity(), -centre)),
+                keypoints: vec![KeyPoint::new(0.0, 0.0)],
+                descriptors: Descriptors::new(),
+                landmarks: vec![Some(0)],
+            });
+        }
+        database.build();
+        database.landmark_spread(0)
+    }
+
+    /// Two cameras `b` to either side of a point at depth `d`, `r` away from it, know it
+    /// with the variances `r^4 / 2 d^2` across, `r^2 / 2` up and `r^4 / 2 b^2` in depth.
+    #[test]
+    fn spread_of_a_point_between_two_cameras() {
+        let (b, d) = (0.5_f64, 4.0_f64);
+        let square = b * b + d * d;
+        let spread = seen_from(&[Vector3::new(b, 0.0, 0.0), Vector3::new(-b, 0.0, 0.0)]);
+        let expected = Matrix3::from_diagonal(&Vector3::new(
+            square * square / (2.0 * d * d),
+            square / 2.0,
+            square * square / (2.0 * b * b),
+        ));
+        assert!(
+            (spread - expected).norm() < 1e-9 * expected.norm(),
+            "{spread}"
+        );
+    }
+
+    /// One ray leaves the depth open, as does a camera at the point itself.
+    #[test]
+    fn an_open_depth_counts_as_exact() {
+        assert_eq!(seen_from(&[Vector3::zeros()]), Matrix3::zeros());
+        // Here rounding leaves a small positive depth information.
+        for i in 0..50 {
+            let centre = Vector3::new(0.1 * i as f64, 0.07 * i as f64 - 1.0, 0.0);
+            assert_eq!(seen_from(&[centre]), Matrix3::zeros(), "{centre}");
+            assert_eq!(seen_from(&[centre; 3]), Matrix3::zeros(), "{centre}");
+        }
+        assert_eq!(seen_from(&[Vector3::new(0.0, 0.0, 4.0)]), Matrix3::zeros());
+        assert_eq!(seen_from(&[]), Matrix3::zeros());
     }
 }

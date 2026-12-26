@@ -7,9 +7,9 @@ implementation of the same problem in the same language. This document does.
 **Checked again on 27 December 2026.** Every row was compared with the code of the workspace
 on that day, by reading it; no tests were run for this.
 
-**Reference.** `/home/Phoenix/refs/visloc-rs` — "Structure from Motion,
+**Reference.** A checkout of `visloc-rs` — "Structure from Motion,
 visual-inertial SLAM, 3D Gaussian Splatting and map-based localization — in pure Rust."
-COLMAP and GTSAM are present under `/home/Phoenix/refs/` and are used only where noted.
+COLMAP and GTSAM are present as checkouts next to it and are used only where noted.
 
 **Verdicts used (only these three):**
 
@@ -49,7 +49,7 @@ This comparison is therefore area by area, not a verdict on either project.
 
 | Capability | Verdict | Workspace pointer | visloc-rs pointer | Notes |
 |---|---|---|---|---|
-| Bag-of-words vocabulary + TF-IDF + inverted-file retrieval | PRESENT and comparable | WS: `crates/features/src/retrieval/vocabulary.rs` (`Vocabulary`, `train`), `crates/features/src/retrieval/bow.rs` (`BowVector`), `crates/features/src/retrieval/database.rs` (`BowDatabase`, `search`) | REF: `/home/Phoenix/refs/visloc-rs/crates/vision/src/vocab_tree/index.rs:1` (`InvertedFile`/`InvertedIndex`, TF-IDF + burstiness), `/home/Phoenix/refs/visloc-rs/crates/vision/src/vocab_tree/hkm.rs:62` | Both cluster byte descriptors with k-means and search an inverted index with IDF weights. |
+| Bag-of-words vocabulary + TF-IDF + inverted-file retrieval | PRESENT and comparable | WS: `crates/features/src/retrieval/vocabulary.rs` (`Vocabulary`, `train`), `crates/features/src/retrieval/bow.rs` (`BowVector`), `crates/features/src/retrieval/database.rs` (`BowDatabase`, `search`) | REF: `visloc-rs/crates/vision/src/vocab_tree/index.rs:1` (`InvertedFile`/`InvertedIndex`, TF-IDF + burstiness), `visloc-rs/crates/vision/src/vocab_tree/hkm.rs:62` | Both cluster byte descriptors with k-means and search an inverted index with IDF weights. |
 | Hierarchical / recursive vocabulary (HKM) | PRESENT and comparable | WS: `crates/features/src/retrieval/vocabulary.rs` (`train_tree`); used in `crates/localization/examples/place_recognition.rs` | REF: `crates/vision/src/vocab_tree/hkm.rs:396` lines, `HierarchicalVocabulary::build` at `hkm.rs:62` | Both cluster recursively (branching factor × depth) with a seeded k-means++ at each node. |
 | Hamming-embedding projection for retrieval scoring | ABSENT | WS: no hits for `hamming embedding` in `crates/`. `crates/features/src/retrieval/lsh.rs` (`LshIndex`) is random-projection LSH from a descriptor to its candidates | REF: `crates/vision/src/vocab_tree/index.rs:11-23` (`ComputeHammingEmbedding`, per-word **median** threshold, `kMinEntries = 5`), `index.rs:35` (`HammingWeightLut`, `exp(-h²/σ²)`, σ=16) | Different feature: LSH approximates nearest neighbours; a Hamming embedding re-weights TF-IDF scoring. Not interchangeable. |
 | VLAD global descriptor | PRESENT and comparable | WS: `crates/features/src/retrieval/vlad.rs` (`Vlad`, `train`, `describe`), 8 in-file tests | REF: `crates/vision/src/place_recognition/mod.rs:192` (`pub fn vlad`), doc at `place_recognition/mod.rs:14-20` | Takes binary and float descriptors and normalises inside each cell. Only the example `crates/localization/examples/place_recognition.rs` uses it; the `Localizer` retrieves with the bag of words. No Python binding. |

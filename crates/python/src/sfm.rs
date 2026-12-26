@@ -21,7 +21,7 @@ use crate::helpers::{
 /// images alone leave both open. `len()` is the number of points.
 #[pyclass(module = "cv_native.sfm", frozen)]
 pub struct Reconstruction {
-    inner: cv_sfm::Reconstruction,
+    pub(crate) inner: cv_sfm::Reconstruction,
 }
 
 #[pymethods]
@@ -173,7 +173,7 @@ fn map_views(
 }
 
 /// The descriptors of each view, with the keypoints they belong to.
-fn read_features(features: &Bound<'_, PyAny>) -> PyResult<Vec<Descriptors>> {
+pub(crate) fn read_features(features: &Bound<'_, PyAny>) -> PyResult<Vec<Descriptors>> {
     let mut views: Vec<Descriptors> = Vec::new();
     let mut bytes = None;
     for (i, item) in features.try_iter()?.enumerate() {

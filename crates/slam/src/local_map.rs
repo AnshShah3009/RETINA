@@ -780,13 +780,20 @@ pub(crate) fn unmapped_rays(
         .collect()
 }
 
-/// The sightings behind `(map index, descriptor index)` pairs, in order.
+/// The sightings behind `(map index, descriptor index)` pairs, in order. `depths` count
+/// only if the points, which are in one part of the map, have their place in metres.
 pub(crate) fn sightings(
     map: &WorldMap,
     descriptors: &Descriptors,
     depths: &[Option<FeatureDepth>],
     pairs: &[(usize, usize)],
 ) -> Vec<Sighting> {
+    let metric = |&(point, _): &(usize, usize)| map.is_metric(map.part_of_point(point));
+    let depths = if !depths.is_empty() && pairs.first().is_some_and(metric) {
+        depths
+    } else {
+        &[]
+    };
     pairs
         .iter()
         .map(|&(point, feature)| {
@@ -853,10 +860,28 @@ pub(crate) fn keyframe_median_depth(map: &WorldMap, kf_index: usize) -> Option<f
     Some(depths[depths.len() / 2])
 }
 
-/// How far a tracked frame has moved from the last keyframe, and how much of
-/// that keyframe's map it still tracks.
+/// The `most` keyframes that see the largest number of `points`, best first.
+pub(crate) fn keyframes_that_see(map: &WorldMap, points: &[usize], most: usize) -> Vec<usize> {
+    let mut votes = vec![0usize; map.keyframes.len()];
+    for &i in points {
+        for &(kf, _) in &read_point(map, i).observations {
+            if let Some(v) = votes.get_mut(kf as usize) {
+                *v += 1;
+            }
+        }
+    }
+    let mut seeing: Vec<usize> = (0..votes.len())
+        .filter(|&i| votes[i] >= MIN_LOCAL_VOTES)
+        .collect();
+    seeing.sort_by_key(|&i| std::cmp::Reverse((votes[i], i)));
+    seeing.truncate(most);
+    seeing
+}
+
+/// How far a tracked frame has moved from a keyframe, and how much of that
+/// keyframe's map there is to track.
 pub(crate) struct KeyframeDistance {
-    /// Established map points the last keyframe observes: those seen by at
+    /// Established map points the keyframe observes: those seen by at
     /// least one other keyframe too (ORB-SLAM's reference count). A point a
     /// keyframe has just back-projected from depth has not yet been matched
     /// in any other view, and many never will be (weak corners, the same
@@ -864,17 +889,21 @@ pub(crate) struct KeyframeDistance {
     /// tracked frame look like it lost most of the map. If the keyframe has
     /// none (the first one), every point it observes counts.
     pub reference: usize,
-    /// Camera-centre distance to the last keyframe over its median scene
+    /// Camera-centre distance to the keyframe over its median scene
     /// depth: scale-free, so the same policy works for monocular maps.
     pub baseline_ratio: f64,
-    /// Rotation from the last keyframe, degrees.
+    /// Rotation from the keyframe, degrees.
     pub rotation_deg: f64,
 }
 
-pub(crate) fn distance_to_last_keyframe(map: &WorldMap, pose: &Pose) -> Option<KeyframeDistance> {
-    let last = map.keyframes.len().checked_sub(1)?;
-    let median = keyframe_median_depth(map, last)?;
-    let kf = map.keyframes[last]
+/// `None` if the keyframe has no map points.
+pub(crate) fn distance_to_keyframe(
+    map: &WorldMap,
+    keyframe: usize,
+    pose: &Pose,
+) -> Option<KeyframeDistance> {
+    let median = keyframe_median_depth(map, keyframe)?;
+    let kf = map.keyframes[keyframe]
         .read()
         .unwrap_or_else(|e| e.into_inner());
     let ids: Vec<u64> = kf.map_points.iter().flatten().copied().collect();
@@ -1424,11 +1453,11 @@ pub(crate) fn fuse_points(
 /// A point with no observations (merged, or every observation rejected) is
 /// removed immediately. A point that still has fewer than `min_obs`
 /// observations [`CULL_MIN_AGE`] keyframes after the one it was born in is
-/// removed too. Monocular tracking passes 3: a point is born from a
-/// triangulated pair and has to be seen from one more keyframe. RGB-D does
-/// not call this. A depth point is already a metric landmark, and both
-/// merging neighbours and dropping points that lacked a second view made
-/// the 20-frame sweep drift (2.9 cm / 0.39° to about 5 cm / 0.7°).
+/// removed too, unless its depth was measured. Monocular tracking passes 3: a
+/// point is born from a triangulated pair and has to be seen from one more
+/// keyframe. A depth point is already a metric landmark, and both merging
+/// neighbours and dropping points that lacked a second view made the 20-frame
+/// sweep drift (2.9 cm / 0.39° to about 5 cm / 0.7°).
 ///
 /// Surviving points keep [`MapPoint::created_at`] and receive a new [`MapPoint::id`]
 /// equal to their new index. Keyframe slots are rewritten to match, and the
@@ -1442,7 +1471,8 @@ pub(crate) fn cull_under_observed(map: &mut WorldMap, min_obs: usize) -> usize {
     for i in 0..map.points.len() {
         let point = read_point(map, i);
         if point.observations.is_empty()
-            || (newest.saturating_sub(point.born_kf) >= CULL_MIN_AGE
+            || (point.depth_m.is_none()
+                && newest.saturating_sub(point.born_kf) >= CULL_MIN_AGE
                 && point.observations.len() < min_obs)
         {
             drop_point[i] = true;
@@ -1765,6 +1795,32 @@ mod tests {
         assert_eq!(cull_under_observed(&mut map, 3), 1);
         assert_eq!(map.points.len(), 1);
         assert_eq!(read_point(&map, 0).created_at, 1);
+        assert_links(&map);
+    }
+
+    /// One frame without a depth image makes the monocular rules run on an RGB-D map. A
+    /// point with a measured depth needs no second view, but one without any observation
+    /// is of no use either.
+    #[test]
+    fn a_point_with_a_measured_depth_stays_after_one_view() {
+        let mut map = WorldMap::new();
+        for (byte, depth, obs) in [
+            (1, Some(5.0), &[(0, 0)][..]),
+            (2, None, &[(0, 1)]),
+            (3, Some(5.0), &[]),
+        ] {
+            let i = add_born(&mut map, Point3::new(0.0, 0.0, 5.0), byte, obs);
+            write_point(&map, i).depth_m = depth;
+        }
+        let seen = [(50.0, 50.0, 1), (60.0, 50.0, 2)];
+        push_kf(&mut map, 0, &seen, &[Some(0), Some(1)]);
+        for id in 1..4 {
+            push_kf(&mut map, id, &[], &[]);
+        }
+
+        assert_eq!(cull_under_observed(&mut map, 3), 2);
+        assert_eq!(map.points.len(), 1);
+        assert_eq!(read_point(&map, 0).created_at, 0);
         assert_links(&map);
     }
 

@@ -1,8 +1,9 @@
-//! `cv_native.objdetect`: ArUco and AprilTag markers, ChArUco boards and QR codes
-//! (cv-objdetect).
+//! `cv_native.objdetect`: ArUco and AprilTag markers, ChArUco boards, QR codes and
+//! barcodes (cv-objdetect).
 
 use cv_core::CpuTensor;
 use cv_objdetect::aruco::{ArucoDetector, ArucoDictionary, CornerRefineMethod, DetectorParameters};
+use cv_objdetect::barcode::{BarcodeDetection, BarcodeDetector, BarcodeEncoder, Symbology};
 use cv_objdetect::charuco::{CharucoDetector, CharucoParameters};
 use cv_objdetect::marker_pose::fit_marker_pose;
 use cv_objdetect::markers;
@@ -674,7 +675,153 @@ fn draw_qr_code<'py>(
     tensor_to_py(py, &image, 2)
 }
 
+const SYMBOLOGIES: &[(&str, Symbology)] = &[
+    ("EAN-13", Symbology::Ean13),
+    ("EAN-8", Symbology::Ean8),
+    ("UPC-A", Symbology::UpcA),
+    ("Code 128", Symbology::Code128),
+    ("Code 39", Symbology::Code39),
+];
+
+/// A barcode that `read_barcodes` found.
+#[pyclass(module = "cv_native.objdetect", frozen)]
+pub struct Barcode(BarcodeDetection);
+
+#[pymethods]
+impl Barcode {
+    /// The contents, with the check digit of EAN and UPC, without the check character of
+    /// Code 128 and without the asterisks around Code 39.
+    #[getter]
+    fn text(&self) -> &str {
+        &self.0.barcode.text
+    }
+
+    /// "EAN-13", "EAN-8", "UPC-A", "Code 128" or "Code 39".
+    #[getter]
+    fn symbology(&self) -> &'static str {
+        name_of(SYMBOLOGIES, self.0.barcode.symbology)
+    }
+
+    /// Whether the text is a list of GS1 application identifiers (Code 128 that begins with
+    /// FNC1). A "\x1d" ends a field of variable length.
+    #[getter]
+    fn gs1(&self) -> bool {
+        self.0.barcode.gs1
+    }
+
+    /// The corners of the bars in pixels, (4, 2) float64: the top-left, top-right, bottom-right
+    /// and bottom-left one for somebody who reads the code from left to right.
+    #[getter]
+    fn corners<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        rows(py, self.0.corners.map(|(x, y)| [x, y]))
+    }
+
+    /// The text of a Code 39 that was written in "full ASCII" mode, where "+A" is "a". Nothing
+    /// in the code says whether it was. None for other kinds and for a pair without a meaning.
+    #[getter]
+    fn code39_full_ascii(&self) -> Option<String> {
+        self.0.barcode.code39_full_ascii()
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let text = PyString::new(py, self.text()).repr()?;
+        Ok(format!("Barcode({text}, {})", self.symbology()))
+    }
+}
+
+/// Find the barcodes of an image and read them, `cv2.barcode.BarcodeDetector`, which does not
+/// know Code 128 and Code 39.
+///
+/// Args:
+///     image: (H, W) or (H, W, 1) uint8 with dark bars on a light ground, turned by any angle.
+///     symbologies: the kinds to look for, see `draw_barcode`; None is all of them. Without
+///         "UPC-A" such a code is read as the "EAN-13" it also is, with a zero in front.
+///
+/// Returns:
+///     A list of Barcode, from top to bottom.
+///
+/// Example:
+///     >>> from cv_native import objdetect
+///     >>> image = objdetect.draw_barcode("RETINA", "Code 128")
+///     >>> objdetect.read_barcodes(image)
+///     [Barcode('RETINA', Code 128)]
+#[pyfunction]
+#[pyo3(signature = (image, symbologies=None))]
+fn read_barcodes(
+    py: Python<'_>,
+    image: &Bound<'_, PyAny>,
+    symbologies: Option<Vec<String>>,
+) -> PyResult<Vec<Barcode>> {
+    let image = read_tensor::<u8>("image", image, GRAY)?;
+    let mut detector = BarcodeDetector::new();
+    if let Some(names) = symbologies {
+        let kind = |name: &String| choice("symbologies", name, SYMBOLOGIES);
+        detector.symbologies = names.iter().map(kind).collect::<PyResult<_>>()?;
+    }
+    let found = run(py, "read_barcodes", || {
+        Ok::<_, Error>(detector.detect_and_decode(&image)?)
+    })?;
+    Ok(found.into_iter().map(Barcode).collect())
+}
+
+/// Draw a barcode.
+///
+/// Args:
+///     text: what it says. "EAN-13", "EAN-8" and "UPC-A" take the number with its check digit,
+///         which must be right, or without it; "Code 128" takes ASCII; "Code 39" takes digits,
+///         capital letters and "-. $/+%".
+///     symbology: one of these five names.
+///     module_size: width in pixels of the narrowest bar.
+///     height: of the bars, in pixels.
+///     quiet_zone: width of the white border in modules. 11 is enough for every kind.
+///     gs1: "Code 128" only: the text is a list of GS1 application identifiers, in which "\x1d"
+///         ends a field of variable length.
+///
+/// Returns:
+///     (H, W) uint8, 0 and 255.
+///
+/// Example:
+///     >>> from cv_native import objdetect
+///     >>> image = objdetect.draw_barcode("400638133393", "EAN-13", height=60)
+///     >>> image.shape  # 95 modules and twice 11 for the border, 2 pixels each
+///     (104, 234)
+///     >>> objdetect.read_barcodes(image)  # with the check digit
+///     [Barcode('4006381333931', EAN-13)]
+#[pyfunction]
+#[pyo3(signature = (text, symbology, module_size=2, height=60, quiet_zone=11, gs1=false))]
+fn draw_barcode<'py>(
+    py: Python<'py>,
+    text: &str,
+    symbology: &str,
+    module_size: usize,
+    height: usize,
+    quiet_zone: usize,
+    gs1: bool,
+) -> PyResult<Bound<'py, PyArrayDyn<u8>>> {
+    let symbology = choice("symbology", symbology, SYMBOLOGIES)?;
+    let sides = 1..=1 << 15;
+    let expected = "1 to 32768";
+    require(
+        "module_size",
+        module_size,
+        sides.contains(&module_size),
+        expected,
+    )?;
+    require("height", height, sides.contains(&height), expected)?;
+    if gs1 && symbology != Symbology::Code128 {
+        return Err(value_error("gs1", "only a Code 128 can be marked as GS1"));
+    }
+    let mut encoder = BarcodeEncoder::new(symbology);
+    encoder.gs1 = gs1;
+    let image = run(py, "draw_barcode", || {
+        let symbol = encoder.encode(text)?;
+        Ok::<_, Error>(symbol.draw(module_size, height, quiet_zone)?)
+    })?;
+    tensor_to_py(py, &image, 2)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Barcode>()?;
     m.add_class::<CharucoBoard>()?;
     m.add_class::<QrCode>()?;
     functions!(
@@ -686,6 +833,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         read_qr_codes,
         detect_qr_codes,
         draw_qr_code,
+        read_barcodes,
+        draw_barcode,
     );
     Ok(())
 }

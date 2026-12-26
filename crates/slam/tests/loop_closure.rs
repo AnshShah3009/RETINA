@@ -114,10 +114,16 @@ impl Run {
     fn new(seq: &Sequence, with_depth: bool, close_loops: bool) -> Self {
         let mut slam = Slam::new(tracker().group, intrinsics());
         slam.loops_in_background = false;
-        Self::with(slam, seq, with_depth, close_loops)
+        Self::with(slam, seq, |_| with_depth, close_loops)
     }
 
-    fn with(mut slam: Slam, seq: &Sequence, with_depth: bool, close_loops: bool) -> Self {
+    /// `with_depth` tells for each frame whether the depth image is there.
+    fn with(
+        mut slam: Slam,
+        seq: &Sequence,
+        with_depth: impl Fn(usize) -> bool,
+        close_loops: bool,
+    ) -> Self {
         if !close_loops {
             // What `Slam` did before it had a loop closer.
             slam.loop_closer = None;
@@ -131,7 +137,7 @@ impl Run {
             closed_at: Vec::new(),
         };
         for (i, (img, depth)) in seq.frames.iter().enumerate() {
-            let tracked = if with_depth {
+            let tracked = if with_depth(i) {
                 run.slam.process_image_with_depth(img, depth)
             } else {
                 run.slam.process_image(img)
@@ -139,7 +145,7 @@ impl Run {
             // The monocular reference frame becomes keyframe 0 later on.
             let known = run.keyframe_of.len();
             for k in known..run.slam.map.keyframes.len() {
-                let reference = k == 0 && !with_depth;
+                let reference = k == 0 && !with_depth(0);
                 run.keyframe_of.push(if reference { 0 } else { i });
             }
             if let Ok((_, points)) = &tracked {
@@ -282,7 +288,7 @@ fn a_loop_closed_in_the_background_corrects_what_came_after_it() {
     let run = |in_background: bool| {
         let mut slam = Slam::new(tracker().group, intrinsics());
         slam.loops_in_background = in_background;
-        Run::with(slam, &seq, true, true)
+        Run::with(slam, &seq, |_| true, true)
     };
     let (at_once, later) = (run(false), run(true));
     assert!(later.poses.iter().all(Option::is_some), "lost");
@@ -469,7 +475,7 @@ fn two_maps_are_joined_in_the_background() {
     ] {
         let slam = Slam::new(tracker().group, intrinsics());
         assert!(slam.loops_in_background, "not the default");
-        let run = Run::with(slam, &seq, with_depth, true);
+        let run = Run::with(slam, &seq, |_| with_depth, true);
         assert!(run.closures().iter().any(|c| c.joined), "not joined");
         let (last, truth): (Vec<Pose>, Vec<Pose>) = run
             .slam
@@ -492,6 +498,266 @@ fn two_maps_are_joined_in_the_background() {
 #[test]
 fn a_monocular_map_made_after_a_loss_is_joined_in_scale() {
     a_second_map_is_joined_to_the_first(false, Alignment::Sim3, 0.12);
+}
+
+// --------------------------------------- depth for some of the frames only
+
+/// Error in metres of all that [`Slam::trajectory`] knows, seen from the first camera.
+/// Nothing is aligned: the unit has to be the metre.
+fn error_in_metres(run: &Run, seq: &Sequence) -> f64 {
+    error_of_all(run, seq, Alignment::None)
+}
+
+fn error_of_all(run: &Run, seq: &Sequence, align: Alignment) -> f64 {
+    let places = run.slam.trajectory();
+    assert!(places.iter().flatten().all(|p| p.part == 0));
+    // The first frame of a map without depth has no pose, but the map starts there.
+    let (found, truth): (Vec<Pose>, Vec<Pose>) = places
+        .iter()
+        .zip(&seq.truth)
+        .filter_map(|(p, truth)| Some((p.as_ref()?.world_to_camera.inverse(), *truth)))
+        .unzip();
+    assert!(found.len() > seq.truth.len() * 4 / 5);
+    error(&found, &truth, align)
+}
+
+/// The first part of [`interrupted_walk`], 0.87 m along a wall.
+fn short_walk() -> Sequence {
+    let (mut seq, dark) = interrupted_walk();
+    seq.frames.truncate(dark.start);
+    seq.truth.truncate(dark.start);
+    seq
+}
+
+fn with_some_depth(seq: &Sequence, in_background: bool, depth: impl Fn(usize) -> bool) -> Run {
+    let mut slam = Slam::new(tracker().group, intrinsics());
+    slam.loops_in_background = in_background;
+    Run::with(slam, seq, depth, true)
+}
+
+/// A map begun without depth has a unit of its own. The first depth image tells how long
+/// that is, and everything before it becomes metric too.
+#[test]
+fn depth_that_comes_later_makes_the_whole_map_metric() {
+    let seq = short_walk();
+    let run = with_some_depth(&seq, false, |i| i >= 15);
+    let without: Vec<usize> = (0..seq.truth.len())
+        .filter(|&i| run.poses[i].is_none())
+        .collect();
+    println!("no pose: {without:?}");
+    let off = error_in_metres(&run, &seq);
+    // From the first frame with depth on, the returned poses are in metres as well.
+    let live = (15..seq.truth.len()).map(|i| {
+        let pose = run.poses[i].expect("tracked");
+        (pose.translation - seq.truth[i].translation).norm()
+    });
+    let live = live.fold(0.0, f64::max);
+    println!("{off} m, live at most {live} m");
+    assert!(off < 0.02 && live < 0.04, "{off} m, live {live} m");
+}
+
+/// The next frame is predicted from the motion between the last two, so the one before the
+/// map became metric gets its unit too. It was 4.3 m off without.
+#[test]
+fn the_last_frame_gets_the_unit_of_the_map() {
+    let seq = short_walk();
+    let mut slam = Slam::new(tracker().group, intrinsics());
+    for (image, _) in &seq.frames[..15] {
+        // The first ones have no pose.
+        let _ = slam.process_image(image);
+    }
+    let (image, depth) = &seq.frames[15];
+    slam.process_image_with_depth(image, depth).expect("lost");
+    let last = slam.tracker.last_frame.as_ref().expect("no last frame");
+    let off = (last.pose.inverse().translation - seq.truth[14].translation).norm();
+    assert!(off < 0.03, "{off} m");
+    // The keyframe with the depths is how the map remembers that it is metric.
+    let newest = slam.map.keyframes.last().expect("no keyframe");
+    assert!(newest.read().unwrap().depths.iter().any(Option::is_some));
+}
+
+/// Depth that has nothing to do with the image cannot tell the unit. It is left out, and
+/// the camera is tracked as without it.
+#[test]
+fn depth_that_does_not_fit_the_map_is_left_out() {
+    let mut seq = short_walk();
+    for (i, (_, depth)) in seq.frames.iter_mut().enumerate() {
+        for (at, z) in depth.iter_mut().enumerate() {
+            let (x, y) = (at % W / 10, at / W / 10);
+            // Squares of 10 pixels between 0.5 and 8 m.
+            let any = (x * 7919 + y * 104_729 + i * 31) * 2_654_435_761 % 1_000_003;
+            *z = 0.5 * 16f32.powf(any as f32 / 1_000_003.0);
+        }
+    }
+    let run = with_some_depth(&seq, false, |i| i >= 15);
+    let without = with_some_depth(&seq, false, |_| false);
+    assert_eq!(
+        run.slam.map.keyframes.len(),
+        without.slam.map.keyframes.len()
+    );
+    for (a, b) in run.poses.iter().zip(&without.poses) {
+        assert_eq!(a.map(|p| p.matrix()), b.map(|p| p.matrix()));
+    }
+}
+
+/// After a loss, an RGB-D camera begins a new part of the map without its depth. The unit
+/// of that part has to be found before it can be joined to the first one.
+#[test]
+fn a_part_without_depth_is_joined_to_a_metric_one() {
+    let (seq, dark) = interrupted_walk();
+    let run = with_some_depth(&seq, false, |i| i < dark.end);
+    let joined: Vec<_> = run.closures().iter().filter(|c| c.joined).collect();
+    assert_eq!(joined.len(), 1, "{:?}", run.closures());
+    assert_ne!(joined[0].correction.scaling(), 1.0);
+    let off = error_in_metres(&run, &seq);
+    println!("{off} m");
+    assert!(off < 0.12, "{off} m");
+}
+
+/// The other way round: the metres of the new part are kept, and the old one gets them.
+#[test]
+fn a_metric_part_keeps_its_unit_when_it_is_joined() {
+    let (seq, dark) = interrupted_walk();
+    let run = with_some_depth(&seq, false, |i| i >= dark.end);
+    let joined: Vec<_> = run.closures().iter().filter(|c| c.joined).collect();
+    assert_eq!(joined.len(), 1, "{:?}", run.closures());
+    assert!((joined[0].correction.scaling() - 1.0).abs() < 1e-9);
+    let off = error_in_metres(&run, &seq);
+    println!("{off} m");
+    assert!(off < 0.12, "{off} m");
+}
+
+/// The first depth image arrives while two parts are being joined in the background, in
+/// the unit that the map had until then.
+#[test]
+fn a_correction_in_an_old_unit_is_not_taken_over() {
+    let (seq, _) = interrupted_walk();
+    let without = with_some_depth(&seq, true, |_| false);
+    let joined = without.closures().iter().position(|c| c.joined);
+    let taken_over = without.closed_at[joined.expect("not joined")];
+    let off = error_of_all(&without, &seq, Alignment::Sim3);
+    println!("{off} m without depth");
+    for wait in [1, 2] {
+        let run = with_some_depth(&seq, true, |i| i >= taken_over - wait);
+        assert!(run.closures().iter().any(|c| c.joined), "not joined");
+        let off = error_in_metres(&run, &seq);
+        println!("{off} m");
+        assert!(off < 0.12, "{off} m");
+    }
+}
+
+/// A camera with depth finds itself in a part of the map that was begun without. The metres
+/// of its depth image mean nothing there until the unit of that part is known.
+#[test]
+fn depth_makes_a_part_metric_that_the_camera_returns_to() {
+    let (seq, dark) = interrupted_walk();
+    let mut slam = Slam::new(tracker().group, intrinsics());
+    slam.loop_closer = None;
+    slam.tracker.restart_after = Some(1);
+    let blank = &seq.frames[dark.start];
+    let mut feed = |frame: &(image::GrayImage, Vec<f32>), with_depth: bool| {
+        let (image, depth) = frame;
+        let tracked = if with_depth {
+            slam.process_image_with_depth(image, depth)
+        } else {
+            slam.process_image(image)
+        };
+        let place = slam.trajectory().pop().flatten();
+        assert_eq!(place.is_some(), tracked.is_ok());
+        place
+    };
+    for frame in &seq.frames[..dark.start] {
+        feed(frame, false);
+    }
+    feed(blank, true);
+    feed(blank, true);
+    for frame in &seq.frames[dark.end..dark.end + 5] {
+        assert_eq!(feed(frame, true).map(|p| p.part), Some(1));
+    }
+    feed(blank, true);
+    for i in 15..20 {
+        let place = feed(&seq.frames[i], true).expect("lost");
+        assert_eq!(place.part, 0);
+        // The first camera is at the origin and has not moved.
+        let off = place.world_to_camera.inverse().translation - seq.truth[i].translation;
+        println!("frame {i}: {} m", off.norm());
+        assert!(off.norm() < 0.02, "frame {i}: {} m", off.norm());
+    }
+}
+
+/// The frame before the current one is there to compare the two. It must not be one of
+/// another part of the map, where positions mean something else.
+#[test]
+fn the_last_frame_is_forgotten_when_the_part_of_the_map_changes() {
+    let (seq, dark) = interrupted_walk();
+    let mut slam = Slam::new(tracker().group, intrinsics());
+    slam.loop_closer = None;
+    slam.tracker.restart_after = Some(1);
+    let mut part = |range: std::ops::Range<usize>| {
+        for (image, depth) in &seq.frames[range] {
+            // The dark ones have no pose.
+            let _ = slam.process_image_with_depth(image, depth);
+        }
+        let part = slam.trajectory().pop().flatten().map(|p| p.part);
+        (part, slam.tracker.last_frame.is_some())
+    };
+    assert_eq!(part(0..1), (Some(0), false));
+    assert_eq!(part(1..3), (Some(0), true));
+    part(dark.start..dark.start + 2);
+    assert_eq!(part(dark.end..dark.end + 1), (Some(1), false));
+    assert_eq!(part(dark.end + 1..dark.end + 3), (Some(1), true));
+    part(dark.start..dark.start + 1);
+    assert_eq!(part(1..2), (Some(0), false));
+    assert_eq!(part(2..3), (Some(0), true));
+}
+
+/// A camera that goes to and fro before the same wall. Once it has seen all of it, no more
+/// keyframes are needed, and what it returns stays as good.
+fn no_more_keyframes_of_a_known_place(with_depth: bool, align: Alignment, tolerance: f64) {
+    const PASSES: usize = 10;
+    let there = short_walk();
+    let n = there.frames.len();
+    let mut seq = Sequence {
+        frames: Vec::new(),
+        truth: Vec::new(),
+    };
+    for pass in 0..PASSES {
+        for i in 0..n {
+            let i = if pass % 2 == 0 { i } else { n - 1 - i };
+            seq.frames.push(there.frames[i].clone());
+            seq.truth.push(there.truth[i]);
+        }
+    }
+    let run = with_some_depth(&seq, false, |_| with_depth);
+    // Without depth, the map begins as soon as there is some parallax.
+    let begun = run.poses.iter().position(Option::is_some).expect("no map");
+    assert!(begun < 10, "{begun}");
+    let lost: Vec<usize> = (begun..run.poses.len())
+        .filter(|&i| run.poses[i].is_none())
+        .collect();
+    assert!(lost.is_empty(), "{lost:?}");
+    let after = |passes: usize| {
+        let made = |&&i: &&usize| i < passes * n;
+        run.keyframe_of.iter().filter(made).count()
+    };
+    let counts: Vec<usize> = (1..=PASSES).map(after).collect();
+    let (found, truth): (Vec<Pose>, Vec<Pose>) = (run.slam.trajectory().iter().zip(&seq.truth))
+        .filter_map(|(p, truth)| Some((p.as_ref()?.world_to_camera.inverse(), *truth)))
+        .unzip();
+    let off = error(&found, &truth, align);
+    println!("keyframes after each pass: {counts:?}, {off} m");
+    assert!(4 * counts[PASSES - 1] <= 5 * counts[1], "{counts:?}");
+    assert!(off < tolerance, "{off} m");
+}
+
+#[test]
+fn an_rgbd_camera_makes_no_more_keyframes_of_a_known_place() {
+    no_more_keyframes_of_a_known_place(true, Alignment::None, 0.01);
+}
+
+#[test]
+fn a_monocular_camera_makes_no_more_keyframes_of_a_known_place() {
+    no_more_keyframes_of_a_known_place(false, Alignment::Sim3, 0.02);
 }
 
 /// A tracker that has to find its way back into the map can be had too.

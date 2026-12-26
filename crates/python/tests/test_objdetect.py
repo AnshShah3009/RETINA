@@ -499,3 +499,84 @@ def test_qr_arguments():
         assert objdetect.detect_qr_codes(empty).shape == (0, 4, 2)
     with pytest.raises(TypeError, match="image"):
         objdetect.read_qr_codes(np.zeros((9, 9)))
+
+
+@pytest.mark.parametrize(
+    ("text", "symbology"),
+    [
+        ("4006381333931", "EAN-13"),
+        ("96385074", "EAN-8"),
+        ("036000291452", "UPC-A"),
+        ("RETINA 0.2/b", "Code 128"),
+        ("PART-42", "Code 39"),
+    ],
+)
+def test_barcodes_are_read_as_they_were_drawn(text, symbology):
+    image = objdetect.draw_barcode(text, symbology, module_size=3, height=70)
+    (code,) = objdetect.read_barcodes(image)
+    assert (code.text, code.symbology, code.gs1) == (text, symbology, False)
+    left, top = code.corners[0]
+    right, bottom = code.corners[2]
+    dark = np.flatnonzero((image == 0).any(axis=0))
+    assert abs(left - dark[0]) < 3
+    assert abs(right - dark[-1]) < 3
+    assert 60 < bottom - top < 75
+    # Upside down, the corners turn with the code.
+    (turned,) = objdetect.read_barcodes(image[::-1, ::-1])
+    assert turned.text == text
+    assert turned.corners[0][0] > turned.corners[1][0]
+
+
+def test_barcodes_match_opencv():
+    cv2 = pytest.importorskip("cv2")
+    # OpenCV 5 reads this size; it finds but does not decode most others.
+    image = objdetect.draw_barcode("400638133393", "EAN-13", module_size=2, height=150)
+    text, corners, _ = cv2.barcode.BarcodeDetector().detectAndDecode(image)
+    (code,) = objdetect.read_barcodes(image)
+    assert code.text == text == "4006381333931"
+    assert corners.shape == (1, 4, 2)
+
+
+def test_barcode_kinds_and_gs1():
+    image = objdetect.draw_barcode("036000291452", "UPC-A", module_size=3)
+    (code,) = objdetect.read_barcodes(image, symbologies=["EAN-13"])
+    assert (code.text, code.symbology) == ("0036000291452", "EAN-13")
+    assert objdetect.read_barcodes(image, symbologies=["Code 39"]) == []
+    fields = "0104006381333931\x1d10AB"
+    image = objdetect.draw_barcode(fields, "Code 128", module_size=3, gs1=True)
+    (code,) = objdetect.read_barcodes(image)
+    assert code.gs1
+    assert code.text == fields
+
+
+def test_code39_full_ascii():
+    image = objdetect.draw_barcode("H+E+L+L+O", "Code 39", module_size=3)
+    (code,) = objdetect.read_barcodes(image)
+    assert code.text == "H+E+L+L+O"
+    assert code.code39_full_ascii == "Hello"
+    (ean,) = objdetect.read_barcodes(objdetect.draw_barcode("96385074", "EAN-8", 3))
+    assert ean.code39_full_ascii is None
+
+
+def test_barcode_arguments():
+    draw = objdetect.draw_barcode
+    with pytest.raises(ValueError, match="symbology"):
+        draw("1", "EAN13")
+    with pytest.raises(ValueError):
+        draw("4006381333930", "EAN-13")  # wrong check digit
+    with pytest.raises(ValueError):
+        draw("abc", "EAN-13")
+    with pytest.raises(ValueError, match="gs1"):
+        draw("96385074", "EAN-8", gs1=True)
+    for name in ("module_size", "height"):
+        with pytest.raises(ValueError, match=name):
+            draw("96385074", "EAN-8", **{name: 0})
+        with pytest.raises((ValueError, MemoryError)):
+            draw("96385074", "EAN-8", **{name: 2**62})
+    with pytest.raises(ValueError, match="symbologies"):
+        objdetect.read_barcodes(np.zeros((9, 9), np.uint8), symbologies=["QR"])
+    with pytest.raises(TypeError, match="image"):
+        objdetect.read_barcodes(np.zeros((9, 9)))
+    with pytest.raises(ValueError, match="non-empty"):
+        objdetect.read_barcodes(np.zeros((0, 5), np.uint8))
+    assert objdetect.read_barcodes(np.full((80, 90), 255, np.uint8)) == []

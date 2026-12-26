@@ -126,6 +126,22 @@ struct Summary {
     ms: f64,
 }
 
+impl std::fmt::Display for Summary {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{} localized, {} correct, {} inliers, {:.4} m (worst {:.4}), {:.3} degrees, {:.1} ms",
+            self.localized,
+            self.correct,
+            self.inliers,
+            self.centre_m,
+            self.worst_centre_m,
+            self.rotation_deg,
+            self.ms
+        )
+    }
+}
+
 fn localize(db: &Database, queries: &[Pose], detect: Detector, config: LocalizerConfig) -> Summary {
     let (scene, k) = (room(), camera());
     let localizer = Localizer::new(db, config);
@@ -212,7 +228,7 @@ fn report() {
                 ("pool+rematch", pooled),
             ] {
                 let s = localize(&db, &queries, detect, config);
-                println!("{name}, vocabulary {words:?}, {how}: {s:.4?}");
+                println!("{name}, vocabulary {words:?}, {how}: {s}");
             }
         }
     }

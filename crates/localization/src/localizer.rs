@@ -1,12 +1,16 @@
 //! Query-to-pose estimation on top of a [`Database`].
 
 use crate::database::{Database, DatabaseImage};
-use cv_calib3d::pnp::{solve_pnp_ransac, solve_pnp_refine};
-use cv_core::{CameraIntrinsics, Descriptor, Descriptors, KeyPoint, Matches, Pose};
+use crate::evaluate::{rotation_error_degrees, translation_error};
+use crate::refine::{Match, Refined, Residual, refine};
+use cv_calib3d::{UsacOptions, solve_pnp_usac};
+use cv_core::{CameraIntrinsics, Descriptor, Descriptors, Distortion, KeyPoint, Matches, Pose};
 use cv_features::matcher::{DescriptorKind, Matcher};
 use cv_features::retrieval::{BowVector, descriptors_to_bytes};
 use nalgebra::{Point2, Point3};
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 /// Tunable knobs for the localization pipeline.
 #[derive(Debug, Clone, Copy)]
@@ -21,8 +25,14 @@ pub struct LocalizerConfig {
     /// Lowe ratio-test threshold applied to descriptor matches.
     pub ratio: f32,
     /// Minimum number of 2D–3D correspondences (and RANSAC inliers) required
-    /// to accept a pose.
+    /// to accept a pose. Only matches found by descriptor in the whole image count, not
+    /// those found near where the pose projects them.
     pub min_matches: usize,
+    /// In how many cells of an 8 x 6 grid over the image these inliers must be. The pose
+    /// from a single poster or box in a corner of the image can be a metre off and still fit
+    /// all of its points. On TUM fr3/office the three poses that were wrong by 0.4 to 0.7 m
+    /// had 4 cells, and no right one had fewer than 5.
+    pub min_cells: usize,
     /// Maximum RANSAC iterations for the PnP solver.
     pub ransac_iterations: usize,
     /// RANSAC inlier reprojection threshold in pixels.
@@ -41,7 +51,8 @@ impl Default for LocalizerConfig {
             pooled_views: 10,
             ratio: 0.75,
             min_matches: 12,
-            ransac_iterations: 1000,
+            min_cells: 5,
+            ransac_iterations: 5000,
             reprojection_threshold: 4.0,
             rematch_radius: 12.0,
         }
@@ -63,6 +74,14 @@ pub struct LocalizationResult {
     pub candidates: Vec<usize>,
     /// RMS reprojection error of the inliers, in pixels.
     pub reprojection_rmse: f64,
+    /// The inliers, as (query keypoint, landmark) in ascending order.
+    pub inlier_pairs: Vec<(usize, usize)>,
+    /// Standard deviation of the camera centre in its least certain direction, in the unit
+    /// of the map, as the scatter of the inliers implies. Errors that all landmarks share,
+    /// such as those of the poses the map was made with, come on top.
+    pub position_std: f64,
+    /// The same for the orientation about its least certain axis, in degrees.
+    pub rotation_std_deg: f64,
 }
 
 impl LocalizationResult {
@@ -106,7 +125,11 @@ impl<'a> Localizer<'a> {
     ///    or failing that on one candidate after the other;
     /// 4. project the landmarks of those candidates with that pose, match each
     ///    again [nearby](LocalizerConfig::rematch_radius), and refine the pose on
-    ///    all inliers.
+    ///    all inliers. Landmarks whose depth is uncertain, because the images that see
+    ///    them are close to each other, have less weight;
+    /// 5. believe the pose only if enough of the matches from step 2 agree, in
+    ///    [several parts](LocalizerConfig::min_cells) of the image, and no other pose
+    ///    explains nearly as many of them.
     ///
     /// Returns `None` (never panics) when the query or database is empty, the
     /// intrinsics are not finite, the candidates yield too few correspondences
@@ -145,140 +168,225 @@ impl<'a> Localizer<'a> {
             return None;
         }
 
-        // Hamming for binary descriptors, L2 for SIFT. A match has to be the best
-        // one in both directions: without that, several query keypoints may claim
-        // the same landmark.
-        let matcher = Matcher::new(DescriptorKind::of(query_descriptors).match_type())
-            .with_ratio_test(self.config.ratio)
-            .with_cross_check();
-        let match_view = |&image_id: &usize| -> Vec<Correspondence> {
-            match self.database.image(image_id) {
-                Some(image) if !image.descriptors.is_empty() => {
-                    let matches = matcher.match_descriptors(query_descriptors, &image.descriptors);
-                    self.correspondences(&matches, image, query_keypoints)
-                }
-                _ => Vec::new(),
-            }
-        };
         let query = Query {
             keypoints: query_keypoints,
             descriptors: query_descriptors,
             intrinsics,
         };
+        let matched = self.match_views(&candidates, &query);
+        let all = distinct(&matched);
+        let best = self
+            .groups(candidates.len())
+            .into_iter()
+            .find_map(|group| {
+                let estimate = self.solve(
+                    distinct(&matched[group.clone()]),
+                    &candidates[group],
+                    &query,
+                )?;
+                self.is_certain(&estimate.refined.pose, &all, &query)
+                    .then_some(estimate)
+            })?;
+        let Estimate {
+            refined,
+            correspondences,
+            support,
+        } = best;
+        Some(LocalizationResult {
+            pose: refined.pose,
+            inliers: support.inliers,
+            matches: correspondences.len(),
+            candidates,
+            reprojection_rmse: support.rmse,
+            inlier_pairs: chosen(&correspondences, &support.mask)
+                .map(|c| (c.keypoint, c.landmark))
+                .collect(),
+            position_std: refined.position_std,
+            rotation_std_deg: refined.rotation_std_deg,
+        })
+    }
 
-        let pool_size = self.config.pooled_views.clamp(1, candidates.len());
-        let matched: Vec<Vec<Correspondence>> =
-            candidates[..pool_size].iter().map(match_view).collect();
-        if pool_size > 1 {
-            // Images that share a landmark give the same correspondence.
-            let mut pool = matched.concat();
-            pool.sort_unstable();
-            pool.dedup();
-            if let Some(result) = self.solve(pool, &candidates[..pool_size], &candidates, &query) {
-                return Some(result);
-            }
-        }
-        for (i, image_id) in candidates.iter().enumerate() {
-            let correspondences = match matched.get(i) {
-                Some(known) => known.clone(),
-                None => match_view(image_id),
-            };
-            let views = std::slice::from_ref(image_id);
-            if let Some(result) = self.solve(correspondences, views, &candidates, &query) {
-                return Some(result);
-            }
-        }
-        None
+    /// The correspondences of the query with each of `views`.
+    ///
+    /// Hamming for binary descriptors, L2 for SIFT. A match has to be the best one in both
+    /// directions: without that, several query keypoints may claim the same landmark.
+    fn match_views(&self, views: &[usize], query: &Query<'_>) -> Vec<Vec<Correspondence>> {
+        let matcher = Matcher::new(DescriptorKind::of(query.descriptors).match_type())
+            .with_ratio_test(self.config.ratio)
+            .with_cross_check();
+        views
+            .par_iter()
+            .map(|&id| match self.database.image(id) {
+                Some(image) if !image.descriptors.is_empty() => {
+                    let matches = matcher.match_descriptors(query.descriptors, &image.descriptors);
+                    self.correspondences(&matches, image, query.keypoints)
+                }
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Which of `count` candidates to solve together: the best ones, then each alone.
+    fn groups(&self, count: usize) -> Vec<Range<usize>> {
+        let pool = self.config.pooled_views.clamp(1, count);
+        let alone = (0..count).map(|i| i..i + 1);
+        let mut groups: Vec<_> = std::iter::once(0..pool).chain(alone).collect();
+        groups.dedup();
+        groups
     }
 
     /// Pose from the correspondences of `views`, or `None` without enough
     /// support.
     fn solve(
         &self,
-        mut correspondences: Vec<Correspondence>,
+        correspondences: Vec<Correspondence>,
         views: &[usize],
-        candidates: &[usize],
         query: &Query<'_>,
-    ) -> Option<LocalizationResult> {
+    ) -> Option<Estimate> {
         if correspondences.len() < self.config.min_matches.max(6) {
             return None;
         }
-        let (object_points, image_points) = self.points(&correspondences, query);
-        let (pose, inlier_mask) = solve_pnp_ransac(
-            &object_points,
-            &image_points,
+        let pose = self.sample(&correspondences, self.config.ransac_iterations, query)?;
+        if self.support(&pose, &correspondences, query).inliers < self.config.min_matches {
+            return None;
+        }
+        let known = self.settle(&pose, correspondences, query)?;
+        if self.config.rematch_radius <= 0.0 {
+            return Some(known);
+        }
+        let mut more = self.rematch(&known.refined.pose, views, query);
+        more.extend_from_slice(&known.correspondences);
+        more.sort_unstable();
+        more.dedup();
+        match self.settle(&known.refined.pose, more, query) {
+            Some(better) if better.support.inliers >= known.support.inliers => Some(better),
+            _ => Some(known),
+        }
+    }
+
+    /// The pose that most of the correspondences agree on.
+    fn sample(
+        &self,
+        correspondences: &[Correspondence],
+        max_iterations: usize,
+        query: &Query<'_>,
+    ) -> Option<Pose> {
+        let landmarks = self.database.landmarks();
+        let (object, image): (Vec<_>, Vec<_>) = correspondences
+            .iter()
+            .map(|c| {
+                (
+                    landmarks[c.landmark].position,
+                    query.keypoints[c.keypoint].pt(),
+                )
+            })
+            .unzip();
+        let options = UsacOptions {
+            max_iterations,
+            confidence: 0.9999,
+            ..UsacOptions::new(self.config.reprojection_threshold)
+        };
+        let fit = solve_pnp_usac(
+            &object,
+            &image,
             query.intrinsics,
-            None,
-            self.config.reprojection_threshold,
-            self.config.ransac_iterations,
-        )
-        .ok()?;
-        let mut pose = refine_pose(
-            pose,
-            &object_points,
-            &image_points,
-            &inlier_mask,
-            query.intrinsics,
+            &Distortion::none(),
+            &options,
         );
-        // The refinement is guarded, but the *solver's* own pose is caller
-        // data too, and a non-finite one must never be returned as a
-        // successful localization. Reaching this means the solve produced
-        // something that is not a pose; the contract is a failure, not a
-        // confident-looking `Some` whose rotation is all NaN.
-        if !pose_is_finite(&pose) {
-            return None;
-        }
-        let mut support = self.support(&pose, &correspondences, query);
-        if support.inliers < self.config.min_matches {
-            return None;
-        }
+        // A pose that is not finite must never be returned as a successful localization.
+        fit.ok().map(|fit| fit.model).filter(pose_is_finite)
+    }
 
-        if self.config.rematch_radius > 0.0 {
-            let mut more = self.rematch(&pose, views, query);
-            more.extend_from_slice(&correspondences);
-            more.sort_unstable();
-            more.dedup();
-            let (object_points, image_points) = self.points(&more, query);
-            // The set of inliers depends on the pose: settle both.
-            let mut refined = pose;
-            for _ in 0..2 {
-                let mask = self.support(&refined, &more, query).mask;
-                refined = refine_pose(
-                    refined,
-                    &object_points,
-                    &image_points,
-                    &mask,
-                    query.intrinsics,
-                );
-            }
-            let refined_support = self.support(&refined, &more, query);
-            if refined_support.inliers >= support.inliers {
-                pose = refined;
-                support = refined_support;
-                correspondences = more;
-            }
+    /// Refine `pose` on the correspondences that agree with it. Which of them do depends on
+    /// the pose, so both are settled in turn.
+    fn settle(
+        &self,
+        pose: &Pose,
+        correspondences: Vec<Correspondence>,
+        query: &Query<'_>,
+    ) -> Option<Estimate> {
+        const TURNS: usize = 2;
+        let limit = self.config.reprojection_threshold;
+        let mut refined = Refined::unknown(*pose);
+        for _ in 0..TURNS {
+            let mask = self.support(&refined.pose, &correspondences, query).mask;
+            let inliers: Vec<Match> = chosen(&correspondences, &mask)
+                .map(|c| self.lift(c, query))
+                .collect();
+            refined = refine(&refined.pose, &inliers, query.intrinsics, limit)?;
         }
-
-        Some(LocalizationResult {
-            pose,
-            inliers: support.inliers,
-            matches: correspondences.len(),
-            candidates: candidates.to_vec(),
-            reprojection_rmse: support.rmse,
+        let support = self.support(&refined.pose, &correspondences, query);
+        (pose_is_finite(&refined.pose) && support.inliers > 0).then_some(Estimate {
+            refined,
+            correspondences,
+            support,
         })
+    }
+
+    /// Whether the matches in the whole image speak for `pose` and for no other.
+    fn is_certain(&self, pose: &Pose, all: &[Correspondence], query: &Query<'_>) -> bool {
+        /// A pose that is turned by less, in degrees, and moved by so little that the place
+        /// shifts by less than this in the image, is the same one.
+        const SAME_POSE_DEG: f64 = 5.0;
+        /// Another pose casts doubt with this share of the inliers.
+        const RIVAL: f64 = 2.0 / 3.0;
+
+        let support = self.support(pose, all, query);
+        if support.inliers < self.config.min_matches
+            || cells(chosen(all, &support.mask), query) < self.config.min_cells
+        {
+            return false;
+        }
+        let limit = 2.0 * self.config.reprojection_threshold;
+        let rest: Vec<Correspondence> = all
+            .iter()
+            .filter(|c| {
+                Residual::new(pose, &self.lift(c, query), query.intrinsics)
+                    .is_none_or(|residual| residual.error.norm() > limit)
+            })
+            .copied()
+            .collect();
+        let needed = (support.inliers as f64 * RIVAL).ceil() as usize;
+        if rest.len() < needed.max(6) {
+            return true;
+        }
+        let share = needed as f64 / rest.len() as f64;
+        // Enough samples of four to find a pose with as many inliers as that.
+        let samples = (0.001_f64.ln() / (-share.powi(4)).ln_1p()).ceil() as usize;
+        let samples = samples.clamp(50, self.config.ransac_iterations.max(50));
+        let near =
+            SAME_POSE_DEG.to_radians().tan() * self.median_depth(pose, chosen(all, &support.mask));
+        self.sample(&rest, samples, query).is_none_or(|other| {
+            let same = rotation_error_degrees(&other, pose) < SAME_POSE_DEG
+                && translation_error(&other.inverse(), &pose.inverse()) < near;
+            same || self.support(&other, all, query).inliers < needed
+        })
+    }
+
+    /// How far the landmarks of some correspondences typically are from the camera.
+    fn median_depth<'c>(
+        &self,
+        pose: &Pose,
+        found: impl Iterator<Item = &'c Correspondence>,
+    ) -> f64 {
+        let landmarks = self.database.landmarks();
+        let mut depths: Vec<f64> = found
+            .map(|c| (pose.rotation * landmarks[c.landmark].position.coords + pose.translation).z)
+            .collect();
+        depths.sort_unstable_by(f64::total_cmp);
+        depths.get(depths.len() / 2).copied().unwrap_or(0.0)
     }
 
     /// Which correspondences agree with `pose`. A keypoint keeps only the
     /// landmark that fits it best.
     fn support(&self, pose: &Pose, all: &[Correspondence], query: &Query<'_>) -> Support {
         let mut best: Vec<Option<(f64, usize)>> = vec![None; query.keypoints.len()];
-        let (object_points, image_points) = self.points(all, query);
-        for (i, (object, image)) in object_points.iter().zip(&image_points).enumerate() {
-            let Some(projected) = project(pose, object, query.intrinsics) else {
+        for (i, c) in all.iter().enumerate() {
+            let Some(residual) = Residual::new(pose, &self.lift(c, query), query.intrinsics) else {
                 continue;
             };
-            let squared = (projected - image).norm_squared();
-            let slot = &mut best[all[i].keypoint];
+            let squared = residual.error.norm_squared();
+            let slot = &mut best[c.keypoint];
             if squared <= self.config.reprojection_threshold.powi(2)
                 && slot.is_none_or(|(other, _)| squared < other)
             {
@@ -425,29 +533,21 @@ impl<'a> Localizer<'a> {
                 let keypoint = usize::try_from(m.query_idx).ok()?;
                 let train = usize::try_from(m.train_idx).ok()?;
                 let landmark = (*image.landmarks.get(train)?)?;
-                query_keypoints.get(keypoint)?;
-                self.database.landmark(landmark)?;
-                Some(Correspondence { keypoint, landmark })
+                let seen = query_keypoints.get(keypoint)?;
+                let place = self.database.landmark(landmark)?.position;
+                let finite = seen.x.is_finite() && seen.y.is_finite();
+                (finite && place.iter().all(|v| v.is_finite()))
+                    .then_some(Correspondence { keypoint, landmark })
             })
             .collect()
     }
 
-    /// The 3D and 2D points of correspondences.
-    fn points(
-        &self,
-        correspondences: &[Correspondence],
-        query: &Query<'_>,
-    ) -> (Vec<Point3<f64>>, Vec<Point2<f64>>) {
-        let landmarks = self.database.landmarks();
-        correspondences
-            .iter()
-            .map(|c| {
-                (
-                    landmarks[c.landmark].position,
-                    query.keypoints[c.keypoint].pt(),
-                )
-            })
-            .unzip()
+    fn lift(&self, c: &Correspondence, query: &Query<'_>) -> Match {
+        Match {
+            object: self.database.landmarks()[c.landmark].position,
+            image: query.keypoints[c.keypoint].pt(),
+            spread: self.database.landmark_spread(c.landmark),
+        }
     }
 }
 
@@ -465,12 +565,55 @@ struct Correspondence {
     landmark: usize,
 }
 
+/// A pose, the correspondences it was refined on, and those that agree with it.
+struct Estimate {
+    refined: Refined,
+    correspondences: Vec<Correspondence>,
+    support: Support,
+}
+
 /// The correspondences that agree with a pose.
 struct Support {
     mask: Vec<bool>,
     inliers: usize,
     /// RMS reprojection error of the inliers, in pixels.
     rmse: f64,
+}
+
+/// All correspondences of several views. Views that share a landmark give the same one.
+fn distinct(matched: &[Vec<Correspondence>]) -> Vec<Correspondence> {
+    let mut all = matched.concat();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// The correspondences that a mask marks.
+fn chosen<'c>(
+    all: &'c [Correspondence],
+    mask: &'c [bool],
+) -> impl Iterator<Item = &'c Correspondence> {
+    all.iter().zip(mask).filter(|&(_, &ok)| ok).map(|(c, _)| c)
+}
+
+/// The number of cells of an 8 x 6 grid over the image that have a keypoint of these
+/// correspondences. Without an image size in the intrinsics the grid spans the keypoints.
+fn cells<'c>(found: impl Iterator<Item = &'c Correspondence>, query: &Query<'_>) -> usize {
+    let extent = |size: u32, of: fn(&KeyPoint) -> f64| match size {
+        0 => {
+            let places = query.keypoints.iter().map(of);
+            places.filter(|v| v.is_finite()).fold(1.0, f64::max)
+        }
+        size => f64::from(size),
+    };
+    let width = extent(query.intrinsics.width, |k| k.x);
+    let height = extent(query.intrinsics.height, |k| k.y);
+    let place = |c: &Correspondence| {
+        let k = &query.keypoints[c.keypoint];
+        let column = (8.0 * k.x / width).clamp(0.0, 7.0) as u8;
+        (column, (6.0 * k.y / height).clamp(0.0, 5.0) as u8)
+    };
+    found.map(place).collect::<HashSet<_>>().len()
 }
 
 /// Where a world point appears, or `None` behind the camera or off a finite
@@ -524,44 +667,4 @@ fn pose_is_finite(pose: &Pose) -> bool {
             .rotation_matrix()
             .iter()
             .all(|component| component.is_finite())
-}
-
-/// Re-run PnP refinement over the inliers (no-op with fewer than 6 of them).
-///
-/// The refinement is only adopted when it is finite. A non-finite refinement is
-/// not a better estimate than the pose it started from — it is the absence of
-/// one — so falling back to the RANSAC pose keeps the result usable. This is
-/// reachable on exactly-projectable data, where the minimal-sample pose is
-/// already the true one: `cv_calib3d::pnp::solve_pnp_refine` parameterises the
-/// pose by `Rotation3::scaled_axis`, which is `NaN` for a rotation matrix whose
-/// trace rounds above 3.0 (an identity rotation stored with `1 + 4.4e-16` on its
-/// diagonal is one), and it starts from that parameterisation. Measured with 20
-/// exactly-projected correspondences at scene scale 3: the RANSAC pose's trace
-/// was `3.0000000000000013`, `scaled_axis` returned `[NaN, NaN, NaN]`, and the
-/// refinement returned an all-NaN rotation which this function used to adopt
-/// verbatim — `localize` then reported `inliers: 20` with `reprojection_rmse:
-/// NaN` and a pose that is not a rotation at all. The residual there is exactly
-/// zero, so the unrefined pose already fits the inliers perfectly.
-fn refine_pose(
-    pose: Pose,
-    object_points: &[Point3<f64>],
-    image_points: &[Point2<f64>],
-    inlier_mask: &[bool],
-    intrinsics: &CameraIntrinsics,
-) -> Pose {
-    let (inlier_obj, inlier_img): (Vec<_>, Vec<_>) = object_points
-        .iter()
-        .zip(image_points.iter())
-        .zip(inlier_mask.iter())
-        .filter_map(|((obj, img), &inlier)| if inlier { Some((*obj, *img)) } else { None })
-        .unzip();
-
-    if inlier_obj.len() < 6 {
-        return pose;
-    }
-
-    match solve_pnp_refine(&pose, &inlier_obj, &inlier_img, intrinsics, None, 25) {
-        Ok(refined) if pose_is_finite(&refined) => refined,
-        _ => pose,
-    }
 }

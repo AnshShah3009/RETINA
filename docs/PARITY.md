@@ -292,7 +292,7 @@ Measured, because it bounds every claim in this report:
 **All five reference stacks are now present**, so the earlier limit no longer
 applies. What is *not* installed is `sklearn`, and VSLoc-RS has no Python reference
 at all — for that target the comparison is against **source**, at
-`/home/Phoenix/refs/visloc-rs`, recorded in `docs/VS_REFERENCE_COMPARISON.md`.
+a checkout of `visloc-rs`, recorded in `docs/VS_REFERENCE_COMPARISON.md`.
 
 `sklearn` being absent means the nearest references for point-cloud geometry remain
 `numpy` (exact arithmetic on hand-computed answers) and `scipy` (linear algebra,

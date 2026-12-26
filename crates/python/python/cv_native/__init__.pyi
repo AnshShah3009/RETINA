@@ -4,6 +4,7 @@ from . import features as features
 from . import geometry as geometry
 from . import imgproc as imgproc
 from . import io as io
+from . import localization as localization
 from . import objdetect as objdetect
 from . import optimize as optimize
 from . import photo as photo
@@ -22,6 +23,7 @@ __all__ = [
     "geometry",
     "imgproc",
     "io",
+    "localization",
     "objdetect",
     "optimize",
     "photo",
