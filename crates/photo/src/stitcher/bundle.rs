@@ -324,6 +324,48 @@ mod tests {
     }
 
     #[test]
+    fn the_gradient_is_the_slope_of_the_cost() {
+        let scan = Matrix3::new(1.02, -0.1, 300.0, 0.1, 1.02, 20.0, 0.0, 0.0, 1.0);
+        for (motion, cameras) in [
+            (
+                StitchMotion::Rotation,
+                [
+                    camera(700.0, turn(0.0, 0.1, 0.05)),
+                    camera(800.0, turn(0.3, -0.05, -0.1)),
+                ],
+            ),
+            (
+                StitchMotion::Similarity,
+                [camera(1.0, Matrix3::identity()), camera(1.0, scan)],
+            ),
+        ] {
+            let mut links = perfect_links(&cameras, motion);
+            // Small and large errors, for both parts of the robust loss.
+            for (i, (_, q)) in links[0].points.iter_mut().enumerate() {
+                q.x += [0.5, -7.0, 0.3][i % 3];
+                q.y -= [0.2, 3.0, -40.0][i % 3];
+            }
+            // The terms leave out the factor 2 of a square.
+            let gradient = 2.0 * terms(&links[0], &cameras, motion).unwrap().gradient;
+            for k in 0..8 {
+                let at = |size: f64| {
+                    let mut moved = cameras.clone();
+                    let mut step = [0.0; 4];
+                    step[k % 4] = size;
+                    moved[k / 4] = cameras[k / 4].moved(motion, step);
+                    cost(&links, &moved, motion)
+                };
+                let slope = (at(1e-6) - at(-1e-6)) / 2e-6;
+                let off = (slope - gradient[k]).abs();
+                assert!(
+                    off < 1e-5 * gradient.amax(),
+                    "{motion:?} {k}: {slope} {gradient}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn exact_matches_have_an_exact_solution() {
         let motion = StitchMotion::Rotation;
         let truth: Vec<Camera> = (0..5)

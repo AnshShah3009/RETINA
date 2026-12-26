@@ -509,6 +509,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_large_cut_costs_as_much_as_the_flow_through_it() {
+        // No cut is cheaper than any flow, so that equal ones are optimal.
+        let mut state = 5;
+        for (w, h, pulls) in [(60, 40, 1), (37, 51, 6), (1, 500, 3), (80, 80, 40)] {
+            let n = w * h;
+            let mut graph = GridCut::new(w, h);
+            for i in 0..n {
+                graph.connect(i, 0, random(&mut state, 50) as i32);
+                graph.connect(i, 2, random(&mut state, 50) as i32);
+                // Only some of the pixels are drawn to one side.
+                if random(&mut state, pulls) == 0 {
+                    graph.pull(i, random(&mut state, 401) as i32 - 200);
+                }
+            }
+            let (capacity, terminal) = (graph.capacity.clone(), graph.terminal.clone());
+            graph.solve();
+            let mut cost = 0;
+            for i in 0..n {
+                cost += if graph.is_sink(i) == (terminal[i] > 0) {
+                    terminal[i].abs()
+                } else {
+                    0
+                };
+                for direction in 0..4 {
+                    if let Some(j) = graph.neighbor(i, direction)
+                        && !graph.is_sink(i)
+                        && graph.is_sink(j)
+                    {
+                        cost += capacity[i][direction];
+                    }
+                }
+            }
+            let out = |terminal: &[i32]| terminal.iter().map(|t| (*t).max(0)).sum::<i32>();
+            assert_eq!(cost, out(&terminal) - out(&graph.terminal), "{w} x {h}");
+        }
+    }
+
     fn warped(rect: Rect, color: impl Fn(i64, i64) -> f32) -> Warped {
         let mut rgb = Vec::new();
         for y in rect.y..rect.bottom() {
@@ -547,9 +585,6 @@ mod tests {
         let images = pair();
         let seams = find_seams(&images, 1.0, SeamFinder::GraphCut);
         assert_eq!((seams.rect.x, seams.rect.w, seams.rect.h), (0, 80, 40));
-        for r in seams.labels.chunks(80) {
-            println!("{}", r.iter().map(|l| l.to_string()).collect::<String>());
-        }
         for (i, &label) in seams.labels.iter().enumerate() {
             match i % 80 {
                 x if x <= 30 => assert_eq!(label, 0, "column {x}"),

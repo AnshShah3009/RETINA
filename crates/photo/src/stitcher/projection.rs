@@ -445,6 +445,31 @@ mod tests {
     }
 
     #[test]
+    fn bounds_hold_every_pixel_close_to_a_pole() {
+        // The upper border passes a pole at a pixel or less. Where it crosses the
+        // line opposite to the view, the longitude changes a lot in one step.
+        let surface = Surface {
+            projection: Projection::Spherical,
+            scale: 60.0,
+        };
+        let whole = Rect::from_corners(-188, -94, 189, 95);
+        for n in 0..63 {
+            for pitch in [-1.19f64, -1.17, 1.18, 1.187, 1.19] {
+                let turn = Rotation3::from_axis_angle(&Vector3::y_axis(), 0.1 * f64::from(n))
+                    * Rotation3::from_axis_angle(&Vector3::x_axis(), pitch);
+                let view = placement(turn, 60.0, (64, 48));
+                let bounds = view.bounds(&surface).unwrap();
+                for (i, &v) in view.interior(&surface, &whole).iter().enumerate() {
+                    let (x, y) = ((i % whole.w) as i64 - 188, (i / whole.w) as i64 - 94);
+                    let held = (bounds.x..bounds.right()).contains(&x)
+                        && (bounds.y..bounds.bottom()).contains(&y);
+                    assert!(held || v == 0.0, "{n} {pitch}: {x}, {y} not in {bounds:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_plane_facing_the_camera_shows_the_image_itself() {
         let image = RgbImage::from_fn(21, 11, |x, y| Rgb([x as u8 * 12, y as u8 * 20, 7]));
         let view = placement(Rotation3::identity(), 50.0, (21, 11));

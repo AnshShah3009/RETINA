@@ -3,7 +3,7 @@
 
 use cv_photo::{
     Blender, Error, ExposureCompensation, FocalLength, Panorama, Projection, SeamFinder,
-    StitchMotion, Stitcher,
+    StitchAlignment, StitchCamera, StitchMotion, Stitcher,
 };
 use image::{Rgb, RgbImage};
 use nalgebra::{Matrix3, Rotation3, Vector3};
@@ -72,9 +72,13 @@ impl View {
     }
 
     fn photo(&self) -> RgbImage {
+        self.photo_of_size(SIZE.0, SIZE.1)
+    }
+
+    fn photo_of_size(&self, w: u32, h: u32) -> RgbImage {
         let rotation = self.rotation();
-        let middle = (f64::from(SIZE.0 - 1) / 2.0, f64::from(SIZE.1 - 1) / 2.0);
-        RgbImage::from_fn(SIZE.0, SIZE.1, |x, y| {
+        let middle = (f64::from(w - 1) / 2.0, f64::from(h - 1) / 2.0);
+        RgbImage::from_fn(w, h, |x, y| {
             let x = (f64::from(x) - middle.0) / self.focal;
             let y = (f64::from(y) - middle.1) / self.focal;
             let color = scene(rotation * Vector3::new(x, y, 1.0));
@@ -483,4 +487,135 @@ fn the_same_input_gives_the_same_panorama_on_any_number_of_threads() {
     let (one, three) = (run(1), run(3));
     assert_eq!(one.alignment, three.alignment);
     assert!(one.image == three.image && one.mask == three.mask);
+}
+
+#[test]
+fn images_of_any_size_and_turn_fit_together() {
+    // Width, height, focal length, yaw, pitch and roll: odd and even sizes, one
+    // on its side and one upside down.
+    let photos = [
+        (401, 299, 420.0, 0.0, 0.0, 0.0),
+        (241, 401, 500.0, 0.25, 0.05, 0.02),
+        (640, 200, 420.0, 0.5, 0.0, 1.5),
+        (300, 300, 350.0, 0.1, 0.3, 3.1),
+    ];
+    let views = photos.map(|(_, _, focal, yaw, pitch, roll)| View {
+        focal,
+        ..view(yaw, pitch, roll)
+    });
+    let images: Vec<RgbImage> = photos
+        .iter()
+        .zip(&views)
+        .map(|(&(w, h, ..), view)| view.photo_of_size(w, h))
+        .collect();
+    let panorama = Stitcher::new().stitch(&images).unwrap();
+    assert_eq!(panorama.alignment.cameras.len(), 4);
+    let (turn, focal) = errors(&panorama, &views);
+    assert!(turn < 0.05, "{turn} degrees");
+    assert!(focal < 0.003, "{focal}");
+}
+
+/// A camera of a scan whose first pixel is at (x, y).
+fn scan_at(image: usize, size: (u32, u32), x: f64, y: f64) -> StitchCamera {
+    StitchCamera {
+        image,
+        size,
+        intrinsics: Matrix3::identity(),
+        rotation: Matrix3::new(1.0, 0.0, x, 0.0, 1.0, y, 0.0, 0.0, 1.0),
+    }
+}
+
+#[test]
+fn a_thin_strip_that_only_one_image_shows_is_not_black() {
+    // The second image leaves one row and one column of the first one free.
+    let (small, large) = ((300, 200), (500, 400));
+    let images = [small, large].map(|(w, h)| RgbImage::from_pixel(w, h, Rgb([120, 60, 200])));
+    let alignment = StitchAlignment {
+        motion: StitchMotion::Similarity,
+        cameras: vec![scan_at(0, small, 0.0, 0.0), scan_at(1, large, 1.0, 1.0)],
+        rms_error: 0.0,
+    };
+    for blender in [
+        Blender::Hard,
+        Blender::Feather { radius: 20 },
+        Blender::Feather { radius: 200 },
+        // Wider than the picture, which must not take forever.
+        Blender::Feather { radius: u32::MAX },
+        Blender::MultiBand { bands: 5 },
+        Blender::MultiBand { bands: u32::MAX },
+    ] {
+        let stitcher = Stitcher {
+            blender,
+            ..Stitcher::scans()
+        };
+        let mosaic = stitcher.compose(&images, &alignment).unwrap();
+        assert_eq!(mosaic.image.dimensions(), (501, 401));
+        for (x, y, pixel) in mosaic.image.enumerate_pixels() {
+            let covered = (x < 300 && y < 200) || (x > 0 && y > 0);
+            assert_eq!(mosaic.mask.get_pixel(x, y)[0] == 255, covered);
+            let want = if covered { [120, 60, 200] } else { [0; 3] };
+            assert_eq!(pixel.0, want, "{blender:?} at {x}, {y}");
+        }
+    }
+}
+
+#[test]
+fn a_window_limits_the_pairs() {
+    let images = photos(&[
+        view(0.0, 0.0, 0.0),
+        view(2.0, 0.0, 0.0),
+        view(0.3, 0.0, 0.0),
+    ]);
+    let groups = |match_window| {
+        let stitcher = Stitcher {
+            match_window,
+            ..Stitcher::new()
+        };
+        stitcher.align_all(&images).unwrap()
+    };
+    let all = groups(None);
+    assert_eq!(all.len(), 1);
+    assert_eq!(groups(Some(2)), all);
+    assert_eq!(groups(Some(usize::MAX)), all);
+    // The images that overlap are not next to each other.
+    assert!(groups(Some(1)).is_empty());
+}
+
+#[test]
+fn settings_and_cameras_that_make_no_sense_are_errors() {
+    let images = photos(&[view(0.0, 0.0, 0.0), view(0.3, 0.0, 0.0)]);
+    for stitcher in [
+        Stitcher {
+            features: 0,
+            ..Stitcher::new()
+        },
+        Stitcher {
+            match_window: Some(0),
+            ..Stitcher::new()
+        },
+        Stitcher {
+            confidence: f64::NAN,
+            ..Stitcher::new()
+        },
+        // Less than a pixel is left of an image.
+        Stitcher {
+            seam_megapixels: 1e-9,
+            ..Stitcher::new()
+        },
+        Stitcher {
+            output_megapixels: Some(1e-9),
+            ..Stitcher::new()
+        },
+    ] {
+        let error = stitcher.stitch(&images).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)), "{error}");
+    }
+    let cameras = vec![scan_at(0, SIZE, 0.0, 0.0), scan_at(1, SIZE, f64::NAN, 0.0)];
+    let alignment = StitchAlignment {
+        motion: StitchMotion::Similarity,
+        cameras,
+        rms_error: 0.0,
+    };
+    let error = Stitcher::scans().compose(&images, &alignment).unwrap_err();
+    assert!(matches!(error, Error::InvalidInput(_)), "{error}");
 }
