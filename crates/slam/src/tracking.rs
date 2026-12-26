@@ -658,17 +658,22 @@ impl Tracker {
                 )
             },
         );
-        let mut found = [first, second, third].into_iter().flatten().peekable();
-        found.peek()?;
-        // The first of the best, whatever the threads do.
-        let best = found.fold(as_before, |best, fit| {
-            if fit.refined.score > best.refined.score {
-                fit
-            } else {
-                best
-            }
-        });
-        Some(best).filter(|fit| fit.count() >= MIN_TRACKED_INLIERS)
+        let found = [first, second, third];
+        if found.iter().all(Option::is_none) {
+            return None;
+        }
+        // A surprise can cost more than a few points are worth, so a pose without enough
+        // of them must not take part. Of equal ones the first is taken.
+        std::iter::once(as_before)
+            .chain(found.into_iter().flatten())
+            .filter(|fit| fit.count() >= MIN_TRACKED_INLIERS)
+            .reduce(|best, fit| {
+                if fit.refined.score > best.refined.score {
+                    fit
+                } else {
+                    best
+                }
+            })
     }
 
     /// Match the map points around their projection with `coarse`, and refine the pose
@@ -2295,9 +2300,36 @@ mod prediction_tests {
         }
     }
 
+    /// The camera was shaken: 40 degrees in one frame. It sees 18 points, each of which has
+    /// a twin behind the camera, so the search in the whole map cannot tell them apart.
     #[test]
-    fn a_pose_far_from_the_prediction_must_see_clearly_more() {
+    fn a_pose_with_enough_points_beats_none_however_surprising_it_is() {
+        for depth in [false, true] {
+            let truth = pose(40.0, 0.0);
+            let mut scene = Scene::new();
+            scene.add(18, &truth, 0.0);
+            for i in 0..18 {
+                let twin = scene.map.points[i]
+                    .read()
+                    .expect("point")
+                    .descriptor
+                    .clone();
+                let behind = Point3::new(0.0, 0.0, -5.0);
+                let twin = MapPoint::new(18 + i as u64, behind, twin);
+                scene.map.points.push(Arc::new(RwLock::new(twin)));
+            }
+            if !depth {
+                scene.depths.clear();
+            }
+            assert_near(&scene.track(0..18).expect("tracked").pose, &truth);
+        }
+    }
+
+    /// Without depth the motion so far does not count, and a tenth more is enough.
+    #[test]
+    fn a_pose_far_from_the_prediction_must_see_clearly_more_with_depth() {
         assert_near(&track_between(40, 44, true).pose, &pose(0.5, 0.01));
+        assert_near(&track_between(40, 44, false).pose, &pose(5.0, 0.0));
         for depth in [false, true] {
             assert_near(&track_between(40, 60, depth).pose, &pose(5.0, 0.0));
         }
