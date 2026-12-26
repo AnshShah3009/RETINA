@@ -8,11 +8,13 @@ use std::collections::HashMap;
 ///
 /// Images are added as descriptor sets and converted to TF-IDF bag-of-words
 /// vectors using the database vocabulary. [`BowDatabase::build`] constructs the
-/// inverted lists; [`BowDatabase::query`] then accumulates an inner-product
-/// score over only the images that share a word with the query.
+/// inverted lists; [`BowDatabase::query`] then accumulates the cosine similarity
+/// over only the images that share a word with the query.
 pub struct BowDatabase {
     vocabulary: Vocabulary,
     entries: Vec<(usize, BowVector)>,
+    /// Per word the images it occurs in, with its weight in the image's vector
+    /// of length 1.
     inverted: Vec<Vec<(usize, f32)>>,
     built: bool,
 }
@@ -63,9 +65,12 @@ impl BowDatabase {
     pub fn build(&mut self) {
         let mut inverted = vec![Vec::new(); self.vocabulary.k()];
         for (image_id, bow) in &self.entries {
+            let norm = bow.norm_l2();
             for &(word, weight) in &bow.entries {
-                if let Some(list) = inverted.get_mut(word as usize) {
-                    list.push((*image_id, weight));
+                if let Some(list) = inverted.get_mut(word as usize)
+                    && norm > 0.0
+                {
+                    list.push((*image_id, weight / norm));
                 }
             }
         }
@@ -95,18 +100,26 @@ impl BowDatabase {
 
     /// Query the database with `query`, returning up to `k` best matches.
     ///
-    /// Results are `(image_id, score)` pairs sorted by descending inner-product
-    /// score, with ties broken deterministically by ascending image id. Scores
-    /// accumulate only over images that share at least one word with the query,
-    /// so images with no overlap are never returned. Returns an empty vector when
-    /// the index has not been built, `k == 0`, or the query is empty.
+    /// Results are `(image_id, score)` pairs sorted by descending score, with ties
+    /// broken deterministically by ascending image id. The score is the cosine of
+    /// the angle between the two word vectors: 1 for the same shares of the same
+    /// words. The plain inner product grows with the length of an image's vector,
+    /// which is greatest for an image that repeats one word. Scores accumulate
+    /// only over images that share at least one word with the query, so images
+    /// with no overlap are never returned. Returns an empty vector when the index
+    /// has not been built, `k == 0`, or the query is empty.
     pub fn query(&self, query: &BowVector, k: usize) -> Vec<(usize, f32)> {
         if !self.built || k == 0 || query.is_empty() {
             return Vec::new();
         }
 
+        let norm = query.norm_l2();
+        if norm <= 0.0 {
+            return Vec::new();
+        }
         let mut scores: HashMap<usize, f32> = HashMap::new();
         for &(word, query_weight) in &query.entries {
+            let query_weight = query_weight / norm;
             if let Some(list) = self.inverted.get(word as usize) {
                 for &(image_id, weight) in list {
                     *scores.entry(image_id).or_insert(0.0) += query_weight * weight;
@@ -182,6 +195,27 @@ mod tests {
         for (_, query) in db.entries() {
             assert_eq!(same.query(query, IMAGES), db.query(query, IMAGES));
         }
+    }
+
+    /// A wall of bricks, one word only, has the longest vector: its inner
+    /// product with the query was 0.5 idf^2 against 0.375 idf^2 for the exact
+    /// copy. The cosines are 0.5 / sqrt(0.375) = 0.8165 and 1.
+    #[test]
+    fn an_exact_copy_outranks_an_image_of_one_repeated_word() {
+        let d = [[0x00u8; 32], [0xff; 32], [0x0f; 32], [0xf0; 32]];
+        let mut db = BowDatabase::new(Vocabulary::train(&d, 4, 5, 1));
+        let scene = [d[0], d[0], d[1], d[2]];
+        db.add(0, &scene);
+        db.add(1, &[d[0]; 4]);
+        db.build();
+        let query = BowVector::from_descriptors(db.vocabulary(), &scene);
+        let found = db.query(&query, 2);
+        assert_eq!([found[0].0, found[1].0], [0, 1], "{found:?}");
+        assert!((found[0].1 - 1.0).abs() < 1e-6, "{found:?}");
+        assert!(
+            (found[1].1 - 0.5 / 0.375f32.sqrt()).abs() < 1e-6,
+            "{found:?}"
+        );
     }
 
     #[test]
