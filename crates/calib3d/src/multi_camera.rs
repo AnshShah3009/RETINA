@@ -1,12 +1,11 @@
 use crate::calibration::{
     CameraCalibrationResult, ExtendedCalibrationOptions, FisheyeCalibrationOptions, MAX_ITERATIONS,
-    board_poses, calibrate_camera_extended, calibrate_camera_fisheye,
-    calibrate_camera_planar_with_options, fisheye_fixed_parameters,
+    board_poses, calibrate_camera_extended, calibrate_camera_fisheye, fisheye_fixed_parameters,
 };
 use crate::calibration_solver::{self, AnyEye, Fixed, Loss, Optics, Rig, Sight};
 use crate::{Lens, Result};
 use cv_core::{CameraIntrinsics, Error, LensModel, Pose};
-use nalgebra::{Matrix6, Point2, Point3};
+use nalgebra::{Matrix2, Matrix6, Point2, Point3, Vector2};
 use rayon::prelude::*;
 
 /// What is known of a camera before [`calibrate_cameras`].
@@ -43,8 +42,8 @@ pub struct RigCalibration {
     /// it; such a view was not used.
     pub board_poses: Vec<Option<Pose>>,
     /// Root mean square error of every camera, then view, in pixels. `None`
-    /// where the camera did not see the board. One that is far above the
-    /// others points to a wrongly detected board.
+    /// where the camera did not see the board or the view was not used. One
+    /// that is far above the others points to a wrongly detected board.
     pub view_errors: Vec<Vec<Option<f64>>>,
     /// Over all points of all cameras, in pixels.
     pub rms_reprojection_error: f64,
@@ -65,8 +64,8 @@ pub struct CalibratedCamera {
 /// How far the parameters of a camera may be off, to first order, if the errors
 /// of the pixels are independent and as large as those that were left.
 ///
-/// Infinite where the views do not determine a parameter, and zero for one that
-/// was fixed.
+/// Infinite where the views do not determine a parameter, whose covariances
+/// with others are then given as zero, and zero for one that was fixed.
 #[derive(Debug, Clone)]
 pub struct CameraUncertainty {
     /// Standard deviations of `fx`, `fy`, `cx` and `cy`, in pixels.
@@ -146,7 +145,11 @@ pub struct CameraUncertainty {
 ///   that are not finite or have `z != 0`, or an `outlier_scale` that is not
 ///   positive.
 /// - A camera that is not known, or that is to be refined, with fewer than
-///   three views of four points or more that do not lie on one line.
+///   three views in which it can place the board: that takes four points, and
+///   more than one of them off any line. One such view is enough for a
+///   perspective camera with
+///   [`initial`](ExtendedCalibrationOptions::initial).
+/// - No view in which a camera can place the board.
 /// - Cameras that no chain of common views links to the first one.
 pub fn calibrate_cameras(
     object_points: &[Vec<Point3<f64>>],
@@ -174,6 +177,11 @@ pub fn calibrate_cameras(
         .into_par_iter()
         .map(|view| place_board(&alone, &poses, &seen, view))
         .collect();
+    if boards.iter().all(Option::is_none) {
+        return Err(Error::InvalidInput(
+            "calibrate_cameras: no camera saw enough of any board to place it".into(),
+        ));
+    }
 
     let sights: Vec<Vec<Sight>> = (0..object_points.len())
         .filter(|&view| boards[view].is_some())
@@ -261,7 +269,7 @@ impl Seen {
             .filter(|(_, q)| q.x.is_finite() && q.y.is_finite())
             .unzip();
         Self {
-            placeable: object.len() >= 4 && !on_one_line(&object),
+            placeable: !nearly_on_one_line(&object),
             object,
             image,
         }
@@ -295,24 +303,23 @@ impl Seen {
     }
 }
 
-/// Whether points with `z = 0` lie on a line, to a thousandth of its length.
-fn on_one_line(points: &[Point3<f64>]) -> bool {
-    let n = points.len() as f64;
-    let mean = points
-        .iter()
-        .map(|p| p.coords)
-        .sum::<nalgebra::Vector3<f64>>()
-        / n;
-    let [mut xx, mut xy, mut yy] = [0.0; 3];
-    for p in points {
-        let d = p.coords - mean;
-        xx += d.x * d.x;
-        xy += d.x * d.y;
-        yy += d.y * d.y;
+/// Whether all points, or all but one, lie on a line, to a thousandth of its
+/// length. Such points with `z = 0` do not determine a homography.
+fn nearly_on_one_line(points: &[Point3<f64>]) -> bool {
+    if points.len() < 4 {
+        return true;
     }
-    let middle = 0.5 * (xx + yy);
-    let half_gap = (0.5 * (xx - yy)).hypot(xy);
-    middle - half_gap <= 1e-6 * (middle + half_gap)
+    let n = points.len() as f64;
+    let mean = points.iter().map(|p| p.coords.xy()).sum::<Vector2<f64>>() / n;
+    let from_mean = || points.iter().map(|p| p.coords.xy() - mean);
+    let spread: Matrix2<f64> = from_mean().map(|d| d * d.transpose()).sum();
+    // What is left of the spread without one point, and none for the first.
+    let without = from_mean().map(|d| spread - d * d.transpose() * (n / (n - 1.0)));
+    std::iter::once(spread).chain(without).any(|spread| {
+        let middle = 0.5 * spread.trace();
+        let half_gap = (0.5 * (spread.m11 - spread.m22)).hypot(spread.m12);
+        middle - half_gap <= 1e-6 * (middle + half_gap)
+    })
 }
 
 /// A camera before it is seen as part of the rig.
@@ -326,11 +333,21 @@ struct Alone {
 fn calibrate_alone(index: usize, camera: &RigCamera, seen: &[Seen]) -> Result<Alone> {
     let placeable = seen.iter().filter(|seen| seen.placeable);
     let views = placeable.clone().count();
-    let to_fit = !matches!(camera, RigCamera::Known { refine: false, .. });
-    if to_fit && views < 3 {
+    let least = match camera {
+        RigCamera::Known { refine: false, .. } => 0,
+        RigCamera::Perspective { options, .. }
+            if options.initial.is_some() || options.base.initial.is_some() =>
+        {
+            1
+        }
+        _ => 3,
+    };
+    if views < least {
         return Err(Error::InvalidInput(format!(
-            "calibrate_cameras: camera {index} needs 3 views of at least 4 points that are not \
-             on one line, but has {views}; calibrate it before and keep it as it is"
+            "calibrate_cameras: camera {index} needs {least} view{} of at least 4 points of which \
+             more than one is off any line, but has {views}; calibrate it before and keep it as \
+             it is",
+            if least == 1 { "" } else { "s" }
         )));
     }
     let collect = || -> (Vec<_>, Vec<_>) {
@@ -346,16 +363,8 @@ fn calibrate_alone(index: usize, camera: &RigCamera, seen: &[Seen]) -> Result<Al
             options,
         } => {
             let (object, image) = collect();
-            let fixed = options.fixed();
-            if options.rational || options.thin_prism || options.tilted {
-                let found = calibrate_camera_extended(&object, &image, *image_size, *options);
-                Ok(Alone::new(found.map_err(failed)?, fixed, seen))
-            } else {
-                let base = options.base;
-                let found =
-                    calibrate_camera_planar_with_options(&object, &image, *image_size, base);
-                Ok(Alone::new(found.map_err(failed)?, fixed, seen))
-            }
+            let found = calibrate_camera_extended(&object, &image, *image_size, *options);
+            Ok(Alone::new(found.map_err(failed)?, options.fixed(), seen))
         }
         RigCamera::Fisheye {
             image_size,

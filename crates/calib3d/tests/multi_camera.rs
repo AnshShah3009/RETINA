@@ -4,9 +4,9 @@
 //! is moved, so that only neighbours ever see it together.
 
 use cv_calib3d::{
-    ExtendedCalibrationOptions, FisheyeCalibrationOptions, Lens, RigCalibration, RigCamera,
-    calibrate_cameras, generate_chessboard_object_points, project_points_with_distortion,
-    stereo_calibrate_lens,
+    CalibratedCamera, CameraUncertainty, ExtendedCalibrationOptions, FisheyeCalibrationOptions,
+    Lens, RigCalibration, RigCamera, calibrate_cameras, generate_chessboard_object_points,
+    project_points_with_distortion, stereo_calibrate_lens,
 };
 use cv_core::{
     CameraIntrinsics, Distortion, ExtendedDistortion, FisheyeDistortion, LensModel, Pose,
@@ -327,27 +327,54 @@ fn two_cameras_are_a_stereo_pair() {
 #[test]
 fn the_uncertainty_is_the_scatter_of_the_result() {
     let scene = ring(3, 5);
+    let boards = vec![scene.board.clone(); scene.boards.len()];
+    // One corner in twenty is wrong by up to 25 times the noise.
+    let with_wrong_corners = |run| {
+        let mut random = Random::new(1000 + run);
+        let mut images = scene.noisy(0.02, run);
+        for q in images.iter_mut().flatten().flatten() {
+            if random.next() > 0.9 {
+                q.x += 0.5 * random.next();
+                q.y += 0.5 * random.next();
+            }
+        }
+        images
+    };
+    scatter(&scene, |run| {
+        scene.calibrate(&scene.noisy(0.02, run), &scene.known(true))
+    });
+    scatter(&scene, |run| {
+        let images = scene.noisy(0.02, run);
+        calibrate_cameras(&boards, &images, &scene.known(true), Some(0.03)).unwrap()
+    });
+    scatter(&scene, |run| {
+        let images = with_wrong_corners(run);
+        calibrate_cameras(&boards, &images, &scene.known(true), Some(0.05)).unwrap()
+    });
+}
+
+fn scatter(scene: &Scene, calibrate: impl Fn(u64) -> RigCalibration) {
     const RUNS: usize = 150;
-    let runs: Vec<RigCalibration> = (0..RUNS)
-        .map(|run| scene.calibrate(&scene.noisy(0.02, run as u64), &scene.known(true)))
-        .collect();
+    let runs: Vec<RigCalibration> = (0..RUNS as u64).map(calibrate).collect();
     let n = RUNS as f64;
     for camera in 0..3 {
         let truth = &scene.cameras[camera];
         let runs = || runs.iter().map(|rig| &rig.cameras[camera]);
         // Camera parameters. 150 runs give a deviation to 6 %.
-        let scatter = |value: &dyn Fn(&CameraIntrinsics, &Lens) -> f64, predicted: f64| {
+        type Value<'a> = &'a dyn Fn(&CameraIntrinsics, &Lens) -> f64;
+        let scatter = |value: Value, predicted: &dyn Fn(&CameraUncertainty) -> f64| {
             let right = value(&truth.0, &truth.1);
-            let off = |c: &cv_calib3d::CalibratedCamera| value(&c.intrinsics, &c.lens) - right;
+            let off = |c: &CalibratedCamera| value(&c.intrinsics, &c.lens) - right;
             let found = (runs().map(|c| off(c).powi(2)).sum::<f64>() / n).sqrt();
+            let predicted = runs().map(|c| predicted(&c.uncertainty)).sum::<f64>() / n;
             assert!((found / predicted - 1.0).abs() < 0.2, "{found} {predicted}");
         };
+        scatter(&|k, _| k.fx, &|u| u.intrinsics[0]);
+        scatter(&|k, _| k.fy, &|u| u.intrinsics[1]);
+        scatter(&|k, _| k.cx, &|u| u.intrinsics[2]);
+        scatter(&|k, _| k.cy, &|u| u.intrinsics[3]);
+        scatter(&|_, lens| coefficients(lens)[0], &|u| u.lens[0]);
         let first = &runs().next().unwrap().uncertainty;
-        scatter(&|k, _| k.fx, first.intrinsics[0]);
-        scatter(&|k, _| k.fy, first.intrinsics[1]);
-        scatter(&|k, _| k.cx, first.intrinsics[2]);
-        scatter(&|k, _| k.cy, first.intrinsics[3]);
-        scatter(&|_, lens| coefficients(lens)[0], first.lens[0]);
         if camera == 0 {
             assert_eq!(first.pose, Matrix6::zeros());
             assert_eq!(first.lens[4], 0.0);
@@ -355,18 +382,120 @@ fn the_uncertainty_is_the_scatter_of_the_result() {
         }
         // The squared distance in units of the covariance is that of a normal
         // variable with six dimensions: 6 on average, sqrt(12 / 150) = 0.28 off.
-        let distance = runs().map(|camera| {
-            let off = change(&scene.poses[camera_index(&scene, camera)], &camera.pose);
-            off.dot(&(camera.uncertainty.pose.try_inverse().unwrap() * off))
+        let distance = runs().map(|found| {
+            let off = change(&scene.poses[camera], &found.pose);
+            off.dot(&(found.uncertainty.pose.try_inverse().unwrap() * off))
         });
         let mean = distance.sum::<f64>() / n;
         assert!((mean - 6.0).abs() < 1.0, "{mean}");
     }
 }
 
-fn camera_index(scene: &Scene, camera: &cv_calib3d::CalibratedCamera) -> usize {
-    let near = |i: &usize| change(&scene.poses[*i], &camera.pose).norm() < 0.1;
-    (0..scene.poses.len()).find(near).unwrap()
+/// A camera whose boards are all parallel to its image, at one depth: nothing
+/// tells a longer focal length from a larger distance, nor the centre from a
+/// shift. What the other camera saw tells everything about that one but where
+/// it is from the first.
+#[test]
+fn only_what_the_views_leave_open_is_infinitely_uncertain() {
+    let scene = ring(2, 4);
+    let k = CameraIntrinsics::new(600.0, 610.0, 320.0, 240.0, 640, 480);
+    let lens = Lens::from(Distortion::none());
+    let mut boards = scene.boards.clone();
+    let mut images = scene.images.clone();
+    images[0].iter_mut().for_each(Vec::clear);
+    for i in 0..4 {
+        let x = 0.03 * f64::from(i);
+        let board = pose([0.0, 0.0, 0.1 * x], [x - 0.15, 0.05 - x, 1.0]);
+        images[0].push(project(&(k, lens), &board, &scene.board));
+        images[1].push(project(
+            &scene.cameras[1],
+            &scene.poses[1].compose(&board),
+            &scene.board,
+        ));
+        boards.push(board);
+    }
+    let mut cameras = scene.known(true);
+    cameras[0] = RigCamera::Known {
+        intrinsics: k,
+        lens,
+        refine: true,
+    };
+    let found = calibrate_cameras(&vec![scene.board.clone(); 8], &images, &cameras, None).unwrap();
+    let [first, second] = [0, 1].map(|i| &found.cameras[i].uncertainty);
+    assert_eq!(first.intrinsics, [f64::INFINITY; 4]);
+    assert!(second.intrinsics.iter().all(|&s| s < 1e-3), "{second:?}");
+    assert!(second.lens.iter().all(|&s| s < 1e-3), "{second:?}");
+    for i in 0..6 {
+        assert_eq!(second.pose[(i, i)].is_finite(), i < 3, "{second:?}");
+    }
+}
+
+/// Every option of the calibration of one camera counts in a rig, too.
+#[test]
+fn a_camera_starts_from_and_keeps_what_its_options_say() {
+    let scene = ring(2, 1);
+    // One view is enough for a camera whose options leave nothing open, here
+    // of a lens with a k4 that is not refined.
+    let c = [-0.2, 0.06, 0.001, -0.0005, 0.0, 0.01, 0.0, 0.0];
+    let lens = ExtendedDistortion::from_slice(&c).unwrap();
+    let camera = (scene.cameras[0].0, Lens::from(lens));
+    let mut images = scene.images.clone();
+    images[0][0] = project(&camera, &scene.boards[0], &scene.board);
+    let mut options = ExtendedCalibrationOptions {
+        initial: Some((camera.0, lens)),
+        fix_coefficients: [true; 14],
+        ..Default::default()
+    };
+    options.base.fix_focal_length = true;
+    options.base.fix_principal_point = Some((camera.0.cx, camera.0.cy));
+    let mut cameras = scene.known(false);
+    cameras[0] = RigCamera::Perspective {
+        image_size: (640, 480),
+        options,
+    };
+    let found = scene.calibrate(&images, &cameras);
+    assert!(found.rms_reprojection_error < 1e-6);
+    assert_eq!(
+        coefficients(&found.cameras[0].lens),
+        coefficients(&camera.1)
+    );
+    assert!(change(&scene.poses[1], &found.cameras[1].pose).norm() < 1e-6);
+
+    let scene = ring(2, 6);
+    let mut cameras = scene.unknown();
+    let RigCamera::Perspective { options, .. } = &mut cameras[0] else {
+        unreachable!("the first camera is a perspective one");
+    };
+    options.fix_coefficients[1] = true;
+    let found = scene.calibrate(&scene.images, &cameras);
+    assert_eq!(coefficients(&found.cameras[0].lens)[1], 0.0);
+    assert_eq!(found.cameras[0].uncertainty.lens[1], 0.0);
+}
+
+/// All points but one on a line fit many poses of the board, however many
+/// points there are.
+#[test]
+fn a_line_and_one_point_do_not_place_a_board() {
+    let scene = ring(3, 5);
+    let mut images = scene.images.clone();
+    let unseen = Point2::new(f64::NAN, f64::NAN);
+    // The first row, and one point of the second.
+    images[1][0][9..].fill(unseen);
+    for i in 0..2 {
+        images[i][1][9..].fill(unseen);
+    }
+    // Two points of the second row are enough.
+    images[1][2][10..].fill(unseen);
+    images[0][2].clear();
+    for cameras in [scene.unknown(), scene.known(false)] {
+        let found = scene.calibrate(&images, &cameras);
+        assert!(found.rms_reprojection_error < 1e-6);
+        for (found, pose) in found.cameras.iter().zip(&scene.poses) {
+            assert!(change(pose, &found.pose).norm() < 1e-6);
+        }
+        let placed = [0, 1, 2].map(|view| found.board_poses[view].is_some());
+        assert_eq!(placed, [true, false, true]);
+    }
 }
 
 #[test]
@@ -440,6 +569,19 @@ fn cameras_that_cannot_be_found_are_an_error() {
     );
     let error = message(&scene.images, &scene.unknown()[..3], None);
     assert!(error.contains("3 cameras"), "{error}");
+    let lines = scene.images[0][..1].iter().map(|image| {
+        let mut image = image.clone();
+        image[9..].fill(Point2::new(f64::NAN, f64::NAN));
+        image
+    });
+    let one = calibrate_cameras(
+        &boards[..1],
+        &[lines.collect()],
+        &scene.known(false)[..1],
+        None,
+    );
+    let error = one.unwrap_err().to_string();
+    assert!(error.contains("no camera saw enough"), "{error}");
     let error = message(&scene.images, &scene.unknown(), Some(0.0));
     assert!(error.contains("outlier_scale"), "{error}");
 }

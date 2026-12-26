@@ -157,8 +157,42 @@ pub(crate) struct View {
     /// Board by board, and its `J^T r`.
     pp: Matrix6<f64>,
     gp: Vector6<f64>,
-    /// `r^T r`
-    rr: f64,
+    weights: Weights,
+}
+
+/// Sums over points, from which the size of the errors follows if some of them
+/// had little weight.
+#[derive(Default)]
+struct Weights {
+    points: f64,
+    /// [`Loss::weight`] and its square.
+    first: f64,
+    second: f64,
+    /// Squared error times squared weight.
+    errors: f64,
+}
+
+impl Weights {
+    fn add(&mut self, weight: f64, [dx, dy]: [f64; 2]) {
+        self.points += 1.0;
+        self.first += weight;
+        self.second += weight * weight;
+        self.errors += weight * weight * (dx * dx + dy * dy);
+    }
+
+    /// What the inverse of the weighted normal equations must be multiplied
+    /// with to be the covariance of the result, from Huber's formula for
+    /// M-estimators (Robust Statistics, section 7.6). `excess` is the number of
+    /// residuals beyond that of parameters. For least squares this is the mean
+    /// squared residual.
+    fn variance(views: &[View], excess: f64) -> f64 {
+        let sum = |part: fn(&Self) -> f64| views.iter().map(|v| part(&v.weights)).sum::<f64>();
+        let points = sum(|w| w.points);
+        // The derivative of a weighted error by the error, averaged over both
+        // axes, is the square of the weight for both kinds of `Loss`.
+        let slope = sum(|w| w.second) / points;
+        sum(|w| w.errors) / excess * (sum(|w| w.first) / points) / (slope * slope)
+    }
 }
 
 impl View {
@@ -183,7 +217,6 @@ impl View {
             }
             self.gp[a] += board[a] * r;
         }
-        self.rr += r * r;
     }
 }
 
@@ -334,8 +367,10 @@ impl<L: LensModel> Optics for Eye<L> {
             let Some(mut pixel) = self.pixel(&pc, q, &free.parameters, free.ratio) else {
                 continue;
             };
+            let weight = loss.weight(pixel.residual);
+            out.weights.add(weight, pixel.residual);
             if matches!(loss, Loss::Cauchy(_)) {
-                pixel.scale(loss.weight(pixel.residual).sqrt());
+                pixel.scale(weight.sqrt());
             }
             // All cameras but the first see the board's pose through the rig.
             let (by_board, by_rig) = match &moved {
@@ -519,7 +554,7 @@ impl<'a> Problem<'a> {
                     blocks: Vec::with_capacity(sights.len()),
                     pp: Matrix6::zeros(),
                     gp: Vector6::zeros(),
-                    rr: 0.0,
+                    weights: Weights::default(),
                 };
                 for sight in sights {
                     let i = sight.camera;
@@ -657,20 +692,7 @@ pub(crate) fn spread<E: Optics>(
     // Residuals beyond what the parameters can absorb.
     let excess = (2 * points) as f64 - (n + 6 * sights.len()) as f64;
     let covariance = (excess > 0.0)
-        .then(|| {
-            let reduced = reduce(&views, n, 0.0)?;
-            let scale = &reduced.unit * reduced.unit.transpose();
-            let variance = views.iter().map(|view| view.rr).sum::<f64>() / excess;
-            let inverse = match n {
-                0 => reduced.matrix,
-                _ => reduced.matrix.cholesky()?.inverse(),
-            };
-            let mut covariance = inverse.component_mul(&scale) * variance;
-            for i in reduced.idle {
-                covariance[(i, i)] = f64::INFINITY;
-            }
-            Some(covariance)
-        })
+        .then(|| Some(reduce(&views, n, 0.0)?.inverse() * Weights::variance(&views, excess)))
         .flatten()
         .unwrap_or_else(|| DMatrix::from_diagonal_element(n, n, f64::INFINITY));
     let cameras = problem.free.iter().enumerate();
@@ -777,6 +799,41 @@ struct Reduced {
     boards: Vec<Eliminated>,
     /// Parameters without influence on any pixel.
     idle: Vec<usize>,
+}
+
+impl Reduced {
+    /// The inverse of the matrix without units. A parameter that takes part in
+    /// a combination of parameters without influence on any pixel gets infinity
+    /// on the diagonal and zero beside it.
+    fn inverse(self) -> DMatrix<f64> {
+        let n = self.unit.len();
+        let mut inverse = DMatrix::<f64>::zeros(n, n);
+        let mut open = vec![false; n];
+        if n > 0 {
+            // The units make rounding errors of about 1e-15.
+            let eigen = self.matrix.symmetric_eigen();
+            for (&value, vector) in eigen
+                .eigenvalues
+                .iter()
+                .zip(eigen.eigenvectors.column_iter())
+            {
+                if value > 1e-12 {
+                    inverse.ger(1.0 / value, &vector, &vector, 1.0);
+                } else {
+                    for (open, v) in open.iter_mut().zip(&vector) {
+                        *open |= v.abs() > 1e-6;
+                    }
+                }
+            }
+        }
+        inverse.component_mul_assign(&(&self.unit * self.unit.transpose()));
+        for i in (0..n).filter(|&i| open[i] || self.idle.contains(&i)) {
+            inverse.row_mut(i).fill(0.0);
+            inverse.column_mut(i).fill(0.0);
+            inverse[(i, i)] = f64::INFINITY;
+        }
+        inverse
+    }
 }
 
 /// Eliminates the boards, or `None` when the damping is too small to make a
