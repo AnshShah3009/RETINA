@@ -297,6 +297,8 @@ def test_waiting_for_a_gpu_ends_with_ctrl_c():
             import os, signal, threading, time
             from cv_native import runtime
 
+            # A shell starts its background jobs with SIGINT ignored.
+            signal.signal(signal.SIGINT, signal.default_int_handler)
             runtime.mock_init_device(0, 1000)
             runtime.reserve_device(0, 1000)
             threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
