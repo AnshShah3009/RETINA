@@ -1236,8 +1236,9 @@ fn live_indices(map: &WorldMap, births: &[u64]) -> Vec<usize> {
 ///
 /// Points that project onto the same feature are merged, and a point that
 /// still has only its creating observations (a triangulated pair; it must be
-/// seen from one more keyframe) two keyframes later is removed. RGB-D does
-/// neither. A depth point is already metric, and on the 20-frame sweep
+/// seen from one more keyframe) two keyframes later is removed, unless its depth
+/// was measured. RGB-D does neither, and comes here only with a frame that has no
+/// depth image. A depth point is already metric, and on the 20-frame sweep
 /// merging neighbours moved the camera from 2.9 cm / 0.39° to 4.8 cm / 0.65°.
 /// See [`local_map::fuse_keyframe`] and [`local_map::cull_under_observed`].
 ///

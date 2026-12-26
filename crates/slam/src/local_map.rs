@@ -1424,11 +1424,11 @@ pub(crate) fn fuse_points(
 /// A point with no observations (merged, or every observation rejected) is
 /// removed immediately. A point that still has fewer than `min_obs`
 /// observations [`CULL_MIN_AGE`] keyframes after the one it was born in is
-/// removed too. Monocular tracking passes 3: a point is born from a
-/// triangulated pair and has to be seen from one more keyframe. RGB-D does
-/// not call this. A depth point is already a metric landmark, and both
-/// merging neighbours and dropping points that lacked a second view made
-/// the 20-frame sweep drift (2.9 cm / 0.39° to about 5 cm / 0.7°).
+/// removed too, unless its depth was measured. Monocular tracking passes 3: a
+/// point is born from a triangulated pair and has to be seen from one more
+/// keyframe. A depth point is already a metric landmark, and both merging
+/// neighbours and dropping points that lacked a second view made the 20-frame
+/// sweep drift (2.9 cm / 0.39° to about 5 cm / 0.7°).
 ///
 /// Surviving points keep [`MapPoint::created_at`] and receive a new [`MapPoint::id`]
 /// equal to their new index. Keyframe slots are rewritten to match, and the
@@ -1442,7 +1442,8 @@ pub(crate) fn cull_under_observed(map: &mut WorldMap, min_obs: usize) -> usize {
     for i in 0..map.points.len() {
         let point = read_point(map, i);
         if point.observations.is_empty()
-            || (newest.saturating_sub(point.born_kf) >= CULL_MIN_AGE
+            || (point.depth_m.is_none()
+                && newest.saturating_sub(point.born_kf) >= CULL_MIN_AGE
                 && point.observations.len() < min_obs)
         {
             drop_point[i] = true;
@@ -1765,6 +1766,32 @@ mod tests {
         assert_eq!(cull_under_observed(&mut map, 3), 1);
         assert_eq!(map.points.len(), 1);
         assert_eq!(read_point(&map, 0).created_at, 1);
+        assert_links(&map);
+    }
+
+    /// One frame without a depth image makes the monocular rules run on an RGB-D map. A
+    /// point with a measured depth needs no second view, but one without any observation
+    /// is of no use either.
+    #[test]
+    fn a_point_with_a_measured_depth_stays_after_one_view() {
+        let mut map = WorldMap::new();
+        for (byte, depth, obs) in [
+            (1, Some(5.0), &[(0, 0)][..]),
+            (2, None, &[(0, 1)]),
+            (3, Some(5.0), &[]),
+        ] {
+            let i = add_born(&mut map, Point3::new(0.0, 0.0, 5.0), byte, obs);
+            write_point(&map, i).depth_m = depth;
+        }
+        let seen = [(50.0, 50.0, 1), (60.0, 50.0, 2)];
+        push_kf(&mut map, 0, &seen, &[Some(0), Some(1)]);
+        for id in 1..4 {
+            push_kf(&mut map, id, &[], &[]);
+        }
+
+        assert_eq!(cull_under_observed(&mut map, 3), 2);
+        assert_eq!(map.points.len(), 1);
+        assert_eq!(read_point(&map, 0).created_at, 0);
         assert_links(&map);
     }
 
