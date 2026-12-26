@@ -32,8 +32,8 @@ pub struct LasData {
     /// Classification codes (e.g., ground=2, vegetation=3). None if not available.
     ///
     /// 12 is an overlap point without another class. Point formats 6 and up
-    /// have a flag for it, and there it stands for "unclassified" (1) with that
-    /// flag set.
+    /// have a flag for it: "unclassified" (1) with that flag set is read as 12,
+    /// and 12 is written that way.
     pub classifications: Option<Vec<u8>>,
     /// Return numbers (1-based). None if not available.
     pub return_numbers: Option<Vec<u8>>,
@@ -86,12 +86,14 @@ pub fn read_las_with_offset<P: AsRef<Path>>(path: P) -> cv_core::Result<(LasData
     Ok((data, frame.offset()))
 }
 
-/// The class code of a point as in [`LasData::classifications`]; the `las`
-/// crate has no class 12 and turns it into "unclassified" with an overlap flag.
-fn class_code(point: &las::Point) -> u8 {
-    match point.classification {
-        las::point::Classification::Unclassified if point.is_overlap => 12,
-        class => class.into(),
+/// The class code of a point as in [`LasData::classifications`], from the code in
+/// its record. `las::Point` has no class 12: it turns the code into
+/// "unclassified", in formats 6 and up without a trace.
+fn class_code(recorded: u8, is_overlap: bool) -> u8 {
+    if recorded == 1 && is_overlap {
+        12
+    } else {
+        recorded
     }
 }
 
@@ -204,7 +206,7 @@ fn read_las_in_frame(path: &Path, frame: &mut Frame) -> cv_core::Result<LasData>
         if n == 0 {
             break;
         }
-        for point_result in batch.points() {
+        for (point_result, class) in batch.points().zip(batch.classification()) {
             let point = point_result
                 .map_err(|e| cv_core::Error::IoError(format!("Failed to read LAS point: {}", e)))?;
 
@@ -247,7 +249,7 @@ fn read_las_in_frame(path: &Path, frame: &mut Frame) -> cv_core::Result<LasData>
             }
 
             if has_classification {
-                classifications_vec.push(class_code(&point));
+                classifications_vec.push(class_code(class, point.is_overlap));
             }
 
             if has_returns {

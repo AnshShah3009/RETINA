@@ -5,6 +5,7 @@
 use cv_io::{LasData, filter_by_classification, point_cloud_to_las, read_las, write_las};
 use nalgebra::Point3;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 struct TempFile(PathBuf);
 
@@ -95,6 +96,29 @@ fn the_overlap_class_is_read() {
     assert_eq!(filter_by_classification(&data, 12).num_points, 3);
 }
 
+/// Point format 6 has an overlap flag and calls class 12 reserved, but writers
+/// converted from the old formats still store it. It must stay 12 without the
+/// flag as well; every other class keeps its code whether the flag is set or not.
+#[test]
+fn the_reserved_class_12_of_the_extended_formats_is_read() {
+    let classes = [12, 12, 1, 1, 2, 28, 64];
+    let overlap = [false, true, true, false, true, true, true];
+    let mut data = cloud(&classes);
+    data.number_of_returns = Some(vec![8; classes.len()]); // needs format 6
+    let file = TempFile::new("reserved.las");
+    write_las(&file.0, &data).unwrap();
+    let mut bytes = std::fs::read(&file.0).unwrap();
+    let points = u32::from_le_bytes(bytes[96..100].try_into().unwrap()) as usize;
+    for (i, (class, overlap)) in classes.into_iter().zip(overlap).enumerate() {
+        let record = points + 30 * i;
+        bytes[record + 15] = u8::from(overlap) << 3;
+        bytes[record + 16] = class;
+    }
+    std::fs::write(&file.0, bytes).unwrap();
+    let back = read_las(&file.0).unwrap();
+    assert_eq!(back.classifications, Some(vec![12, 12, 12, 1, 2, 28, 64]));
+}
+
 #[test]
 fn every_class_survives_a_round_trip() {
     // 0..=31 fit the five bits of the old formats.
@@ -140,6 +164,13 @@ fn a_return_number_above_fifteen_leaves_no_file() {
     assert!(!file.0.exists());
 }
 
+/// Held by the tests that measure memory or need much of it, because
+/// `cargo test` runs all tests of this file in one process.
+fn memory_to_itself() -> MutexGuard<'static, ()> {
+    static MEMORY: Mutex<()> = Mutex::new(());
+    MEMORY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Peak resident memory of this process in bytes.
 #[cfg(target_os = "linux")]
 fn peak_memory() -> u64 {
@@ -159,6 +190,7 @@ fn peak_memory() -> u64 {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_header_without_points_costs_no_memory() {
+    let _alone = memory_to_itself();
     let before = peak_memory();
     let file = TempFile::with("hostile.las", &header(1 << 14, 65535));
     assert!(read_las(&file.0).is_err());
@@ -171,6 +203,7 @@ fn a_header_without_points_costs_no_memory() {
 #[test]
 #[cfg(target_os = "linux")]
 fn an_extended_record_longer_than_the_file_costs_no_memory() {
+    let _alone = memory_to_itself();
     let file = TempFile::new("evlr.las");
     write_las(&file.0, &cloud(&[1])).unwrap();
     let mut bytes = std::fs::read(&file.0).unwrap();
@@ -205,7 +238,8 @@ fn a_count_that_overflows_is_an_error() {
 /// Records with extra bytes are read in batches that depend on their size.
 #[test]
 fn long_records_are_read_completely() {
-    let n = 40_000;
+    let _alone = memory_to_itself();
+    let n = 20_000; // 80 MB, more than one batch
     let mut bytes = header(n, 4000);
     for i in 0..n {
         bytes.extend(record(i as i32, 2));
