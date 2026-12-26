@@ -25,7 +25,7 @@
 //! ```
 
 use crate::PlotError;
-use crate::export::escape_markup;
+use crate::export::{escape_markup, is_singular};
 use crate::style::Color;
 use std::io::Write;
 
@@ -216,7 +216,7 @@ impl PointCloud3D {
 
     /// Colorize points by depth (z-coordinate)
     pub fn colorize_by_depth(&mut self) -> &mut Self {
-        let depths = || self.points.iter().map(|p| p.z).filter(|z| z.is_finite());
+        let depths = || self.drawable().map(|p| p.z);
         let min_z = depths().fold(f64::INFINITY, f64::min);
         let max_z = depths().fold(f64::NEG_INFINITY, f64::max);
         let range = max_z - min_z;
@@ -445,15 +445,23 @@ impl Plot3D {
         self.point_clouds.iter().flat_map(PointCloud3D::drawable)
     }
 
-    /// The cube around all data. One point has no size; it is shown in the
-    /// middle of a unit cube, as is a plot without any.
+    /// The cube around all data. One point has no size, nor have several that
+    /// are equal up to rounding; they are shown in the middle of a unit cube, as
+    /// is a plot without any.
     fn view_cube(&self) -> ViewCube {
         let (x0, x1, y0, y1, z0, z1) =
             bounding_box(self.drawable()).unwrap_or((0.0, 1.0, 0.0, 1.0, 0.0, 1.0));
         let span = (x1 - x0).max(y1 - y0).max(z1 - z0);
+        let largest = [x0, x1, y0, y1, z0, z1]
+            .iter()
+            .fold(0.0, |a: f64, v| a.max(v.abs()));
         ViewCube {
             center: [(x0 + x1) / 2.0, (y0 + y1) / 2.0, (z0 + z1) / 2.0],
-            half: if span > 0.0 { span / 2.0 } else { 0.5 },
+            half: if is_singular(span, largest) {
+                0.5
+            } else {
+                span / 2.0
+            },
         }
     }
 
@@ -622,10 +630,6 @@ impl Plot3D {
 
         // Fit the projection of the cube around the data into the canvas.
         let view = self.view_cube();
-        let (center_x, center_y) = {
-            let [x, y, z] = view.center;
-            self.project(x, y, z)
-        };
         let (mut half_x, mut half_y) = (0.0f64, 0.0f64);
         for corner in 0..8 {
             let [x, y, z] = std::array::from_fn(|i| if corner >> i & 1 == 0 { -1.0 } else { 1.0 });
@@ -634,11 +638,14 @@ impl Plot3D {
             half_y = half_y.max(py);
         }
         let scale = (self.width.min(self.height) * 0.4) / half_x.max(half_y) / view.half;
-        let to_canvas = |[x, y, z]: [f64; 3]| {
+        // The centre is taken off first: far from the origin, the rounding of a
+        // projected position can be larger than the cloud.
+        let to_canvas = |p: [f64; 3]| {
+            let [x, y, z] = std::array::from_fn(|i| p[i] - view.center[i]);
             let (px, py) = self.project(x, y, z);
             (
-                (px - center_x) * scale + self.width / 2.0,
-                (center_y - py) * scale + self.height / 2.0,
+                self.width / 2.0 + px * scale,
+                self.height / 2.0 - py * scale,
             )
         };
 

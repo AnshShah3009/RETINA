@@ -90,6 +90,26 @@ fn the_svg_view_follows_the_data() {
     }
 }
 
+/// Points that differ by rounding are one point, as on the axes of a 2D plot. The
+/// view used to be fitted to the last bit, which put them 150 px beside the middle.
+#[test]
+fn positions_equal_up_to_rounding_are_one_point() {
+    let ulp = |v: f64, n: u64| f64::from_bits(v.to_bits() + n);
+    for (x, z) in [(1.0, 5.0), (1e6, 126.92), (0.3, 1e9)] {
+        let svg = plot(&[[x, 0.0, z], [ulp(x, 1), 0.0, ulp(z, 1)]]).to_svg();
+        for (cx, cy) in circles(&svg) {
+            assert!((cx - 400.0).hypot(cy - 300.0) < 0.2, "{x}, {z}: {cx}, {cy}");
+        }
+    }
+    // A few more steps apart, they are drawn apart and on the canvas.
+    let svg = plot(&[[1e6, -2e6, 5e6], [1e6, -2e6, ulp(5e6, 40)]]).to_svg();
+    let ends = circles(&svg);
+    for (cx, cy) in &ends {
+        assert!((0.0..=800.0).contains(cx) && (0.0..=600.0).contains(cy));
+    }
+    assert!((ends[0].0 - ends[1].0).abs() > 100.0, "{ends:?}");
+}
+
 /// Axes and grid belong to the data too: every line ends inside the canvas.
 #[test]
 fn axes_and_grid_stay_on_the_canvas() {
@@ -195,6 +215,13 @@ fn points_without_a_position_are_left_out() {
     let mut pc = cloud(&[[0.0, 0.0, 1.0], [0.0, 0.0, f64::INFINITY], [0.0, 0.0, 3.0]]);
     pc.colorize_by_depth();
     let [near, far] = [Color::from_depth(0.0), Color::from_depth(1.0)];
+    assert_eq!(pc.points[0].color.to_hex(), near.to_hex());
+    assert_eq!(pc.points[2].color.to_hex(), far.to_hex());
+
+    // A point that is not drawn does not stretch the colours of the others.
+    let mut pc = cloud(&[[0.0, 0.0, 1.0], [f64::NAN, 0.0, 9.0], [0.0, 0.0, 3.0]]);
+    pc.points.push(cloud(&[[0.0, 0.0, 1e300]]).points.remove(0));
+    pc.colorize_by_depth();
     assert_eq!(pc.points[0].color.to_hex(), near.to_hex());
     assert_eq!(pc.points[2].color.to_hex(), far.to_hex());
 }

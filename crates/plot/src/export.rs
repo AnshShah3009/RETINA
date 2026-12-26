@@ -49,12 +49,12 @@ const TICKS: usize = 5;
 /// The longest tick label that fits left of the y axis.
 const MAX_LABEL: usize = 8;
 
-/// Whether `lo..hi` is one value as far as an axis is concerned: its ends are
-/// equal up to rounding, or both next to the smallest numbers there are. The
-/// limits are those of Matplotlib's `nonsingular`.
-fn is_singular(lo: f64, hi: f64) -> bool {
-    let largest = lo.abs().max(hi.abs());
-    hi - lo <= 1e-15 * largest || is_negligible(largest)
+/// Whether a range of length `span`, whose largest magnitude is `largest`, is
+/// one value as far as an axis is concerned: its ends are equal up to rounding,
+/// or both next to the smallest numbers there are. The limits are those of
+/// Matplotlib's `nonsingular`.
+pub(crate) fn is_singular(span: f64, largest: f64) -> bool {
+    span <= 1e-15 * largest || is_negligible(largest)
 }
 
 /// Whether a value of this magnitude is too small to divide an axis at.
@@ -165,7 +165,7 @@ impl Bounds {
         // per side, and for a singular axis the measured ±0.055·scale rule.
         let pad = |lo: f64, hi: f64| {
             let largest = lo.abs().max(hi.abs());
-            if !is_singular(lo, hi) {
+            if !is_singular(hi - lo, largest) {
                 (hi - lo) * 0.05
             } else if is_negligible(largest) {
                 0.055
@@ -899,7 +899,7 @@ fn render_colorbar(shapes: &mut Vec<Shape>, rect: Rect, heatmap: &Heatmap) {
         rect,
         pixels: heatmap.colorbar_pixels(),
     });
-    if !is_singular(lo, hi) {
+    if !is_singular(hi - lo, lo.abs().max(hi.abs())) {
         render_y_ticks(shapes, &rect, (lo, hi), rect.right(), 1.0);
     } else {
         // One value has no scale: label the bar with it.

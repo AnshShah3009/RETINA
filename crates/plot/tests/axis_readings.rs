@@ -153,6 +153,41 @@ fn labels_resolve_a_range_far_from_zero() {
     }
 }
 
+/// The same for 4000 ranges, from 1e-12 to 1e12 and down to 1e-12 of the value.
+/// The mark says where a label belongs, so the label must read as the value
+/// there, to a pixel or to the resolution of the numbers.
+#[test]
+fn every_label_reads_as_the_value_at_its_mark() {
+    let mut seed = 1u64;
+    let mut random = |lo: f64, hi: f64| {
+        // xorshift64
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        lo + (hi - lo) * (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    for _ in 0..4000 {
+        let size = 10f64.powf(random(-12.0, 12.0));
+        let lo = random(-1.0, 1.0) * size;
+        let hi = lo + size * 10f64.powf(random(-12.0, 1.0));
+        let mut fig = Figure::new("t");
+        fig.scatter(&[lo, hi], &[0.0, 1.0], "t");
+        let svg = to_svg(&fig);
+        let labels = readings(&svg, 'x');
+        let marks = elements(&svg, "line", "tick tick-x");
+        assert_eq!(labels.len(), marks.len());
+        assert!((2..=8).contains(&labels.len()), "{lo}..{hi}: {labels:?}");
+        assert!(labels.is_sorted_by(|a, b| a < b), "{lo}..{hi}: {labels:?}");
+        for (label, mark) in labels.iter().zip(marks) {
+            // 710 px show the range with 5% on each side, from x = 60.
+            let value = lo + (hi - lo) * ((num(mark, "x1") - 60.0) / 710.0 * 1.1 - 0.05);
+            let error = (label - value).abs();
+            let most = (hi - lo) * 1.1 / 710.0 + 4.0 * f64::EPSILON * lo.abs().max(hi.abs());
+            assert!(error < most, "{lo}..{hi}: {labels:?} at {mark}");
+        }
+    }
+}
+
 /// An axis whose labels fit needs no offset.
 #[test]
 fn ordinary_axes_have_no_offset() {
