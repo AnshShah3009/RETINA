@@ -73,12 +73,10 @@ impl<T: Clone> Ord for KnnEntry<T> {
     }
 }
 
+/// By index and not by `match`: neighbouring nodes split different axes, so the
+/// processor cannot guess a branch on the axis.
 fn axis_coord(p: &Point3<f32>, axis: usize) -> f32 {
-    match axis {
-        0 => p.x,
-        1 => p.y,
-        _ => p.z,
-    }
+    p.coords.as_slice()[axis]
 }
 
 fn is_finite(p: &Point3<f32>) -> bool {
