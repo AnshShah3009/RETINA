@@ -107,7 +107,10 @@ fn correlate_row(image: &[i16], stride: usize, pairs: &[i32], across: usize, out
 
 /// Time of one point of a transform, per bit of the size, relative to one pair
 /// of template pixels at [`LANES`] positions in the direct loop. Measured.
-const FOURIER_COST: f64 = 0.45;
+const FOURIER_COST: f64 = 0.35;
+/// Points in the transforms that run at the same time: 512 MiB. A single
+/// larger transform is still possible.
+const MOST_POINTS: usize = 1 << 25;
 
 /// Time of the direct loop, in pairs of template pixels at [`LANES`] positions
 /// on one thread.
@@ -162,12 +165,20 @@ impl Tiling {
         (self.across * self.down).div_ceil(2)
     }
 
+    /// Pairs transformed at the same time.
+    fn workers(&self) -> usize {
+        (MOST_POINTS / (self.width * self.height))
+            .clamp(1, rayon::current_num_threads())
+            .min(self.pairs())
+    }
+
     /// Time in the unit of [`direct_cost`]: the template forth, every pair
-    /// of tiles forth and back.
+    /// of tiles forth and back. The threads share the work within a pair too.
     fn cost(&self) -> f64 {
-        let transforms = 1 + 2 * self.pairs().div_ceil(rayon::current_num_threads());
+        let transforms = (1 + 2 * self.pairs()) as f64;
         let points = (self.width * self.height) as f64;
-        transforms as f64 * points * points.log2() * FOURIER_COST
+        let threads = rayon::current_num_threads() as f64;
+        transforms * points * points.log2() * FOURIER_COST / threads
     }
 }
 
@@ -183,12 +194,7 @@ fn transform_sizes(image: usize, template: usize) -> impl Iterator<Item = usize>
 
 fn by_fourier(image: GrayView, template: GrayView, tiling: Tiling) -> Vec<u64> {
     let plan = Plan::new(tiling.width, tiling.height);
-    let mut buffers = plan.buffers();
-    plan.load(&mut buffers.lines, template, (0, 0), |z, v| z.re = v);
-    plan.forward(&mut buffers, template.height);
-    let scale = 1.0 / (tiling.width * tiling.height) as f64;
-    let spectrum: Vec<Complex64> = buffers.columns.iter().map(|z| z.conj() * scale).collect();
-    drop(buffers);
+    let spectrum = plan.conjugate_spectrum(template);
 
     // Tiles 2k and 2k + 1 are the real and the imaginary part of pair k, and
     // stay so: the template is real.
@@ -196,26 +202,34 @@ fn by_fourier(image: GrayView, template: GrayView, tiling: Tiling) -> Vec<u64> {
         let (x, y) = (tile % tiling.across, tile / tiling.across);
         (x * tiling.columns, y * tiling.rows)
     };
-    let pairs: Vec<Vec<Complex64>> = (0..tiling.pairs())
+    let sums_of_pair = |lines: &mut [Complex64], pair: usize| -> Vec<[u64; 2]> {
+        lines.fill(Complex64::ZERO);
+        plan.load(lines, image, origin(2 * pair), |z, v| z.re = v);
+        if 2 * pair + 1 < tiling.across * tiling.down {
+            plan.load(lines, image, origin(2 * pair + 1), |z, v| z.im = v);
+        }
+        plan.correlate(lines, &spectrum, tiling.rows);
+        lines
+            .chunks(tiling.width)
+            .take(tiling.rows)
+            .flat_map(|line| &line[..tiling.columns])
+            // Rounded, and negative rounding noise is 0.
+            .map(|z| [(z.re + 0.5) as u64, (z.im + 0.5) as u64])
+            .collect()
+    };
+    // Worker k takes the pairs k, k + workers, k + 2 workers and so on.
+    let workers = tiling.workers();
+    let sums: Vec<Vec<Vec<[u64; 2]>>> = (0..workers)
         .into_par_iter()
-        .map_init(
-            || plan.buffers(),
-            |buffers, pair| {
-                buffers.lines.fill(Complex64::ZERO);
-                plan.load(&mut buffers.lines, image, origin(2 * pair), |z, v| z.re = v);
-                if 2 * pair + 1 < tiling.across * tiling.down {
-                    let second = origin(2 * pair + 1);
-                    plan.load(&mut buffers.lines, image, second, |z, v| z.im = v);
-                }
-                plan.forward(buffers, tiling.height);
-                for (z, factor) in buffers.columns.iter_mut().zip(&spectrum) {
-                    *z *= factor;
-                }
-                plan.backward(buffers, tiling.rows);
-                buffers.lines[..tiling.rows * tiling.width].to_vec()
-            },
-        )
+        .map(|worker| {
+            let mut lines = vec![Complex64::ZERO; tiling.width * tiling.height];
+            (worker..tiling.pairs())
+                .step_by(workers)
+                .map(|pair| sums_of_pair(&mut lines, pair))
+                .collect()
+        })
         .collect();
+    drop(spectrum);
 
     let columns = image.width - template.width + 1;
     let mut out = vec![0; columns * (image.height - template.height + 1)];
@@ -224,32 +238,27 @@ fn by_fourier(image: GrayView, template: GrayView, tiling: Tiling) -> Vec<u64> {
         .for_each(|(y, out)| {
             for (x, out) in out.chunks_mut(tiling.columns).enumerate() {
                 let tile = y / tiling.rows * tiling.across + x;
-                let line = &pairs[tile / 2][y % tiling.rows * tiling.width..];
-                for (out, z) in out.iter_mut().zip(line) {
-                    let v = if tile % 2 == 0 { z.re } else { z.im };
-                    // Rounded, and negative rounding noise is 0.
-                    *out = (v + 0.5) as u64;
+                let pair = &sums[tile / 2 % workers][tile / 2 / workers];
+                let line = &pair[y % tiling.rows * tiling.columns..];
+                for (out, both) in out.iter_mut().zip(line) {
+                    *out = both[tile % 2];
                 }
             }
         });
     out
 }
 
-/// Two-dimensional transforms of one size.
+/// Lines, or columns, transformed at a time.
+const BLOCK: usize = 16;
+
+/// Two-dimensional transforms of one size. The columns are copied out in
+/// blocks, so that they lie together in the cache.
 struct Plan {
     width: usize,
     height: usize,
     /// Along the lines and down the columns, forward and back.
     along: [Arc<dyn Fft<f64>>; 2],
     down: [Arc<dyn Fft<f64>>; 2],
-}
-
-struct Buffers {
-    /// `height` lines of `width` points.
-    lines: Vec<Complex64>,
-    /// The same, column after column.
-    columns: Vec<Complex64>,
-    scratch: Vec<Complex64>,
 }
 
 impl Plan {
@@ -261,16 +270,6 @@ impl Plan {
             height,
             along: both(width),
             down: both(height),
-        }
-    }
-
-    fn buffers(&self) -> Buffers {
-        let scratch = self.along.iter().chain(&self.down);
-        let scratch = scratch.map(|fft| fft.get_inplace_scratch_len()).max();
-        Buffers {
-            lines: vec![Complex64::ZERO; self.width * self.height],
-            columns: vec![Complex64::ZERO; self.width * self.height],
-            scratch: vec![Complex64::ZERO; scratch.unwrap_or(0)],
         }
     }
 
@@ -290,46 +289,88 @@ impl Plan {
         }
     }
 
-    /// Lines to columns, where only the first `filled` lines are not zero.
-    fn forward(&self, buffers: &mut Buffers, filled: usize) {
-        let (width, height) = (self.width, self.height);
-        let lines = &mut buffers.lines[..filled * width];
-        self.along[0].process_with_scratch(lines, &mut buffers.scratch);
-        buffers.columns.fill(Complex64::ZERO);
-        transpose(lines, width, &mut buffers.columns, height, filled, width);
-        self.down[0].process_with_scratch(&mut buffers.columns, &mut buffers.scratch);
+    fn transform_lines(&self, fft: &dyn Fft<f64>, lines: &mut [Complex64]) {
+        lines.par_chunks_mut(BLOCK * self.width).for_each_init(
+            || scratch(fft),
+            |scratch, lines| {
+                fft.process_with_scratch(lines, scratch);
+            },
+        );
     }
 
-    /// Columns to lines, of which only the first `wanted` are computed.
-    fn backward(&self, buffers: &mut Buffers, wanted: usize) {
-        let (width, height) = (self.width, self.height);
-        self.down[1].process_with_scratch(&mut buffers.columns, &mut buffers.scratch);
-        let lines = &mut buffers.lines[..wanted * width];
-        transpose(&buffers.columns, height, lines, width, width, wanted);
-        self.along[1].process_with_scratch(lines, &mut buffers.scratch);
+    /// The conjugate transform of a template, column after column, scaled so
+    /// that [`Plan::correlate`] needs no division.
+    fn conjugate_spectrum(&self, template: GrayView) -> Vec<Complex64> {
+        let mut lines = vec![Complex64::ZERO; self.width * template.height];
+        self.load(&mut lines, template, (0, 0), |z, v| z.re = v);
+        self.transform_lines(&*self.along[0], &mut lines);
+        let down = &*self.down[0];
+        let scale = 1.0 / (self.width * self.height) as f64;
+        let mut spectrum = vec![Complex64::ZERO; self.width * self.height];
+        spectrum
+            .par_chunks_mut(BLOCK * self.height)
+            .enumerate()
+            .for_each_init(
+                || scratch(down),
+                |scratch, (k, columns)| {
+                    for (y, line) in lines.chunks(self.width).enumerate() {
+                        let column = columns[y..].iter_mut().step_by(self.height);
+                        column.zip(&line[k * BLOCK..]).for_each(|(to, z)| *to = *z);
+                    }
+                    down.process_with_scratch(columns, scratch);
+                    columns.iter_mut().for_each(|z| *z = z.conj() * scale);
+                },
+            );
+        spectrum
+    }
+
+    /// Correlate the lines with the template of the spectrum. Only the first
+    /// `wanted` lines are computed.
+    fn correlate(&self, lines: &mut [Complex64], spectrum: &[Complex64], wanted: usize) {
+        self.transform_lines(&*self.along[0], lines);
+        // The pieces of all lines that make up each block of columns.
+        let mut blocks: Vec<Vec<&mut [Complex64]>> = Vec::new();
+        blocks.resize_with(self.width.div_ceil(BLOCK), || {
+            Vec::with_capacity(self.height)
+        });
+        for line in lines.chunks_mut(self.width) {
+            for (block, piece) in blocks.iter_mut().zip(line.chunks_mut(BLOCK)) {
+                block.push(piece);
+            }
+        }
+        let [forth, back] = [&*self.down[0], &*self.down[1]];
+        blocks
+            .into_par_iter()
+            .zip(spectrum.par_chunks(BLOCK * self.height))
+            .for_each_init(
+                || {
+                    (
+                        vec![Complex64::ZERO; BLOCK * self.height],
+                        scratch(forth),
+                        scratch(back),
+                    )
+                },
+                |(columns, scratch, scratch_back), (mut block, spectrum)| {
+                    let columns = &mut columns[..spectrum.len()];
+                    for (y, piece) in block.iter().enumerate() {
+                        let column = columns[y..].iter_mut().step_by(self.height);
+                        column.zip(&**piece).for_each(|(to, z)| *to = *z);
+                    }
+                    forth.process_with_scratch(columns, scratch);
+                    columns.iter_mut().zip(spectrum).for_each(|(z, s)| *z *= s);
+                    back.process_with_scratch(columns, scratch_back);
+                    for (y, piece) in block.iter_mut().take(wanted).enumerate() {
+                        let column = columns[y..].iter().step_by(self.height);
+                        piece.iter_mut().zip(column).for_each(|(to, z)| *to = *z);
+                    }
+                },
+            );
+        self.transform_lines(&*self.along[1], &mut lines[..wanted * self.width]);
     }
 }
 
-/// Lines moved at a time, so that they stay in the cache.
-const BLOCK: usize = 16;
-
-/// `to(y, x) = from(x, y)` for the first `rows` rows and `columns` columns of
-/// `from`. The strides are the lengths of whole rows.
-fn transpose(
-    from: &[Complex64],
-    from_stride: usize,
-    to: &mut [Complex64],
-    to_stride: usize,
-    rows: usize,
-    columns: usize,
-) {
-    for first in (0..rows).step_by(BLOCK) {
-        for x in 0..columns {
-            for y in first..(first + BLOCK).min(rows) {
-                to[x * to_stride + y] = from[y * from_stride + x];
-            }
-        }
-    }
+fn scratch(fft: &dyn Fft<f64>) -> Vec<Complex64> {
+    vec![Complex64::ZERO; fft.get_inplace_scratch_len()]
 }
 
 #[cfg(test)]
@@ -422,5 +463,38 @@ mod tests {
         let white = |count, _| vec![255; count];
         check((530, 340), (529, 338), white);
         check((140_001, 2), (140_000, 2), white);
+    }
+
+    /// With fewer threads than pairs of tiles, a thread takes several.
+    #[test]
+    fn the_number_of_threads_does_not_matter() {
+        for threads in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap().install(|| {
+                check((97, 61), (1, 1), noise);
+                check((97, 61), (33, 17), noise);
+            });
+        }
+    }
+
+    /// The third pair took 5 GB when every thread had a transform of its own.
+    #[test]
+    fn transforms_of_large_images_share_a_limited_memory() {
+        let view = |(width, height)| GrayView {
+            data: &[],
+            width,
+            height,
+        };
+        for (image, template) in [
+            ((640, 480), (64, 64)),
+            ((3840, 2160), (300, 300)),
+            ((7680, 4320), (2000, 2000)),
+            ((7680, 4320), (4000, 2000)),
+        ] {
+            let tiling = Tiling::new(view(image), view(template));
+            // Those of the workers and the one of the template.
+            let points = (tiling.workers() + 1) * tiling.width * tiling.height;
+            assert!(points * size_of::<Complex64>() <= 1 << 30, "{tiling:?}");
+        }
     }
 }
