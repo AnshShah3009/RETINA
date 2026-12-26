@@ -22,12 +22,12 @@
 //!    the markers contradict the board layout (`checkBoard`).
 //!
 //! `check_markers` additionally removes individual markers that disagree with
-//! the board homography fitted to the others before any of that runs; OpenCV
-//! has no such step (see [`CharucoParameters::check_markers`]).
+//! the markers around them before any of that runs; OpenCV has no such step
+//! (see [`CharucoParameters::check_markers`]).
 
 use crate::aruco::{
-    ArucoDetector, ArucoDictionary, DetectedMarker, RejectedCandidate, payload_distance_to_id,
-    tensor_to_gray,
+    ArucoDetector, ArucoDictionary, CornerRefineMethod, DetectedMarker, RejectedCandidate,
+    payload_distance_to_id, tensor_to_gray,
 };
 use cv_calib3d::{
     SubpixCriteria, corner_subpix_with, project_points_with_distortion, solve_dlt_homography,
@@ -36,14 +36,9 @@ use cv_calib3d::{
 use cv_core::{CameraIntrinsics, CpuTensor, Distortion, Error, Float, Pose, Result};
 use image::GrayImage;
 use nalgebra::{Matrix3, Point2, Point3, Vector3};
+use rayon::prelude::*;
+use std::collections::HashMap;
 
-/// `DetectorParameters::cornerRefinementWinSize`: the `cornerSubPix`
-/// half-window OpenCV falls back to when no adjacent marker bounds it.
-const SUBPIX_DEFAULT_HALF_WIN: usize = 5;
-/// `DetectorParameters::cornerRefinementMaxIterations`.
-const SUBPIX_MAX_ITERS: usize = 30;
-/// `DetectorParameters::cornerRefinementMinAccuracy`, in pixels.
-const SUBPIX_EPS: f64 = 0.1;
 /// `selectAndRefineChessboardCorners` keeps corners at least this far inside
 /// the image.
 const MIN_DIST_TO_BORDER: f64 = 2.0;
@@ -56,6 +51,8 @@ const REFINE_ERROR_CORRECTION_RATE: f64 = 3.0;
 /// three markers the homography fitted to the other two is exactly
 /// determined, so it absorbs an outlier and cannot tell which marker is wrong.
 const CONSISTENCY_MIN_MARKERS: usize = 4;
+/// Markers around a marker that predict where it must be.
+const CONSISTENCY_NEIGHBOURS: usize = 4;
 
 /// ChArUco board combining ArUco markers with chessboard pattern
 #[derive(Clone)]
@@ -70,11 +67,34 @@ pub struct CharucoBoard {
     pub marker_length: f64,
     /// Dictionary the embedded markers are drawn from.
     pub dictionary: ArucoDictionary,
+    /// The layout of OpenCV before 4.6 (`CharucoBoard::setLegacyPattern`),
+    /// which other generators still use: with an even `squares_y` the top-left
+    /// square is white and holds the first marker. Boards with an odd
+    /// `squares_y` are the same either way. `false` by default.
+    pub legacy_pattern: bool,
+    /// Dictionary id of every marker, row-major (the `ids` of OpenCV's
+    /// `CharucoBoard`). `None`, the default, means `0, 1, 2, ...`. The
+    /// detector reports a list of the wrong length or with repeated ids as
+    /// `Error::InvalidInput`.
+    pub marker_ids: Option<Vec<usize>>,
 }
 
 impl CharucoBoard {
     /// A board of `squares_x` x `squares_y` squares. Markers sit on the cells
     /// where `row + col` is odd, with ids assigned row-major (OpenCV layout).
+    ///
+    /// ```
+    /// use cv_objdetect::aruco::ArucoDictionary;
+    /// use cv_objdetect::charuco::CharucoBoard;
+    ///
+    /// // A board printed with OpenCV 4.5, its markers numbered from 100.
+    /// let mut board = CharucoBoard::new(5, 4, 0.04, 0.03, ArucoDictionary::Dict4x4_250);
+    /// board.legacy_pattern = true;
+    /// board.marker_ids = Some((100..110).collect());
+    /// // The first marker sits in the top-left square.
+    /// let first = board.marker_object_points()[0][0];
+    /// assert!((first.x - 0.005).abs() < 1e-12 && (first.y - 0.005).abs() < 1e-12);
+    /// ```
     pub fn new(
         squares_x: usize,
         squares_y: usize,
@@ -88,6 +108,8 @@ impl CharucoBoard {
             square_length,
             marker_length,
             dictionary,
+            legacy_pattern: false,
+            marker_ids: None,
         }
     }
 
@@ -116,16 +138,17 @@ impl CharucoBoard {
     }
 
     /// World coordinates (z=0 plane) of the four corners of every marker,
-    /// indexed by marker id, in the order top-left, top-right, bottom-right,
-    /// bottom-left (OpenCV's `Board::getObjPoints`).
+    /// in the order top-left, top-right, bottom-right, bottom-left (OpenCV's
+    /// `Board::getObjPoints`).
     ///
-    /// Marker `id` sits centred in the `id`-th cell (row-major) with
-    /// `row + col` odd, inset by `(square_length - marker_length) / 2`.
+    /// Marker `i` sits centred in the `i`-th white cell (row-major), inset by
+    /// `(square_length - marker_length) / 2`. Its id is `i`, unless
+    /// [`marker_ids`](Self::marker_ids) says otherwise.
     pub fn marker_object_points(&self) -> Vec<[Point3<f64>; 4]> {
         let l = self.square_length;
         let m = self.marker_length;
         let inset = (l - m) / 2.0;
-        marker_cells(self.squares_x, self.squares_y)
+        self.marker_cells()
             .into_iter()
             .map(|(col, row)| {
                 let x0 = col as f64 * l + inset;
@@ -139,32 +162,39 @@ impl CharucoBoard {
             })
             .collect()
     }
-}
 
-/// Cell `(col, row)` of each marker id: the cells with `row + col` odd, in
-/// row-major order.
-fn marker_cells(squares_x: usize, squares_y: usize) -> Vec<(usize, usize)> {
-    let mut cells = Vec::new();
-    for row in 0..squares_y {
-        for col in 0..squares_x {
-            if (row + col) % 2 == 1 {
-                cells.push((col, row));
-            }
-        }
+    fn marker_cells(&self) -> Vec<(usize, usize)> {
+        marker_cells(self.squares_x, self.squares_y, self.legacy_pattern)
     }
-    cells
 }
 
-/// For each chessboard corner id, the markers that touch it and the index of
-/// the marker corner lying on it (OpenCV's `getNearestMarkerIdx` /
-/// `getNearestMarkerCorners`). An interior corner meets four squares, two of
-/// them white, so each list has exactly two entries.
-fn nearest_markers(squares_x: usize, squares_y: usize) -> Vec<Vec<(usize, usize)>> {
+/// Cell `(col, row)` of each marker, row-major: the white cells, which are
+/// those with `row + col` odd, or even on a legacy board with an even number
+/// of rows (see [`CharucoBoard::legacy_pattern`]).
+pub(crate) fn marker_cells(
+    squares_x: usize,
+    squares_y: usize,
+    legacy_pattern: bool,
+) -> Vec<(usize, usize)> {
+    let parity = usize::from(!(legacy_pattern && squares_y.is_multiple_of(2)));
+    (0..squares_y)
+        .flat_map(|row| (0..squares_x).map(move |col| (col, row)))
+        .filter(|(col, row)| (row + col) % 2 == parity)
+        .collect()
+}
+
+/// For each chessboard corner id, the markers that touch it (as positions in
+/// the board's marker list) and the index of the marker corner lying on it
+/// (OpenCV's `getNearestMarkerIdx` / `getNearestMarkerCorners`). An interior
+/// corner meets four squares, two of them white, so each list has exactly two
+/// entries.
+fn nearest_markers(board: &CharucoBoard) -> Vec<Vec<(usize, usize)>> {
+    let (squares_x, squares_y) = (board.squares_x, board.squares_y);
     if squares_x < 2 || squares_y < 2 {
         return Vec::new();
     }
     let mut id_of_cell = vec![None; squares_x * squares_y];
-    for (id, &(col, row)) in marker_cells(squares_x, squares_y).iter().enumerate() {
+    for (id, &(col, row)) in board.marker_cells().iter().enumerate() {
         id_of_cell[row * squares_x + col] = Some(id);
     }
     let mut out = Vec::with_capacity((squares_x - 1) * (squares_y - 1));
@@ -236,7 +266,8 @@ pub struct CharucoParameters {
     /// 10 px of the projection (`minRepDistance`) and its payload, read in
     /// that orientation, is fewer than `maxCorrectionBits * 3` bits
     /// (`errorCorrectionRate`) from the expected code. The rescued marker's
-    /// corners are reordered to the board's orientation. Needs at least one
+    /// corners are reordered to the board's orientation, and refined when the
+    /// detector's `corner_refinement_method` is `Subpix`. Needs at least one
     /// detected marker. Only `detect` has rejected candidates to work with.
     pub try_refine_markers: bool,
     /// Check the markers against the board layout.
@@ -250,16 +281,24 @@ pub struct CharucoParameters {
     ///   board is taken to be built incorrectly and *no* corners are
     ///   returned, as OpenCV does.
     /// - **Per-marker consistency (not in OpenCV)**: before interpolation,
-    ///   the board homography is fitted to all markers but one and that
-    ///   marker's corners are predicted from it; the marker with the largest
-    ///   mean prediction error is dropped while that error exceeds half the
-    ///   smallest distance between two marker cells (`√2/2 · square_length`,
-    ///   scaled to pixels by the marker's own size), repeating on the rest.
+    ///   each marker's corners are predicted from the four detected markers
+    ///   nearest to it on the board, through a homography fitted to them. The
+    ///   marker with the largest mean prediction error is dropped while that
+    ///   error exceeds half the smallest distance between two marker cells
+    ///   (`√2/2 · square_length`, scaled to pixels by the marker's own size),
+    ///   repeating on the rest. Because the prediction is local, lens
+    ///   distortion does not make correct markers look wrong. A marker is
+    ///   dropped only if it also contradicts its neighbours without any one
+    ///   of them and the homography of all other markers, so a wrong
+    ///   neighbour does not take it along.
     ///   A misidentified marker therefore loses only its own corners instead
     ///   of corrupting its neighbours. Every copy of a repeated id is checked
     ///   on its own, so the first *consistent* copy is the one kept (without
     ///   the check, the first copy is kept). It runs on four or more markers;
-    ///   with `camera_matrix` set the corners are undistorted first.
+    ///   with `camera_matrix` set the corners are undistorted first. When
+    ///   markers are dropped and the other setting of
+    ///   [`CharucoBoard::legacy_pattern`] would keep more of them, the board
+    ///   is not the one described and no corners are returned.
     pub check_markers: bool,
 }
 
@@ -308,21 +347,36 @@ pub struct CharucoDetector {
     aruco_detector: ArucoDetector,
     /// Adjacent markers of every chessboard corner, see [`nearest_markers`].
     nearest: Vec<Vec<(usize, usize)>>,
-    /// Marker corner world coordinates, indexed by marker id.
+    /// Marker corner world coordinates, in the board's marker order.
     marker_obj: Vec<[Point3<f64>; 4]>,
+    /// Dictionary id of each board marker.
+    marker_ids: Vec<usize>,
 }
 
 impl CharucoDetector {
     /// A detector for `board` that finds markers with `detector`.
+    ///
+    /// As in OpenCV, the chessboard corners are refined with the iteration
+    /// limit and accuracy of `detector`'s
+    /// [`DetectorParameters`](crate::aruco::DetectorParameters)
+    /// (`corner_refinement_max_iterations`, `corner_refinement_min_accuracy`),
+    /// whatever its `corner_refinement_method`;
+    /// `corner_refinement_win_size` is the half-window for corners without a
+    /// detected marker next to them.
     pub fn new(board: CharucoBoard, params: CharucoParameters, detector: ArucoDetector) -> Self {
-        let nearest = nearest_markers(board.squares_x, board.squares_y);
+        let nearest = nearest_markers(&board);
         let marker_obj = board.marker_object_points();
+        let marker_ids = board
+            .marker_ids
+            .clone()
+            .unwrap_or_else(|| (0..marker_obj.len()).collect());
         Self {
             board,
             params,
             aruco_detector: detector,
             nearest,
             marker_obj,
+            marker_ids,
         }
     }
 
@@ -365,26 +419,39 @@ impl CharucoDetector {
                 self.params.min_markers
             )));
         }
+        self.aruco_detector.params.validate_corner_refinement()?;
         let camera = self.camera()?;
+        let board_index = self.board_index()?;
         if self.nearest.is_empty() {
             return Ok(CharucoCorners::empty());
         }
 
-        // Board markers only. The consistency check sees every copy of a
+        // Board markers only, from here on with their position in the board's
+        // marker list as id. The consistency check sees every copy of a
         // repeated id, so a copy read in the wrong place is removed before
         // the first remaining copy of each id is kept.
         let mut markers: Vec<DetectedMarker> = markers
             .iter()
-            .filter(|m| m.id < self.marker_obj.len())
-            .cloned()
+            .filter_map(|m| {
+                Some(DetectedMarker {
+                    id: *board_index.get(&m.id)?,
+                    corners: m.corners,
+                })
+            })
             .collect();
         if self.params.check_markers {
-            markers = self.reject_inconsistent_markers(markers, camera.as_ref());
+            let consistent = consistent_markers(&markers, &self.board, camera.as_ref());
+            if consistent.len() < markers.len()
+                && self.shows_the_other_pattern(&markers, consistent.len(), camera.as_ref())
+            {
+                return Ok(CharucoCorners::empty());
+            }
+            markers = consistent;
         }
         let mut seen = vec![false; self.marker_obj.len()];
         markers.retain(|m| !std::mem::replace(&mut seen[m.id], true));
-        if self.params.try_refine_markers && image.is_some() {
-            self.refine_markers(&mut markers, rejected);
+        if let (true, Some(image)) = (self.params.try_refine_markers, image) {
+            self.refine_markers(&mut markers, rejected, image)?;
         }
 
         let mut index_of_id = vec![None; self.marker_obj.len()];
@@ -435,6 +502,29 @@ impl CharucoDetector {
             return Ok(CharucoCorners::empty());
         }
         Ok(out)
+    }
+
+    /// Position of each marker id in the board's marker list.
+    fn board_index(&self) -> Result<HashMap<usize, usize>> {
+        let expected = self.marker_obj.len();
+        if self.marker_ids.len() != expected {
+            return Err(Error::InvalidInput(format!(
+                "charuco marker_ids: the board has {expected} markers, got {} ids",
+                self.marker_ids.len()
+            )));
+        }
+        let index: HashMap<usize, usize> = self
+            .marker_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i))
+            .collect();
+        if index.len() != expected {
+            return Err(Error::InvalidInput(
+                "charuco marker_ids: an id is repeated".into(),
+            ));
+        }
+        Ok(index)
     }
 
     /// Parse `camera_matrix` / `dist_coeffs`.
@@ -548,11 +638,12 @@ impl CharucoDetector {
     }
 
     /// `selectAndRefineChessboardCorners` with `getMaximumSubPixWindowSizes`:
-    /// `cornerSubPix(image, corner, Size(w, w), Size(), (MAX_ITER | EPS, 30,
-    /// 0.1))` with `w = int(d - 2)` clamped to `1..=10`, `d` the Euclidean
-    /// distance to the nearest corner of an adjacent detected marker;
-    /// corners without one use the default half-window of 5. `Size()` is a
-    /// zero zone of half-size 0: the window's centre pixel gets no weight.
+    /// `cornerSubPix(image, corner, Size(w, w), Size(), (MAX_ITER | EPS,
+    /// cornerRefinementMaxIterations, cornerRefinementMinAccuracy))` with
+    /// `w = int(d - 2)` clamped to `1..=10`, `d` the Euclidean distance to the
+    /// nearest corner of an adjacent detected marker; corners without one use
+    /// `cornerRefinementWinSize`. `Size()` is a zero zone of half-size 0: the
+    /// window's centre pixel gets no weight.
     ///
     /// Marker corners and `corner_subpix` both put pixel centres on integers,
     /// so the point goes in and comes out as it is. OpenCV up to 4.13 moved
@@ -566,6 +657,7 @@ impl CharucoDetector {
         markers: &[DetectedMarker],
         index_of_id: &[Option<usize>],
     ) -> Result<()> {
+        let settings = &self.aruco_detector.params;
         for (id, slot) in positions.iter_mut().enumerate() {
             let Some(p) = *slot else { continue };
             let min_dist = self.nearest[id]
@@ -577,7 +669,7 @@ impl CharucoDetector {
                 .reduce(f64::min);
             let half_win = match min_dist {
                 Some(d) => ((d - 2.0) as i64).clamp(1, 10) as usize,
-                None => SUBPIX_DEFAULT_HALF_WIN,
+                None => settings.corner_refinement_win_size,
             };
             let mut pt = [Point2::new(p[0], p[1])];
             corner_subpix_with(
@@ -586,8 +678,8 @@ impl CharucoDetector {
                 (half_win, half_win),
                 Some((0, 0)),
                 SubpixCriteria {
-                    max_iters: Some(SUBPIX_MAX_ITERS),
-                    epsilon: Some(SUBPIX_EPS),
+                    max_iters: Some(settings.corner_refinement_max_iterations),
+                    epsilon: Some(settings.corner_refinement_min_accuracy),
                 },
             )?;
             *slot = Some([pt[0].x, pt[0].y]);
@@ -630,99 +722,35 @@ impl CharucoDetector {
         true
     }
 
-    /// Drop markers that disagree with the board homography fitted to the
-    /// others (see [`CharucoParameters::check_markers`]).
-    fn reject_inconsistent_markers(
+    /// Whether the board in the image has the other marker layout (legacy or
+    /// present, see [`CharucoBoard::legacy_pattern`]): more than `kept` of the
+    /// markers are consistent with that one. Most markers of such a board are
+    /// shifted by one square, so dropping the others would leave a consistent
+    /// board with wrong corner ids.
+    fn shows_the_other_pattern(
         &self,
-        markers: Vec<DetectedMarker>,
+        markers: &[DetectedMarker],
+        kept: usize,
         camera: Option<&Camera>,
-    ) -> Vec<DetectedMarker> {
-        if markers.len() < CONSISTENCY_MIN_MARKERS {
-            return markers;
-        }
-        // Image corners, undistorted (still in pixels) when a camera is known
-        // so the board-to-image map is a homography.
-        let image_pts: Vec<[[f64; 2]; 4]> = markers
-            .iter()
-            .map(|m| {
-                let raw = m.corners.map(|(x, y)| [x, y]);
-                let Some(cam) = camera else { return raw };
-                let pts = m.corners.map(|(x, y)| Point2::new(x, y));
-                match undistort_points(&pts, &cam.intrinsics, &cam.distortion) {
-                    Ok(u) => [0, 1, 2, 3].map(|k| [u[k].x, u[k].y]),
-                    Err(_) => raw,
-                }
-            })
-            .collect();
-        let obj_pts: Vec<[[f64; 2]; 4]> = markers
-            .iter()
-            .map(|m| self.marker_obj[m.id].map(|p| [p.x, p.y]))
-            .collect();
-        // Half the smallest centre distance between two marker cells, as a
-        // fraction of the marker side.
-        let tolerance =
-            std::f64::consts::FRAC_1_SQRT_2 * self.board.square_length / self.board.marker_length;
-
-        let mut alive: Vec<usize> = (0..markers.len()).collect();
-        while alive.len() >= CONSISTENCY_MIN_MARKERS {
-            let mut worst: Option<(f64, usize)> = None;
-            for (slot, &i) in alive.iter().enumerate() {
-                let (src, dst): (Vec<[f64; 2]>, Vec<[f64; 2]>) = alive
-                    .iter()
-                    .filter(|&&j| j != i)
-                    .flat_map(|&j| obj_pts[j].into_iter().zip(image_pts[j]))
-                    .unzip();
-                let Some(h) = solve_dlt_homography(&src, &dst) else {
-                    continue;
-                };
-                let side = (0..4)
-                    .map(|k| {
-                        let (a, b) = (image_pts[i][k], image_pts[i][(k + 1) % 4]);
-                        (a[0] - b[0]).hypot(a[1] - b[1])
-                    })
-                    .sum::<f64>()
-                    / 4.0;
-                if !side.is_finite() || side <= 0.0 {
-                    continue;
-                }
-                let err = (0..4)
-                    .map(|k| match apply_homography(&h, obj_pts[i][k]) {
-                        Some(p) => (p[0] - image_pts[i][k][0]).hypot(p[1] - image_pts[i][k][1]),
-                        None => f64::INFINITY,
-                    })
-                    .sum::<f64>()
-                    / 4.0
-                    / side;
-                if worst.is_none_or(|(e, _)| err > e) {
-                    worst = Some((err, slot));
-                }
-            }
-            match worst {
-                Some((err, slot)) if err > tolerance => {
-                    alive.remove(slot);
-                }
-                _ => break,
-            }
-        }
-        let keep: Vec<bool> = {
-            let mut k = vec![false; markers.len()];
-            for &i in &alive {
-                k[i] = true;
-            }
-            k
+    ) -> bool {
+        let other = CharucoBoard {
+            legacy_pattern: !self.board.legacy_pattern,
+            ..self.board.clone()
         };
-        markers
-            .into_iter()
-            .zip(keep)
-            .filter_map(|(m, k)| k.then_some(m))
-            .collect()
+        self.board.squares_y.is_multiple_of(2)
+            && consistent_markers(markers, &other, camera).len() > kept
     }
 
     /// OpenCV's `refineDetectedMarkers` (default `RefineParameters`, no
     /// camera): rescue missing board markers from the rejected candidates.
-    fn refine_markers(&self, markers: &mut Vec<DetectedMarker>, rejected: &[RejectedCandidate]) {
+    fn refine_markers(
+        &self,
+        markers: &mut Vec<DetectedMarker>,
+        rejected: &[RejectedCandidate],
+        image: &GrayImage,
+    ) -> Result<()> {
         if markers.is_empty() || rejected.is_empty() {
-            return;
+            return Ok(());
         }
         let (src, dst): (Vec<[f64; 2]>, Vec<[f64; 2]>) = markers
             .iter()
@@ -734,7 +762,7 @@ impl CharucoDetector {
             })
             .unzip();
         let Some(h) = solve_dlt_homography(&src, &dst) else {
-            return;
+            return Ok(());
         };
         let dictionary = self.board.dictionary;
         // `maxCorrectionRecalculed`; OpenCV accepts `codeDistance < it`.
@@ -746,8 +774,8 @@ impl CharucoDetector {
             detected[m.id] = true;
         }
         let mut used = vec![false; rejected.len()];
-        let marker_count = self.marker_obj.len().min(dictionary.dict_size());
-        for (id, &is_detected) in detected.iter().enumerate().take(marker_count) {
+        let already_detected = markers.len();
+        for (id, &is_detected) in detected.iter().enumerate() {
             if is_detected {
                 continue;
             }
@@ -779,7 +807,9 @@ impl CharucoDetector {
                 if dist >= limit {
                     continue;
                 }
-                let Some(code_distance) = payload_distance_to_id(dictionary, cand.payload, id, rot)
+                let marker_id = self.marker_ids[id];
+                let Some(code_distance) =
+                    payload_distance_to_id(dictionary, cand.payload, marker_id, rot)
                 else {
                     continue;
                 };
@@ -796,7 +826,137 @@ impl CharucoDetector {
                 });
             }
         }
+        if self.aruco_detector.params.corner_refinement_method == CornerRefineMethod::Subpix {
+            self.aruco_detector
+                .refine_subpix(image, &mut markers[already_detected..])?;
+        }
+        Ok(())
     }
+}
+
+/// The markers that agree with the markers around them (see
+/// [`CharucoParameters::check_markers`]). Their ids are positions in the
+/// board's marker list.
+fn consistent_markers(
+    markers: &[DetectedMarker],
+    board: &CharucoBoard,
+    camera: Option<&Camera>,
+) -> Vec<DetectedMarker> {
+    if markers.len() < CONSISTENCY_MIN_MARKERS {
+        return markers.to_vec();
+    }
+    let marker_obj = board.marker_object_points();
+    // Image corners, undistorted (still in pixels) when a camera is known
+    // so the board-to-image map is a homography.
+    let image_pts: Vec<[[f64; 2]; 4]> = markers
+        .iter()
+        .map(|m| {
+            let raw = m.corners.map(|(x, y)| [x, y]);
+            let Some(cam) = camera else { return raw };
+            let pts = m.corners.map(|(x, y)| Point2::new(x, y));
+            match undistort_points(&pts, &cam.intrinsics, &cam.distortion) {
+                Ok(u) => [0, 1, 2, 3].map(|k| [u[k].x, u[k].y]),
+                Err(_) => raw,
+            }
+        })
+        .collect();
+    let obj_pts: Vec<[[f64; 2]; 4]> = markers
+        .iter()
+        .map(|m| marker_obj[m.id].map(|p| [p.x, p.y]))
+        .collect();
+    // Half the smallest centre distance between two marker cells, as a
+    // fraction of the marker side.
+    let tolerance = std::f64::consts::FRAC_1_SQRT_2 * board.square_length / board.marker_length;
+
+    let mut alive: Vec<usize> = (0..markers.len()).collect();
+    while alive.len() >= CONSISTENCY_MIN_MARKERS {
+        let errors: Vec<f64> = alive
+            .par_iter()
+            .map(|&i| {
+                let mut others: Vec<usize> = alive
+                    .iter()
+                    .copied()
+                    .filter(|&j| markers[j].id != markers[i].id)
+                    .collect();
+                others.sort_by(|&a, &b| {
+                    let distance = |j: usize| {
+                        let (p, q) = (obj_pts[i][0], obj_pts[j][0]);
+                        (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)
+                    };
+                    distance(a).total_cmp(&distance(b))
+                });
+                contradiction(i, &others, &obj_pts, &image_pts, tolerance)
+            })
+            .collect();
+        let worst = (0..alive.len()).fold(0, |w, k| if errors[k] > errors[w] { k } else { w });
+        if errors[worst] <= tolerance {
+            break;
+        }
+        alive.remove(worst);
+    }
+    alive.iter().map(|&i| markers[i].clone()).collect()
+}
+
+/// How far marker `i` lies from where the `others`, nearest first on the
+/// board, predict it: the mean corner error as a fraction of the marker's
+/// side. 0 when nothing can be said.
+///
+/// The prediction is the homography of the nearest few. When that contradicts
+/// the marker, the culprit may be one of them, so each is left out in turn, and
+/// the homography of all others is tried as well (far extrapolation from a few
+/// noisy markers is poor); the smallest error counts.
+fn contradiction(
+    i: usize,
+    others: &[usize],
+    obj_pts: &[[[f64; 2]; 4]],
+    image_pts: &[[[f64; 2]; 4]],
+    tolerance: f64,
+) -> f64 {
+    if others.len() + 1 < CONSISTENCY_MIN_MARKERS {
+        return 0.0;
+    }
+    let seen = &image_pts[i];
+    let side = (0..4)
+        .map(|k| {
+            let (a, b) = (seen[k], seen[(k + 1) % 4]);
+            (a[0] - b[0]).hypot(a[1] - b[1])
+        })
+        .sum::<f64>()
+        / 4.0;
+    if !side.is_finite() || side <= 0.0 {
+        return 0.0;
+    }
+    let error = |from: &mut dyn Iterator<Item = usize>| -> Option<f64> {
+        let (src, dst): (Vec<[f64; 2]>, Vec<[f64; 2]>) = from
+            .flat_map(|j| obj_pts[j].into_iter().zip(image_pts[j]))
+            .unzip();
+        let h = solve_dlt_homography(&src, &dst)?;
+        let miss = (0..4)
+            .map(|k| match apply_homography(&h, obj_pts[i][k]) {
+                Some(p) => (p[0] - seen[k][0]).hypot(p[1] - seen[k][1]),
+                None => f64::INFINITY,
+            })
+            .sum::<f64>();
+        Some(miss / 4.0 / side)
+    };
+    let near = &others[..others.len().min(CONSISTENCY_NEIGHBOURS)];
+    let mut best = error(&mut near.iter().copied());
+    let accepted = |e: Option<f64>| e.is_some_and(|e| e <= tolerance);
+    for skip in 0..=near.len() {
+        if accepted(best) {
+            break;
+        }
+        let next = match near.get(skip) {
+            Some(&left_out) => error(&mut near.iter().copied().filter(|&j| j != left_out)),
+            None if others.len() > near.len() => error(&mut others.iter().copied()),
+            None => None,
+        };
+        best = match (best, next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    best.unwrap_or(0.0)
 }
 
 /// Homography mapping a marker's four board-plane corners to its image
@@ -990,7 +1150,7 @@ mod tests {
             flip: Option<(usize, usize, usize)>,
         ) -> CpuTensor<f32> {
             const SS: usize = 3;
-            let cells = marker_cells(board.squares_x, board.squares_y);
+            let cells = board.marker_cells();
             let mut id_of_cell = vec![None; board.squares_x * board.squares_y];
             for (id, &(col, row)) in cells.iter().enumerate() {
                 id_of_cell[row * board.squares_x + col] = Some(id);
@@ -1094,10 +1254,7 @@ mod tests {
     /// mean of the adjacent marker corners lying on each chessboard corner.
     fn diagonal_average(board: &CharucoBoard, markers: &[DetectedMarker]) -> CharucoCorners {
         let mut out = CharucoCorners::empty();
-        for (id, adjacent) in nearest_markers(board.squares_x, board.squares_y)
-            .iter()
-            .enumerate()
-        {
+        for (id, adjacent) in nearest_markers(board).iter().enumerate() {
             let pts: Vec<(f64, f64)> = adjacent
                 .iter()
                 .filter_map(|&(mid, k)| markers.iter().find(|m| m.id == mid).map(|m| m.corners[k]))
@@ -1305,8 +1462,9 @@ mod tests {
                 .interpolate_corners(&markers)
                 .unwrap();
             let (_, unchecked_max) = corner_errors(&unchecked, &truth);
-            let checked_detector = detector(&board, params(true));
-            let checked = checked_detector.interpolate_corners(&markers).unwrap();
+            let checked = detector(&board, params(true))
+                .interpolate_corners(&markers)
+                .unwrap();
             let (_, checked_max) = corner_errors(&checked, &truth);
             eprintln!(
                 "misidentified marker (real 16 detected: {real_16_detected}): max corner error \
@@ -1319,10 +1477,68 @@ mod tests {
             // are lost, so min_markers = 1 keeps all of them.
             assert_eq!(checked.ids.len(), 24, "ids {:?}", checked.ids);
 
-            let kept = checked_detector.reject_inconsistent_markers(markers.clone(), None);
+            let kept = consistent_markers(&markers, &board, None);
             assert_eq!(kept.len(), markers.len() - 1);
             let sixteens: Vec<_> = kept.iter().filter(|m| m.id == 16).collect();
             assert_eq!(sixteens.len(), usize::from(real_16_detected));
+        }
+    }
+
+    /// A 14x9 board filling a 1280x720 image, seen through a wide-angle lens,
+    /// with exact marker corners. A homography of the whole board misses the
+    /// outer markers by more than the tolerance (1.0 to 1.4 marker sides
+    /// against 0.94), so six markers and with them eight corners were lost;
+    /// `cv2.aruco.CharucoDetector` 5.1 returns all 104 on such an image. The
+    /// check must still find markers that were misread.
+    #[test]
+    fn check_markers_keeps_every_marker_under_lens_distortion() {
+        let board = CharucoBoard::new(14, 9, 1.0, 0.75, ArucoDictionary::Dict5x5_250);
+        for (f, z, k1, k2) in [
+            (600.0, 7.0, -0.30, 0.09),
+            (700.0, 8.0, -0.25, 0.05),
+            (520.0, 6.2, -0.35, 0.12),
+        ] {
+            let t = Vector3::new(-7.0, -4.5, z);
+            let project = |x: f64, y: f64| {
+                let (x, y) = ((x + t.x) / t.z, (y + t.y) / t.z);
+                let (x, y) = Distortion::new(k1, k2, 0.0, 0.0, 0.0).apply(x, y);
+                (f * x + 639.5, f * y + 359.5)
+            };
+            let markers: Vec<DetectedMarker> = board
+                .marker_object_points()
+                .iter()
+                .enumerate()
+                .map(|(id, obj)| DetectedMarker {
+                    id,
+                    corners: obj.map(|p| project(p.x, p.y)),
+                })
+                .collect();
+            assert_eq!(markers.len(), 63);
+            assert!(
+                markers
+                    .iter()
+                    .flat_map(|m| m.corners)
+                    .all(|(x, y)| { (0.0..1280.0).contains(&x) && (0.0..720.0).contains(&y) })
+            );
+
+            let detector = CharucoDetector::new(
+                board.clone(),
+                CharucoParameters::default(),
+                ArucoDetector::new(board.dictionary),
+            );
+            let found = detector.interpolate_corners(&markers).unwrap();
+            assert_eq!(found.ids, (0..104).collect::<Vec<i32>>(), "f {f}");
+
+            // Misread, at the border and next to each other: two that swapped
+            // ids with a marker of the next cell, and one from far away.
+            let mut misread = markers.clone();
+            misread.swap(0, 7);
+            (misread[0].id, misread[7].id) = (0, 7);
+            misread[62].id = 30;
+            let kept = consistent_markers(&misread, &board, None);
+            let ids: Vec<usize> = kept.iter().map(|m| m.id).collect();
+            let expected: Vec<usize> = (0..62).filter(|id| ![0, 7].contains(id)).collect();
+            assert_eq!(ids, expected, "f {f}");
         }
     }
 
@@ -1410,6 +1626,45 @@ mod tests {
         assert!(max < 0.4, "refined max error {max}");
     }
 
+    /// `refineDetectedMarkers` refines the corners of a recovered marker when
+    /// the detector refines the others (`CORNER_REFINE_SUBPIX`).
+    #[test]
+    fn a_recovered_marker_is_refined_like_the_others() {
+        let mut board = test_board();
+        board.marker_length = 0.5;
+        let scene = Scene::tilted(&board, 0.0, 10.0, 11.0, Distortion::none());
+        let truth = scene.exact_markers(&board)[8].corners;
+        let image = scene.render(&board, Some((8, 1, 2)));
+        let (gray, w, h) = tensor_to_gray(&image).unwrap();
+        let gray_image = GrayImage::from_raw(w as u32, h as u32, gray.clone()).unwrap();
+
+        let error = |corner_refinement_method| {
+            let aruco = ArucoDetector::with_parameters(
+                board.dictionary,
+                crate::aruco::DetectorParameters {
+                    corner_refinement_method,
+                    ..Default::default()
+                },
+            );
+            let (mut markers, rejected) = aruco.detect_gray_with_rejected(&gray, w, h).unwrap();
+            assert!(markers.iter().all(|m| m.id != 8));
+            CharucoDetector::new(board.clone(), CharucoParameters::default(), aruco)
+                .refine_markers(&mut markers, &rejected, &gray_image)
+                .unwrap();
+            let recovered = markers.iter().find(|m| m.id == 8).unwrap();
+            (0..4)
+                .map(|k| {
+                    let (a, b) = (recovered.corners[k], truth[k]);
+                    (a.0 - b.0).hypot(a.1 - b.1)
+                })
+                .fold(0.0, f64::max)
+        };
+        let polygon = error(CornerRefineMethod::None);
+        let refined = error(CornerRefineMethod::Subpix);
+        assert!(polygon > 0.5, "polygon corners: {polygon}");
+        assert!(refined < 0.25, "refined corners: {refined}");
+    }
+
     /// `payload_distance_to_id` reads the marker in board orientation: a
     /// marker seen turned clockwise once has its top-left corner at image
     /// corner 1.
@@ -1432,6 +1687,37 @@ mod tests {
         assert_eq!(payload_distance_to_id(dict, payload, 7, 1), Some(0));
         assert_ne!(payload_distance_to_id(dict, payload, 7, 0), Some(0));
         assert_ne!(payload_distance_to_id(dict, payload, 7, 3), Some(0));
+    }
+
+    /// The refinement settings are used even without marker refinement, so
+    /// they must be valid; so must the list of marker ids.
+    #[test]
+    fn invalid_detector_and_board_settings_are_reported() {
+        let board = test_board();
+        let markers =
+            Scene::tilted(&board, 0.0, 0.0, 10.0, Distortion::none()).exact_markers(&board);
+        let run = |board: &CharucoBoard, edit: fn(&mut ArucoDetector)| {
+            let mut aruco = ArucoDetector::new(board.dictionary);
+            edit(&mut aruco);
+            CharucoDetector::new(board.clone(), CharucoParameters::default(), aruco)
+                .interpolate_corners(&markers)
+        };
+        assert!(run(&board, |_| ()).is_ok());
+        assert!(run(&board, |d| d.params.corner_refinement_win_size = 0).is_err());
+        assert!(run(&board, |d| d.params.corner_refinement_max_iterations = 0).is_err());
+        assert!(
+            run(&board, |d| d.params.corner_refinement_min_accuracy =
+                f64::NAN)
+            .is_err()
+        );
+
+        let with_ids = |ids: Vec<usize>| CharucoBoard {
+            marker_ids: Some(ids),
+            ..board.clone()
+        };
+        assert!(run(&with_ids((0..17).rev().collect()), |_| ()).is_ok());
+        assert!(run(&with_ids((0..16).collect()), |_| ()).is_err());
+        assert!(run(&with_ids(vec![3; 17]), |_| ()).is_err());
     }
 
     #[test]
