@@ -163,7 +163,11 @@ impl Executor {
     /// Only the thread that calls `fork()` goes on in the child process. The
     /// pool of the parent would take jobs there and never run one, so the child
     /// gets a pool of its own at its first job.
-    fn pool(&self) -> Arc<rayon::ThreadPool> {
+    ///
+    /// For libraries that take a pool. Jobs given to it directly do not count
+    /// in [`load`](Self::load), and a resize does not wait for them. Ask for the
+    /// pool at every use, since a resize or a fork replaces it.
+    pub fn pool(&self) -> Arc<rayon::ThreadPool> {
         self.pool_in(std::process::id())
     }
 
@@ -179,6 +183,7 @@ impl Executor {
             std::mem::forget(std::mem::replace(&mut *pool, Arc::new(fresh)));
             // The jobs that were running are those of the parent.
             self.inflight_jobs.store(0, Ordering::SeqCst);
+            self.resizing.store(false, Ordering::SeqCst);
             self.pid.store(pid, Ordering::Release);
         }
         pool.clone()
@@ -233,6 +238,8 @@ impl Executor {
     }
 
     pub fn resize(&self, new_num_threads: usize) -> Result<()> {
+        // A forked child first forgets the jobs and the resize of its parent.
+        self.pool();
         if self
             .resizing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
@@ -256,8 +263,6 @@ impl Executor {
     /// Wait until no job is running, then swap in a pool built from the changed
     /// configuration. `what` names the operation in a timeout error.
     fn rebuild_pool(&self, what: &str, change: impl FnOnce(&mut ExecutorConfig)) -> Result<()> {
-        // In a forked child this also forgets the jobs of the parent.
-        self.pool();
         let timeout = Duration::from_secs(RESIZE_TIMEOUT_SECS);
         let start = Instant::now();
         let mut sleep_duration = Duration::from_micros(100);
@@ -285,6 +290,8 @@ impl Executor {
     }
 
     pub fn set_core_affinity(&self, cores: Vec<usize>) -> Result<()> {
+        // A forked child first forgets the jobs and the resize of its parent.
+        self.pool();
         if self
             .resizing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
@@ -421,11 +428,13 @@ mod tests {
         assert!(Arc::ptr_eq(&parent, &executor.pool()));
 
         executor.inflight_jobs.store(3, Ordering::SeqCst);
+        executor.resizing.store(true, Ordering::SeqCst);
         let child_pid = std::process::id() + 1;
         let child = executor.pool_in(child_pid);
         assert!(!Arc::ptr_eq(&parent, &child));
         assert!(Arc::ptr_eq(&child, &executor.pool_in(child_pid)));
         assert_eq!(executor.load(), 0);
+        assert!(!executor.is_resizing());
         assert_eq!(child.current_num_threads(), 2);
         assert_eq!(child.install(|| 6 * 7), 42);
     }

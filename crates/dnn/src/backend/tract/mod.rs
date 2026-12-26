@@ -6,6 +6,8 @@ mod windows;
 use super::{InferenceBackend, LoadOptions, ModelSource};
 use crate::tensor::{ElementType, NamedTensor, TensorData, TensorSpec, with_data};
 use cv_core::{Error, Result};
+use cv_runtime::device_registry::DeviceId;
+use cv_runtime::executor::Executor as Workers;
 use std::sync::Arc;
 use tract_linalg::multithread::{Executor, multithread_tract_scope};
 use tract_onnx::prelude::*;
@@ -15,7 +17,26 @@ pub(crate) struct TractBackend {
     model: Arc<SimplePlan<TypedFact, Box<dyn TypedOp>>>,
     inputs: Vec<TensorSpec>,
     outputs: Vec<TensorSpec>,
-    threads: Executor,
+    threads: Threads,
+}
+
+/// Where the work of a network is done.
+enum Threads {
+    /// In whichever rayon pool `run` is called from.
+    Caller,
+    One,
+    /// They are started again in a forked process, which has none of them.
+    Own(Workers),
+}
+
+impl Threads {
+    fn executor(&self) -> Executor {
+        match self {
+            Self::Caller => Executor::RayonGlobal,
+            Self::One => Executor::SingleThread,
+            Self::Own(workers) => Executor::MultiThread(workers.pool()),
+        }
+    }
 }
 
 fn failed(what: &str) -> impl Fn(TractError) -> Error + '_ {
@@ -54,21 +75,14 @@ fn spec(name: String, fact: &TypedFact) -> Result<TensorSpec> {
 
 impl TractBackend {
     pub(crate) fn load(source: ModelSource<'_>, options: &LoadOptions) -> Result<Self> {
-        let threads = match options.threads {
-            // Whichever rayon pool `run` is called from.
-            None => Executor::RayonGlobal,
-            Some(1) => Executor::SingleThread,
-            Some(n) => {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(n)
-                    .thread_name(|i| format!("cv-dnn-{i}"))
-                    .build()
-                    .map_err(|e| {
-                        Error::RuntimeError(format!("Failed to start {n} threads: {e}"))
-                    })?;
-                Executor::MultiThread(Arc::new(pool))
-            }
-        };
+        let threads =
+            match options.threads {
+                None => Threads::Caller,
+                Some(1) => Threads::One,
+                Some(n) => Threads::Own(Workers::new(DeviceId(0), n, "cv-dnn").map_err(|e| {
+                    Error::RuntimeError(format!("Failed to start {n} threads: {e}"))
+                })?),
+            };
         let onnx = tract_onnx::onnx();
         let mut model = match source {
             ModelSource::File(path) => onnx.model_for_path(path),
@@ -164,7 +178,7 @@ impl InferenceBackend for TractBackend {
             let dims = std::mem::take(&mut state.turn_state.resolved_symbols);
             TractResult::Ok((outputs, dims))
         };
-        let (outputs, dims) = multithread_tract_scope(self.threads.clone(), forward)
+        let (outputs, dims) = multithread_tract_scope(self.threads.executor(), forward)
             .map_err(failed("Model forward pass failed"))?;
         self.outputs
             .iter()
