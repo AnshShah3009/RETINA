@@ -229,6 +229,7 @@ pub mod sobel;
 pub mod sparse;
 pub mod spatial;
 pub mod stereo;
+pub mod stereo_sgm;
 pub mod subtract;
 pub mod template_matching;
 pub mod threshold;
