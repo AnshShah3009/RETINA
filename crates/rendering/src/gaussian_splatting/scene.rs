@@ -15,7 +15,7 @@ use cv_core::{
     Result,
 };
 use cv_io::datasets::colmap;
-use nalgebra::Point3;
+use nalgebra::{Point3, Vector3};
 use rayon::prelude::*;
 
 use super::rasterize::Camera;
@@ -174,21 +174,16 @@ impl SplatScene {
     /// from their mean, as in the 3DGS reference. Learning rates and splat sizes
     /// are relative to it.
     ///
-    /// If all cameras are at one place, it is their distance from the centre of
-    /// the points.
+    /// If all cameras are at one place, as in a panorama, it is the mean distance
+    /// of the points from there.
     pub fn extent(&self) -> f32 {
-        let mean = |points: &mut dyn Iterator<Item = Point3<f32>>| {
-            let (mut sum, mut count) = (nalgebra::Vector3::zeros(), 0);
-            for p in points {
-                sum += p.coords;
-                count += 1;
-            }
-            Point3::from(sum / count.max(1) as f32)
-        };
         let centers = || self.train.iter().map(|view| view.camera.center());
-        let middle = mean(&mut centers());
+        let sum: Vector3<f32> = centers().map(|c| c.coords).sum();
+        let middle = Point3::from(sum / self.train.len().max(1) as f32);
         let radius = 1.1 * centers().map(|c| (c - middle).norm()).fold(0.0, f32::max);
-        let distance = (mean(&mut self.points.points.iter().copied()) - middle).norm();
+        let points = &self.points.points;
+        let distances: f32 = points.iter().map(|p| (p - middle).norm()).sum();
+        let distance = distances / points.len().max(1) as f32;
         if radius > 1e-6 * distance {
             radius
         } else {
@@ -260,26 +255,24 @@ impl Lens {
     /// turns back. Fitted coefficients hold only as far as the photograph
     /// reaches; beyond, the polynomial may fall and show its middle again.
     fn turning_radius(&self, farthest: f64) -> f64 {
-        const STEPS: u32 = 1000;
-        let radial = match self {
-            Self::Pinhole => return farthest,
-            Self::Perspective(lens) => {
-                let mut c = lens.coefficients();
-                c[2..4].fill(0.0);
-                Self::Perspective(ExtendedDistortion::from_coefficients(c))
-            }
-            Self::Fisheye(lens) => Self::Fisheye(*lens),
+        let folds_within = |radius: f64| match self {
+            Self::Pinhole => false,
+            Self::Perspective(lens) => lens.folds_within(radius),
+            Self::Fisheye(lens) => lens.folds_within(radius),
         };
-        let mut reached = (0.0, 0.0);
-        for step in 1..=STEPS {
-            let r = farthest * f64::from(step) / f64::from(STEPS);
-            let distorted = radial.distort(r, 0.0).0;
-            if distorted.is_nan() || distorted <= reached.1 {
-                break;
-            }
-            reached = (r, distorted);
+        if !folds_within(farthest) {
+            return farthest;
         }
-        reached.0
+        let (mut low, mut high) = (0.0, farthest);
+        for _ in 0..50 {
+            let middle = 0.5 * (low + high);
+            if folds_within(middle) {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        low
     }
 }
 
@@ -522,18 +515,42 @@ mod tests {
     fn a_folded_lens_model_is_not_followed_beyond_its_turning_point() {
         // r (1 - 0.3 r^2) grows up to r = 1 / sqrt(0.9) = 1.054 and then falls
         // back to 0: beyond that radius the model reads the middle of the
-        // photograph a second time.
+        // photograph a second time. A fisheye lens turns at that angle, which
+        // the pinhole has at tan(1.054) = 1.765.
         let [w, h] = [201u32, 41u32];
         let photo = vec![[200u8; 3]; (w * h) as usize];
+        let check = |lens: Lens, focal: f64, radius: f64| {
+            let limit = focal * radius;
+            assert!(limit > 60.0 && limit < 99.0);
+            let (_, valid) = undistort(&photo, [w, h], [focal, focal, 100.5, 20.5], &lens);
+            for x in 0..w as usize {
+                let covered = (x as f64 - 100.0).abs() < limit;
+                assert_eq!(valid[20 * w as usize + x], covered, "column {x}");
+            }
+        };
+        let turn = 1.0 / 0.9f64.sqrt();
         let mut c = [0.0; 14];
         c[0] = -0.3;
         let lens = Lens::Perspective(ExtendedDistortion::from_coefficients(c));
-        let (_, valid) = undistort(&photo, [w, h], [60.0, 60.0, 100.5, 20.5], &lens);
-        let limit = 60.0 / 0.9f64.sqrt(); // 63.2 pixels
-        for x in 0..w as usize {
-            let covered = (x as f64 - 100.0).abs() < limit;
-            assert_eq!(valid[20 * w as usize + x], covered, "column {x}");
-        }
+        check(lens, 60.0, turn);
+        let lens = Lens::Fisheye(FisheyeDistortion::new(-0.3, 0.0, 0.0, 0.0));
+        check(lens, 50.0, turn.tan());
+    }
+
+    #[test]
+    fn a_panorama_is_as_large_as_the_room_around_it() {
+        // Two photographs from the middle of a room with walls 3 away, whose
+        // points have their mean at the cameras.
+        let camera = Camera::from(CameraIntrinsicsF32::new(4.0, 4.0, 1.0, 1.0, 2, 2));
+        let view = View::new("view", camera, vec![[0; 3]; 4]).unwrap();
+        let walls = [Vector3::x(), Vector3::y(), Vector3::z()].map(|w| 3.0f32 * w);
+        let points = walls.map(|w| [Point3::from(w), Point3::from(-w)]);
+        let scene = SplatScene {
+            train: vec![view.clone(), view],
+            test: Vec::new(),
+            points: PointCloud::new(points.concat()),
+        };
+        assert!((scene.extent() - 3.0).abs() < 1e-6);
     }
 
     #[test]
