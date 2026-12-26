@@ -1,7 +1,7 @@
 # Performance notes
 
 Measured numbers, the machine they were taken on, and what they rule out. All
-figures are from `/home/Phoenix/RUST/RETINA` on this workstation (24 cores, RTX
+figures are from one workstation (24 cores, RTX
 5070 Ti + AMD Radeon 890M, wgpu 28 over Vulkan), on TUM RGB-D 640x480 frames.
 
 Reproduce with the commands in each section.

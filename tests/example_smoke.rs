@@ -244,7 +244,6 @@ fn dataset_dir() -> Option<String> {
     for candidate in [
         "datasets/rgbd_dataset_freiburg1_xyz",
         "../datasets/rgbd_dataset_freiburg1_xyz",
-        "/home/Phoenix/RUST/datasets/rgbd_dataset_freiburg1_xyz",
     ] {
         if std::path::Path::new(candidate).is_dir() {
             return Some(candidate.to_string());

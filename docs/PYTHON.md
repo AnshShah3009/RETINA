@@ -13,15 +13,18 @@ python -c "import cv_native; print(cv_native.__version__)"
 |---|---|
 | `imgproc` | filters, edges, morphology, resize and warps, thresholds, histograms, contours, Hough lines and circles |
 | `features` | FAST, Harris, Shi-Tomasi, ORB, SIFT, AKAZE, BRIEF, LBD; matching |
-| `geometry` | `PointCloud`, `TriangleMesh`, `KDTree`, `TSDFVolume`; normals, registration, reconstruction |
-| `calib` | chessboards, camera and fisheye calibration, undistortion, PnP, homography, epipolar geometry, triangulation |
+| `geometry` | `PointCloud`, `TriangleMesh`, `KDTree`, `TSDFVolume`; normals, registration, segmentation, reconstruction |
+| `objdetect` | ArUco and AprilTag markers, ChArUco boards, QR codes |
+| `calib` | chessboards, camera and fisheye calibration, undistortion, PnP, camera rigs, hand-eye calibration, homography, epipolar geometry, triangulation |
 | `stereo` | calibration and rectification of two cameras, disparity maps, points from disparities |
 | `slam` | RGB-D, stereo and monocular SLAM |
 | `sfm` | structure from motion: cameras and points from the features of a series of images |
-| `optimize` | factor graphs, iSAM2, Nelder-Mead, conjugate gradients |
+| `localization` | the pose of a new image in a map of images |
+| `optimize` | factor graphs, iSAM2, IMU preintegration, Nelder-Mead, conjugate gradients |
 | `signal` | Fourier transform, Welch, Butterworth, peaks |
-| `photo` | inpainting, denoising, tone mapping |
+| `photo` | panoramas, inpainting, denoising, tone mapping |
 | `video` | GIF files, image sequences and, with the `ffmpeg` program installed, other video files |
+| `io` | point clouds, meshes, LAS, Gaussian splats, COLMAP models, TUM, EuRoC and KITTI data |
 | `dnn` | ONNX networks |
 | `runtime` | device choice and shared GPU memory |
 
