@@ -379,6 +379,12 @@ through the entries marked **Breaking** before an update.
 
 ### Changed
 
+- `cv-calib3d`: `solve_pnp_ransac` and `solve_pnp_ransac_lens` stop once a better pose
+  is unlikely. `max_iters` is now an upper limit. `estimate_two_view_geometry` gives up
+  unrelated points early.
+- `cv-sfm` places the last one or two missing views with wider limits, so that a view
+  distorted by a rolling shutter in a fast turn can still be registered.
+  `MapperConfig::pnp_ransac_iters` is an upper limit too.
 - **Breaking:** `poly_n` of `cv_video::Farneback` is how far the neighbourhood of a
   polynomial reaches in every direction, as in OpenCV and in the GPU version; it was
   the side of that neighbourhood. `poly_sigma` must be at least 0.2. Levels with a side
@@ -886,6 +892,9 @@ through the entries marked **Breaking** before an update.
 
 ### Fixed
 
+- `cv-sfm` notices when a map is folded at a fast turn. If two parts of a map are linked
+  only by image pairs that contradict it, it keeps the larger part, builds the rest from
+  another seed, and joins the two or returns them as separate maps.
 - `cv_video::LucasKanade` lost large motions within 40 pixels of the border and every
   point at the border itself.
 - `cv_video::KcfTracker` did not follow its object: the box stayed up to 88 pixels behind.
@@ -1548,6 +1557,11 @@ through the entries marked **Breaking** before an update.
 
 ### Performance
 
+- `cv-sfm` needs 1.7 to 3.6 times less processor time for a map, with about the same
+  errors on TUM fr1/xyz, fr1/desk and fr3/office. On fr1/room the mean error over 48
+  maps fell from 6.5 to 5.6 cm, and 1 of them instead of 8 is worse than 10 cm.
+- `cv-features`: brute-force matching of SIFT descriptors is about 7 times faster for
+  2000 descriptors and more, with identical distances.
 - `cv_video::Farneback` takes 45 ms for 640x480 on four threads instead of 6 seconds;
   OpenCV takes 63 ms.
 - `cv_video::LucasKanade` takes 6.5 ms for 4,800 points on 640x480 on four threads
