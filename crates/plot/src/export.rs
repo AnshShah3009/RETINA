@@ -9,8 +9,8 @@
 use crate::chart::{Figure, PlotType, Series, SubPlot};
 use crate::colormap::Heatmap;
 use crate::scene::{
-    AXIS, Anchor, GRID, LABEL, LEGEND, LineClass, PANEL_TITLE, Paint, Rect, Scene, Shape, Stroke,
-    TICK_X, TICK_X_LABEL, TICK_Y, TICK_Y_LABEL, TITLE, TextClass,
+    AXIS, Anchor, GRID, LABEL, LEGEND, LineClass, OFFSET_X, OFFSET_Y, PANEL_TITLE, Paint, Rect,
+    Scene, Shape, Stroke, TICK_X, TICK_X_LABEL, TICK_Y, TICK_Y_LABEL, TITLE, TextClass,
 };
 use crate::style::COLORS;
 use std::fs::File;
@@ -40,10 +40,29 @@ const COLORBAR_GAP: f64 = 0.03;
 /// Half the length of an error bar's end cap, in pixels.
 const CAP: f64 = 3.0;
 
-/// Padded data range of one panel.
 /// Matplotlib's default `bar` width, in data units.
 const BAR_WIDTH: f64 = 0.8;
 
+/// Ticks an axis aims for.
+const TICKS: usize = 5;
+
+/// The longest tick label that fits left of the y axis.
+const MAX_LABEL: usize = 8;
+
+/// Whether `lo..hi` is one value as far as an axis is concerned: its ends are
+/// equal up to rounding, or both next to the smallest numbers there are. The
+/// limits are those of Matplotlib's `nonsingular`.
+fn is_singular(lo: f64, hi: f64) -> bool {
+    let largest = lo.abs().max(hi.abs());
+    hi - lo <= 1e-15 * largest || is_negligible(largest)
+}
+
+/// Whether a value of this magnitude is too small to divide an axis at.
+fn is_negligible(magnitude: f64) -> bool {
+    magnitude < 1e21 * f64::MIN_POSITIVE
+}
+
+/// Padded data range of one panel.
 #[derive(Debug, Clone, Copy)]
 struct Bounds {
     min_x: f64,
@@ -145,12 +164,13 @@ impl Bounds {
         // Matplotlib-compatible margins (see the doc above): 5% of the span
         // per side, and for a singular axis the measured ±0.055·scale rule.
         let pad = |lo: f64, hi: f64| {
-            let span = hi - lo;
-            if span > 0.0 {
-                span * 0.05
+            let largest = lo.abs().max(hi.abs());
+            if !is_singular(lo, hi) {
+                (hi - lo) * 0.05
+            } else if is_negligible(largest) {
+                0.055
             } else {
-                let scale = if lo != 0.0 { lo.abs() } else { 1.0 };
-                scale * 0.055
+                largest * 0.055
             }
         };
         let x_pad = pad(min_x, max_x);
@@ -210,13 +230,19 @@ impl Bounds {
 /// multi-subplot figure is split into the grid shape `subplot()` recorded (or a
 /// single row when the panels were pushed by hand), and each panel is inset
 /// inside its cell.
+///
+/// The margins take at most 85% of the figure, so that no size gives a panel
+/// without area, which would draw the data mirrored.
 fn panel_rects(figure: &Figure) -> Vec<Rect> {
     let n = figure.subplots.len().max(1);
+    let shrink = |margins: f64, size: f64| (0.85 * size / margins).min(1.0);
+    let across = shrink(MARGIN_LEFT + MARGIN_RIGHT, figure.width);
+    let down = shrink(MARGIN_TOP + MARGIN_BOTTOM, figure.height);
     let interior = Rect {
-        x: MARGIN_LEFT,
-        y: MARGIN_TOP,
-        w: figure.width - MARGIN_LEFT - MARGIN_RIGHT,
-        h: figure.height - MARGIN_TOP - MARGIN_BOTTOM,
+        x: across * MARGIN_LEFT,
+        y: down * MARGIN_TOP,
+        w: figure.width - across * (MARGIN_LEFT + MARGIN_RIGHT),
+        h: figure.height - down * (MARGIN_TOP + MARGIN_BOTTOM),
     };
     if n == 1 {
         return vec![interior];
@@ -413,32 +439,72 @@ fn nice_ticks(lo: f64, hi: f64, count: usize) -> Vec<f64> {
         .find(|s| *s >= raw - 1e-12 * raw)
         .unwrap_or(10.0 * base);
 
-    let mut out = Vec::new();
-    let first = (lo / step).floor() * step;
-    // A guard rather than a `while` on a possibly non-advancing step.
-    let max_ticks = 512;
-    let mut v = first;
-    while v <= hi + step * 1e-9 && out.len() < max_ticks {
-        // Re-round to kill the accumulated error of repeated addition, so a tick
-        // lands exactly on the grid instead of 1e-13 off it.
-        let snapped = (v / step).round() * step;
-        if snapped >= lo - step * 1e-9 && snapped <= hi + step * 1e-9 {
-            out.push(snapped);
-        }
-        v += step;
-        if !v.is_finite() {
-            break;
-        }
+    if !(step > 0.0) {
+        return Vec::new();
     }
+
+    // Every tick is a whole multiple of the step, computed from its index:
+    // adding up the step gathers errors, and never moves on where the step is
+    // below the resolution of `lo`. At most `count` steps fit in the range.
+    let first = (lo / step).floor();
+    let mut out: Vec<f64> = (0..=count + 2)
+        .map(|i| (first + i as f64) * step)
+        .filter(|v| (lo - step * 1e-9..=hi + step * 1e-9).contains(v))
+        .collect();
+    out.dedup();
     out
 }
 
 /// Spacing of a tick grid (0 for fewer than two ticks).
+///
+/// The difference of two ticks far from zero has only a few correct digits. The
+/// steps of [`nice_ticks`] have two, so rounding to three gives the step back.
 fn tick_step(ticks: &[f64]) -> f64 {
     match ticks {
-        [a, b, ..] => b - a,
+        [a, b, ..] => format!("{:.2e}", b - a).parse().unwrap_or(b - a),
         _ => 0.0,
     }
+}
+
+/// The labels of `ticks`, and the value to add to all of them if there is one.
+///
+/// An axis far from zero against its length, such as one minute of Unix time,
+/// needs long labels to tell its ticks apart. Where those do not fit, the part
+/// the ticks share is taken out and shown once, as Matplotlib does.
+fn tick_labels(ticks: &[f64]) -> (Vec<String>, Option<String>) {
+    let step = tick_step(ticks);
+    let write = |offset: f64| -> Vec<String> {
+        let label = |v: &f64| {
+            let v = if offset == 0.0 {
+                *v
+            } else {
+                // Back on the grid, without the rounding errors of `v`.
+                ((v - offset) / step).round() * step
+            };
+            format_tick_value(v, step)
+        };
+        ticks.iter().map(label).collect()
+    };
+    let longest = |labels: &[String]| labels.iter().map(String::len).max().unwrap_or(0);
+
+    let plain = write(0.0);
+    let (Some(first), Some(last)) = (ticks.first(), ticks.last()) else {
+        return (plain, None);
+    };
+    if longest(&plain) <= MAX_LABEL || first * last <= 0.0 {
+        return (plain, None);
+    }
+    // The smallest power of ten above the range is a multiple of the step.
+    let unit = 10f64.powf((last - first).log10().floor() + 1.0);
+    let nearest = first.abs().min(last.abs());
+    let offset = ((nearest + step / 2.0) / unit).floor() * unit * first.signum();
+    let short = write(offset);
+    if offset == 0.0 || longest(&short) >= longest(&plain) {
+        return (plain, None);
+    }
+    let sign = if offset > 0.0 { "+" } else { "" };
+    let offset = format!("{sign}{}", format_tick_value(offset, unit));
+    (short, Some(offset))
 }
 
 /// Coordinates to two decimals, so tick positions stay readable in the SVG.
@@ -446,18 +512,41 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
+/// The ticks between `first` and `last` and their pixels, on an axis that maps
+/// the two to the pixels `from` and `to`.
+fn tick_positions((first, last): (f64, f64), (from, to): (f64, f64)) -> Vec<(f64, f64)> {
+    nice_ticks(first, last, TICKS)
+        .into_iter()
+        .map(|v| (v, from + (v - first) / (last - first) * (to - from)))
+        .filter(|(_, p)| (from.min(to) - 1.0..=from.max(to) + 1.0).contains(p))
+        .map(|(v, p)| (v, round2(p)))
+        .collect()
+}
+
+fn x_ticks(rect: &Rect, bounds: &Bounds) -> Vec<(f64, f64)> {
+    tick_positions((bounds.min_x, bounds.max_x), (rect.x, rect.right()))
+}
+
+fn y_ticks(rect: &Rect, limits: (f64, f64)) -> Vec<(f64, f64)> {
+    tick_positions(limits, (rect.bottom(), rect.y))
+}
+
+/// Render the grid of a panel, whose lines are at the ticks.
+fn render_grid(shapes: &mut Vec<Shape>, rect: &Rect, bounds: &Bounds) {
+    for (_, x) in x_ticks(rect, bounds) {
+        shapes.push(class_line((x, rect.y), (x, rect.bottom()), &GRID));
+    }
+    for (_, y) in y_ticks(rect, (bounds.min_y, bounds.max_y)) {
+        shapes.push(class_line((rect.x, y), (rect.right(), y), &GRID));
+    }
+}
+
 /// Render the tick labels and marks of a panel.
 fn render_ticks(shapes: &mut Vec<Shape>, rect: &Rect, bounds: &Bounds) {
-    const TICKS: usize = 5;
     // x axis, along the bottom
-    let xticks = nice_ticks(bounds.min_x, bounds.max_x, TICKS);
-    let xstep = tick_step(&xticks);
-    for v in xticks {
-        let px = rect.x + (v - bounds.min_x) / (bounds.max_x - bounds.min_x) * rect.w;
-        if px < rect.x - 1.0 || px > rect.x + rect.w + 1.0 {
-            continue;
-        }
-        let px = round2(px);
+    let (values, pixels): (Vec<f64>, Vec<f64>) = x_ticks(rect, bounds).into_iter().unzip();
+    let (labels, offset) = tick_labels(&values);
+    for (px, text) in pixels.into_iter().zip(labels) {
         shapes.push(class_line(
             (px, rect.bottom()),
             (px, rect.bottom() + 5.0),
@@ -468,7 +557,16 @@ fn render_ticks(shapes: &mut Vec<Shape>, rect: &Rect, bounds: &Bounds) {
             style: &TICK_X_LABEL,
             anchor: Anchor::Middle,
             rotated: false,
-            text: format_tick_value(v, xstep),
+            text,
+        });
+    }
+    if let Some(text) = offset {
+        shapes.push(Shape::Text {
+            at: (rect.right(), rect.bottom() + 30.0),
+            style: &OFFSET_X,
+            anchor: Anchor::End,
+            rotated: false,
+            text,
         });
     }
     // y axis, up the left side
@@ -477,22 +575,10 @@ fn render_ticks(shapes: &mut Vec<Shape>, rect: &Rect, bounds: &Bounds) {
 
 /// Render the ticks of a vertical axis at `x`, on its left (`side` = -1) or
 /// right (`side` = 1).
-fn render_y_ticks(
-    shapes: &mut Vec<Shape>,
-    rect: &Rect,
-    (bottom, top): (f64, f64),
-    x: f64,
-    side: f64,
-) {
-    const TICKS: usize = 5;
-    let yticks = nice_ticks(bottom, top, TICKS);
-    let ystep = tick_step(&yticks);
-    for v in yticks {
-        let py = rect.y + rect.h - (v - bottom) / (top - bottom) * rect.h;
-        if py < rect.y - 1.0 || py > rect.y + rect.h + 1.0 {
-            continue;
-        }
-        let py = round2(py);
+fn render_y_ticks(shapes: &mut Vec<Shape>, rect: &Rect, limits: (f64, f64), x: f64, side: f64) {
+    let (values, pixels): (Vec<f64>, Vec<f64>) = y_ticks(rect, limits).into_iter().unzip();
+    let (labels, offset) = tick_labels(&values);
+    for (py, text) in pixels.into_iter().zip(labels) {
         let (outer, inner) = (x + side * 5.0, x);
         shapes.push(class_line((outer, py), (inner, py), &TICK_Y));
         shapes.push(Shape::Text {
@@ -505,7 +591,16 @@ fn render_y_ticks(
                 Anchor::Start
             },
             rotated: false,
-            text: format_tick_value(v, ystep),
+            text,
+        });
+    }
+    if let Some(text) = offset {
+        shapes.push(Shape::Text {
+            at: (x, rect.y - 6.0),
+            style: &OFFSET_Y,
+            anchor: Anchor::Start,
+            rotated: false,
+            text,
         });
     }
 }
@@ -539,14 +634,26 @@ fn centered(at: (f64, f64), style: &'static TextClass, text: &str) -> Shape {
 /// (rounding 1.25 and 1.75 away), and ticks over `0..0.001` as
 /// `0, 0, 0.001, 0.001, 0.001`. A step's decimals are the fewest that write it
 /// exactly (`0.25` -> 2, `0.2` -> 1, `5` -> 0), so every tick on its grid is
-/// exact and distinct.
+/// exact and distinct. In scientific notation they are counted from the decade
+/// of the value.
+///
+/// A value without a step (0) is written with six significant digits.
 fn format_tick_value(v: f64, step: f64) -> String {
     let a = v.abs();
     if a == 0.0 {
         return "0".to_string();
     }
+    let digits = format!("{a:e}");
+    let decade = digits.split_once('e').and_then(|(_, e)| e.parse().ok());
+    let decade: i32 = decade.unwrap_or(0);
+    let step = if step > 0.0 {
+        step
+    } else {
+        10f64.powi(decade - 5)
+    };
     if a >= 1e5 || a < 1e-4 {
-        let s = format!("{:.3e}", v);
+        let decimals = step_decimals(step / 10f64.powi(decade));
+        let s = format!("{v:.decimals$e}");
         // Trim the mantissa, never the exponent: `1.000e10` must become
         // `1e10`, not `1.000e1`. Trimming the whole string ate zeros off the
         // exponent, so a tick around ten billion was labelled `10`.
@@ -573,18 +680,18 @@ fn format_tick_value(v: f64, step: f64) -> String {
     }
 }
 
-/// Fewest decimals that write `step` exactly (to 1e-9 relative), capped at 10.
+/// Fewest decimals that write `step` exactly (to 1e-9 relative), capped at 17.
 fn step_decimals(step: f64) -> usize {
     let step = step.abs();
     if !step.is_finite() || step == 0.0 {
         return 0;
     }
-    (0..=10)
+    (0..=17)
         .find(|&d| {
             let scaled = step * 10f64.powi(d as i32);
-            (scaled - scaled.round()).abs() <= 1e-9 * scaled.max(1.0)
+            (scaled - scaled.round()).abs() <= 1e-9 * scaled
         })
-        .unwrap_or(10)
+        .unwrap_or(17)
 }
 
 /// Place the axes of a panel, and its colorbar if it shows a heatmap with one.
@@ -645,13 +752,14 @@ fn render_series(
     };
     // The rectangle between two corners given in data coordinates.
     let bar = |x0: f64, x1: f64, y: f64| {
-        let (left, top) = project(x0, y.max(0.0));
-        let (right, bottom) = project(x1, y.min(0.0));
+        let (left, a) = project(x0, y);
+        let (right, b) = project(x1, 0.0);
+        // Over an image `y` runs downwards, and then zero is the upper end.
         let rect = Rect {
             x: left,
-            y: top,
+            y: a.min(b),
             w: right - left,
-            h: bottom - top,
+            h: (a - b).abs(),
         };
         Shape::Rect {
             rect,
@@ -791,7 +899,7 @@ fn render_colorbar(shapes: &mut Vec<Shape>, rect: Rect, heatmap: &Heatmap) {
         rect,
         pixels: heatmap.colorbar_pixels(),
     });
-    if lo < hi {
+    if !is_singular(lo, hi) {
         render_y_ticks(shapes, &rect, (lo, hi), rect.right(), 1.0);
     } else {
         // One value has no scale: label the bar with it.
@@ -800,7 +908,7 @@ fn render_colorbar(shapes: &mut Vec<Shape>, rect: Rect, heatmap: &Heatmap) {
             style: &TICK_Y_LABEL,
             anchor: Anchor::Start,
             rotated: false,
-            text: format_tick_value(lo, lo),
+            text: format_tick_value(lo, 0.0),
         });
     }
 }
@@ -857,19 +965,10 @@ fn layout(figure: &Figure) -> Scene {
             shapes.push(centered(at, &PANEL_TITLE, &subplot.title));
         }
 
-        if figure.grid {
-            // Vertical grid lines
-            let num_v_lines = 5;
-            for i in 0..=num_v_lines {
-                let x = rect.x + (i as f64 / num_v_lines as f64) * rect.w;
-                shapes.push(class_line((x, rect.y), (x, rect.bottom()), &GRID));
-            }
-            // Horizontal grid lines
-            let num_h_lines = 5;
-            for i in 0..=num_h_lines {
-                let y = rect.y + (i as f64 / num_h_lines as f64) * rect.h;
-                shapes.push(class_line((rect.x, y), (rect.right(), y), &GRID));
-            }
+        if figure.grid
+            && let Some(bounds) = &bounds
+        {
+            render_grid(&mut shapes, &rect, bounds);
         }
 
         // Axes
@@ -954,7 +1053,17 @@ fn layout(figure: &Figure) -> Scene {
 
     // Legend
     if figure.legend {
-        let legend_x = figure.width - MARGIN_RIGHT - 100.0;
+        // Room for the longest label, which starts 18 to the right.
+        let widest = figure
+            .subplots
+            .iter()
+            .flat_map(|subplot| &subplot.series)
+            .filter(|series| !matches!(series.plot_type, PlotType::Image(_)))
+            .map(|series| crate::font::REGULAR.width(&series.label, LEGEND.size))
+            .fold(0.0, f64::max);
+        let legend_x = (figure.width - MARGIN_RIGHT - 100.0)
+            .min(figure.width - 5.0 - widest - 18.0)
+            .max(0.0);
         let mut legend_y = MARGIN_TOP + 10.0;
 
         for (subplot_idx, subplot) in figure.subplots.iter().enumerate() {
@@ -1028,7 +1137,7 @@ pub fn to_html(figure: &Figure) -> String {
 /// itself: it renders what it can and leaves the rest out. Each `save_*`
 /// function therefore runs this first, and a figure that would have produced a
 /// plausible-looking but wrong or empty file is reported as
-/// `PlotError::InvalidData` instead. The three cases:
+/// `PlotError::InvalidData` instead. The cases:
 ///
 /// - **No plottable point.** A figure with no data leaves the axis bounds at
 ///   their sentinels and `f64::MIN - f64::MAX` overflows to something the axis
@@ -1036,6 +1145,7 @@ pub fn to_html(figure: &Figure) -> String {
 /// - **A size that cannot be drawn.** `size(0.0, 0.0)` emits `width="0"`, which
 ///   the SVG spec defines as "do not render"; a negative or NaN size emits an
 ///   invalid header. Both used to save successfully.
+/// - **A range that overflows**, whose positions would all be `NaN`.
 /// - **Data the renderer cannot draw.** `x` and `y` of different lengths are
 ///   silently truncated to the shorter one by the zip in every drawing arm, as
 ///   is extra data such as bin edges, and `Histogram`/`Heatmap` series are drawn
@@ -1123,7 +1233,17 @@ fn ensure_plottable(figure: &Figure) -> Result<(), crate::PlotError> {
         }
     }
 
-    if !figure.subplots.iter().any(|s| Bounds::of(s).is_some()) {
+    let mut any = false;
+    for bounds in figure.subplots.iter().filter_map(Bounds::of) {
+        any = true;
+        if !(bounds.max_x - bounds.min_x).is_finite() || !(bounds.max_y - bounds.min_y).is_finite()
+        {
+            return Err(crate::PlotError::InvalidData(
+                "the data spans more than a 64-bit float can hold".to_string(),
+            ));
+        }
+    }
+    if !any {
         return Err(crate::PlotError::InvalidData(
             "figure contains no plottable points".to_string(),
         ));

@@ -99,6 +99,14 @@ impl Point3D {
         }
     }
 
+    /// Whether the point has a position that can be drawn. WebGL holds
+    /// positions as 32-bit floats, so a value beyond their range has none.
+    fn is_drawable(&self) -> bool {
+        [self.x, self.y, self.z]
+            .iter()
+            .all(|&v| (v as f32).is_finite())
+    }
+
     /// Set point size
     pub fn with_size(mut self, size: f64) -> Self {
         self.size = size;
@@ -127,7 +135,7 @@ impl PointCloud3D {
     /// Add points from separate x, y, z arrays
     pub fn add_points(&mut self, x: &[f64], y: &[f64], z: &[f64]) -> &mut Self {
         for i in 0..x.len().min(y.len()).min(z.len()) {
-            self.points.push(Point3D::new(x[i], y[i], z[i]));
+            self.add_point(x[i], y[i], z[i]);
         }
         self
     }
@@ -150,8 +158,9 @@ impl PointCloud3D {
             .min(ny.len())
             .min(nz.len());
         for i in 0..n {
-            self.points
-                .push(Point3D::with_normal(x[i], y[i], z[i], nx[i], ny[i], nz[i]));
+            self.points.push(Point3D::with_all(
+                x[i], y[i], z[i], nx[i], ny[i], nz[i], self.color,
+            ));
         }
         self
     }
@@ -186,7 +195,7 @@ impl PointCloud3D {
 
     /// Add a single point
     pub fn add_point(&mut self, x: f64, y: f64, z: f64) -> &mut Self {
-        self.points.push(Point3D::new(x, y, z));
+        self.points.push(Point3D::with_color(x, y, z, self.color));
         self
     }
 
@@ -207,19 +216,9 @@ impl PointCloud3D {
 
     /// Colorize points by depth (z-coordinate)
     pub fn colorize_by_depth(&mut self) -> &mut Self {
-        if self.points.is_empty() {
-            return self;
-        }
-        let min_z = self
-            .points
-            .iter()
-            .map(|p| p.z)
-            .fold(f64::INFINITY, f64::min);
-        let max_z = self
-            .points
-            .iter()
-            .map(|p| p.z)
-            .fold(f64::NEG_INFINITY, f64::max);
+        let depths = || self.points.iter().map(|p| p.z).filter(|z| z.is_finite());
+        let min_z = depths().fold(f64::INFINITY, f64::min);
+        let max_z = depths().fold(f64::NEG_INFINITY, f64::max);
         let range = max_z - min_z;
 
         for point in &mut self.points {
@@ -233,7 +232,7 @@ impl PointCloud3D {
         self
     }
 
-    /// Set default color for all points
+    /// Set the color of the points so far and the default for those added later
     pub fn color(mut self, color: Color) -> Self {
         self.color = color;
         for point in &mut self.points {
@@ -242,42 +241,66 @@ impl PointCloud3D {
         self
     }
 
-    /// Get bounding box
+    /// The points that can be drawn
+    fn drawable(&self) -> impl Iterator<Item = &Point3D> {
+        self.points.iter().filter(|p| p.is_drawable())
+    }
+
+    /// Get bounding box as `(min_x, max_x, min_y, max_y, min_z, max_z)`
+    ///
+    /// Points without a usable position (a NaN, an infinity, or a value beyond
+    /// the range of `f32`) are left out, as they are when plotting. Without any
+    /// other point this is the unit cube.
     pub fn bounding_box(&self) -> (f64, f64, f64, f64, f64, f64) {
-        if self.points.is_empty() {
-            return (0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
-        }
-        let min_x = self
-            .points
-            .iter()
-            .map(|p| p.x)
-            .fold(f64::INFINITY, f64::min);
-        let max_x = self
-            .points
-            .iter()
-            .map(|p| p.x)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let min_y = self
-            .points
-            .iter()
-            .map(|p| p.y)
-            .fold(f64::INFINITY, f64::min);
-        let max_y = self
-            .points
-            .iter()
-            .map(|p| p.y)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let min_z = self
-            .points
-            .iter()
-            .map(|p| p.z)
-            .fold(f64::INFINITY, f64::min);
-        let max_z = self
-            .points
-            .iter()
-            .map(|p| p.z)
-            .fold(f64::NEG_INFINITY, f64::max);
-        (min_x, max_x, min_y, max_y, min_z, max_z)
+        bounding_box(self.drawable()).unwrap_or((0.0, 1.0, 0.0, 1.0, 0.0, 1.0))
+    }
+}
+
+type Box3 = (f64, f64, f64, f64, f64, f64);
+
+/// Bounding box of `points`, or `None` if there are none.
+fn bounding_box<'a>(points: impl Iterator<Item = &'a Point3D>) -> Option<Box3> {
+    points.fold(None, |bounds, p| {
+        let (x0, x1, y0, y1, z0, z1) = bounds.unwrap_or((p.x, p.x, p.y, p.y, p.z, p.z));
+        Some((
+            x0.min(p.x),
+            x1.max(p.x),
+            y0.min(p.y),
+            y1.max(p.y),
+            z0.min(p.z),
+            z1.max(p.z),
+        ))
+    })
+}
+
+/// The cube around the data that a view shows.
+#[derive(Debug, Clone, Copy)]
+struct ViewCube {
+    center: [f64; 3],
+    half: f64,
+}
+
+impl ViewCube {
+    /// Lower end along one axis.
+    fn lo(&self, axis: usize) -> f64 {
+        self.center[axis] - self.half
+    }
+
+    /// Upper end along one axis.
+    fn hi(&self, axis: usize) -> f64 {
+        self.center[axis] + self.half
+    }
+
+    /// Where the drawn axes meet: at the origin, or at the lower side of the
+    /// cube in each direction in which the origin is outside.
+    fn origin(&self) -> [f64; 3] {
+        std::array::from_fn(|i| {
+            if self.lo(i) <= 0.0 && 0.0 < self.hi(i) {
+                0.0
+            } else {
+                self.lo(i)
+            }
+        })
     }
 }
 
@@ -381,41 +404,70 @@ impl Plot3D {
         (x_proj, y_proj)
     }
 
-    /// Whether this plot has at least one point to draw.
+    /// Reject a plot that cannot be drawn, before any file is created.
     ///
-    /// Empty is more than "a plot with nothing in it": `to_svg` short-circuits
-    /// an empty cloud list to an empty `String`, and a cloud with no points
-    /// leaves `bounding_box_all` at its degenerate unit-cube default, so the
-    /// save functions would write a blank or meaningless file without ever
-    /// reporting a problem. `PlotError::InvalidData` is the right error here.
-    fn has_points(&self) -> bool {
-        self.point_clouds.iter().any(|pc| !pc.points.is_empty())
+    /// `to_svg` and `to_html` return a `String` and cannot report anything. A
+    /// plot without points, or with a size, an angle or a point size that is
+    /// not usable, would give a blank or an invalid file.
+    fn ensure_plottable(&self) -> Result<(), PlotError> {
+        let invalid = |problem: String| Err(PlotError::InvalidData(problem));
+        let usable = |v: f64| v.is_finite() && v > 0.0;
+        if !usable(self.width) || !usable(self.height) {
+            return invalid(format!(
+                "plot size {}x{} is not a usable canvas: width and height must be finite and positive",
+                self.width, self.height
+            ));
+        }
+        let (elevation, azimuth) = self.camera_angle;
+        if !elevation.is_finite() || !azimuth.is_finite() {
+            return invalid(format!(
+                "the camera angle ({elevation}, {azimuth}) is not finite"
+            ));
+        }
+        if !usable(self.point_size) {
+            return invalid(format!(
+                "the point size {} is not positive",
+                self.point_size
+            ));
+        }
+        let mut points = self.drawable().peekable();
+        if points.peek().is_none() {
+            return invalid("3D plot contains no points to plot".to_string());
+        }
+        if points.any(|p| !p.size.is_finite() || p.size < 0.0) {
+            return invalid("a point has a negative or infinite size".to_string());
+        }
+        Ok(())
     }
 
-    /// Camera position for the Three.js viewer, derived from `camera_angle`.
+    /// The points of all clouds that can be drawn
+    fn drawable(&self) -> impl Iterator<Item = &Point3D> {
+        self.point_clouds.iter().flat_map(PointCloud3D::drawable)
+    }
+
+    /// The cube around all data. One point has no size; it is shown in the
+    /// middle of a unit cube, as is a plot without any.
+    fn view_cube(&self) -> ViewCube {
+        let (x0, x1, y0, y1, z0, z1) =
+            bounding_box(self.drawable()).unwrap_or((0.0, 1.0, 0.0, 1.0, 0.0, 1.0));
+        let span = (x1 - x0).max(y1 - y0).max(z1 - z0);
+        ViewCube {
+            center: [(x0 + x1) / 2.0, (y0 + y1) / 2.0, (z0 + z1) / 2.0],
+            half: if span > 0.0 { span / 2.0 } else { 0.5 },
+        }
+    }
+
+    /// Camera position for the Three.js viewer, relative to the centre of the
+    /// data and derived from `camera_angle`.
     ///
     /// The viewer is user-rotatable by dragging, so the camera placement only
     /// sets the initial viewpoint. It follows the same convention as `project`:
     /// azimuth rotates the x/z axes, elevation lifts the eye above the
-    /// x/z plane, and the distance is scaled from the data so the default view
-    /// frames the plot instead of hiding it inside the unit cube.
+    /// x/z plane, and the distance is scaled from the data.
     fn camera_position(&self) -> (f64, f64, f64) {
         let (elev, azim) = self.camera_angle;
         let elev_rad = elev.to_radians();
         let azim_rad = azim.to_radians();
-
-        let (min_x, max_x, min_y, max_y, min_z, max_z) = self.bounding_box_all();
-        let span = (max_x - min_x)
-            .abs()
-            .max((max_y - min_y).abs())
-            .max((max_z - min_z).abs());
-        // No points, or a single degenerate point: fall back to a radius that
-        // frames the unit cube the AxesHelper is drawn at.
-        let radius = if span.is_finite() && span > 0.0 {
-            span
-        } else {
-            1.0
-        };
 
         // The eye sits along the view axis of `project`: the cross product of
         // its screen axes x = (cos a, 0, -sin a) and y = (-sin a sin e, cos e,
@@ -423,7 +475,7 @@ impl Plot3D {
         // to treat z as up and elevation as a polar angle, so at elevation 0,
         // azimuth 90 the HTML opened looking down +z while the SVG looked
         // along x, and at the default (30, 45) the two views were ~22 deg apart.
-        let distance = radius * 2.5;
+        let distance = self.view_cube().half * 5.0;
         (
             distance * elev_rad.cos() * azim_rad.sin(),
             distance * elev_rad.sin(),
@@ -436,17 +488,22 @@ impl Plot3D {
         let mut js_points = String::new();
         let mut js_colors = String::new();
 
-        for pc in self.point_clouds.iter() {
-            for point in &pc.points {
-                js_points.push_str(&format!("{{x:{},y:{},z:{}}},", point.x, point.y, point.z));
-                let c = &point.color;
-                js_colors.push_str(&format!("[{},{},{}],", c.0, c.1, c.2));
-            }
+        for point in self.drawable() {
+            js_points.push_str(&format!("{{x:{},y:{},z:{}}},", point.x, point.y, point.z));
+            let c = &point.color;
+            js_colors.push_str(&format!("[{},{},{}],", c.0, c.1, c.2));
         }
 
+        let view = self.view_cube();
+        let [center_x, center_y, center_z] = view.center;
         let (cam_x, cam_y, cam_z) = self.camera_position();
+        // The data turns about its centre, 5 half sizes away.
+        let (near, far) = (view.half / 10.0, view.half * 100.0);
+        let origin = view.origin();
+        let [axes_x, axes_y, axes_z]: [f64; 3] =
+            std::array::from_fn(|i| origin[i] - view.center[i]);
         // `show_axes` gates the SVG axes; keep the helper in step with it.
-        let axes_size = if self.show_axes { 2.0 } else { 0.0 };
+        let axes_size = if self.show_axes { 4.0 * view.half } else { 0.0 };
 
         format!(
             r#"<!DOCTYPE html>
@@ -467,8 +524,8 @@ impl Plot3D {
         const scene = new THREE.Scene();
         scene.background = new THREE.Color(0x1a1a2e);
         
-        const camera = new THREE.PerspectiveCamera(75, {width}/{height}, 0.1, 1000);
-        camera.position.set({cam_x:.4}, {cam_y:.4}, {cam_z:.4});
+        const camera = new THREE.PerspectiveCamera(75, {width}/{height}, {near}, {far});
+        camera.position.set({cam_x}, {cam_y}, {cam_z});
         camera.lookAt(0, 0, 0);
         
         const renderer = new THREE.WebGLRenderer({{antialias: true}});
@@ -478,14 +535,19 @@ impl Plot3D {
         const points = [{js_points}];
         const colors = [{js_colors}];
         
+        // Positions are 32-bit floats, so they are stored relative to the centre
+        // of the data. It is also the point the camera looks at and the data
+        // turns about.
+        const center = new THREE.Vector3({center_x}, {center_y}, {center_z});
+        
         const geometry = new THREE.BufferGeometry();
         const positions = new Float32Array(points.length * 3);
         const colorArray = new Float32Array(points.length * 3);
         
         for (let i = 0; i < points.length; i++) {{
-            positions[i * 3] = points[i].x;
-            positions[i * 3 + 1] = points[i].y;
-            positions[i * 3 + 2] = points[i].z;
+            positions[i * 3] = points[i].x - center.x;
+            positions[i * 3 + 1] = points[i].y - center.y;
+            positions[i * 3 + 2] = points[i].z - center.z;
             colorArray[i * 3] = colors[i][0] / 255;
             colorArray[i * 3 + 1] = colors[i][1] / 255;
             colorArray[i * 3 + 2] = colors[i][2] / 255;
@@ -494,12 +556,14 @@ impl Plot3D {
         geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
         geometry.setAttribute('color', new THREE.BufferAttribute(colorArray, 3));
         
-        const material = new THREE.PointsMaterial({{size: {point_size}, vertexColors: true}});
+        const material = new THREE.PointsMaterial({{size: {point_size}, sizeAttenuation: false, vertexColors: true}});
         const pointCloud = new THREE.Points(geometry, material);
         scene.add(pointCloud);
         
         const axesHelper = new THREE.AxesHelper({axes_size});
-        scene.add(axesHelper);
+        axesHelper.position.set({axes_x}, {axes_y}, {axes_z});
+        // Part of the cloud, so that the axes turn with it.
+        pointCloud.add(axesHelper);
         
         let isDragging = false;
         let previousMousePosition = {{x: 0, y: 0}};
@@ -538,19 +602,12 @@ impl Plot3D {
             cam_x = cam_x,
             cam_y = cam_y,
             cam_z = cam_z,
-            axes_size = axes_size
         )
     }
 
     /// Save 3D plot as interactive HTML
     pub fn save_html(&self, path: &str) -> Result<(), PlotError> {
-        // Same reasoning as `export::save_svg`: a plot with no points would
-        // otherwise write a viewer that renders an empty scene.
-        if !self.has_points() {
-            return Err(PlotError::InvalidData(
-                "3D plot contains no points to plot".to_string(),
-            ));
-        }
+        self.ensure_plottable()?;
         let html = self.to_html();
         let mut file = std::fs::File::create(path)?;
         file.write_all(html.as_bytes())?;
@@ -563,42 +620,30 @@ impl Plot3D {
             return String::new();
         }
 
-        let (min_x, max_x, min_y, max_y, min_z, max_z) = self.bounding_box_all();
-
-        // Project all 8 corners of the 3D bounding box through the view rotation
-        // to get correct 2D bounds for the SVG viewport
-        let corners = [
-            (min_x, min_y, min_z),
-            (min_x, min_y, max_z),
-            (min_x, max_y, min_z),
-            (min_x, max_y, max_z),
-            (max_x, min_y, min_z),
-            (max_x, min_y, max_z),
-            (max_x, max_y, min_z),
-            (max_x, max_y, max_z),
-        ];
-        let mut proj_min_x = f64::INFINITY;
-        let mut proj_max_x = f64::NEG_INFINITY;
-        let mut proj_min_y = f64::INFINITY;
-        let mut proj_max_y = f64::NEG_INFINITY;
-        for &(cx, cy, cz) in &corners {
-            let (px, py) = self.project(cx, cy, cz);
-            proj_min_x = proj_min_x.min(px);
-            proj_max_x = proj_max_x.max(px);
-            proj_min_y = proj_min_y.min(py);
-            proj_max_y = proj_max_y.max(py);
+        // Fit the projection of the cube around the data into the canvas.
+        let view = self.view_cube();
+        let (center_x, center_y) = {
+            let [x, y, z] = view.center;
+            self.project(x, y, z)
+        };
+        let (mut half_x, mut half_y) = (0.0f64, 0.0f64);
+        for corner in 0..8 {
+            let [x, y, z] = std::array::from_fn(|i| if corner >> i & 1 == 0 { -1.0 } else { 1.0 });
+            let (px, py) = self.project(x, y, z);
+            half_x = half_x.max(px);
+            half_y = half_y.max(py);
         }
-        let (min_x, max_x) = (proj_min_x, proj_max_x);
-        let (min_y, max_y) = (proj_min_y, proj_max_y);
-
-        let range_x = (max_x - min_x).max(1.0);
-        let range_y = (max_y - min_y).max(1.0);
-        let scale = (self.width.min(self.height) * 0.8) / range_x.max(range_y);
-        let offset_x = self.width / 2.0;
-        let offset_y = self.height / 2.0;
+        let scale = (self.width.min(self.height) * 0.4) / half_x.max(half_y) / view.half;
+        let to_canvas = |[x, y, z]: [f64; 3]| {
+            let (px, py) = self.project(x, y, z);
+            (
+                (px - center_x) * scale + self.width / 2.0,
+                (center_y - py) * scale + self.height / 2.0,
+            )
+        };
 
         let mut svg = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{:.0}\" height=\"{:.0}\" viewBox=\"0 0 {:.0} {:.0}\">\n  <rect width=\"100%\" height=\"100%\" fill=\"#1a1a2e\"/>\n  <text x=\"{:.0}\" y=\"30\" fill=\"white\" font-size=\"16\" text-anchor=\"middle\">{}</text>\n",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">\n  <rect width=\"100%\" height=\"100%\" fill=\"#1a1a2e\"/>\n  <text x=\"{:.0}\" y=\"30\" fill=\"white\" font-size=\"16\" text-anchor=\"middle\">{}</text>\n",
             self.width,
             self.height,
             self.width,
@@ -608,131 +653,61 @@ impl Plot3D {
         );
 
         if self.show_grid {
-            // A ground-plane grid, drawn through the same view rotation as the
-            // points and scaled to the data. `show_grid` used to be write-only:
-            // `grid(bool)` had no effect on this output at all.
-            let mut grid_min = f64::INFINITY;
-            let mut grid_max = f64::NEG_INFINITY;
-            for pc in &self.point_clouds {
-                for point in &pc.points {
-                    grid_min = grid_min.min(point.x).min(point.z);
-                    grid_max = grid_max.max(point.x).max(point.z);
-                }
-            }
-            if grid_min.is_finite() && grid_max.is_finite() {
-                let steps = 4;
-                for i in 0..=steps {
-                    let v = grid_min + (i as f64 / steps as f64) * (grid_max - grid_min);
-
-                    let (gx1, gy1) = self.project(v, grid_min, grid_min);
-                    let (gx2, gy2) = self.project(v, grid_max, grid_min);
+            // The x/y side of the cube, drawn through the same view rotation as
+            // the points.
+            let steps = 4;
+            for i in 0..=steps {
+                let t = i as f64 / steps as f64;
+                let at = |axis: usize| view.lo(axis) + t * 2.0 * view.half;
+                let z = view.lo(2);
+                for (from, to) in [
+                    ([at(0), view.lo(1), z], [at(0), view.hi(1), z]),
+                    ([view.lo(0), at(1), z], [view.hi(0), at(1), z]),
+                ] {
+                    let ((x1, y1), (x2, y2)) = (to_canvas(from), to_canvas(to));
                     svg.push_str(&format!(
-                        r##"  <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#3a3a5e" stroke-width="0.5"/>
-"##,
-                        gx1 * scale + offset_x,
-                        -gy1 * scale + offset_y,
-                        gx2 * scale + offset_x,
-                        -gy2 * scale + offset_y
-                    ));
-
-                    let (hx1, hy1) = self.project(grid_min, v, grid_min);
-                    let (hx2, hy2) = self.project(grid_max, v, grid_min);
-                    svg.push_str(&format!(
-                        r##"  <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#3a3a5e" stroke-width="0.5"/>
-"##,
-                        hx1 * scale + offset_x,
-                        -hy1 * scale + offset_y,
-                        hx2 * scale + offset_x,
-                        -hy2 * scale + offset_y
+                        r##"  <line x1="{x1:.1}" y1="{y1:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="#3a3a5e" stroke-width="0.5"/>
+"##
                     ));
                 }
             }
         }
 
         if self.show_axes {
-            let origin = self.project(0.0, 0.0, 0.0);
-            let x_end = self.project(1.0, 0.0, 0.0);
-            let y_end = self.project(0.0, 1.0, 0.0);
-            let z_end = self.project(0.0, 0.0, 1.0);
-
-            svg.push_str(&format!(
-                r#"  <line x1="{:.0}" y1="{:.0}" x2="{:.0}" y2="{:.0}" stroke="red" stroke-width="2"/>
-  <text x="{:.0}" y="{:.0}" fill="red" font-size="12">X</text>
-  <line x1="{:.0}" y1="{:.0}" x2="{:.0}" y2="{:.0}" stroke="green" stroke-width="2"/>
-  <text x="{:.0}" y="{:.0}" fill="green" font-size="12">Y</text>
-  <line x1="{:.0}" y1="{:.0}" x2="{:.0}" y2="{:.0}" stroke="blue" stroke-width="2"/>
-  <text x="{:.0}" y="{:.0}" fill="blue" font-size="12">Z</text>
-"#,
-                origin.0 * scale + offset_x,
-                -origin.1 * scale + offset_y,
-                x_end.0 * scale + offset_x,
-                -x_end.1 * scale + offset_y,
-                x_end.0 * scale + offset_x + 10.0,
-                -x_end.1 * scale + offset_y,
-                origin.0 * scale + offset_x,
-                -origin.1 * scale + offset_y,
-                y_end.0 * scale + offset_x,
-                -y_end.1 * scale + offset_y,
-                y_end.0 * scale + offset_x + 10.0,
-                -y_end.1 * scale + offset_y,
-                origin.0 * scale + offset_x,
-                -origin.1 * scale + offset_y,
-                z_end.0 * scale + offset_x,
-                -z_end.1 * scale + offset_y,
-                z_end.0 * scale + offset_x + 10.0,
-                -z_end.1 * scale + offset_y,
-            ));
-        }
-
-        for pc in &self.point_clouds {
-            for point in &pc.points {
-                let proj = self.project(point.x, point.y, point.z);
-                let screen_x = proj.0 * scale + offset_x;
-                let screen_y = -proj.1 * scale + offset_y;
+            let origin = view.origin();
+            let (x1, y1) = to_canvas(origin);
+            for (axis, (name, color)) in [("X", "red"), ("Y", "green"), ("Z", "blue")]
+                .into_iter()
+                .enumerate()
+            {
+                let mut end = origin;
+                end[axis] = view.hi(axis);
+                let (x2, y2) = to_canvas(end);
+                let label_x = x2 + 10.0;
                 svg.push_str(&format!(
-                    r#"  <circle cx="{:.1}" cy="{:.1}" r="{:.1}" fill="rgb({},{},{})" opacity="0.8"/>
-"#,
-                    screen_x, screen_y, point.size, point.color.0,
-                    point.color.1, point.color.2
+                    r#"  <line x1="{x1:.1}" y1="{y1:.1}" x2="{x2:.1}" y2="{y2:.1}" stroke="{color}" stroke-width="2"/>
+  <text x="{label_x:.1}" y="{y2:.1}" fill="{color}" font-size="12">{name}</text>
+"#
                 ));
             }
+        }
+
+        for point in self.drawable() {
+            let (x, y) = to_canvas([point.x, point.y, point.z]);
+            svg.push_str(&format!(
+                r#"  <circle cx="{x:.1}" cy="{y:.1}" r="{:.1}" fill="rgb({},{},{})" opacity="0.8"/>
+"#,
+                point.size, point.color.0, point.color.1, point.color.2
+            ));
         }
 
         svg.push_str("</svg>");
         svg
     }
 
-    /// Get combined bounding box of all point clouds
-    fn bounding_box_all(&self) -> (f64, f64, f64, f64, f64, f64) {
-        if self.point_clouds.is_empty() {
-            return (0.0, 1.0, 0.0, 1.0, 0.0, 1.0);
-        }
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        let mut min_z = f64::INFINITY;
-        let mut max_z = f64::NEG_INFINITY;
-
-        for pc in &self.point_clouds {
-            let (x1, x2, y1, y2, z1, z2) = pc.bounding_box();
-            min_x = min_x.min(x1);
-            max_x = max_x.max(x2);
-            min_y = min_y.min(y1);
-            max_y = max_y.max(y2);
-            min_z = min_z.min(z1);
-            max_z = max_z.max(z2);
-        }
-        (min_x, max_x, min_y, max_y, min_z, max_z)
-    }
-
     /// Save as SVG file
     pub fn save_svg(&self, path: &str) -> Result<(), PlotError> {
-        if !self.has_points() {
-            return Err(PlotError::InvalidData(
-                "3D plot contains no points to plot".to_string(),
-            ));
-        }
+        self.ensure_plottable()?;
         let svg = self.to_svg();
         let mut file = std::fs::File::create(path)?;
         file.write_all(svg.as_bytes())?;
