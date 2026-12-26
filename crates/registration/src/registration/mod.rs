@@ -535,8 +535,12 @@ pub(crate) fn fitness_and_rmse(
     if correspondences.is_empty() {
         return (fitness, f32::INFINITY);
     }
-    let total: f32 = correspondences.iter().map(|c| c.2).sum();
-    (fitness, (total / correspondences.len() as f32).sqrt())
+    // In f64: an f32 sum of a million pairs drifts by some tenths of a percent.
+    let total: f64 = correspondences.iter().map(|c| f64::from(c.2)).sum();
+    (
+        fitness,
+        (total / correspondences.len() as f64).sqrt() as f32,
+    )
 }
 
 /// Standard point-to-plane ICP with context-aware acceleration
