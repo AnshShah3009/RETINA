@@ -1,10 +1,13 @@
 use crate::calibration::*;
 use crate::calibration_solver::{self, Eye, Fixed, Loss, Rig, Sight};
 use crate::essential_fundamental::*;
-use crate::new_camera::{fisheye_new_camera_matrix, ideal, require_camera, turned};
+use crate::new_camera::{Bounds, fisheye_new_camera_matrix, ideal, require_camera, turned};
 use crate::new_camera::{undistorted_border, valid_part};
 use crate::pattern::find_chessboard_corners;
-use cv_core::{CameraIntrinsics, Distortion, Error, FisheyeDistortion, LensModel, Pose, Rect};
+use cv_core::{
+    CameraIntrinsics, Distortion, Error, ExtendedDistortion, FisheyeDistortion, LensModel, Pose,
+    Rect,
+};
 use image::GrayImage;
 use nalgebra::{Matrix3, Matrix3x4, Matrix4, Point2, Point3, UnitQuaternion, Vector3};
 use std::path::Path;
@@ -119,30 +122,9 @@ pub fn stereo_calibrate_lens<L: LensModel>(
     right: (&CameraIntrinsics, &L),
     refine_cameras: bool,
 ) -> Result<StereoCalibrationResult<L>> {
-    let views = object_points.len();
     let least = if refine_cameras { 3 } else { 1 };
-    if views < least || left_image_points.len() != views || right_image_points.len() != views {
-        return Err(Error::InvalidInput(format!(
-            "stereo_calibrate_lens needs the same views, at least {least}, from both cameras; \
-             got {views}, {} and {}",
-            left_image_points.len(),
-            right_image_points.len()
-        )));
-    }
-    for (view, object) in object_points.iter().enumerate() {
-        let images = [&left_image_points[view], &right_image_points[view]];
-        let same = images.iter().all(|image| image.len() == object.len());
-        let finite = object
-            .iter()
-            .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.abs() <= 1e-9)
-            && (images.iter().copied().flatten()).all(|p| p.x.is_finite() && p.y.is_finite());
-        if object.len() < 4 || !same || !finite {
-            return Err(Error::InvalidInput(format!(
-                "stereo_calibrate_lens: view {view} needs at least four finite points with \
-                 z = 0, each seen by both cameras"
-            )));
-        }
-    }
+    check_views(object_points, left_image_points, least)?;
+    check_views(object_points, right_image_points, least)?;
 
     let sides = [(left, left_image_points), (right, right_image_points)];
     let mut cameras = Vec::with_capacity(2);
@@ -164,6 +146,68 @@ pub fn stereo_calibrate_lens<L: LensModel>(
         [left_image_points, right_image_points],
         [left, right],
         fixed,
+    )
+}
+
+/// [`stereo_calibrate_lens`] with the choice of what is fitted of each camera,
+/// left and right, which is that of [`calibrate_camera_extended`]: with or
+/// without a camera to start from, and with any of the 14 coefficients free or
+/// fixed.
+///
+/// First calibrates each camera on its own, then both together with the one
+/// pose between them. Needs at least three views, or one if both cameras have an
+/// initial one.
+///
+/// ```
+/// use cv_calib3d::{
+///     ExtendedCalibrationOptions, generate_chessboard_object_points,
+///     project_points_with_distortion, stereo_calibrate_extended,
+/// };
+/// use cv_core::{CameraIntrinsics, ExtendedDistortion, Pose};
+/// use nalgebra::{Rotation3, Vector3};
+///
+/// let k = CameraIntrinsics::new(500.0, 505.0, 322.0, 238.0, 640, 480);
+/// let lens = ExtendedDistortion::from_slice(&[0.9, 0.3, 0.0, 0.0, 0.02, 1.2, 0.5, 0.08]).unwrap();
+/// let pose = |r: [f64; 3], t: [f64; 3]| {
+///     Pose::new(Rotation3::from_scaled_axis(r.into()).into_inner(), Vector3::from(t))
+/// };
+/// let right_from_left = pose([0.0, 0.05, 0.0], [-0.1, 0.0, 0.0]);
+/// let board = generate_chessboard_object_points((9, 6), 0.05);
+/// let (mut left, mut right) = (Vec::new(), Vec::new());
+/// for r in [[0.3, 0.1, 0.0], [-0.3, 0.2, 0.1], [0.1, -0.4, 0.2], [0.2, 0.4, -0.1]] {
+///     let view = pose(r, [-0.15, -0.12, 0.5]);
+///     let see = |pose| project_points_with_distortion(&board, &k, &pose, &lens).unwrap();
+///     left.push(see(view));
+///     right.push(see(right_from_left.compose(&view)));
+/// }
+/// let boards = vec![board; left.len()];
+/// let options = ExtendedCalibrationOptions { rational: true, ..Default::default() };
+/// let sizes = [(640, 480); 2];
+/// let rig = stereo_calibrate_extended(&boards, &left, &right, sizes, [&options; 2]).unwrap();
+/// assert!(rig.rms_reprojection_error < 1e-3);
+/// assert!((rig.relative_extrinsics.translation.x + 0.1).abs() < 1e-4);
+/// ```
+///
+/// # Errors
+/// As [`calibrate_camera_extended`] for either camera, and different numbers
+/// of views.
+pub fn stereo_calibrate_extended(
+    object_points: &[Vec<Point3<f64>>],
+    left_image_points: &[Vec<Point2<f64>>],
+    right_image_points: &[Vec<Point2<f64>>],
+    image_sizes: [(u32, u32); 2],
+    options: [&ExtendedCalibrationOptions; 2],
+) -> Result<StereoCalibrationResult<ExtendedDistortion>> {
+    let calibrate = |points, side: usize| {
+        calibrate_camera_extended(object_points, points, image_sizes[side], *options[side])
+    };
+    let left = calibrate(left_image_points, 0)?;
+    let right = calibrate(right_image_points, 1)?;
+    calibrate_pair(
+        object_points,
+        [left_image_points, right_image_points],
+        [left, right],
+        options.map(ExtendedCalibrationOptions::fixed),
     )
 }
 
@@ -558,6 +602,9 @@ fn level(m: &Matrix3<f64>, t_rel: &Vector3<f64>) -> Leveled {
 pub struct StereoRectifyOptions {
     /// 0 shows only valid pixels, 1 every pixel of both images; `None` keeps
     /// the scale of the cameras, enlarged as far as `new_size` is larger.
+    /// Where the cameras turn so far that no scale fills both images, 0 leaves
+    /// a part of one empty; see [`StereoRectification::valid`]. 1 can cut off
+    /// a side that lies beyond the principal point, as in cropped images.
     pub alpha: Option<f64>,
     /// Size of the rectified images, by default that of the left camera.
     pub new_size: Option<(u32, u32)>,
@@ -595,8 +642,10 @@ pub struct StereoRectification {
 ///
 /// # Errors
 /// Cameras that are not finite or stand at the same place, empty images, an
-/// `alpha` outside 0 to 1, a lens without an inverse on the border of its
-/// image, or cameras that have to turn so far that nothing is left to show.
+/// `alpha` outside 0 to 1, a lens without an inverse on the border of its image,
+/// or cameras that have to turn so far that a part of their image ends up 90
+/// degrees or more from the new axis. With `alpha`, also cameras that turn so
+/// far that no scale fills any of the images, or, above 0, brings them in whole.
 /// For fisheye lenses see [`stereo_rectify_fisheye`].
 pub fn stereo_rectify<L: LensModel>(
     left: (&CameraIntrinsics, &L),
@@ -637,21 +686,23 @@ pub fn stereo_rectify<L: LensModel>(
     share_center(&mut centers, axis, options.zero_disparity);
 
     let mut inner = Vec::with_capacity(2);
-    let (mut fill, mut show_all) = (0.0f64, f64::INFINITY);
-    for (((k, lens), rotation), c) in views.iter().zip(&centers) {
+    let mut outer = Vec::with_capacity(2);
+    for ((k, lens), rotation) in &views {
         let (inside, outside) = undistorted_border(k, *lens, (k.width, k.height), rotation)?;
-        for i in 0..2 {
-            // Distances from the principal point to both sides of the image.
-            let sides = [c[i], last[i] - c[i]];
-            let reach = |b: &crate::new_camera::Bounds| [-b.min[i], b.max[i]];
-            for ((side, near), far) in sides.into_iter().zip(reach(&inside)).zip(reach(&outside)) {
-                fill = fill.max(positive_ratio(side, near)?);
-                show_all = show_all.min(positive_ratio(side, far)?);
-            }
-        }
         inner.push(inside);
+        outer.push(outside);
     }
     if let Some(alpha) = options.alpha {
+        let fill = if alpha < 1.0 {
+            fill_scale(&inner, &centers, last)?
+        } else {
+            0.0
+        };
+        let show_all = if alpha > 0.0 {
+            show_all_scale(&outer, &centers, last)?
+        } else {
+            0.0
+        };
         f = fill * (1.0 - alpha) + show_all * alpha;
     }
     let valid = [0, 1].map(|i| valid_part(&inner[i], [f, f], centers[i], new_size));
@@ -744,14 +795,58 @@ fn share_center(centers: &mut [[f64; 2]; 2], axis: usize, both: bool) {
     }
 }
 
-fn positive_ratio(a: f64, b: f64) -> Result<f64> {
-    if a > 0.0 && b > 0.0 {
-        Ok(a / b)
+/// For each side of both images: the distance from the principal point to the side, and how
+/// far `bounds` reach that way at a focal length of 1. Both are negative beyond the other side.
+fn reaches<'a>(
+    bounds: &'a [Bounds],
+    centers: &'a [[f64; 2]; 2],
+    last: [f64; 2],
+) -> impl Iterator<Item = (f64, f64)> + 'a {
+    bounds.iter().zip(centers).flat_map(move |(b, c)| {
+        [0, 1]
+            .into_iter()
+            .flat_map(move |i| [(c[i], -b.min[i]), (last[i] - c[i], b.max[i])])
+    })
+}
+
+/// The smallest scale at which both images are full.
+///
+/// In a rig that turns a lot, or with a principal point outside the image, a camera may not see
+/// the axis. Then `inner` has to end before a side, at every scale or at small ones only, and
+/// there may be no such scale. As in OpenCV this is left out: a part of the image stays empty,
+/// and the valid rectangles tell which.
+fn fill_scale(inner: &[Bounds], centers: &[[f64; 2]; 2], last: [f64; 2]) -> Result<f64> {
+    let scale = reaches(inner, centers, last)
+        .filter(|&(side, reach)| side > 0.0 && reach > 0.0)
+        .map(|(side, reach)| side / reach)
+        .fold(0.0, f64::max);
+    if scale > 0.0 {
+        Ok(scale)
     } else {
         Err(Error::AlgorithmError(
-            "the cameras turn too far for a rectified image that both fill".into(),
+            "neither rectified image shows anything of its camera".into(),
         ))
     }
+}
+
+/// The largest scale at which neither image reaches beyond a side of the new ones.
+///
+/// Where both the image and the side lie on the other side of the principal point, the image
+/// has to be large enough instead. That is left out as in [`fill_scale`], because two cropped
+/// images rarely have a scale that suits both.
+fn show_all_scale(outer: &[Bounds], centers: &[[f64; 2]; 2], last: [f64; 2]) -> Result<f64> {
+    let mut scale = f64::INFINITY;
+    for (side, reach) in reaches(outer, centers, last).filter(|&(_, reach)| reach > 0.0) {
+        if side <= 0.0 {
+            return Err(Error::AlgorithmError(
+                "the cameras turn too far for a rectified image that shows all of both; without \
+                 alpha the scale of the cameras stays"
+                    .into(),
+            ));
+        }
+        scale = scale.min(side / reach);
+    }
+    Ok(scale)
 }
 
 /// `t` is the distance between the cameras along `axis`, with its sign.

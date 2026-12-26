@@ -296,6 +296,9 @@ pub(crate) trait Optics: Clone + Send + Sync {
     /// Adds the points of a board to a view whose last block is this camera's.
     fn equations(&self, free: &Free, at: &Placed, sight: &Sight, loss: Loss, out: &mut View);
 
+    /// [`LensModel::rises_within`] of the lens.
+    fn rises_within(&self, radius: f64, slope: f64) -> bool;
+
     /// The camera after subtracting a step. A fixed aspect ratio holds
     /// afterwards, also after an empty step.
     fn moved(&self, free: &Free, step: &[f64]) -> Self;
@@ -353,6 +356,10 @@ impl<L: LensModel> Optics for Eye<L> {
                 out.add(pixel.residual[i], &by_camera[..used], &by_board[i]);
             }
         }
+    }
+
+    fn rises_within(&self, radius: f64, slope: f64) -> bool {
+        self.lens.rises_within(radius, slope)
     }
 
     fn moved(&self, free: &Free, step: &[f64]) -> Self {
@@ -431,6 +438,14 @@ impl Optics for AnyEye {
             Self::Plain(eye) => eye.equations(free, at, sight, loss, out),
             Self::Perspective(eye) => eye.equations(free, at, sight, loss, out),
             Self::Fisheye(eye) => eye.equations(free, at, sight, loss, out),
+        }
+    }
+
+    fn rises_within(&self, radius: f64, slope: f64) -> bool {
+        match self {
+            Self::Plain(eye) => eye.rises_within(radius, slope),
+            Self::Perspective(eye) => eye.rises_within(radius, slope),
+            Self::Fisheye(eye) => eye.rises_within(radius, slope),
         }
     }
 
@@ -525,6 +540,55 @@ impl<'a> Problem<'a> {
             .collect()
     }
 
+    /// The largest distance from its axis, at depth one, of the points that
+    /// each camera saw.
+    fn radii<E>(&self, rig: &Rig<E>) -> Vec<f64> {
+        let mut squared = vec![0.0f64; rig.cameras.len()];
+        for (sights, board) in self.sights.iter().zip(&rig.boards) {
+            for sight in sights {
+                let pose = rig.poses[sight.camera].compose(board);
+                let rotation = pose.rotation_matrix();
+                for p in sight.object {
+                    let pc = rotation * p.coords + pose.translation;
+                    if pc.z.abs() > 1e-12 {
+                        let r2 = (pc.x * pc.x + pc.y * pc.y) / (pc.z * pc.z);
+                        squared[sight.camera] = squared[sight.camera].max(r2);
+                    }
+                }
+            }
+        }
+        squared.into_iter().map(f64::sqrt).collect()
+    }
+
+    /// The smallest slope that the lens of each camera may be fitted to, or
+    /// `None` for a lens that is not fitted or that turns back already.
+    fn slopes<E: Optics>(&self, rig: &Rig<E>) -> Vec<Option<f64>> {
+        // A fit often ends at the limit. At zero the lens would stand still at
+        // some radius, and the inverse would be useless around it. The smaller
+        // limit is for starts that ended at the larger one before.
+        const SLOPES: [f64; 2] = [0.02, 0.01];
+        let cameras = rig.cameras.iter().zip(&self.free).zip(self.radii(rig));
+        cameras
+            .map(|((camera, free), radius)| {
+                let fitted = free.parameters.iter().any(|&parameter| parameter >= 4);
+                let mut slopes = SLOPES.into_iter().filter(|_| fitted);
+                slopes.find(|&slope| camera.rises_within(radius, slope))
+            })
+            .collect()
+    }
+
+    /// Whether every lens rises by more than its entry in `least` between its
+    /// points, see [`LensModel::rises_within`].
+    fn rises<E: Optics>(&self, rig: &Rig<E>, least: &[Option<f64>]) -> bool {
+        if least.iter().all(Option::is_none) {
+            return true;
+        }
+        let mut cameras = rig.cameras.iter().zip(self.radii(rig)).zip(least);
+        cameras.all(|((camera, radius), least)| {
+            least.is_none_or(|slope| camera.rises_within(radius, slope))
+        })
+    }
+
     /// The rig after subtracting a step.
     fn moved<E: Optics>(&self, rig: &Rig<E>, step: &Step) -> Rig<E> {
         let mut moved = rig.clone();
@@ -545,7 +609,8 @@ impl<'a> Problem<'a> {
 
 /// Minimises the reprojection error from `rig` with Levenberg-Marquardt, over
 /// the boards, the poses in the rig, and what `fixed` leaves free of each
-/// camera. Never returns a rig that fits worse than the one given.
+/// camera. Never returns a rig that fits worse than the one given, nor a fitted
+/// lens that turns back between the points, or nearly so, unless it did before.
 ///
 /// `sights` holds what was seen in every view, in the order of the cameras. A
 /// sight must have as many pixels as points.
@@ -629,7 +694,25 @@ pub(crate) fn spread<E: Optics>(
         .collect()
 }
 
-fn solve<E: Optics>(mut rig: Rig<E>, problem: &Problem, max_iters: usize) -> Rig<E> {
+/// The minimum downhill of `start`. The rational model often fits noise best
+/// with a pole between the points; then the way down is walked again without
+/// the steps to such lenses.
+fn solve<E: Optics>(start: Rig<E>, problem: &Problem, max_iters: usize) -> Rig<E> {
+    let found = descend(start.clone(), problem, max_iters, &[]);
+    let least = problem.slopes(&start);
+    if problem.rises(&found, &least) {
+        return found;
+    }
+    descend(start, problem, max_iters, &least)
+}
+
+/// `least` is what [`Problem::rises`] asks of every step. Empty, it allows all.
+fn descend<E: Optics>(
+    mut rig: Rig<E>,
+    problem: &Problem,
+    max_iters: usize,
+    least: &[Option<f64>],
+) -> Rig<E> {
     let mut cost = problem.cost(&rig);
     // Nielsen's damping: a step as good as predicted divides it by up to
     // three, and repeated failures raise it ever faster. Fixed factors make
@@ -652,7 +735,7 @@ fn solve<E: Optics>(mut rig: Rig<E>, problem: &Problem, max_iters: usize) -> Rig
         let next = problem.moved(&rig, &step);
         let next_cost = problem.cost(&next);
         let converged = step.size <= 1e-20 * cost;
-        if next_cost < cost {
+        if next_cost < cost && problem.rises(&next, least) {
             let gain = (cost - next_cost) / step.predicted;
             rig = next;
             cost = next_cost;

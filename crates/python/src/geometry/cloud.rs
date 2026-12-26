@@ -12,7 +12,7 @@ use crate::helpers::{
 };
 use crate::runtime;
 
-pub(super) type Points<'py> = Bound<'py, PyArray2<f32>>;
+pub(crate) type Points<'py> = Bound<'py, PyArray2<f32>>;
 type Indices<'py> = Bound<'py, PyArray1<i64>>;
 
 /// Points with optional normals and colors.
@@ -95,7 +95,7 @@ impl PyPointCloud {
 }
 
 /// One color per item, or none.
-pub(super) fn read_colors(
+pub(crate) fn read_colors(
     colors: Option<&Bound<'_, PyAny>>,
     count: usize,
 ) -> PyResult<Option<Vec<Point3<f32>>>> {
@@ -116,7 +116,7 @@ pub(super) fn normals_to_py<'py>(
         .transpose()
 }
 
-pub(super) fn colors_to_py<'py>(
+pub(crate) fn colors_to_py<'py>(
     py: Python<'py>,
     colors: Option<&[Point3<f32>]>,
 ) -> PyResult<Option<Points<'py>>> {
@@ -126,7 +126,7 @@ pub(super) fn colors_to_py<'py>(
 }
 
 /// A `cloud` argument: a `PointCloud`, or an `(N, 3)` float32 array of points.
-pub(super) fn read_cloud(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<PointCloud> {
+pub(crate) fn read_cloud(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<PointCloud> {
     if let Ok(cloud) = obj.cast::<PyPointCloud>() {
         return Ok(cloud.borrow().0.clone());
     }

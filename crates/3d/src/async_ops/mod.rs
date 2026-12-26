@@ -172,6 +172,15 @@ pub mod registration {
         max_distance: f32,
         max_iterations: usize,
     ) -> crate::Result<Vec<Option<Matrix4<f32>>>> {
+        if sources.len() != targets.len() || sources.len() != target_normals.len() {
+            return Err(crate::Error::RuntimeError(format!(
+                "{} sources, {} targets and {} lists of target normals do not match",
+                sources.len(),
+                targets.len(),
+                target_normals.len()
+            )));
+        }
+
         let futures: Vec<_> = sources
             .into_iter()
             .zip(targets)
@@ -265,8 +274,8 @@ pub mod tsdf {
         voxel_size: f32,
         truncation: f32,
     ) -> crate::Result<(Vec<f32>, Vec<f32>)> {
-        Ok(task::spawn_blocking(move || {
-            let _ = gpu::tsdf::integrate_depth(
+        task::spawn_blocking(move || {
+            gpu::tsdf::integrate_depth(
                 &depth_image,
                 width,
                 height,
@@ -276,10 +285,11 @@ pub mod tsdf {
                 &mut weights,
                 voxel_size,
                 truncation,
-            );
-            (tsdf_volume, weights)
+            )
+            .map(|()| (tsdf_volume, weights))
+            .map_err(|e| crate::Error::RuntimeError(format!("depth integration failed: {e}")))
         })
-        .await?)
+        .await?
     }
 }
 
@@ -300,7 +310,8 @@ pub mod pipeline {
         result
     }
 
-    /// Parallel map with concurrency limit
+    /// Parallel map with concurrency limit (at least 1). The results are in the
+    /// order of the items.
     pub async fn parallel_map<T, R, F, Fut>(items: Vec<T>, limit: usize, f: F) -> Vec<R>
     where
         T: Send + 'static,
@@ -315,7 +326,7 @@ pub mod pipeline {
                 let f = f.clone();
                 async move { f(item).await }
             })
-            .buffer_unordered(limit)
+            .buffered(limit.max(1))
             .collect()
             .await
     }

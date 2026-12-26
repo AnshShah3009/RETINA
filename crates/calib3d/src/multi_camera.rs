@@ -1,7 +1,7 @@
 use crate::calibration::{
     CameraCalibrationResult, ExtendedCalibrationOptions, FisheyeCalibrationOptions, MAX_ITERATIONS,
     board_poses, calibrate_camera_extended, calibrate_camera_fisheye,
-    calibrate_camera_planar_with_options, extended_fixed_parameters, fisheye_fixed_parameters,
+    calibrate_camera_planar_with_options, fisheye_fixed_parameters,
 };
 use crate::calibration_solver::{self, AnyEye, Fixed, Loss, Optics, Rig, Sight};
 use crate::{Lens, Result};
@@ -346,7 +346,7 @@ fn calibrate_alone(index: usize, camera: &RigCamera, seen: &[Seen]) -> Result<Al
             options,
         } => {
             let (object, image) = collect();
-            let fixed = extended_fixed_parameters(options);
+            let fixed = options.fixed();
             if options.rational || options.thin_prism || options.tilted {
                 let found = calibrate_camera_extended(&object, &image, *image_size, *options);
                 Ok(Alone::new(found.map_err(failed)?, fixed, seen))

@@ -98,6 +98,26 @@ def test_refining_the_cameras_removes_their_errors():
     assert lens[4] == 0
 
 
+def test_refining_can_add_a_lens_model():
+    rational = np.array([0.9, 0.3, 1e-3, -1e-3, 0.02, 1.2, 0.5, 0.08])
+    left, right = seen(lenses=(rational, rational))
+    start = LEFT + np.diag([6.0, 5, 0]), RIGHT - np.diag([5.0, 4, 0])
+    plain = rational * [1, 1, 1, 1, 1, 0, 0, 0] - [1.2, 0.3, 0, 0, 0, 0, 0, 0]
+
+    def refine(**options):
+        return stereo.calibrate_stereo(
+            BOARD, left, right, start[0], plain[:5], start[1], plain[:5], refine_cameras=True, **options
+        )
+
+    pose, error, (_, lens), _ = refine(rational=True)
+    assert lens.shape == (8,) and error < 1e-3 < refine()[1]
+    np.testing.assert_allclose(pose, RIG, atol=1e-4)
+    _, _, (_, lens), _ = refine(rational=True, fix_coefficients=["k1", "k6"])
+    assert lens[0] == plain[0] and lens[7] == 0 and lens[5] != 0
+    with pytest.raises(ValueError, match="^refine_cameras"):
+        stereo.calibrate_stereo(BOARD, left, right, LEFT, None, RIGHT, None, rational=True)
+
+
 def test_calibration_checks_its_input():
     left, right = seen()
     cameras = (LEFT, LEFT_LENS, RIGHT, RIGHT_LENS)
@@ -302,6 +322,26 @@ def test_rectification_is_nearly_opencvs(cv2, alpha, zero_disparity):
         np.testing.assert_allclose(projection[:2, 2], other[:2, 2], atol=4)
     for valid, other in zip(got[5:], want[5:7]):
         np.testing.assert_allclose(valid, other, atol=6)
+
+
+@pytest.mark.parametrize("n", [4, 5, 8, 12, 14])
+def test_rectification_takes_every_lens(cv2, n):
+    full = [0.9, 0.3, 1e-3, -2e-3, 0.02, 1.2, 0.5, 0.08, 2e-3, -1e-3, -3e-3, 5e-4, 0.03, -0.05]
+    first = np.array(full[:n]) if n > 5 else LEFT_LENS[:n]
+    second = 0.8 * first
+    r1, r2, p1, p2, *_ = stereo.rectify_stereo(LEFT, first, RIGHT, second, SIZE, RIG)
+    want = cv2.stereoRectify(
+        LEFT, first, RIGHT, second, SIZE, RIG[:3, :3].copy(), RIG[:3, 3:].copy(), alpha=0
+    )
+    np.testing.assert_allclose([r1, r2], want[:2], atol=1e-9)
+    # OpenCV undistorts the border in five steps.
+    np.testing.assert_allclose([p1, p2], want[2:4], atol=0.5)
+    points = np.random.default_rng(1).uniform([-0.5, -0.4, 1.5], [0.5, 0.4, 4], (50, 3))
+    left = calib.project_points(points, np.eye(4), LEFT, first)
+    right = calib.project_points(points, RIG, RIGHT, second)
+    left = through(left, LEFT, first, r1, p1)
+    right = through(right, RIGHT, second, r2, p2)
+    np.testing.assert_allclose(left[:, 1], right[:, 1], atol=1e-6)
 
 
 @pytest.mark.parametrize("alpha", [0.0, 1.0, None])
