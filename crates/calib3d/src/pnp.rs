@@ -3,6 +3,7 @@
 /// This module provides functions to estimate camera pose (rotation and translation)
 /// given a set of 3D object points and their 2D image projections.
 use crate::Result;
+use crate::p3p::poses_of_triangle;
 use crate::project::{camera_point_jacobian, rotation_vector_jacobian};
 use cv_core::{CameraIntrinsics, CameraModel, Distortion, LensModel, Pose};
 use cv_hal;
@@ -905,31 +906,28 @@ fn project_camera_point<L: LensModel>(
 /// Perspective-n-Point (PnP) solver for absolute pose estimation.
 pub struct PnpSolver;
 
-/// Convolution of two dense polynomials, low-degree coefficient first.
-///
-/// Public only so the Grunert quartic assembly can be checked directly by
-/// `tests/p3p_quartic_scaling_regression.rs`; it is not part of the PnP API
-/// and no solver outside this module calls it.
-pub fn pmul(a: &[f64], b: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0; a.len() + b.len() - 1];
-    for (i, &x) in a.iter().enumerate() {
-        for (j, &y) in b.iter().enumerate() {
-            out[i + j] += x * y;
-        }
-    }
-    out
-}
-
 impl PnpSolver {
-    /// Estimate absolute camera pose from 3 3D-2D correspondences using the
-    /// P3P algorithm (Grunert's distance parametrization).
+    /// The camera poses that map three object points onto three pixels, at most
+    /// four, with the points in front of the camera. A fourth point tells which
+    /// of them is right.
     ///
-    /// Eliminating two of the three unknown camera-to-point distances yields
-    /// a quartic in the ratio q = v/w; each real positive root reconstructs
-    /// candidate distances, and the rigid transform mapping object points to
-    /// their ray-scaled camera points is recovered by Kabsch/Umeyama.
-    /// Returns up to 4 candidate poses; callers must disambiguate by
-    /// cheirality or reprojection.
+    /// # Errors
+    /// Object points on a line or not finite, or a pixel without a viewing ray.
+    ///
+    /// ```
+    /// use cv_calib3d::pnp::PnpSolver;
+    /// use cv_core::{CameraIntrinsics, Distortion, PinholeModel};
+    /// use nalgebra::Vector3;
+    ///
+    /// // Three corners of a square, two units in front of the camera.
+    /// let corners = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [-1.0, 1.0, 0.0]].map(Vector3::from);
+    /// let pixels = [[-80.0, -160.0], [720.0, -160.0], [-80.0, 640.0]];
+    /// let k = CameraIntrinsics::new(800.0, 800.0, 320.0, 240.0, 640, 480);
+    /// let model = PinholeModel::new(k, Distortion::none());
+    /// let poses = PnpSolver::estimate_p3p(&corners, &pixels, &model).unwrap();
+    /// let ahead = Vector3::new(0.0, 0.0, 2.0);
+    /// assert!(poses.iter().any(|pose| (pose.translation - ahead).norm() < 1e-9));
+    /// ```
     pub fn estimate_p3p<L: LensModel>(
         object_points: &[nalgebra::Vector3<f64>; 3],
         image_points: &[[f64; 2]; 3],
@@ -950,208 +948,11 @@ impl PnpSolver {
             rays[i] = pt_cam.coords / norm;
         }
 
-        // Work in units of the side `BC`. The quartic coefficients below are
-        // sixth powers of a length and are compared with absolute thresholds,
-        // so in raw object units a triangle of a few millimetres expressed in
-        // metres (or metres in kilometres) fell under them and had no pose.
-        let unit = (object_points[1] - object_points[2]).norm();
-        if !(unit >= 1e-12) {
-            return Err(cv_core::Error::InvalidInput(
+        poses_of_triangle(object_points, &rays).ok_or_else(|| {
+            cv_core::Error::InvalidInput(
                 "P3P requires non-degenerate (non-collinear, distinct) points".into(),
-            ));
-        }
-        let pa = object_points[0] / unit;
-        let pb = object_points[1] / unit;
-        let pc = object_points[2] / unit;
-
-        // Side lengths, each opposite the apex angle between its rays.
-        let sa = (pb - pc).norm(); // opposite angle(rB, rC)
-        let sb = (pa - pc).norm(); // opposite angle(rA, rC)
-        let sc = (pa - pb).norm(); // opposite angle(rA, rB)
-        if sb < 1e-12 || sc < 1e-12 {
-            return Err(cv_core::Error::InvalidInput(
-                "P3P requires non-degenerate (non-collinear, distinct) points".into(),
-            ));
-        }
-        let ca = rays[1].dot(&rays[2]);
-        let cb = rays[0].dot(&rays[2]);
-        let cg = rays[0].dot(&rays[1]);
-
-        // Quartic coefficients in q = v/w, low-degree first.
-        //   p(q) = [m·d(q) + a²·(q² − 1)] / [2a²(cg·q − cb)]
-        //   w²  = a² / d(q),  d(q) = q² − 2ca·q + 1,  m = b² − c²
-        // obtained by eliminating p from the law-of-cosines system:
-        //   b²·d = a²(p² + 1 − 2p·cb),  c²·d = a²(p² + q² − 2pq·cg),
-        //   w²  = a²/d.
-        let m = sb * sb - sc * sc;
-        let dpoly = [1.0, -2.0 * ca, 1.0];
-        let npoly = [m * dpoly[0] - sa * sa, m * dpoly[1], m * dpoly[2] + sa * sa];
-        let dpoly_d = [-2.0 * sa * sa * cb, 2.0 * sa * sa * cg];
-
-        let t1 = pmul(&npoly, &npoly); // scaled by a² below
-        let t2 = pmul(&npoly, &dpoly_d); // scaled by −2a²cb below
-        // T3 = (a² − b²·d) · D²  where  a² appears ONLY in the constant term.
-        let t3 = {
-            let t = [sa * sa - sb * sb, 2.0 * sb * sb * ca, -sb * sb];
-            pmul(&t, &pmul(&dpoly_d, &dpoly_d))
-        };
-
-        let mut coeff = [0.0f64; 5];
-        for (deg, &v) in t1.iter().enumerate() {
-            coeff[deg] += sa * sa * v;
-        }
-        for (deg, &v) in t2.iter().enumerate() {
-            coeff[deg] += -2.0 * sa * sa * cb * v;
-        }
-        for (deg, &v) in t3.iter().enumerate() {
-            coeff[deg] += v;
-        }
-
-        let c4 = coeff[4];
-        if !c4.is_finite() || c4.abs() < 1e-14 {
-            return Ok(Vec::new());
-        }
-
-        let mut companion = nalgebra::DMatrix::<f64>::zeros(4, 4);
-        companion[(0, 3)] = -coeff[0] / c4;
-        companion[(1, 3)] = -coeff[1] / c4;
-        companion[(2, 3)] = -coeff[2] / c4;
-        companion[(3, 3)] = -coeff[3] / c4;
-        for i in 0..3 {
-            companion[(i + 1, i)] = 1.0;
-        }
-
-        let roots = companion.complex_eigenvalues();
-
-        let mut results = Vec::new();
-        let mut seen_q: Vec<f64> = Vec::new();
-
-        for root in roots.iter() {
-            // Companion-matrix eigenvalues of a real quartic come in
-            // conjugate pairs with tiny spurious imaginary parts; accept
-            // roots whose imaginary component is negligible RELATIVE to the
-            // real one, then polish with a Newton step on the quartic.
-            let scale = root.re.abs().max(1.0);
-            if root.im.abs() > 1e-6 * scale {
-                continue;
-            }
-            let mut q = root.re;
-
-            let poly_at = |x: f64| -> f64 {
-                coeff[4] * x.powi(4)
-                    + coeff[3] * x.powi(3)
-                    + coeff[2] * x * x
-                    + coeff[1] * x
-                    + coeff[0]
-            };
-            let poly_prime = |x: f64| -> f64 {
-                4.0 * coeff[4] * x.powi(3) + 3.0 * coeff[3] * x * x + 2.0 * coeff[2] * x + coeff[1]
-            };
-            for _ in 0..5 {
-                let f = poly_at(q);
-                let fp = poly_prime(q);
-                if !fp.is_finite() || fp.abs() < 1e-14 {
-                    break;
-                }
-                q -= f / fp;
-            }
-
-            if q <= 1e-8 || !q.is_finite() {
-                continue;
-            }
-            if seen_q.iter().any(|&prev| (prev - q).abs() < 1e-9) {
-                continue;
-            }
-            seen_q.push(q);
-
-            let d = q * q - 2.0 * ca * q + 1.0;
-            if d <= 1e-12 {
-                continue;
-            }
-            let w_sq = sa * sa / d;
-            if w_sq <= 0.0 || !w_sq.is_finite() {
-                continue;
-            }
-            let w = w_sq.sqrt();
-
-            let denom = 2.0 * sa * sa * (cg * q - cb);
-            if denom.abs() < 1e-12 {
-                continue;
-            }
-            let p = (m * d + sa * sa * (q * q - 1.0)) / denom;
-            // The law-of-cosines system is satisfied by a negative distance
-            // ratio too; that solution puts point A behind the camera.
-            if p <= 1e-8 || !p.is_finite() {
-                continue;
-            }
-
-            let cam_a = rays[0] * (p * w);
-            let cam_b = rays[1] * (q * w);
-            let cam_c = rays[2] * w;
-
-            // Sanity: reconstructed side lengths must match.
-            let tol = 1e-6 * sa.max(sb).max(sc).max(1.0);
-            if ((cam_b - cam_c).norm() - sa).abs() > tol
-                || ((cam_a - cam_c).norm() - sb).abs() > tol
-                || ((cam_a - cam_b).norm() - sc).abs() > tol
-            {
-                continue;
-            }
-
-            // Kabsch (rigid, no scale): find R,t minimizing Σ|R·P + t − Q|²,
-            // i.e. world→camera under this crate's convention.
-            let src = [pa, pb, pc];
-            let dst = [cam_a, cam_b, cam_c];
-            let mut src_c = Vector3::zeros();
-            let mut dst_c = Vector3::zeros();
-            for i in 0..3 {
-                src_c += src[i];
-                dst_c += dst[i];
-            }
-            src_c /= 3.0;
-            dst_c /= 3.0;
-
-            let mut h_mat = Matrix3::<f64>::zeros();
-            for i in 0..3 {
-                let dp = src[i] - src_c;
-                let dq = dst[i] - dst_c;
-                h_mat += dp * dq.transpose();
-            }
-            let svd_h = h_mat.svd(true, true);
-            let u = svd_h
-                .u
-                .ok_or_else(|| cv_core::Error::AlgorithmError("SVD failed in P3P".to_string()))?;
-            let vt = svd_h
-                .v_t
-                .ok_or_else(|| cv_core::Error::AlgorithmError("SVD failed in P3P".to_string()))?;
-            let mut r_rot = vt.transpose() * u.transpose();
-            if r_rot.determinant() < 0.0 {
-                // R = V diag(1, 1, -1) U^T: flip V's last *column*, which is
-                // row 2 of V^T. Flipping column 2 of V^T instead gave a matrix
-                // that maps none of the points, so on three points (rank-2
-                // covariance, this branch about half the time) the true pose
-                // was discarded by the check below.
-                let mut vt_fix = vt;
-                for cc in 0..3 {
-                    vt_fix[(2, cc)] = -vt_fix[(2, cc)];
-                }
-                r_rot = vt_fix.transpose() * u.transpose();
-            }
-            let t_vec = dst_c - r_rot * src_c;
-
-            // Reject mirrored solutions that fail side reconstruction again.
-            let ok = src.iter().zip(dst.iter()).all(|(sp, dq)| {
-                let pred = r_rot * sp + t_vec;
-                (pred - dq).norm() < tol.max(1e-9)
-            });
-            if !ok {
-                continue;
-            }
-
-            results.push(Pose::new(r_rot, t_vec * unit));
-        }
-
-        Ok(results)
+            )
+        })
     }
 
     /// Estimate absolute camera pose from n 3D-2D correspondences using the EPnP algorithm.

@@ -420,7 +420,7 @@ fn seven_point_basis(rows: [[f64; 9]; 7]) -> Option<[Matrix3<f64>; 2]> {
     }))
 }
 
-fn adjugate(m: &Matrix3<f64>) -> Matrix3<f64> {
+pub(crate) fn adjugate(m: &Matrix3<f64>) -> Matrix3<f64> {
     let [a, b, c] = [0, 1, 2].map(|i| m.column(i).into_owned());
     Matrix3::from_rows(&[
         b.cross(&c).transpose(),
@@ -430,7 +430,7 @@ fn adjugate(m: &Matrix3<f64>) -> Matrix3<f64> {
 }
 
 /// The real roots of `c[3] x^3 + c[2] x^2 + c[1] x + c[0]`.
-fn real_roots(c: [f64; 4]) -> Vec<f64> {
+pub(crate) fn real_roots(c: [f64; 4]) -> Vec<f64> {
     let scale = c.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
     if c[3].abs() <= 1e-12 * scale {
         if c[2].abs() <= 1e-12 * scale {
