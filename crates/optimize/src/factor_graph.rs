@@ -18,7 +18,7 @@ use std::collections::HashMap;
 /// The upper 8 bits store an ASCII character symbol, the lower 56 bits store
 /// a numeric index.  For example `Key::symbol('x', 0)` produces a unique key
 /// for the first pose variable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key(pub u64);
 
 impl Key {
@@ -517,6 +517,21 @@ impl FactorGraph {
         });
 
         (h, b)
+    }
+
+    /// Standard deviations of a variable at the minimum `values`, one per tangent
+    /// direction. `None` when the graph does not determine it.
+    pub(crate) fn standard_deviations(&self, values: &Values, key: &Key) -> Option<DVector<f64>> {
+        let ordering = self.build_ordering(values);
+        let before = ordering.iter().take_while(|k| *k != key);
+        let offset: usize = before.map(|k| values.get(k).map_or(0, Variable::dim)).sum();
+        let dim = values.get(key)?.dim();
+        let chol = self.linearize(values, &ordering).0.cholesky()?;
+        let mut unit = DMatrix::zeros(chol.l_dirty().nrows(), dim);
+        unit.view_mut((offset, 0), (dim, dim)).fill_with_identity();
+        // With `H = L L'`, the diagonal of `H^-1` holds the squared columns of `L^-1`.
+        let half = chol.l().solve_lower_triangular(&unit)?;
+        Some(DVector::from_fn(dim, |k, _| half.column(k).norm()))
     }
 
     /// Gauss-Newton optimization.

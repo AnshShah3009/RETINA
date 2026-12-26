@@ -55,11 +55,24 @@ fn sobel_ex_matches_opencv() {
 fn scharr_ex_matches_opencv() {
     let img = lcg();
     for &(dx, dy, scale, delta, want) in SCHARR {
-        let got = scharr_ex(&img, dx, dy, scale, delta, BorderMode::Reflect101);
+        let got = scharr_ex(&img, dx, dy, scale, delta, BorderMode::Reflect101).unwrap();
         assert_eq!(
             got.as_raw(),
             want,
             "dx={dx} dy={dy} scale={scale} delta={delta}"
+        );
+    }
+}
+
+/// OpenCV raises for these. `(2, 0)` used to give the first derivative and
+/// `(0, 0)` an image that is white nearly everywhere.
+#[test]
+fn scharr_ex_rejects_orders_opencv_rejects() {
+    let img = lcg();
+    for (dx, dy) in [(2, 0), (0, 2), (1, 1), (0, 0), (-1, 0), (1, -1)] {
+        assert!(
+            scharr_ex(&img, dx, dy, 1.0, 0.0, BorderMode::Reflect101).is_err(),
+            "dx={dx} dy={dy} must be rejected"
         );
     }
 }

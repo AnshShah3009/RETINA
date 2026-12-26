@@ -39,116 +39,45 @@ pub struct ConnectedComponentStats {
     pub centroid: (f64, f64),
 }
 
-const DIRS_8: [(i32, i32); 8] = [
-    (1, 0),   // E
-    (1, 1),   // SE
-    (0, 1),   // S
-    (-1, 1),  // SW
-    (-1, 0),  // W
-    (-1, -1), // NW
-    (0, -1),  // N
-    (1, -1),  // NE
-];
-
 fn in_bounds(x: i32, y: i32, w: i32, h: i32) -> bool {
     x >= 0 && y >= 0 && x < w && y < h
 }
 
-fn is_foreground(data: &[u8], w: i32, h: i32, x: i32, y: i32) -> bool {
-    in_bounds(x, y, w, h) && data[(y * w + x) as usize] > 0
-}
-
-fn is_boundary(data: &[u8], w: i32, h: i32, x: i32, y: i32) -> bool {
-    if !is_foreground(data, w, h, x, y) {
-        return false;
-    }
-    for (dx, dy) in DIRS_8 {
-        let nx = x + dx;
-        let ny = y + dy;
-        if !in_bounds(nx, ny, w, h) || !is_foreground(data, w, h, nx, ny) {
-            return true;
-        }
-    }
-    false
-}
-
-fn trace_boundary(data: &[u8], w: i32, h: i32, sx: i32, sy: i32) -> Vec<(i32, i32)> {
-    let mut contour = Vec::new();
-    let mut current = (sx, sy);
-    let mut prev_dir = 4usize; // Start as if we came from W.
-    let start = current;
-    let max_steps = (w as usize * h as usize).saturating_mul(8).max(32);
-    // Terminate on the SECOND arrival at the start pixel regardless of entry
-    // direction. The previous criterion (same entry direction required) never
-    // fired for structures whose trace immediately doubles back — e.g. two
-    // adjacent pixels alternate A→B→A forever, producing a multi-million
-    // point garbage contour.
-    let mut returned_to_start = 0usize;
-
-    for _ in 0..max_steps {
-        contour.push(current);
-
-        let mut found = None;
-        for step in 1..=8 {
-            let k = (prev_dir + step) % 8;
-            let nx = current.0 + DIRS_8[k].0;
-            let ny = current.1 + DIRS_8[k].1;
-            if is_foreground(data, w, h, nx, ny) {
-                // Backtrack direction for next step: neighbor before k in clockwise search.
-                prev_dir = (k + 6) % 8;
-                found = Some((nx, ny));
-                break;
-            }
-        }
-
-        let Some(next) = found else {
-            break;
-        };
-
-        if next == start && contour.len() > 1 {
-            returned_to_start += 1;
-            if returned_to_start >= 1 {
-                // Loop closed: the start pixel is already the first element.
-                break;
-            }
-        }
-        current = next;
-    }
-
-    // Remove trivial duplicates if any.
-    if contour.len() > 1 && contour.first() == contour.last() {
-        contour.pop();
-    }
-    contour
-}
-
-/// Find external contours in a binary image (non-zero pixels are foreground).
+/// Find external contours in a binary image (non-zero pixels are foreground):
+/// `cv2.findContours(binary, RETR_EXTERNAL, CHAIN_APPROX_NONE)`.
+///
+/// Every 8-connected component that does not lie in a hole of another one has
+/// one contour, its outer border: all the pixels of it in order,
+/// counter-clockwise on screen from the top-left one. Where the component is
+/// one pixel wide the border passes the same pixels twice, there and back.
+/// Holes have no contour of their own. As in OpenCV, the contour whose first
+/// pixel comes last in the image is the first in the list.
+///
+/// See [`find_contours_with`] for holes, hierarchy and shorter chains.
+///
+/// # Example
+///
+/// ```
+/// use cv_imgproc::find_external_contours;
+/// use image::{GrayImage, Luma};
+///
+/// // A square of 5 x 5 pixels with a hole in its middle.
+/// let ring = GrayImage::from_fn(7, 7, |x, y| {
+///     let square = (1..6).contains(&x) && (1..6).contains(&y);
+///     Luma([if square && (x, y) != (3, 3) { 255 } else { 0 }])
+/// });
+/// let contours = find_external_contours(&ring);
+/// assert_eq!(contours.len(), 1);
+/// assert_eq!(contours[0].points.len(), 16);
+/// ```
 pub fn find_external_contours(binary: &GrayImage) -> Vec<Contour> {
-    let w = binary.width() as i32;
-    let h = binary.height() as i32;
-    let data = binary.as_raw();
-    let mut visited_boundary = vec![false; (w * h) as usize];
-    let mut contours = Vec::new();
-
-    for y in 0..h {
-        for x in 0..w {
-            let idx = (y * w + x) as usize;
-            if visited_boundary[idx] || !is_boundary(data, w, h, x, y) {
-                continue;
-            }
-            let points = trace_boundary(data, w, h, x, y);
-            if points.len() >= 3 {
-                for &(px, py) in &points {
-                    visited_boundary[(py * w + px) as usize] = true;
-                }
-                contours.push(Contour { points });
-            } else {
-                visited_boundary[idx] = true;
-            }
-        }
-    }
-
+    let (w, h) = (binary.width() as usize, binary.height() as usize);
+    let (mode, method) = (ContourRetrieval::External, ContourApproximation::None);
+    let (contours, _) = suzuki::find(binary.as_raw(), w, h, mode, method, |v| v > 0);
     contours
+        .into_iter()
+        .map(|(points, _)| Contour { points })
+        .collect()
 }
 
 /// Bounding rectangle as (x, y, width, height).
@@ -1267,6 +1196,63 @@ mod tests {
         let p = contour_perimeter(c);
         assert!(a > 0.0);
         assert!(p > 0.0);
+    }
+
+    fn external_points(img: &GrayImage) -> Vec<Vec<(i32, i32)>> {
+        find_external_contours(img)
+            .into_iter()
+            .map(|c| c.points)
+            .collect()
+    }
+
+    // The expected contours below are those of cv2 5.1,
+    // findContours(img, RETR_EXTERNAL, CHAIN_APPROX_NONE).
+
+    #[test]
+    fn a_hole_is_no_external_contour() {
+        let img = GrayImage::from_fn(9, 9, |x, y| {
+            let (outer, hole) = (1..8, 3..6);
+            let on = outer.contains(&x)
+                && outer.contains(&y)
+                && !(hole.contains(&x) && hole.contains(&y));
+            Luma([if on { 255 } else { 0 }])
+        });
+        let ring: Vec<(i32, i32)> = (1..=7)
+            .map(|y| (1, y))
+            .chain((2..=7).map(|x| (x, 7)))
+            .chain((1..=6).rev().map(|y| (7, y)))
+            .chain((2..=6).rev().map(|x| (x, 1)))
+            .collect();
+        assert_eq!(external_points(&img), [ring]);
+    }
+
+    #[test]
+    fn a_thin_line_is_followed_there_and_back() {
+        let mut img = GrayImage::new(11, 9);
+        for (x, y) in [(5, 1), (4, 2), (6, 2), (3, 3), (7, 3)] {
+            img.put_pixel(x, y, Luma([255]));
+        }
+        let points = [
+            (5, 1),
+            (4, 2),
+            (3, 3),
+            (4, 2),
+            (5, 1),
+            (6, 2),
+            (7, 3),
+            (6, 2),
+        ];
+        assert_eq!(external_points(&img), [points]);
+    }
+
+    #[test]
+    fn components_of_one_and_two_pixels_have_a_contour() {
+        let mut img = GrayImage::new(9, 5);
+        for (x, y) in [(3, 3), (6, 1), (7, 1)] {
+            img.put_pixel(x, y, Luma([1]));
+        }
+        assert_eq!(external_points(&img), [vec![(3, 3)], vec![(6, 1), (7, 1)]]);
+        assert!(external_points(&GrayImage::new(0, 0)).is_empty());
     }
 
     #[test]
