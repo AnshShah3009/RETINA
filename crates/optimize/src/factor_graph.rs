@@ -14,7 +14,7 @@ use std::collections::HashMap;
 /// The upper 8 bits store an ASCII character symbol, the lower 56 bits store
 /// a numeric index.  For example `Key::symbol('x', 0)` produces a unique key
 /// for the first pose variable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key(pub u64);
 
 impl Key {
