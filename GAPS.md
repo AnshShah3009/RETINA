@@ -21,7 +21,7 @@ How to read the tables:
 
 1. Structure from motion needs one known, fixed camera and images in order, and it gives no dense model.
 2. Most image filters take 8-bit images only.
-3. The Python package has no trackers, optical flow, background subtraction, odometry, plotting or splat training.
+3. The Python package has no trackers, optical flow, background subtraction, plotting or splat training.
 4. Several functions that take a GPU context, or sit in a module named `gpu`, do the work on the CPU.
 5. Webcams work only on Linux, only with a build feature, and only in the YUYV format.
 

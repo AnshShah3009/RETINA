@@ -1886,9 +1886,11 @@ driver.
 
 ## Counted
 
+On 27 December 2026.
+
 | | |
 | --- | ---: |
-| Defects fixed | **180+** |
-| Commits | 460+ |
-| Tests | 1,824 (from 1,267) |
+| Defects in the tables above | about 500 |
+| Rust tests, on an NVIDIA GPU | 4,623 (from 1,267) |
+| Python tests | 870 |
 | Duplicate implementations removed | 12 |
