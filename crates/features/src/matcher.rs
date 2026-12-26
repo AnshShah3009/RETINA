@@ -344,8 +344,22 @@ fn best_query_per_train<T: DistanceTable>(
     )
 }
 
-/// Descriptors whose distances are computed at the same time.
-const ROWS_AT_ONCE: usize = 64;
+/// Descriptors whose distances are computed at the same time. A product of matrices with
+/// less than eight columns gains nothing, and more than 64 do not make it faster.
+const FEWEST_AT_ONCE: usize = 8;
+const MOST_AT_ONCE: usize = 64;
+
+/// Distances that a thread holds at the same time, 8 MiB, as long as that leaves
+/// [`FEWEST_AT_ONCE`] rows.
+const DISTANCES_AT_ONCE: usize = 1 << 21;
+
+/// How many of `n` rows of `width` distances are computed at the same time. A few rows are
+/// shared between all threads.
+fn rows_at_once(n: usize, width: usize) -> usize {
+    n.div_ceil(rayon::current_num_threads())
+        .min(DISTANCES_AT_ONCE / width.max(1))
+        .clamp(FEWEST_AT_ONCE, MOST_AT_ONCE)
+}
 
 /// The distances between all query and all train descriptors, computed as they are needed.
 trait DistanceTable: Sync {
@@ -387,14 +401,14 @@ fn for_each_row<R: Send>(
     if width == 0 {
         return (0..n).map(|i| take(index(i), &[])).collect();
     }
-    let blocks: Vec<Vec<R>> = (0..n.div_ceil(ROWS_AT_ONCE))
+    let at_once = rows_at_once(n, width);
+    let blocks: Vec<Vec<R>> = (0..n.div_ceil(at_once))
         .into_par_iter()
         .map_init(
-            || vec![0.0; ROWS_AT_ONCE * width],
+            || vec![0.0; at_once.min(n) * width],
             |rows, block| {
-                let first = block * ROWS_AT_ONCE;
-                let indices: Vec<usize> =
-                    (first..n.min(first + ROWS_AT_ONCE)).map(&index).collect();
+                let first = block * at_once;
+                let indices: Vec<usize> = (first..n.min(first + at_once)).map(&index).collect();
                 let rows = &mut rows[..indices.len() * width];
                 fill(&indices, rows);
                 let rows = rows.chunks_exact(width);
@@ -620,9 +634,11 @@ impl L2Products {
     /// (`2 * 129 * 255^2 = 16_776_450`).
     const MAX_EXACT_LEN: usize = 129;
 
+    /// `None` where the distances would not be exact, or the products not faster.
     fn new(packed: &PackedL2) -> Option<Self> {
         let side = |bytes: &[u8]| L2Side::new(packed.len, bytes);
-        (packed.len <= Self::MAX_EXACT_LEN).then(|| Self {
+        let few = packed.query.len() < FEWEST_AT_ONCE * packed.len;
+        (packed.len <= Self::MAX_EXACT_LEN && !few).then(|| Self {
             query: side(&packed.query),
             train: side(&packed.train),
         })
@@ -993,7 +1009,7 @@ mod tests {
             (128, 11),
             (129, 13),
         ] {
-            let mut q = random_descriptors(ROWS_AT_ONCE + 7, len, seed);
+            let mut q = random_descriptors(MOST_AT_ONCE + 7, len, seed);
             let mut t = random_descriptors(23, len, seed * 31);
             let flat = |value| cv_core::Descriptor::new(vec![value; len], KeyPoint::new(0.0, 0.0));
             q.push(flat(0));
@@ -1004,13 +1020,36 @@ mod tests {
             let l2 = L2Products::new(&PackedL2::new(len, &q, &t).unwrap()).unwrap();
             check(&l2, MatchType::BruteForceL2, &q, &t);
         }
-        let q = random_descriptors(2, 130, 1);
+        let q = random_descriptors(20, 130, 1);
         assert!(L2Products::new(&PackedL2::new(130, &q, &q).unwrap()).is_none());
         // Descriptors of no bytes are all alike, and none of them is the best match.
         let empty = random_descriptors(2, 0, 1);
         for kind in [MatchType::BruteForceHamming, MatchType::BruteForceL2] {
             let matcher = Matcher::new(kind).with_ratio_test(0.8);
             assert!(matcher.match_descriptors(&empty, &empty).matches.is_empty());
+        }
+    }
+
+    /// What a thread holds does not grow with the number of descriptors, and a few rows are
+    /// not all left to one thread.
+    #[test]
+    fn rows_are_computed_in_blocks_of_limited_size() {
+        assert_eq!(rows_at_once(1_000_000, 1000), MOST_AT_ONCE);
+        assert_eq!(rows_at_once(1_000_000, 100_000), 20);
+        assert_eq!(rows_at_once(1_000_000, 10_000_000), FEWEST_AT_ONCE);
+        assert_eq!(rows_at_once(3, 0), FEWEST_AT_ONCE);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build();
+        assert_eq!(pool.unwrap().install(|| rows_at_once(64, 1000)), 16);
+        // Every row is there, once and in order.
+        for n in [0, 1, 7, 8, 9, 64, 65, 300] {
+            let fill = |of: &[usize], out: &mut [f32]| {
+                for (row, &i) in out.chunks_exact_mut(3).zip(of) {
+                    row.fill(i as f32);
+                }
+            };
+            let rows = for_each_row(n, 3, |i| 2 * i, fill, |i, row| (i, row.to_vec()));
+            let expected: Vec<_> = (0..n).map(|i| (2 * i, vec![2.0 * i as f32; 3])).collect();
+            assert_eq!(rows, expected);
         }
     }
 
