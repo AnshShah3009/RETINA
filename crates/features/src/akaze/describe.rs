@@ -101,7 +101,7 @@ pub(super) fn describe(level: &Level, kp: &KeyPoint) -> Vec<u8> {
         for (i, mean) in means[..cells * cells].iter_mut().enumerate() {
             let (row, column) = (i / cells * step, i % cells * step);
             let mut count = 0.0f32;
-            for line in samples.chunks_exact(SIDE).skip(row).take(step) {
+            for line in samples.as_chunks::<SIDE>().0.iter().skip(row).take(step) {
                 for value in line[column..column + step].iter().flatten() {
                     for (m, v) in mean.iter_mut().zip(value) {
                         *m += v;

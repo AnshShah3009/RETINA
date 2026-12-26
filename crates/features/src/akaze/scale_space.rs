@@ -303,8 +303,8 @@ fn diffuse(image: &Plane, flow: &Plane, time: f32) -> Plane {
         if width > 1 {
             out[0] += across(0);
             out[width - 1] -= across(width - 2);
-            for x in 1..width - 1 {
-                out[x] += across(x) - across(x - 1);
+            for (left, o) in out[1..width - 1].iter_mut().enumerate() {
+                *o += across(left + 1) - across(left);
             }
         }
         for (o, l) in out.iter_mut().zip(l) {
@@ -369,7 +369,11 @@ pub(super) fn fed_steps(time: f64) -> Vec<f32> {
         (shrink * TAU_MAX / (2.0 * c * c)) as f32
     };
     // The multiples of n / 2 modulo a prime visit every step once.
-    let is_prime = |p: &usize| (2..*p).take_while(|d| d * d <= *p).all(|d| p % d != 0);
+    let is_prime = |p: &usize| {
+        (2..*p)
+            .take_while(|d| d * d <= *p)
+            .all(|d| !p.is_multiple_of(d))
+    };
     let prime = (n + 1..).find(is_prime).unwrap_or(n + 1);
     let stride = (n / 2).max(1);
     (1..prime)
