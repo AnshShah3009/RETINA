@@ -347,7 +347,8 @@ impl Triangulator {
         for _ in 0..max_iters {
             let mut jtj = nalgebra::Matrix6::<f64>::zeros();
             let mut jtr = nalgebra::Vector6::<f64>::zeros();
-            let mut current_err = 0.0;
+            // Points behind the camera, and the error of the others.
+            let mut current_err = (0, 0.0);
 
             let rot = current_pose.rotation;
             let t = current_pose.translation;
@@ -356,15 +357,16 @@ impl Triangulator {
                 let p_w = object_points[i];
                 let p_c = rot * p_w + t; // Point in camera frame
 
-                // If point is behind camera, ignore
+                // A point behind the camera has no pixel, and no slope
                 if p_c.z <= 1e-6 {
+                    current_err.0 += 1;
                     continue;
                 }
 
                 let uv = model.project(&Point3::from(p_c));
                 let r =
                     nalgebra::Vector2::new(uv.x - image_points[i][0], uv.y - image_points[i][1]);
-                current_err += r.norm_squared();
+                current_err.1 += r.norm_squared();
 
                 let j = Self::pnp_point_jacobian(model, &rot, &t, &p_w);
                 jtj += j.transpose() * j;
@@ -386,14 +388,18 @@ impl Triangulator {
                 let next_t = current_pose.translation + dt;
                 let next_pose = Pose::new(next_rot.into_inner(), next_t);
 
-                // Simple check for improvement
-                let mut next_err = 0.0;
+                // Simple check for improvement. Fewer points behind the camera
+                // come first: a step must not lower the error by moving points
+                // there.
+                let mut next_err = (0, 0.0);
                 for i in 0..n {
                     let p_c = next_pose.rotation * object_points[i] + next_pose.translation;
-                    if p_c.z > 0.0 {
+                    if p_c.z > 1e-6 {
                         let uv = model.project(&Point3::from(p_c));
-                        next_err += (uv.x - image_points[i][0]).powi(2)
+                        next_err.1 += (uv.x - image_points[i][0]).powi(2)
                             + (uv.y - image_points[i][1]).powi(2);
+                    } else {
+                        next_err.0 += 1;
                     }
                 }
 
