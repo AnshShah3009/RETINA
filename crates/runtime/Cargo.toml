@@ -22,7 +22,6 @@ wgpu = { workspace = true }
 bytemuck = { workspace = true }
 parking_lot = { workspace = true }
 atomic-wait = { workspace = true }
-crossbeam-channel = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 tracing = { workspace = true }
@@ -33,5 +32,7 @@ default = []
 tracing = []
 
 [dev-dependencies]
+# The noop backend checks buffer transfers without a GPU.
+wgpu = { workspace = true, features = ["noop"] }
 tempfile = { workspace = true }
 proptest = "1.12"
