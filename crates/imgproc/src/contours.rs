@@ -73,7 +73,8 @@ fn in_bounds(x: i32, y: i32, w: i32, h: i32) -> bool {
 pub fn find_external_contours(binary: &GrayImage) -> Vec<Contour> {
     let (w, h) = (binary.width() as usize, binary.height() as usize);
     let (mode, method) = (ContourRetrieval::External, ContourApproximation::None);
-    let (contours, _) = suzuki::find(binary.as_raw(), w, h, mode, method, |v| v > 0);
+    let any = 0..=usize::MAX;
+    let (contours, _) = suzuki::find(binary.as_raw(), w, h, mode, method, |v| v > 0, any);
     contours
         .into_iter()
         .map(|(points, _)| Contour { points })
