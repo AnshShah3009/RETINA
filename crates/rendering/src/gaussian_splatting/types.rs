@@ -40,7 +40,10 @@
 //! println!("Cloud has {} gaussians", cloud.num_gaussians());
 //! ```
 
+use cv_core::{Error, PointCloud};
+use cv_math::spatial::KDTree;
 use nalgebra::{Matrix3, Matrix3x4, Point3, Vector2, Vector3, Vector4};
+use rayon::prelude::*;
 
 /// Normalisation constants of the real spherical harmonics of bands 1-3, with
 /// the sign of the Condon-Shortley phase. See [`SphericalHarmonics::eval`].
@@ -529,6 +532,85 @@ impl GaussianCloud {
             gaussians,
             active_indices,
         }
+    }
+
+    /// A cloud to start training from: one ball per point, with the colour of the
+    /// point (grey without colours) and an opacity of 0.1.
+    ///
+    /// The radius is the root mean square distance to the three nearest points,
+    /// so the balls just cover a sampled surface. This is the start of Kerbl et
+    /// al. 2023, §5.1.
+    ///
+    /// # Errors
+    /// If there are fewer than two points, a coordinate is not finite, or the
+    /// colours do not match the points.
+    ///
+    /// # Example
+    /// ```
+    /// use cv_core::PointCloud;
+    /// use cv_rendering::gaussian_splatting::GaussianCloud;
+    /// use nalgebra::Point3;
+    ///
+    /// let line = (0..5).map(|i| Point3::new(i as f32, 0.0, 0.0)).collect();
+    /// let cloud = GaussianCloud::from_points(&PointCloud::new(line))?;
+    /// // Neighbours of the middle point at 1, 1 and 2: sqrt((1 + 1 + 4) / 3).
+    /// assert!((cloud.gaussians[2].scale.x - 2f32.sqrt()).abs() < 1e-6);
+    /// # Ok::<(), cv_core::Error>(())
+    /// ```
+    pub fn from_points(cloud: &PointCloud) -> cv_core::Result<Self> {
+        const NEIGHBOURS: usize = 3;
+        let points = &cloud.points;
+        if points.len() < 2 || points.iter().any(|p| !p.iter().all(|c| c.is_finite())) {
+            return Err(Error::InvalidInput(format!(
+                "splats need at least two finite points to start from, got {}",
+                points.len()
+            )));
+        }
+        if let Some(colors) = &cloud.colors
+            && colors.len() != points.len()
+        {
+            return Err(Error::DimensionMismatch(format!(
+                "{} colours for {} points",
+                colors.len(),
+                points.len()
+            )));
+        }
+        let coordinates: Vec<Vec<f64>> = points
+            .iter()
+            .map(|p| p.iter().map(|&c| f64::from(c)).collect())
+            .collect();
+        let tree = KDTree::new(&coordinates).map_err(Error::InvalidInput)?;
+        let radii: Vec<f32> = coordinates
+            .par_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let nearest = tree.query(p, NEIGHBOURS + 1);
+                let others = nearest.iter().filter(|n| n.0 != i).take(NEIGHBOURS);
+                let squared: Vec<f64> = others.map(|n| n.1 * n.1).collect();
+                (squared.iter().sum::<f64>() / squared.len() as f64).sqrt() as f32
+            })
+            .collect();
+        // Points at one place would get the radius 0, which cannot grow.
+        let smallest = 1e-3 * radii.iter().sum::<f32>() / radii.len() as f32;
+        let gaussians = points
+            .iter()
+            .zip(&radii)
+            .enumerate()
+            .map(|(i, (&position, radius))| Gaussian {
+                position,
+                // Not through `Gaussian::new`, which limits the scale to 1e-4:
+                // the unit of a reconstruction is arbitrary.
+                scale: Vector3::repeat(radius.max(smallest).max(f32::MIN_POSITIVE)),
+                rotation: Vector4::new(0.0, 0.0, 0.0, 1.0),
+                opacity: 0.1,
+                spherical_harmonics: SphericalHarmonics::from_dc(match &cloud.colors {
+                    Some(colors) => colors[i].coords,
+                    None => Vector3::repeat(0.5),
+                }),
+                features: Vector3::zeros(),
+            })
+            .collect();
+        Ok(Self::from_gaussians(gaussians))
     }
 
     pub fn push(&mut self, gaussian: Gaussian) -> usize {

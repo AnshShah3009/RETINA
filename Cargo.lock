@@ -1862,6 +1862,7 @@ version = "0.2.0"
 dependencies = [
  "cv-core",
  "nalgebra",
+ "rayon",
 ]
 
 [[package]]
@@ -2031,9 +2032,14 @@ dependencies = [
 name = "cv-photo"
 version = "0.2.0"
 dependencies = [
+ "cv-calib3d",
  "cv-core",
+ "cv-features",
+ "cv-hal",
  "cv-imgproc",
  "image",
+ "nalgebra",
+ "rayon",
 ]
 
 [[package]]
@@ -2107,9 +2113,17 @@ dependencies = [
 name = "cv-rendering"
 version = "0.2.0"
 dependencies = [
+ "cv-3d",
  "cv-core",
+ "cv-eval",
+ "cv-hal",
+ "cv-io",
+ "cv-math",
+ "cv-runtime",
+ "image",
  "nalgebra",
  "rand 0.10.5",
+ "rayon",
  "tempfile",
 ]
 

@@ -384,17 +384,16 @@ fn a_loop_along_a_wall_takes_out_the_drift_of_a_monocular_camera() {
     let closed = Run::new(&seq, false, true);
     assert_eq!(closed.closures().len(), 1, "{:?}", closed.closures());
     let found = &closed.closures()[0];
-    // Keyframe 167 met keyframe 12 when this was written, both made from the
-    // frame of the same number: the first pair that agrees, 25 frames apart.
-    assert!(found.matched <= 15, "{found:?}");
+    assert!(found.matched <= 10, "{found:?}");
     assert_ne!(found.correction.scaling(), 1.0);
 
-    // In metres, by the similarity that fits the truth best: 0.021 and 0.014
-    // when this was written, on a lap of 15.7 m.
+    // In metres, by the similarity that fits the truth best: 0.0082 and 0.0067
+    // on a lap of 15.7 m. They were 0.022 and 0.015 while ORB placed the
+    // keypoints of its coarse levels a few pixels off.
     let before = open.keyframe_error(&seq, Alignment::Sim3);
     let after = closed.keyframe_error(&seq, Alignment::Sim3);
-    assert!(after < 0.8 * before, "{before} m, after closing {after} m");
-    assert!(after < 0.03, "{after} m");
+    assert!(after < 0.9 * before, "{before} m, after closing {after} m");
+    assert!(after < 0.01, "{after} m");
 }
 
 /// A camera walks along a wall, sees nothing for a while, finds itself in a part

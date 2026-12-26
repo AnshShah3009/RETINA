@@ -13,6 +13,9 @@ pub use distortion::{
     undistort_features, undistort_image, undistort_points,
 };
 
+mod lens;
+pub use lens::Lens;
+
 /// Camera matrices for undistorted images.
 pub mod new_camera;
 pub use new_camera::{
@@ -105,6 +108,12 @@ pub use calibration::{
     calibrate_camera_from_chessboard_images_with_options, calibrate_camera_planar,
     calibrate_camera_planar_with_options, generate_chessboard_object_points,
     refine_camera_calibration_iterative,
+};
+
+/// Calibration of several cameras that are fixed to each other.
+pub mod multi_camera;
+pub use multi_camera::{
+    CalibratedCamera, CameraUncertainty, RigCalibration, RigCamera, calibrate_cameras,
 };
 
 pub mod essential;
