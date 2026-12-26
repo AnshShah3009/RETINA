@@ -7,7 +7,7 @@ use cv_calib3d::{
     solve_rig_pnp_scale_usac, solve_rig_pnp_usac,
 };
 use cv_core::{CameraIntrinsics, Distortion, LensModel, Pose, project_point};
-use nalgebra::{Matrix3, Matrix6, Point2, Point3, Rotation3, Vector3, Vector6};
+use nalgebra::{Matrix3, Matrix6, Point2, Point3, Rotation3, UnitQuaternion, Vector3, Vector6};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
@@ -527,6 +527,207 @@ fn a_point_behind_a_camera_is_no_inlier() {
     assert!((0..200).all(|i| fit.mask[i] == (i % 4 != 0)));
 }
 
+/// A map in the coordinates of a country lies thousands of kilometres from its
+/// origin. The pose must not lose more than the digits of such numbers do.
+#[test]
+fn far_from_the_origin_of_the_map() {
+    let rig = car();
+    let shift = Vector3::new(4.5e5, 5.6e6, 300.0);
+    let near = Scene::new(&rig, &truth(), 200, 0.5, 0.3, 11);
+    let mut far = near.clone();
+    for p in &mut far.points {
+        p.coords += shift;
+    }
+    let options = UsacOptions::new(2.0);
+    let solve = |s: &Scene| solve_rig_pnp_usac(&s.points, &s.pixels, &s.cameras, &rig, &options);
+    let (a, b) = (solve(&near).unwrap(), solve(&far).unwrap());
+    let position = |pose: &Pose| pose.inverse().translation;
+    let turn = |a: &Pose, b: &Pose| (a.rotation * b.rotation.inverse()).angle();
+    assert_eq!(a.mask, b.mask);
+    let moved = position(&b.model) - shift - position(&a.model);
+    assert!(moved.norm() < 1e-6, "{moved}");
+    assert!(turn(&a.model, &b.model) < 1e-8);
+    let scaled = |s: &Scene| {
+        solve_rig_pnp_scale_usac(&s.points, &s.pixels, &s.cameras, &rig, &options).unwrap()
+    };
+    let (a, b) = (scaled(&near), scaled(&far));
+    assert_eq!(a.mask, b.mask);
+    let moved = b.model * Point3::from(shift) - a.model * Point3::origin();
+    assert!(moved.norm() < 1e-6, "{moved}");
+    assert!((a.model.scaling() - b.model.scaling()).abs() < 1e-9);
+
+    let refine = |s: &Scene, start: &Pose, shift: &Vector3<f64>| {
+        let s = s.select(|i| a.mask[i]);
+        let start_position = position(start) + shift;
+        let start = Pose::from_quat_translation(start.rotation, -(start.rotation * start_position));
+        let prior = PosePrior::from_sigmas(start, 1e-3, 0.01);
+        let prior = Some(prior);
+        let options = PoseRefineOptions {
+            prior,
+            ..Default::default()
+        };
+        refine_rig_pose(&start, &s.points, &s.pixels, &s.cameras, &rig, &options).unwrap()
+    };
+    let (a, b) = (
+        refine(&near, &truth(), &Vector3::zeros()),
+        refine(&far, &truth(), &shift),
+    );
+    let moved = position(&b.pose) - shift - position(&a.pose);
+    assert!(moved.norm() < 1e-6, "{moved}");
+    assert!((a.information - b.information).norm() < 1e-5 * a.information.norm());
+
+    // A prior alone, there.
+    let prior = b.as_prior();
+    let options = PoseRefineOptions {
+        prior: Some(prior),
+        ..Default::default()
+    };
+    let alone = refine_rig_pose(&b.pose, &[], &[], &[], &rig, &options).unwrap();
+    assert!((alone.information - b.information).norm() < 1e-9 * b.information.norm());
+}
+
+/// With no steps the refinement only gives the cost, whose differences are a
+/// check of the derivatives that does not use them.
+#[test]
+fn the_cost_has_the_slope_and_the_curvature_of_the_result() {
+    let rig = car();
+    let moved_by = |pose: &Pose, d: &Vector6<f64>| {
+        let turn = UnitQuaternion::new(Vector3::new(d[0], d[1], d[2]));
+        let rotation = turn * pose.rotation;
+        let position = pose.inverse().translation + Vector3::new(d[3], d[4], d[5]);
+        Pose::from_quat_translation(rotation, -(rotation * position))
+    };
+    let weights: Vec<f64> = (0..40).map(|i| 0.5 + 0.1 * f64::from(i % 7)).collect();
+    // Correlated, and 1.5 radians from the truth, so that the derivative of the
+    // rotation vector matters.
+    let root =
+        Matrix6::from_fn(|i, j| ((3 * i + 5 * j) as f64).sin() + f64::from(u8::from(i == j)));
+    let far = moved_by(&truth(), &Vector6::new(1.2, -0.7, 0.6, 0.3, -0.2, 0.1));
+    let prior = PosePrior {
+        pose: far,
+        information: root * root.transpose() * 3000.0,
+    };
+    for noise in [0.0, 1.0] {
+        let scene = Scene::new(&rig, &truth(), 40, noise, 0.0, 9);
+        // Without noise the prior is the truth as well, and the cost has the
+        // curvature that the information says. With noise it need not.
+        let prior = Some(if noise == 0.0 {
+            PosePrior {
+                pose: truth(),
+                ..prior
+            }
+        } else {
+            prior
+        });
+        let options = PoseRefineOptions {
+            weights: Some(&weights),
+            cauchy_scale: Some(2.0),
+            prior,
+            max_iterations: 100,
+        };
+        let found = scene.refine(&rig, &options);
+        let cost = |d: &Vector6<f64>| {
+            let options = PoseRefineOptions {
+                max_iterations: 0,
+                ..options
+            };
+            let pose = moved_by(&found.pose, d);
+            let (points, pixels) = (&scene.points, &scene.pixels);
+            refine_rig_pose(&pose, points, pixels, &scene.cameras, &rig, &options)
+                .unwrap()
+                .cost
+        };
+        let h = 1e-5;
+        let step = |i: usize| Vector6::ith(i, h);
+        let known = |i: usize| found.information[(i, i)].sqrt();
+        for i in 0..6 {
+            let slope = (cost(&step(i)) - cost(&-step(i))) / (2.0 * h);
+            // In standard deviations.
+            assert!(slope.abs() < 1e-3 * known(i), "{noise} {i}: {slope}");
+            for j in (0..6).filter(|_| noise == 0.0) {
+                let (a, b) = (step(i), step(j));
+                let mixed = cost(&(a + b)) - cost(&(a - b)) - cost(&(b - a)) + cost(&-(a + b));
+                let error = mixed / (4.0 * h * h) - found.information[(i, j)];
+                assert!(error.abs() < 1e-3 * known(i) * known(j), "{i} {j}: {error}");
+            }
+        }
+    }
+}
+
+/// Without parallax any translation agrees with the matches of one camera. The
+/// result must not be a motion of a million metres.
+#[test]
+fn a_rig_that_stands_or_turns_on_the_spot() {
+    let rig = car();
+    let turned = Rotation3::new(Vector3::new(0.0, 0.2, 0.05)).into_inner();
+    let center = rig[1].cam_from_rig.inverse().translation;
+    let about_a_camera = Pose::new(turned, center - turned * center);
+    let about_the_origin = Pose::new(turned, Vector3::zeros());
+    // The bounds are for 0.5 pixels of noise, about twice the largest of 200.
+    for (name, motion, rotation, position) in [
+        ("still", Pose::identity(), 2e-3, 2e-3),
+        ("about a camera", about_a_camera, 6e-3, 0.04),
+        ("about the origin", about_the_origin, 6e-3, 0.02),
+    ] {
+        for noise in [0.0, 0.5] {
+            (0..40).into_par_iter().for_each(|seed| {
+                let m = matches(&rig, &motion, (400, noise, 0.2), seed);
+                let fit = estimate_motion(&rig, &m, 1.5);
+                let error = difference(&fit.model, &motion);
+                let turn = error.fixed_rows::<3>(0).norm();
+                let moved = error.fixed_rows::<3>(3).norm();
+                let scale = if noise == 0.0 { 1e-2 } else { 1.0 };
+                assert!(turn < scale * rotation, "{name} {noise} {seed}: {turn}");
+                assert!(moved < scale * position, "{name} {noise} {seed}: {moved}");
+                let good = m.is_outlier.iter().filter(|o| !**o).count();
+                assert!(fit.inliers as f64 > 0.95 * good as f64, "{name} {seed}");
+            });
+        }
+    }
+}
+
+/// The four cameras of the car see different things, so that a straight way has
+/// no length.
+#[test]
+fn a_length_that_no_match_tells_is_an_error() {
+    let rig = car();
+    let straight = Pose::new(Matrix3::identity(), Vector3::new(0.0, 0.2, 1.3));
+    (0..20).into_par_iter().for_each(|seed| {
+        let mut m = matches(&rig, &straight, (400, 0.5, 0.2), seed);
+        let [first, second] = &m.cameras;
+        let options = UsacOptions::new(1.5);
+        let fit = estimate_rig_motion_usac(&m.first, &m.second, first, second, &rig, &options);
+        assert!(
+            matches!(fit, Err(cv_core::Error::AlgorithmError(_))),
+            "{seed}"
+        );
+        // A second camera that looks ahead sees what the first one saw.
+        let mut wide = rig.clone();
+        wide[1] = wide[0];
+        wide[1].cam_from_rig.translation.x -= 0.6;
+        m = matches(&wide, &straight, (400, 0.5, 0.2), seed);
+        let fit = estimate_motion(&wide, &m, 1.5);
+        let error = difference(&fit.model, &straight).fixed_rows::<3>(3).norm();
+        assert!(error < 0.05, "{seed}: {error}");
+    });
+}
+
+/// One wrong point near infinity, as from two nearly parallel rays.
+#[test]
+fn a_point_far_away_costs_no_digits() {
+    let rig = car();
+    let mut scene = Scene::new(&rig, &truth(), 60, 0.0, 0.0, 12);
+    scene.points[7] = Point3::new(1e15, -2e15, 5e14);
+    let options = UsacOptions::new(1.0);
+    let (points, pixels, cameras) = (&scene.points, &scene.pixels, &scene.cameras);
+    let fit = solve_rig_pnp_usac(points, pixels, cameras, &rig, &options).unwrap();
+    assert_eq!(fit.inliers, 59);
+    assert!(largest(&fit.model, &truth()) < 1e-9);
+    let fit = solve_rig_pnp_scale_usac(points, pixels, cameras, &rig, &options).unwrap();
+    assert_eq!(fit.inliers, 59);
+    assert!((fit.model.scaling() - 1.0).abs() < 1e-9);
+}
+
 #[test]
 fn bad_input_is_an_error() {
     let rig = car();
@@ -577,6 +778,15 @@ fn bad_input_is_an_error() {
     prior.information[(1, 1)] = -1.0;
     let prior = Some(prior);
     assert!(!refine(PoseRefineOptions { prior, ..default }, 12));
+    let mut prior = PosePrior::from_sigmas(truth(), 0.1, 0.1);
+    prior.pose.rotation = UnitQuaternion::new(Vector3::repeat(f64::NAN));
+    let options_of = PoseRefineOptions {
+        prior: Some(prior),
+        ..default
+    };
+    let (points, pixels) = (&s.points, &s.pixels);
+    let fit = refine_rig_pose(&truth(), points, pixels, &s.cameras, &rig, &options_of);
+    assert!(matches!(fit, Err(cv_core::Error::InvalidInput(_))));
 
     let m = matches(&rig, &motion(), (30, 0.0, 0.0), 1);
     let [first, second] = &m.cameras;
@@ -588,6 +798,22 @@ fn bad_input_is_an_error() {
     assert!(!estimate(&rig, &first[..6], 6));
     assert!(!estimate(&rig, &first[..20], 30));
     assert!(!estimate(&rig[..2], first, 30));
+    let of = &first[0];
+    let same = vec![*of; 30];
+    let (p, q) = (&m.first, &m.second);
+    let one_pair = estimate_rig_motion_usac(p, q, &same, &[(of + 1) % 4; 30], &rig, &options);
+    assert!(matches!(one_pair, Err(cv_core::Error::InvalidInput(_))));
     let one_place = vec![rig[0]; 4];
     assert!(!estimate(&one_place, first, 30));
+    // Cameras that turn about one point, which their poses give with rounding.
+    let mut fan = rig.clone();
+    for (i, camera) in fan.iter_mut().enumerate() {
+        let turn = Rotation3::new(Vector3::new(0.1, i as f64, 0.3)).into_inner();
+        camera.cam_from_rig = Pose::new(turn, -(turn * Vector3::new(1.3, 0.7, -0.4)));
+    }
+    let (p, q) = (&m.first, &m.second);
+    let fit = estimate_rig_motion_usac(p, q, first, second, &fan, &options);
+    assert!(matches!(fit, Err(cv_core::Error::InvalidInput(_))));
+    let fit = solve_rig_pnp_scale_usac(&s.points, &s.pixels, &s.cameras, &fan, &options);
+    assert!(matches!(fit, Err(cv_core::Error::InvalidInput(_))));
 }

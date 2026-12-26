@@ -9,6 +9,7 @@
 //! Fitzgibbon, *Efficient Intersection of Three Quadrics and Applications in
 //! Computer Vision*, CVPR 2016.
 
+use super::is_same_place;
 use crate::Result;
 use cv_core::{Error, Pose};
 use nalgebra::{
@@ -61,7 +62,8 @@ pub fn solve_rig_p3p(
 /// As [`solve_rig_p3p`], for points from a map without a metric scale, such as
 /// one from structure from motion. A result maps a point `X` to `s R X + t` in
 /// the frame and the unit of the rig. Four points give one equation too many;
-/// the results are sorted by how well they meet it.
+/// the results are sorted by how well they meet it. The same point on two rays is
+/// allowed, but gives no equation too many, so that the order then means nothing.
 ///
 /// # Errors
 /// As [`solve_rig_p3p`], and origins that coincide, since the size of the rig
@@ -84,7 +86,7 @@ pub fn solve_rig_p4p_scale(
     points: &[Point3<f64>; 4],
 ) -> Result<Vec<Similarity3<f64>>> {
     check(origins, directions, points)?;
-    if (1..4).all(|i| origins[i] == origins[0]) {
+    if (1..4).all(|i| is_same_place(&origins[i], &origins[0])) {
         return Err(Error::InvalidInput(
             "rays from one point do not tell the scale".into(),
         ));
@@ -113,13 +115,17 @@ fn check(
     if directions.iter().any(|d| d.norm() == 0.0) {
         return Err(Error::InvalidInput("a direction has length zero".into()));
     }
-    // The points of three are on a line if the triangle has no area.
+    // Points are on a line if no triangle with the longest side has an area.
     let sides: Vec<_> = points[1..].iter().map(|p| p - points[0]).collect();
-    let longest = sides.iter().map(|s| s.norm()).fold(0.0, f64::max);
-    let largest = (1..sides.len())
-        .map(|i| sides[0].cross(&sides[i]).norm())
+    let longest = sides.iter().fold(
+        Vector3::zeros(),
+        |a, b| if b.norm() > a.norm() { *b } else { a },
+    );
+    let largest = sides
+        .iter()
+        .map(|s| longest.cross(s).norm())
         .fold(0.0, f64::max);
-    if !(largest > 1e-12 * longest * longest) {
+    if !(largest > 1e-12 * longest.norm_squared()) {
         return Err(Error::InvalidInput("the points are on a line".into()));
     }
     Ok(())
@@ -178,7 +184,14 @@ pub(super) fn solve<const P: usize, const ROWS: usize, const LINEAR: usize>(
     if !eliminate(&mut eliminated, &mut quadrics) {
         return;
     }
-    let quadrics = &quadrics[LINEAR..];
+    let quadrics = &mut quadrics[LINEAR..];
+    if with_scale {
+        // Two rays that meet in one point leave an equation without the pose,
+        // which must not be one of the three to solve.
+        let size = |q: &Quadric| q.iter().map(|c| c * c).sum::<f64>();
+        let smallest = (0..4).min_by(|&a, &b| size(&quadrics[a]).total_cmp(&size(&quadrics[b])));
+        quadrics.swap(smallest.unwrap_or(3), 3);
+    }
     let mut roots = [Vector3::zeros(); 8];
     let count = intersect([&quadrics[0], &quadrics[1], &quadrics[2]], &mut roots);
     let first = out.len();

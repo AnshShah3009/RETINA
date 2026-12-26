@@ -1,6 +1,6 @@
 //! The motion of a rig between two moments, from matches alone.
 
-use super::{Prepared, RigCamera, prepare};
+use super::{Prepared, RigCamera, is_same_place, prepare};
 use crate::Result;
 use crate::essential::EssentialSolver;
 use crate::robust_fit::{Problem, Sampler, UsacOptions, search};
@@ -25,13 +25,15 @@ use nalgebra::{Matrix3, Point2, SMatrix, SVector, UnitQuaternion, Vector2, Vecto
 /// Multi-Camera Systems*, WACV 2008. So some pair of cameras needs five matches.
 ///
 /// The length shows only where the rig turns as it moves, or where one camera
-/// sees again what another saw. Without either it is undetermined, and the length
-/// found is arbitrary.
+/// sees again what another saw. Without either there is an error, unless the rig
+/// stands still: a motion shorter than its own standard deviation that a rotation
+/// alone explains as well has a translation of zero.
 ///
 /// # Errors
 /// Fewer than seven matches, lists of different lengths, values that are not
-/// finite, an index of no camera, cameras that are all in one place, or only
-/// degenerate samples.
+/// finite, an index of no camera, matches that all join the same two places on
+/// the rig (or one place with itself), only degenerate samples, or matches that
+/// do not tell the length of the motion.
 ///
 /// ```
 /// use cv_calib3d::{RigCamera, UsacOptions, estimate_rig_motion_usac};
@@ -87,10 +89,6 @@ pub fn estimate_rig_motion_usac<L: LensModel>(
     }
     prepare(name, cameras, cameras1, points1)?;
     let cameras = prepare(name, cameras, cameras2, points2)?;
-    let used = cameras1.iter().chain(cameras2).map(|&i| cameras[i].center);
-    if used.clone().all(|c| c == cameras[cameras1[0]].center) {
-        return invalid("cameras in one place do not tell the length of a motion".into());
-    }
     let mut problem = MotionProblem {
         matches: Vec::with_capacity(points1.len()),
         pixels: points1,
@@ -103,10 +101,33 @@ pub fn estimate_rig_motion_usac<L: LensModel>(
         let pair = (cameras1[i], cameras2[i]);
         problem.push(pair, &points1[i], &points2[i]);
     }
+    let places = |g: &Group| [g.pair.0, g.pair.1].map(|i| &problem.cameras[i].center);
+    let [before, after] = places(&problem.groups[0]);
+    if problem
+        .groups
+        .iter()
+        .map(places)
+        .all(|[from, to]| is_same_place(from, before) && is_same_place(to, after))
+    {
+        return invalid(
+            "matches from one place on the rig to one other do not tell the length of a motion"
+                .into(),
+        );
+    }
     if problem.groups.iter().all(|g| g.members.len() < 5) {
         return invalid("no pair of cameras has five matches".into());
     }
-    search(&problem, options)
+    let fit = search(&problem, options)?;
+    let inliers: Vec<usize> = (0..fit.mask.len()).filter(|&i| fit.mask[i]).collect();
+    let variance = problem.variance(&inliers, &fit.model);
+    if variance.is_none_or(|v| {
+        problem.is_length_open(&inliers, &fit.model, v) && !problem.may_stand(&fit.model)
+    }) {
+        return Err(Error::AlgorithmError(format!(
+            "{name}: the matches do not tell the length of the motion"
+        )));
+    }
+    Ok(fit)
 }
 
 /// The two rays of a match, in the frames of their cameras.
@@ -156,6 +177,11 @@ impl Loss {
             Loss::Tukey(end) => (1.0 - (square / end).min(1.0)).powi(2),
         }
     }
+}
+
+/// The rotation of a motion alone.
+fn without_way(motion: &Pose) -> Pose {
+    Pose::from_quat_translation(motion.rotation, Vector3::zeros())
 }
 
 /// Matches of other pairs of cameras that vote on the length of a motion.
@@ -212,7 +238,12 @@ impl Epipolar {
     #[inline]
     fn squared_error(&self, m: &Match, limit: f64) -> f64 {
         let (value, _, _, norm) = self.residual(m);
-        let square = value * value / norm;
+        // Two cameras in one place have no epipolar lines.
+        let square = if norm == 0.0 {
+            0.0
+        } else {
+            value * value / norm
+        };
         if !(square < limit) || self.in_front(m) {
             return square;
         }
@@ -389,8 +420,16 @@ impl<L: LensModel> MotionProblem<'_, L> {
         // Its members ascend, so the matches before the member number `i` that
         // are outside are `members[i] - i`.
         let members = &self.groups[group].members;
-        let before = members.iter().enumerate();
-        k + before.take_while(|(i, m)| *m - i <= k).count()
+        let (mut before, mut end) = (0, members.len());
+        while before < end {
+            let i = before.midpoint(end);
+            if members[i] - i <= k {
+                before = i + 1;
+            } else {
+                end = i;
+            }
+        }
+        k + before
     }
 }
 
@@ -472,25 +511,41 @@ impl<L: LensModel> Problem for MotionProblem<'_, L> {
     /// a few of them move the length far. The biweight of Tukey, with the noise
     /// that the inliers show, gives such matches less weight.
     fn polish(&self, inliers: &[usize], motion: &Self::Model) -> Option<Self::Model> {
-        let mut errors = vec![0.0; self.matches.len()];
-        self.squared_errors(motion, inliers.iter().copied(), &mut errors);
-        let known = &mut errors[..inliers.len()];
-        if known.is_empty() {
-            return None;
-        }
-        let middle = known.len() / 2;
-        let median = *known.select_nth_unstable_by(middle, f64::total_cmp).1;
+        let variance = self.variance(inliers, motion)?;
         // 4.685 standard deviations lose 5 % of precision without wrong matches.
-        let end = (4.685f64 * 1.4826).powi(2) * median;
-        // Exact matches need no weights.
-        if end < 1e-12 {
-            return None;
+        let end = 4.685f64.powi(2) * variance;
+        let loss = Loss::Tukey(end);
+        let errors = |motion: &Pose| {
+            let mut errors = vec![0.0; self.matches.len()];
+            self.squared_errors(motion, 0..errors.len(), &mut errors);
+            errors
+        };
+        let descend = |start: &Pose| {
+            let errors = errors(start);
+            let near = |&i: &usize| errors[i] < 4.0 * end;
+            let near: Vec<usize> = (0..errors.len()).filter(near).collect();
+            self.descend(&near, *start, 20, loss)
+        };
+        let mut best = descend(motion)?;
+        // Of a short motion the samples tell little, and lead to a local minimum.
+        // From no motion at all there is a way out.
+        let step = (inliers.len() / 256).max(1);
+        let few: Vec<usize> = inliers.iter().step_by(step).copied().collect();
+        // `min` returns the other operand for a NaN.
+        let cost = |motion: &Pose| {
+            let limited = |e: &f64| loss.cost(e.min(end));
+            errors(motion).iter().map(limited).sum::<f64>()
+        };
+        if let Some(short) = self.descend(&few, without_way(motion), 20, loss)
+            && cost(&short) < cost(&best)
+        {
+            best = descend(&short)?;
         }
-        self.squared_errors(motion, 0..self.matches.len(), &mut errors);
-        let near: Vec<usize> = (0..errors.len())
-            .filter(|&i| errors[i] < 4.0 * end)
-            .collect();
-        self.descend(&near, *motion, 20, Loss::Tukey(end))
+        // Without a turn any length agrees with the matches of a rig that stands.
+        if self.is_length_open(inliers, &best, variance) && self.may_stand(&best) {
+            best = without_way(&best);
+        }
+        Some(best)
     }
 
     fn squared_errors(
@@ -512,6 +567,60 @@ impl<L: LensModel> Problem for MotionProblem<'_, L> {
 }
 
 impl<L: LensModel> MotionProblem<'_, L> {
+    /// The robust variance of the Sampson distances of `inliers`, or that of
+    /// exact matches with rounded pixels. `None` without inliers.
+    fn variance(&self, inliers: &[usize], motion: &Pose) -> Option<f64> {
+        let mut errors = vec![0.0; inliers.len()];
+        self.squared_errors(motion, inliers.iter().copied(), &mut errors);
+        if errors.is_empty() {
+            return None;
+        }
+        let middle = errors.len() / 2;
+        let median = *errors.select_nth_unstable_by(middle, f64::total_cmp).1;
+        Some((1.4826f64.powi(2) * median).max(1e-6))
+    }
+
+    /// Whether the standard deviation of the length of the translation is larger
+    /// than that length, for matches whose distances have this variance.
+    fn is_length_open(&self, matches: &[usize], motion: &Pose, variance: f64) -> bool {
+        let Some(direction) = motion.translation.try_normalize(0.0) else {
+            return false;
+        };
+        // The distances for a camera that turned on the spot depend on rounding.
+        let epipolar = self.epipolar(motion);
+        let least = 1e-6 * (self.extent() + motion.translation.norm());
+        let moved = |i: &&usize| epipolar[self.group[**i]].baseline.norm() > least;
+        let matches: Vec<usize> = matches.iter().filter(moved).copied().collect();
+        let loss = Loss::Tukey(4.685f64.powi(2) * variance);
+        let (hessian, _) = self.normal_equations(&matches, motion, loss);
+        let mut along = SVector::<f64, 6>::zeros();
+        along.fixed_rows_mut::<3>(3).copy_from(&direction);
+        let per_variance = hessian.cholesky().map(|c| along.dot(&c.solve(&along)));
+        !per_variance.is_some_and(|v| v * variance <= motion.translation.norm_squared())
+    }
+
+    /// Whether the rotation of `motion` alone explains nearly as many matches.
+    fn may_stand(&self, motion: &Pose) -> bool {
+        self.count(&without_way(motion)) as f64 >= 0.95 * self.count(motion) as f64
+    }
+
+    /// The size of the rig.
+    fn extent(&self) -> f64 {
+        let first = self.cameras[self.groups[0].pair.0].center;
+        let from_first = |i: usize| (self.cameras[i].center - first).norm();
+        let used = self.groups.iter().flat_map(|g| [g.pair.0, g.pair.1]);
+        used.map(from_first).fold(0.0, f64::max)
+    }
+
+    /// How many matches agree with `motion`.
+    fn count(&self, motion: &Pose) -> usize {
+        let epipolar = self.epipolar(motion);
+        let errors = self.matches.iter().zip(&self.group);
+        errors
+            .filter(|(m, g)| epipolar[**g].squared_error(m, self.limit) <= self.limit)
+            .count()
+    }
+
     /// What the squared Sampson distances cost.
     fn cost(&self, matches: &[usize], motion: &Pose, loss: Loss) -> f64 {
         let epipolar = self.epipolar(motion);
@@ -598,6 +707,9 @@ impl<L: LensModel> MotionProblem<'_, L> {
                 continue;
             }
             let weight = loss.weight(value * value / norm);
+            if weight == 0.0 {
+                continue;
+            }
             let per = 1.0 / norm.sqrt();
             let r = value * per;
             // By the essential matrix the distance changes as
@@ -621,5 +733,74 @@ impl<L: LensModel> MotionProblem<'_, L> {
         }
         hessian.fill_lower_triangle_with_upper_triangle();
         (hessian, gradient)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cv_core::{CameraIntrinsics, Distortion, project_point};
+    use nalgebra::{Point3, Rotation3};
+
+    /// The gradient against differences of the cost, and the zero that the cost
+    /// has for exact matches.
+    #[test]
+    fn the_gradient_is_the_slope_of_the_cost() {
+        let rig: Vec<_> = [0.0, 0.5, 1.1]
+            .into_iter()
+            .map(|a| RigCamera {
+                intrinsics: CameraIntrinsics::new(500.0 + 100.0 * a, 520.0, 320.0, 240.0, 640, 480),
+                lens: Distortion::none(),
+                cam_from_rig: Pose::new(
+                    Rotation3::new(Vector3::new(0.1, a, -0.2 * a)).into_inner(),
+                    Vector3::new(0.3 - a, 0.1, 0.4 * a),
+                ),
+            })
+            .collect();
+        let turn = Rotation3::new(Vector3::new(0.03, -0.2, 0.05)).into_inner();
+        let truth = Pose::new(turn, Vector3::new(0.4, -0.1, 0.6));
+        let mut problem = MotionProblem {
+            matches: vec![],
+            pixels: &[],
+            cameras: rig.iter().map(Prepared::new).collect(),
+            groups: vec![],
+            group: vec![],
+            limit: 1.0,
+        };
+        for i in 0..30 {
+            let a = f64::from(i);
+            let (from, to) = (&rig[i as usize % 3], &rig[i as usize / 3 % 3]);
+            let seen = Point3::new(a.sin(), (2.0 * a).cos(), 6.0 + (3.0 * a).sin());
+            let after = to.cam_from_rig.compose(&truth);
+            let after = after.compose(&from.cam_from_rig.inverse());
+            let first = project_point(&seen, &from.intrinsics, None, None).unwrap();
+            let second = project_point(&seen, &to.intrinsics, Some(&after), None).unwrap();
+            problem.push((i as usize % 3, i as usize / 3 % 3), &first, &second);
+        }
+        assert_eq!(problem.groups.len(), 9);
+        let all: Vec<usize> = (0..30).collect();
+        assert!(problem.cost(&all, &truth, Loss::Square) < 1e-20);
+
+        let moved_by = |motion: &Pose, d: &SVector<f64, 6>| {
+            Pose::from_quat_translation(
+                UnitQuaternion::new(Vector3::new(d[0], d[1], d[2])) * motion.rotation,
+                motion.translation + Vector3::new(d[3], d[4], d[5]),
+            )
+        };
+        // Some pixels away from the truth.
+        let motion = moved_by(
+            &truth,
+            &SVector::from([4e-3, -3e-3, 5e-3, 0.05, 0.02, -0.03]),
+        );
+        for loss in [Loss::Square, Loss::Tukey(20.0)] {
+            let (_, gradient) = problem.normal_equations(&all, &motion, loss);
+            for k in 0..6 {
+                let h = SVector::<f64, 6>::ith(k, 1e-6);
+                let cost = |d| problem.cost(&all, &moved_by(&motion, d), loss);
+                let slope = 0.5 * (cost(&h) - cost(&-h)) / 2e-6;
+                let error = (gradient[k] - slope).abs();
+                assert!(error < 1e-6 * gradient.norm(), "{k}: {slope} {error}");
+            }
+        }
     }
 }

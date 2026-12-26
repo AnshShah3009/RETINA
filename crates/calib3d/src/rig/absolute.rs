@@ -2,7 +2,7 @@
 
 use super::minimal::solve;
 use super::refine::{Observation, PoseRefineOptions, refine};
-use super::{Prepared, RigCamera, prepare_scene};
+use super::{Prepared, RigCamera, is_same_place, middle, prepare_scene};
 use crate::Result;
 use crate::robust_fit::{Problem, UsacOptions, search};
 use crate::usac::UsacResult;
@@ -65,7 +65,7 @@ pub fn solve_rig_pnp_usac<L: LensModel>(
     let cameras = prepare_scene(name, object_points, image_points, camera_indices, cameras)?;
     let problem =
         RigProblem::<L, 6>::new(name, object_points, image_points, camera_indices, cameras)?;
-    let fit = search(&problem, options)?;
+    let fit = problem.search(options)?;
     let isometry = fit.model.isometry;
     Ok(UsacResult {
         model: Pose::from_quat_translation(isometry.rotation, isometry.translation.vector),
@@ -87,6 +87,35 @@ pub fn solve_rig_pnp_usac<L: LensModel>(
 /// # Errors
 /// As [`solve_rig_pnp_usac`], for fewer than five points, or if all pixels come
 /// from cameras in one place.
+///
+/// ```
+/// use cv_calib3d::{RigCamera, UsacOptions, solve_rig_pnp_scale_usac};
+/// use cv_core::{CameraIntrinsics, Distortion, Pose, project_point};
+/// use nalgebra::{Matrix3, Point3, Similarity3, Vector3};
+///
+/// // Two cameras side by side, half a metre apart.
+/// let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+/// let cameras = [0.0, 0.5].map(|x| RigCamera {
+///     intrinsics: k,
+///     lens: Distortion::none(),
+///     cam_from_rig: Pose::new(Matrix3::identity(), Vector3::new(-x, 0.0, 0.0)),
+/// });
+/// // One unit of the map is 4 metres.
+/// let truth = Similarity3::new(Vector3::new(0.3, 0.1, 2.0), Vector3::new(0.0, 0.2, 0.0), 4.0);
+/// let (mut points, mut pixels, mut indices) = (vec![], vec![], vec![]);
+/// for i in 0..20 {
+///     let a = i as f64;
+///     let in_rig = Point3::new(a.sin(), 0.7 * (2.0 * a).cos(), 3.0 + (3.0 * a).sin());
+///     points.push(truth.inverse_transform_point(&in_rig));
+///     let seen = cameras[i % 2].cam_from_rig.transform_point(&in_rig);
+///     pixels.push(project_point(&seen, &k, None, None).unwrap());
+///     indices.push(i % 2);
+/// }
+/// let options = UsacOptions::new(2.0);
+/// let fit = solve_rig_pnp_scale_usac(&points, &pixels, &indices, &cameras, &options)?;
+/// assert!((fit.model.scaling() - 4.0).abs() < 1e-6);
+/// # Ok::<(), cv_core::Error>(())
+/// ```
 pub fn solve_rig_pnp_scale_usac<L: LensModel>(
     object_points: &[Point3<f64>],
     image_points: &[Point2<f64>],
@@ -98,7 +127,7 @@ pub fn solve_rig_pnp_scale_usac<L: LensModel>(
     let cameras = prepare_scene(name, object_points, image_points, camera_indices, cameras)?;
     let mut centers = camera_indices.iter().map(|&i| cameras[i].center);
     if let Some(first) = centers.next()
-        && centers.all(|c| c == first)
+        && centers.all(|c| is_same_place(&c, &first))
     {
         return Err(Error::InvalidInput(format!(
             "{name}: cameras in one place do not tell the scale"
@@ -106,12 +135,14 @@ pub fn solve_rig_pnp_scale_usac<L: LensModel>(
     }
     let problem =
         RigProblem::<L, 7>::new(name, object_points, image_points, camera_indices, cameras)?;
-    search(&problem, options)
+    problem.search(options)
 }
 
 /// Finds a pose with `UNKNOWNS = 6`, and the scale too with 7.
 struct RigProblem<'a, L, const UNKNOWNS: usize> {
-    object: &'a [Point3<f64>],
+    /// The points, from `middle` on.
+    object: Vec<Vector3<f64>>,
+    middle: Vector3<f64>,
     image: &'a [Point2<f64>],
     indices: &'a [usize],
     cameras: Vec<Prepared<L>>,
@@ -122,7 +153,7 @@ struct RigProblem<'a, L, const UNKNOWNS: usize> {
 impl<'a, L: LensModel, const UNKNOWNS: usize> RigProblem<'a, L, UNKNOWNS> {
     fn new(
         name: &str,
-        object: &'a [Point3<f64>],
+        object: &[Point3<f64>],
         image: &'a [Point2<f64>],
         indices: &'a [usize],
         cameras: Vec<Prepared<L>>,
@@ -139,8 +170,10 @@ impl<'a, L: LensModel, const UNKNOWNS: usize> RigProblem<'a, L, UNKNOWNS> {
             .zip(indices)
             .map(|(pixel, &i)| cameras[i].direction(pixel))
             .collect();
+        let middle = middle(object);
         Ok(Self {
-            object,
+            object: object.iter().map(|p| p.coords - middle).collect(),
+            middle,
             image,
             indices,
             cameras,
@@ -148,12 +181,20 @@ impl<'a, L: LensModel, const UNKNOWNS: usize> RigProblem<'a, L, UNKNOWNS> {
         })
     }
 
+    /// The model that most points agree on, for the points as they were given.
+    fn search(&self, options: &UsacOptions) -> Result<UsacResult<Similarity3<f64>>> {
+        let mut fit = search(self, options)?;
+        let middle = fit.model.isometry.rotation * self.middle * fit.model.scaling();
+        fit.model.isometry.translation.vector -= middle;
+        Ok(fit)
+    }
+
     fn rays<const P: usize>(&self, sample: &[usize]) -> Option<[[Vector3<f64>; P]; 3]> {
         let mut rays = [[Vector3::zeros(); P]; 3];
         for (k, &i) in sample.iter().enumerate() {
             rays[0][k] = self.cameras[self.indices[i]].center;
             rays[1][k] = self.directions[i]?;
-            rays[2][k] = self.object[i].coords;
+            rays[2][k] = self.object[i];
         }
         Some(rays)
     }
@@ -181,7 +222,7 @@ impl<L: LensModel, const UNKNOWNS: usize> Problem for RigProblem<'_, L, UNKNOWNS
         let observations = inliers
             .iter()
             .map(|&i| Observation {
-                point: self.object[i].coords,
+                point: self.object[i],
                 pixel: self.image[i],
                 camera: self.indices[i],
                 weight: 1.0,
@@ -204,7 +245,7 @@ impl<L: LensModel, const UNKNOWNS: usize> Problem for RigProblem<'_, L, UNKNOWNS
         let translation = model.isometry.translation.vector;
         for (i, e) in points.zip(out) {
             let camera = &self.cameras[self.indices[i]];
-            let in_rig = rotation * self.object[i].coords + translation;
+            let in_rig = rotation * self.object[i] + translation;
             let p = camera.rotation * in_rig + camera.translation;
             // A point behind the camera has no pixel.
             *e = if p.z > 0.0 {

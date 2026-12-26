@@ -131,6 +131,30 @@ fn prepare<L: LensModel>(
     Ok(cameras.iter().map(Prepared::new).collect())
 }
 
+/// Whether the centres of two cameras are the same up to the rounding of their
+/// poses, so that nothing tells a length.
+fn is_same_place(a: &Vector3<f64>, b: &Vector3<f64>) -> bool {
+    (a - b).norm() <= 1e-12 * a.norm().max(b.norm())
+}
+
+/// A place among the points, or zero without points: the median on every axis,
+/// which a wrong point far away does not move.
+///
+/// Map coordinates may lie thousands of kilometres from their origin. Turns
+/// about that origin and moves are then the same up to rounding, so poses are
+/// computed for coordinates from this place on.
+fn middle(points: &[Point3<f64>]) -> Vector3<f64> {
+    if points.is_empty() {
+        return Vector3::zeros();
+    }
+    Vector3::from_fn(|axis, _| {
+        let mut values: Vec<f64> = points.iter().map(|p| p[axis]).collect();
+        *values
+            .select_nth_unstable_by(points.len() / 2, f64::total_cmp)
+            .1
+    })
+}
+
 /// [`prepare`], for pixels of known points.
 fn prepare_scene<L: LensModel>(
     name: &str,

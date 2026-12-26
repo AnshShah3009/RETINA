@@ -1,7 +1,7 @@
 //! Refinement of a pose on the pixels of one or several cameras, with weights,
 //! a robust loss and a prior.
 
-use super::{Prepared, RigCamera, prepare_scene};
+use super::{Prepared, RigCamera, middle, prepare_scene};
 use crate::Result;
 use crate::project::camera_point_jacobian;
 use cv_core::{CameraIntrinsics, Error, LensModel, Pose};
@@ -261,31 +261,39 @@ pub fn refine_rig_pose<L: LensModel>(
     let name = "refine_rig_pose";
     let cameras = prepare_scene(name, object_points, image_points, camera_indices, cameras)?;
     check(name, initial, object_points.len(), options)?;
+    // Without points the prior alone counts, near the start.
+    let origin = match object_points {
+        [] => position(initial),
+        points => middle(points),
+    };
     let observations: Vec<Observation> = (0..object_points.len())
         .map(|i| Observation {
-            point: object_points[i].coords,
+            point: object_points[i].coords - origin,
             pixel: image_points[i],
             camera: camera_indices[i],
             weight: options.weights.map_or(1.0, |w| w[i]),
         })
         .collect();
+    let initial = from_origin(initial, &origin);
     let start = Similarity3::from_parts(initial.translation.into(), initial.rotation, 1.0);
-    let fit = refine::<L, 6>(&cameras, observations, &start, options).ok_or_else(|| {
+    let options = PoseRefineOptions {
+        prior: options.prior.map(|prior| PosePrior {
+            pose: from_origin(&prior.pose, &origin),
+            ..prior
+        }),
+        ..*options
+    };
+    let fit = refine::<L, 6>(&cameras, observations, &start, &options).ok_or_else(|| {
         Error::AlgorithmError(format!(
             "{name}: the points and the prior leave the pose open"
         ))
     })?;
-    let pose = Pose::from_quat_translation(
-        fit.model.isometry.rotation,
-        fit.model.isometry.translation.vector,
-    );
-    // From steps of the pose to those of the rotation and the position.
-    let to_step = position_derivative(&pose)
-        .try_inverse()
-        .unwrap_or_else(Matrix6::identity);
-    let information = to_step.transpose() * fit.hessian * to_step;
+    let pose = pose_of(&fit.model);
+    // The information is about the rotation and the position, not the steps.
+    let by_position = step_by_position(&pose);
+    let information = by_position.transpose() * fit.hessian * by_position;
     Ok(RefinedPose {
-        pose,
+        pose: from_origin(&pose, &-origin),
         information: (information + information.transpose()) * 0.5,
         cost: fit.cost,
     })
@@ -312,10 +320,8 @@ fn check(name: &str, initial: &Pose, points: usize, options: &PoseRefineOptions)
         ));
     }
     if let Some(prior) = &options.prior {
-        let mut values = prior
-            .information
-            .iter()
-            .chain(prior.pose.translation.iter());
+        let pose = prior.pose.matrix();
+        let mut values = prior.information.iter().chain(pose.iter());
         // Of a semidefinite matrix only rounding makes an eigenvalue negative.
         let slack = 1e-9 * prior.information.amax();
         if !values.all(|v| v.is_finite())
@@ -341,6 +347,21 @@ fn position_derivative(pose: &Pose) -> Matrix6<f64> {
         .copy_from(&(-back * pose.translation.cross_matrix()));
     out.fixed_view_mut::<3, 3>(3, 3).copy_from(&-back);
     out
+}
+
+/// The inverse of [`position_derivative`].
+fn step_by_position(pose: &Pose) -> Matrix6<f64> {
+    let mut out = Matrix6::identity();
+    out.fixed_view_mut::<3, 3>(3, 0)
+        .copy_from(&-pose.translation.cross_matrix());
+    out.fixed_view_mut::<3, 3>(3, 3)
+        .copy_from(&-pose.rotation_matrix());
+    out
+}
+
+/// `pose`, for points whose coordinates count from `origin` on.
+fn from_origin(pose: &Pose, origin: &Vector3<f64>) -> Pose {
+    Pose::from_quat_translation(pose.rotation, pose.rotation * origin + pose.translation)
 }
 
 /// A pixel, and the point that it shows.

@@ -133,6 +133,33 @@ fn points_and_rays_on_the_axes() {
     }
 }
 
+/// One point that two cameras see gives seven equations for the seven unknowns,
+/// so that the pose is one of several.
+#[test]
+fn four_rays_to_three_points() {
+    let truth = Similarity3::new(
+        Vector3::new(0.2, 0.1, 3.0),
+        Vector3::new(0.1, -0.7, 0.3),
+        0.25,
+    );
+    let [a, b, c] = [[-4.0, 0.0, 1.0], [4.0, 1.0, 0.0], [0.5, 3.0, 2.0]].map(Point3::from);
+    let origins = [[0.0; 3], [0.5, 0.0, 0.0], [0.0, 0.3, 0.0], [0.5, 0.0, 0.2]].map(Vector3::from);
+    for points in [[a, a, b, c], [b, a, c, b]] {
+        let directions = [0, 1, 2, 3].map(|i| (truth * points[i]).coords - origins[i]);
+        let found = solve_rig_p4p_scale(&origins, &directions, &points).unwrap();
+        let errors = found.iter().map(|s| error(s, &truth));
+        let best = errors.fold(f64::INFINITY, f64::min);
+        assert!(best < 1e-8, "{best}");
+        for (pose, i) in found.iter().flat_map(|s| (0..4).map(move |i| (s, i))) {
+            let ray = (pose * points[i]).coords - origins[i];
+            assert!(ray.normalize().cross(&directions[i].normalize()).norm() < 1e-8);
+        }
+    }
+    let on_a_line = [a, a, b, a + (b - a) * 0.3];
+    let directions = [0, 1, 2, 3].map(|i| (truth * on_a_line[i]).coords - origins[i]);
+    assert!(solve_rig_p4p_scale(&origins, &directions, &on_a_line).is_err());
+}
+
 #[test]
 fn bad_input_is_an_error() {
     let o = [Vector3::zeros(), Vector3::x(), Vector3::y()];
