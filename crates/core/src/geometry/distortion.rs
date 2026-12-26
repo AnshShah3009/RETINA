@@ -1,3 +1,5 @@
+use super::lens::{bernstein, split};
+
 /// Radial and Tangential distortion coefficients (Brown-Conrady model).
 ///
 /// - `k1, k2, k3`: Radial distortion coefficients.
@@ -77,7 +79,7 @@ impl Distortion {
     /// Tangential terms are handled by Newton steps afterwards, which converge
     /// quickly once the radius is right.
     ///
-    /// Returns `None` when no point inside the fold is distorted to `(x, y)` -
+    /// Returns `None` when no point inside that fold is distorted to `(x, y)` -
     /// which is a real case, not an error case: the corners of an image can lie
     /// outside of what the model reaches, and the caller needs to distinguish
     /// "no correction exists" from "correction is zero".
@@ -156,12 +158,14 @@ impl RadialMap {
         above - target * r * horner(&[2.0 * b1, 4.0 * b2, 6.0 * b3], r * r)
     }
 
-    /// The slope of the map times `below^2`, as a polynomial in `r^2`.
-    fn slope(&self) -> [f64; 7] {
+    /// What the slope of the map exceeds `least` by, times `below^2`, as a
+    /// polynomial in `r^2`.
+    pub fn slope_above(&self, least: f64) -> [f64; 7] {
         let mut slope = [0.0; 7];
         for (i, a) in self.above.iter().enumerate() {
             for (j, b) in self.below.iter().enumerate() {
-                slope[i + j] += (1.0 + 2.0 * (i as f64 - j as f64)) * a * b;
+                let factor = 1.0 + 2.0 * (i as f64 - j as f64);
+                slope[i + j] += (factor * a - least * self.below[i]) * b;
             }
         }
         slope
@@ -169,7 +173,7 @@ impl RadialMap {
 
     /// The smallest radius up to `end` where the map turns back or has a pole.
     fn first_fold(&self, end: f64) -> Option<f64> {
-        let turn = first_root(self.slope(), end * end);
+        let turn = first_root(self.slope_above(0.0), end * end);
         let pole = first_root(self.below, turn.unwrap_or(end * end));
         pole.or(turn).map(f64::sqrt)
     }
@@ -237,23 +241,13 @@ fn first_root<const N: usize>(mut c: [f64; N], end: f64) -> Option<f64> {
         *c *= power;
         power *= end;
     }
-    // Entry j is the sum over i <= j of binomial(j, i) / binomial(N - 1, i) c[i].
-    let bernstein: [f64; N] = std::array::from_fn(|j| {
-        let mut weight = 1.0;
-        let mut sum = 0.0;
-        for (i, c) in c.iter().enumerate().take(j + 1) {
-            sum += weight * c;
-            weight *= (j - i) as f64 / (N - 1 - i).max(1) as f64;
-        }
-        sum
-    });
-    first_root_bernstein(bernstein, 0.0, 1.0, 50).map(|t| t * end)
+    first_root_bernstein(bernstein(c), 0.0, 1.0, 50).map(|t| t * end)
 }
 
 /// The start of the first interval, `width` halved up to `halvings` times,
 /// where the polynomial with these Bernstein coefficients is not positive.
 fn first_root_bernstein<const N: usize>(
-    mut b: [f64; N],
+    b: [f64; N],
     start: f64,
     width: f64,
     halvings: usize,
@@ -265,17 +259,10 @@ fn first_root_bernstein<const N: usize>(
     if b[0] <= 0.0 || halvings == 0 {
         return Some(start);
     }
-    // De Casteljau's algorithm splits the coefficients at the middle.
-    let mut left = b;
-    for (i, left) in left.iter_mut().enumerate().skip(1) {
-        for j in 0..N - i {
-            b[j] = 0.5 * (b[j] + b[j + 1]);
-        }
-        *left = b[0];
-    }
+    let (left, right) = split(b, 0.5);
     let half = 0.5 * width;
     first_root_bernstein(left, start, half, halvings - 1)
-        .or_else(|| first_root_bernstein(b, start + half, half, halvings - 1))
+        .or_else(|| first_root_bernstein(right, start + half, half, halvings - 1))
 }
 
 /// The point that `apply` maps to `(x, y)`, or `None` when there is none.
@@ -342,7 +329,7 @@ fn is_on_inner_sheet(
         return false;
     }
     let r = ux.hypot(uy);
-    r <= clear || radial.first_fold(r).is_none() || horner(&radial.slope(), r * r) <= 0.0
+    r <= clear || radial.first_fold(r).is_none() || horner(&radial.slope_above(0.0), r * r) <= 0.0
 }
 
 /// The point that `apply` maps to `(x, y)`, by Newton steps from `start`.
