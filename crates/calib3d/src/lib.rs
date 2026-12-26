@@ -69,6 +69,10 @@ pub use pnp::{
     solve_pnp_refine_lens,
 };
 
+/// Both poses of a flat target.
+pub mod ippe;
+pub use ippe::{PlanarPose, solve_pnp_ippe};
+
 pub mod essential_fundamental;
 pub use essential_fundamental::{
     essential_from_extrinsics, find_essential_mat, find_essential_mat_ransac, find_fundamental_mat,
