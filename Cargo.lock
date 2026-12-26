@@ -2120,7 +2120,6 @@ dependencies = [
  "atomic-wait",
  "bytemuck",
  "core_affinity",
- "crossbeam-channel",
  "cv-core",
  "cv-distributed",
  "cv-hal",
