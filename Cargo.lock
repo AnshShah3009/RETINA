@@ -2009,6 +2009,7 @@ dependencies = [
  "cv-core",
  "cv-hal",
  "cv-imgproc",
+ "cv-optimize",
  "image",
  "nalgebra",
  "pollster",
