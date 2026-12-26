@@ -666,7 +666,7 @@ fn brief_compute<'py>(
 ///     image: (H, W) uint8.
 ///     segments: (N, 4) float32 of (x1, y1, x2, y2), for example from
 ///         `imgproc.hough_lines_p`.
-///     bandwidth: width of the band around the line in samples, 1 to 8.
+///     bandwidth: number of samples on each side of the line, 1 to 8.
 ///
 /// Returns:
 ///     (N, 32) uint8 to match with the "hamming" norm.
@@ -702,7 +702,6 @@ fn lbd_compute<'py>(
             .collect();
         let lbd = cv_features::Lbd::new(cv_features::LbdParams {
             n_bandwidth: bandwidth,
-            ..Default::default()
         });
         Ok(lbd
             .compute(&image, &segments)

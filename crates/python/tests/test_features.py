@@ -257,6 +257,8 @@ def test_lbd_tells_lines_apart():
     pairs, _ = features.match_descriptors(first, second)
     assert pairs.tolist() == [[0, 0], [1, 1], [2, 2]]
     assert features.lbd_compute(SCENE, np.zeros((0, 4), np.float32)).shape == (0, 32)
+    swapped = features.lbd_compute(SCENE, segments[:, [2, 3, 0, 1]])
+    assert np.array_equal(swapped, first)
 
 
 # Matching
