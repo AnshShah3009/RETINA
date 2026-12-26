@@ -1,7 +1,7 @@
 //! GPU-Accelerated 3D Processing
 //!
-//! This module provides GPU-accelerated implementations of all major 3D algorithms.
-//! Optimized for minimal GPU-CPU data transfers following Open3D patterns.
+//! Some of these algorithms run on the GPU and some on the CPU only; the
+//! documentation of each function says which.
 
 use cv_core::{Tensor, storage::Storage};
 use cv_hal::context::ComputeContext;

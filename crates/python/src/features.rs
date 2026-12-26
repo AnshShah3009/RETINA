@@ -7,7 +7,9 @@ use cv_features::{BriefDescriptor, MatchType, Matcher};
 use cv_imgproc::hough::LineSegment;
 use image::GrayImage;
 use numpy::{Element, PyArray1, PyArray2, PyArrayMethods};
+use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
+use pyo3::types::PyBool;
 
 use crate::errors::Result;
 use crate::helpers::{
@@ -184,16 +186,34 @@ impl PyKeyPoints {
         self.0.keypoints.len()
     }
 
-    /// NumPy interprets the index, so every form of array indexing works.
+    /// NumPy interprets every index that is not a plain integer, so all forms of
+    /// array indexing work.
     fn __getitem__<'py>(&self, index: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
         let py = index.py();
         let points = &self.0.keypoints;
-        let picked = index_array(py, 0..points.len()).as_any().get_item(index)?;
-        if let Ok(i) = picked.extract::<usize>() {
-            let point = PyKeyPoint::from(&points[i]);
-            return Ok(Bound::new(py, point)?.into_any());
+        // Loops ask for one keypoint at a time. For NumPy a bool is a mask.
+        if !index.is_instance_of::<PyBool>()
+            && let Ok(i) = index.extract::<isize>()
+        {
+            let from_start = if i < 0 {
+                i.checked_add_unsigned(points.len())
+            } else {
+                Some(i)
+            };
+            let point = from_start
+                .and_then(|i| points.get(usize::try_from(i).ok()?))
+                .ok_or_else(|| {
+                    let count = points.len();
+                    PyIndexError::new_err(format!(
+                        "index {i} is out of bounds for {count} keypoints"
+                    ))
+                })?;
+            return Ok(Bound::new(py, PyKeyPoint::from(point))?.into_any());
         }
-        let picked = picked.cast_into::<PyArray1<i64>>()?;
+        let picked = index_array(py, 0..points.len()).as_any().get_item(index)?;
+        let picked = picked.cast_into::<PyArray1<i64>>().map_err(|_| {
+            PyIndexError::new_err("expected an index that gives a one-dimensional selection")
+        })?;
         let keypoints = picked
             .readonly()
             .as_array()
@@ -517,7 +537,13 @@ fn sift_detect_and_compute<'py>(
             (1..=16).contains(&n_layers),
             "1 to 16",
         )?,
-        sigma: positive("sigma", sigma)?,
+        // The filters grow with sigma until they do not fit into memory.
+        sigma: require(
+            "sigma",
+            positive("sigma", sigma)?,
+            sigma <= 1e4,
+            "at most 10000",
+        )?,
         contrast_threshold: positive("contrast_threshold", contrast_threshold)?,
         edge_threshold: positive("edge_threshold", edge_threshold)?,
         upsample,

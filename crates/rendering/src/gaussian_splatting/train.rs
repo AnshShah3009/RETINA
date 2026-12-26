@@ -158,7 +158,8 @@ impl<'a> SceneTrainer<'a> {
     ///
     /// # Errors
     /// If the scene has no training view or too few points, a view does not fit
-    /// its camera, or a setting is out of range.
+    /// its camera or has its near plane beyond the extent of the scene, or a
+    /// setting is out of range.
     pub fn new(scene: &'a SplatScene, config: SceneTrainingConfig) -> Result<Self> {
         let cloud = GaussianCloud::from_points(&scene.points)?;
         Self::from_cloud(scene, cloud, config)
@@ -183,6 +184,13 @@ impl<'a> SceneTrainer<'a> {
             .chain(&scene.test)
             .try_for_each(View::check)?;
         let extent = scene.extent();
+        // Nothing would be drawn, and nothing learned.
+        if let Some(view) = scene.train.iter().find(|view| view.camera.near >= extent) {
+            return Err(Error::InvalidInput(format!(
+                "view '{}' draws nothing nearer than {}, but the extent of the scene is {extent}",
+                view.name, view.camera.near
+            )));
+        }
         let mut optimizer = config.optimizer.clone();
         optimizer.densification.size_threshold *= extent;
         Ok(Self {

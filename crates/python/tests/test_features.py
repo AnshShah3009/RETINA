@@ -60,9 +60,14 @@ def test_keypoints_index_like_an_array():
     assert points[0] == points[0] and points[0] != points[1]
     for index in (slice(1, 4), slice(None, None, -2), [3, 3, 0], np.array([], np.int64)):
         assert np.array_equal(points[index].xy, points.xy[index])
+    assert points[np.array(2)] == points[2] == points[np.uint8(2)]
     mask = points.xy[:, 0] > 3
     assert np.array_equal(points[mask].xy, points.xy[mask])
     assert [p.x for p in points] == [0, 2, 4, 6, 8]
+    # A bool is a mask for NumPy, not the number 0 or 1.
+    for bad in (True, np.False_, [[0, 1]], 10**30, -(10**30)):
+        with pytest.raises(IndexError):
+            points[bad]
     for bad in (5, -6, [7], "a", (0, 0), slice("a")):
         with pytest.raises((IndexError, TypeError)):
             points[bad]

@@ -98,9 +98,25 @@ impl Polygon {
         ext + holes
     }
 
-    /// Centroid of the exterior ring (ignoring holes for simplicity).
+    /// Centroid of the area between the exterior ring and the holes, as
+    /// Shapely's `Polygon.centroid`. The centroid of the exterior ring if the
+    /// holes leave no area.
     pub fn centroid(&self) -> Point2D {
-        ring_centroid(&self.exterior)
+        let whole = ring_centroid(&self.exterior);
+        let area = self.area();
+        if self.holes.is_empty() || area <= 0.0 {
+            return whole;
+        }
+        // Distances from the centroid of the exterior ring, so that map
+        // coordinates lose no digits.
+        let (mut dx, mut dy) = (0.0, 0.0);
+        for hole in &self.holes {
+            let c = ring_centroid(hole);
+            let share = ring_signed_area(hole).abs() / area;
+            dx -= (c.x - whole.x) * share;
+            dy -= (c.y - whole.y) * share;
+        }
+        Point2D::new(whole.x + dx, whole.y + dy)
     }
 
     /// Axis-aligned bounding box: (min_x, min_y, max_x, max_y).
@@ -699,8 +715,8 @@ pub fn polygon_intersection(a: &Polygon, b: &Polygon) -> Vec<Polygon> {
 /// Uses the `geo` crate's boolean operations. A previous revision returned the
 /// convex hull of both inputs — a very lossy approximation for concave shapes.
 ///
-/// Holes of the inputs participate in the operation. Returns every ring of
-/// the result as separate polygons (exteriors only).
+/// Holes of the inputs participate in the operation. Returns every
+/// separate part of the result as a polygon with its holes.
 pub fn polygon_union(a: &Polygon, b: &Polygon) -> Vec<Polygon> {
     use geo::BooleanOps;
     use geo::algorithm::bool_ops::OpType;

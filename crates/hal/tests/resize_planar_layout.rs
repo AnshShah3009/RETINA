@@ -402,3 +402,25 @@ fn empty_sizes_do_not_panic_and_agree() {
         }
     }
 }
+
+/// The CPU resized linearly whatever mode was asked for.
+#[test]
+fn the_cpu_refuses_an_interpolation_it_does_not_have() {
+    let cpu = CpuBackend::new().unwrap();
+    let input = Cpu::from_vec(vec![0.0, 1.0, 2.0, 3.0], TensorShape::new(1, 2, 2)).unwrap();
+    let linear = cpu
+        .resize_with(&input, (3, 3), Interpolation::Linear)
+        .unwrap();
+    let plain = cpu.resize(&input, (3, 3)).unwrap();
+    assert_eq!(linear.as_slice().unwrap(), plain.as_slice().unwrap());
+    for interp in [
+        Interpolation::Nearest,
+        Interpolation::Cubic,
+        Interpolation::Lanczos,
+    ] {
+        assert!(matches!(
+            cpu.resize_with(&input, (3, 3), interp),
+            Err(cv_hal::Error::NotSupported(_))
+        ));
+    }
+}

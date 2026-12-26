@@ -115,6 +115,9 @@ impl SplatScene {
     /// `RADIAL`, `OPENCV`, `FULL_OPENCV`, `SIMPLE_FISHEYE`, `FISHEYE`,
     /// `SIMPLE_RADIAL_FISHEYE`, `RADIAL_FISHEYE` and `OPENCV_FISHEYE`.
     ///
+    /// The unit of a reconstruction is arbitrary, so the cameras see from 0.01 to
+    /// 100 times the [`extent`](Self::extent), and not from 0.01 to 100.
+    ///
     /// # Errors
     /// If a file is missing or damaged, an image refers to a camera that is not
     /// in the model, or the camera model is not supported.
@@ -154,7 +157,7 @@ impl SplatScene {
             .enumerate()
             .partition(|(i, _)| is_test(*i));
         let views = |list: Vec<(usize, View)>| list.into_iter().map(|(_, view)| view).collect();
-        Ok(Self {
+        let mut scene = Self {
             train: views(train),
             test: views(test),
             points: PointCloud {
@@ -167,7 +170,15 @@ impl SplatScene {
                 ),
                 normals: None,
             },
-        })
+        };
+        let unit = scene.extent();
+        if unit > 0.0 {
+            for view in scene.train.iter_mut().chain(&mut scene.test) {
+                let camera = view.camera.clone();
+                view.camera = camera.with_depth_range(0.01 * unit, 100.0 * unit);
+            }
+        }
+        Ok(scene)
     }
 
     /// Radius of the scene: 1.1 times the largest distance of a training camera

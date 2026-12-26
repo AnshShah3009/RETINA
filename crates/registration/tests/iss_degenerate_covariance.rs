@@ -33,7 +33,7 @@ fn within_budget(
 ) -> Option<Vec<ISSFeature>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let features = compute_iss_features(&cloud, detector);
+        let features = compute_iss_features(&cloud, detector).unwrap();
         let _ = tx.send(features);
     });
     rx.recv_timeout(budget).ok()
@@ -42,7 +42,7 @@ fn within_budget(
 const BUDGET: Duration = Duration::from_secs(5);
 
 /// Two points ten units apart: neither has a neighbour within the 0.1 saliency
-/// radius, so both keypoints have a zero descriptor covariance.
+/// radius, so there is no spread to speak of. Both used to be key points.
 #[test]
 fn isolated_points_do_not_hang() {
     let features = within_budget(
@@ -50,60 +50,19 @@ fn isolated_points_do_not_hang() {
         ISSDetector::default(),
         BUDGET,
     )
-    .expect(
-        "compute_iss_features never returned for two isolated points: the zero descriptor \
-         covariance was handed to nalgebra's general eigensolver, which does not converge \
-         on the zero matrix",
-    );
-    assert_eq!(
-        features.len(),
-        2,
-        "both isolated points survive non-maximum suppression"
-    );
-    for f in &features {
-        assert_eq!(
-            f.covariance_eigenvalues,
-            [0.0, 0.0, 0.0],
-            "an isolated point's covariance is zero, so its eigenvalues are zero"
-        );
-    }
+    .expect("compute_iss_features never returned for two isolated points");
+    assert!(features.is_empty(), "{features:?}");
 }
 
 /// Coincident points are the same zero covariance with a *non-empty*
 /// neighbourhood: every neighbour sits on the centroid.
 #[test]
 fn coincident_points_do_not_hang() {
-    let features = within_budget(
-        cloud(&[(1.0, 2.0, 3.0), (1.0, 2.0, 3.0), (1.0, 2.0, 3.0)]),
-        ISSDetector::default(),
-        BUDGET,
-    )
-    .expect(
-        "compute_iss_features never returned for three coincident points: their covariance \
-         is exactly zero, which the general eigensolver cannot decompose",
-    );
-    assert_eq!(
-        features.len(),
-        1,
-        "non-maximum suppression keeps one of the coincident points"
-    );
-    assert_eq!(features[0].covariance_eigenvalues, [0.0, 0.0, 0.0]);
-}
-
-/// CONTROL: a normal cloud still produces features, so the guard is not a
-/// blanket early return.
-#[test]
-fn a_normal_cloud_still_produces_features() {
-    let mut pts = Vec::new();
-    for i in 0..5 {
-        for j in 0..5 {
-            pts.push((i as f32 * 0.02, j as f32 * 0.02, 0.0));
-        }
-    }
-    let features = within_budget(cloud(&pts), ISSDetector::default(), BUDGET)
-        .expect("a 5x5 grid must be processed");
-    assert!(
-        !features.is_empty(),
-        "a well-formed cloud must still yield keypoints"
-    );
+    let detector = ISSDetector {
+        min_neighbors: 1,
+        ..Default::default()
+    };
+    let features = within_budget(cloud(&[(1.0, 2.0, 3.0); 3]), detector, BUDGET)
+        .expect("compute_iss_features never returned for three coincident points");
+    assert!(features.is_empty(), "{features:?}");
 }

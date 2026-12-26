@@ -15,20 +15,11 @@
 //!    `rmse 0.0` - perfect scores for a registration never attempted, and a
 //!    claim of *zero* inliers and *zero* error at once, which is not a coherent
 //!    answer for any transform.
-//!
-//! `evaluate_registration` is private, so it is driven through the public
-//! `registration_fgr_based_on_feature_matching`. The transform it evaluates
-//! would normally be the solver's output, which fits the misalignment away and
-//! leaves a residual of ~0 - useless for pinning a *value*. Setting
-//! `maximum_tuple_count: 1` makes the graduated solver's correspondence set
-//! drop below its own 3-point minimum, so it keeps the identity it started from
-//! and the residual reaching the evaluation is exactly the displacement the
-//! test built in. That is stated here rather than left implicit, because the
-//! whole test depends on it.
 
 use cv_core::point_cloud::PointCloud;
 use cv_registration::registration::{
-    FPFHFeature, FastGlobalRegistrationOption, registration_fgr_based_on_feature_matching,
+    FPFHFeature, FastGlobalRegistrationOption, evaluate_registration,
+    registration_fgr_based_on_feature_matching,
 };
 use nalgebra::Point3;
 
@@ -48,43 +39,19 @@ fn cloud(points: Vec<(f32, f32, f32)>) -> PointCloud {
 }
 
 /// Distinct per-index histograms, so the FPFH matching is exact and the Lowe
-/// ratio test keeps every match. Constant or near-constant histograms are
-/// rejected earlier by the solver and would prove nothing.
+/// ratio test keeps every match.
 fn features(n: usize) -> Vec<FPFHFeature> {
     (0..n).map(|i| feature(i as f32)).collect()
 }
 
-/// Drive the evaluation with the identity transform - see the module comment for
-/// why - and return `(fitness, inlier_rmse)`.
-///
-/// `max_dist` is the *geometric* gate the evaluation itself applies.
+/// `(fitness, inlier_rmse)` of the identity transform.
 fn evaluated(
     source: Vec<(f32, f32, f32)>,
     target: Vec<(f32, f32, f32)>,
     max_dist: f32,
 ) -> (f32, f32) {
-    let n = source.len();
-    let r = registration_fgr_based_on_feature_matching(
-        &cloud(source),
-        &cloud(target),
-        &features(n),
-        &features(n),
-        FastGlobalRegistrationOption {
-            maximum_correspondence_distance: max_dist as f64,
-            iteration_number: 64,
-            maximum_tuple_count: 1,
-            tuple_scale: 0.95,
-        },
-    )
-    .expect("FGR over exactly-matching features must succeed");
-    assert_eq!(
-        r.transformation,
-        nalgebra::Matrix4::<f32>::identity(),
-        "this test only means something with the identity transform reaching the \
-         evaluation; the solver moved the pose: {:?}",
-        r.transformation
-    );
-    (r.fitness, r.inlier_rmse)
+    let identity = nalgebra::Matrix4::identity();
+    evaluate_registration(&cloud(source), &cloud(target), &identity, max_dist)
 }
 
 /// `n` source points, each displaced from its matched target point by `dy`.

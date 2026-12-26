@@ -14,9 +14,9 @@ use pyo3::prelude::*;
 use crate::errors::Error;
 use crate::functions;
 use crate::helpers::{
-    Gray, array1, array2, choice, fisheye_lens, lens as read_lens, matrix, matrix_to_py,
-    perspective_lens, pinhole, points_f64, pose as read_pose, poses_to_py, positive, require, rows,
-    run, same_length, size as checked_size, value_error,
+    Gray, array1, array2, choice, fisheye_lens, fits_in_memory, lens as read_lens, matrix,
+    matrix_to_py, perspective_lens, pinhole, points_f64, pose as read_pose, poses_to_py, positive,
+    require, rows, run, same_length, size as checked_size, value_error,
 };
 use crate::runtime::runner;
 
@@ -650,6 +650,8 @@ fn undistort_maps<'py>(
         ));
     }
     let new = new_camera(new_camera_matrix, &camera)?;
+    let pixels = size.0 as usize * size.1 as usize;
+    fits_in_memory("size", pixels, 2 * size_of::<f32>())?;
     let (x, y) = run(py, "undistort_maps", || {
         Ok::<_, Error>(maps(&lens, &camera, size, &turn, &new)?)
     })?;

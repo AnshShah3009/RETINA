@@ -5,7 +5,6 @@
 //! - Ball Pivoting Algorithm (BPA)
 //! - Alpha Shapes
 //! - Marching Cubes
-//! - Delaunay-based reconstruction
 
 pub mod alpha_shapes;
 pub mod ball_pivoting;

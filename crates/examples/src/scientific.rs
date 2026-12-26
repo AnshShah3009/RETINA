@@ -62,11 +62,11 @@ fn main() {
     )
     .unwrap();
 
-    println!("Interpolating x²:");
+    println!("Interpolating x² linearly:");
     println!("  x=0.0 → {:.3}", interp.call(0.0));
-    println!("  x=0.5 → {:.3}", interp.call(0.5)); // Should be ~0.25
-    println!("  x=1.5 → {:.3}", interp.call(1.5)); // Should be ~2.25
-    println!("  x=2.5 → {:.3}", interp.call(2.5)); // Should be ~6.25
+    println!("  x=0.5 → {:.3}", interp.call(0.5)); // linear: 0.5, not 0.25
+    println!("  x=1.5 → {:.3}", interp.call(1.5)); // 2.5
+    println!("  x=2.5 → {:.3}", interp.call(2.5)); // 6.5
 
     println!("\n=== Example Complete ===");
 }

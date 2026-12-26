@@ -259,7 +259,7 @@ fn ragged_add_points_truncates_to_the_shortest_array() {
 }
 
 /// `bounding_box` returns `(min_x, max_x, min_y, max_y, min_z, max_z)`, and the
-/// empty cloud has a documented degenerate box rather than infinities.
+/// empty cloud has the unit cube rather than infinities.
 ///
 /// Wrong answer: the axis order being `(x, y, z, min, max, ...)` so the
 /// extrema land in the wrong slots, min and max swapped, infinities for an
@@ -270,8 +270,8 @@ fn bounding_box_reports_per_axis_extrema_in_slot_order() {
     let empty = PointCloud3D::new("empty");
     assert_eq!(
         empty.bounding_box(),
-        (0.0, 0.0, 0.0, 1.0, 1.0, 1.0),
-        "the empty cloud must use the documented degenerate box"
+        (0.0, 1.0, 0.0, 1.0, 0.0, 1.0),
+        "the empty cloud must use the documented unit cube"
     );
     let (ex_min_x, ex_max_x, ..) = empty.bounding_box();
     assert!(

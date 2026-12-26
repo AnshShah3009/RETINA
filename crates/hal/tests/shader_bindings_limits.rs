@@ -845,11 +845,11 @@ fn the_whole_shader_corpus_is_covered() {
 
     // Inline `r#"..."#` shaders in the kernel .rs files are compiled by the
     // same path and were an entire class of violation the shaders/ sweep missed.
-    // Four remain since the five inline TV-L1 kernels in optical_flow.rs moved
-    // to shaders/tvl1_*.wgsl.
+    // Three remain since the five inline TV-L1 kernels in optical_flow.rs moved
+    // to shaders/tvl1_*.wgsl and the unused TSDF surface shader was removed.
     let inline = inline_wgsl_sources();
     assert!(
-        inline.len() >= 4,
+        inline.len() >= 3,
         "expected the inline WGSL in src/gpu_kernels/*.rs to be found, got {}",
         inline.len()
     );
