@@ -2147,6 +2147,7 @@ pub mod odometry_gpu {
         width: u32,
         height: u32,
         init_transform: &Matrix4<f32>,
+        max_distance: f32,
     ) -> crate::Result<(Matrix4<f32>, f32, f32)> {
         crate::gpu_kernels::odometry::compute_odometry(
             gpu,
@@ -2156,6 +2157,7 @@ pub mod odometry_gpu {
             width,
             height,
             init_transform,
+            max_distance,
         )
     }
 

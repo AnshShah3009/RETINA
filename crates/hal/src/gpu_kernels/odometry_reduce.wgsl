@@ -1,11 +1,11 @@
 // Parallel Reduction for Odometry linear system
-// Sums the 29 numbers that rgbd_odometry.wgsl writes for every pixel.
+// Sums the 30 numbers that rgbd_odometry.wgsl writes for every pixel.
 
 @group(0) @binding(0) var<storage, read> input_data: array<f32>;
 @group(0) @binding(1) var<storage, read_write> output_data: array<f32>;
 @group(0) @binding(2) var<uniform> num_elements: u32;
 
-var<workgroup> shared_data: array<array<f32, 29>, 128>;
+var<workgroup> shared_data: array<array<f32, 30>, 128>;
 
 @compute @workgroup_size(128)
 fn main(
@@ -27,12 +27,12 @@ fn main(
 
     // Load into shared memory
     if (i < num_elements) {
-        let in_base = i * 29u;
-        for (var k = 0u; k < 29u; k++) {
+        let in_base = i * 30u;
+        for (var k = 0u; k < 30u; k++) {
             shared_data[t_id][k] = input_data[in_base + k];
         }
     } else {
-        for (var k = 0u; k < 29u; k++) {
+        for (var k = 0u; k < 30u; k++) {
             shared_data[t_id][k] = 0.0;
         }
     }
@@ -42,7 +42,7 @@ fn main(
     // Tree reduction
     for (var s = 64u; s > 0u; s >>= 1u) {
         if (t_id < s) {
-            for (var k = 0u; k < 29u; k++) {
+            for (var k = 0u; k < 30u; k++) {
                 shared_data[t_id][k] += shared_data[t_id + s][k];
             }
         }
@@ -51,8 +51,8 @@ fn main(
 
     // Write result for this workgroup
     if (t_id == 0u) {
-        let out_base = wg * 29u;
-        for (var k = 0u; k < 29u; k++) {
+        let out_base = wg * 30u;
+        for (var k = 0u; k < 30u; k++) {
             output_data[out_base + k] = shared_data[0][k];
         }
     }
