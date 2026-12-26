@@ -23,7 +23,7 @@ python -c "import cv_native; print(cv_native.__version__)"
 | `optimize` | factor graphs, iSAM2, IMU preintegration, Nelder-Mead, conjugate gradients |
 | `signal` | Fourier transform, Welch, Butterworth, peaks |
 | `photo` | panoramas, inpainting, denoising, tone mapping |
-| `video` | GIF files, image sequences and, with the `ffmpeg` program installed, other video files |
+| `video` | reading and writing videos (GIF, image sequences and, with the `ffmpeg` program installed, other files); optical flow, image alignment, background subtraction, object trackers, Kalman filter |
 | `io` | point clouds, meshes, LAS, Gaussian splats, COLMAP models, TUM, EuRoC and KITTI data |
 | `dnn` | ONNX networks |
 | `runtime` | device choice and shared GPU memory |

@@ -26,6 +26,10 @@ through the entries marked **Breaking** before an update.
 - `cv-hal` (`cubecl`): `cubecl_volume::rgbd_odometry`, the solver of the WGSL odometry
   with a CubeCL kernel: 4.1 ms on CUDA against 7.1 ms at 640x480.
 - `cv-calib3d` has the features `cubecl` and `cubecl-cuda`, which pass on to `cv-hal`.
+- `cv_native.video` in Python: `track_points` (Lucas-Kanade), `dense_flow` (Farnebäck),
+  `align_images`, `BackgroundSubtractor`, `ObjectTracker` (KCF, MOSSE), `KalmanFilter`
+  and `VideoWriter`. `VideoCapture` reads colour with `color=True`, knows its `size`,
+  `frame_rate`, `frame_count`, `position` and `timestamp`, and can `seek`.
 - Semi-global stereo matching (`SgmMatcher`) now runs on the GPU when the runner is a
   GPU and the image is large enough. The disparities have the same bits as on the CPU.
   On an RTX 5070 Ti Laptop, matching 1920x1080 with 128 disparities took 56 ms including
@@ -413,6 +417,18 @@ through the entries marked **Breaking** before an update.
 
 ### Changed
 
+- `cv-calib3d`: `solve_pnp_ransac` and `solve_pnp_ransac_lens` stop once a better pose
+  is unlikely. `max_iters` is now an upper limit. `estimate_two_view_geometry` gives up
+  unrelated points early.
+- `cv-sfm` places the last one or two missing views with wider limits, so that a view
+  distorted by a rolling shutter in a fast turn can still be registered.
+  `MapperConfig::pnp_ransac_iters` is an upper limit too.
+- **Breaking:** `poly_n` of `cv_video::Farneback` is how far the neighbourhood of a
+  polynomial reaches in every direction, as in OpenCV and in the GPU version; it was
+  the side of that neighbourhood. `poly_sigma` must be at least 0.2. Levels with a side
+  below 32 pixels are left out.
+- `cv_video::KcfTracker` and `MosseTracker` report a lost object far more reliably, and
+  no longer let the box leave the frame.
 - **Breaking:** cv_imgproc::scharr_ex and scharr_ex_ctx return Result<GrayImage> instead
   of GrayImage; orders other than (1, 0) and (0, 1) are InvalidInput.
 - **Breaking:** create_morph_kernel returns other cells for Ellipse (OpenCV's outline,
@@ -914,6 +930,15 @@ through the entries marked **Breaking** before an update.
 
 ### Fixed
 
+- `cv-sfm` notices when a map is folded at a fast turn. If two parts of a map are linked
+  only by image pairs that contradict it, it keeps the larger part, builds the rest from
+  another seed, and joins the two or returns them as separate maps.
+- `cv_video::LucasKanade` lost large motions within 40 pixels of the border and every
+  point at the border itself.
+- `cv_video::KcfTracker` did not follow its object: the box stayed up to 88 pixels behind.
+- `cv_video::MosseTracker` gave up on objects that it saw well.
+- `cv_video::Farneback` was 1.4 pixels off within 20 pixels of the border on frames that
+  had moved; now it is 0.5 pixels off, and OpenCV 2.2.
 - Nearest-neighbour `resize` picks the same source pixel as OpenCV at ties (for
   example 14 to 2 pixels).
 - `create_morph_kernel` and Python's `structuring_element` return the same cells
@@ -1586,6 +1611,16 @@ through the entries marked **Breaking** before an update.
 
 ### Performance
 
+- `cv-sfm` needs 1.7 to 3.6 times less processor time for a map, with about the same
+  errors on TUM fr1/xyz, fr1/desk and fr3/office. On fr1/room the mean error over 48
+  maps fell from 6.5 to 5.6 cm, and 1 of them instead of 8 is worse than 10 cm.
+- `cv-features`: brute-force matching of SIFT descriptors is about 7 times faster for
+  2000 descriptors and more, with identical distances.
+- `cv_video::Farneback` takes 45 ms for 640x480 on four threads instead of 6 seconds;
+  OpenCV takes 63 ms.
+- `cv_video::LucasKanade` takes 6.5 ms for 4,800 points on 640x480 on four threads
+  instead of 66 ms, and 0.6 ms for 200 points; OpenCV takes 6.2 and 0.7 ms.
+- The KCF and MOSSE trackers use a fast Fourier transform for boxes of any size.
 - `box_blur` (Python `imgproc.blur` with a square kernel) no longer gets slower
   with the size of the box on the CPU and returns the exact rounded mean. A 255x255 box
   on a 1920x1080 image took 31 s and now takes a few milliseconds.

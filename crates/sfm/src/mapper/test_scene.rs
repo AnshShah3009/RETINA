@@ -138,3 +138,22 @@ impl Scene {
         (pose.inverse().translation - self.poses[view].inverse().translation).norm()
     }
 }
+
+/// A map as if it had been grown from the first two views.
+pub(super) fn hypothesis(est: Est, settled: bool) -> Hypothesis {
+    Hypothesis {
+        outcomes: vec![None; est.cam_of_view.len()],
+        est,
+        ba_runs: 0,
+        local_ba_runs: 0,
+        loop_closures: 0,
+        seed: SeedChoice {
+            a: 0,
+            b: 1,
+            pose_b: Pose::identity(),
+            score: 0.0,
+        },
+        explained: 0,
+        settled,
+    }
+}

@@ -3,10 +3,14 @@
 //! Implements various optical flow estimation methods:
 //! - Lucas-Kanade: Sparse optical flow for corner tracking
 //! - Farneback: Dense optical flow using polynomial expansion
-//! - Horn-Schunck: Global smoothness constraint
+
+mod farneback;
+
+pub use farneback::Farneback;
 
 use crate::{MotionField, Result};
-use cv_core::{Error, KeyPoint};
+use cv_core::KeyPoint;
+use fearless_simd::{Level, Simd, dispatch, f32x8, prelude::*};
 use image::GrayImage;
 use nalgebra::{Matrix2, Vector2};
 use rayon::prelude::*;
@@ -72,9 +76,7 @@ impl LucasKanade {
         if !frames_match(prev_frame, next_frame) {
             return None;
         }
-        let prev_pyr = build_lk_pyramid(prev_frame, self.pyramid_levels, true);
-        let next_pyr = build_lk_pyramid(next_frame, self.pyramid_levels, false);
-        self.track_in_pyramids(&prev_pyr, &next_pyr, point)
+        self.track_points(prev_frame, next_frame, &[point])[0]
     }
 
     /// Bouguet's pyramidal LK for one feature on prebuilt pyramids.
@@ -86,134 +88,100 @@ impl LucasKanade {
     /// and `v` the in-level residual. Each solve updates `v`; the guess passes
     /// down as `g = 2 (g + v)`.
     ///
+    /// Only the pixels of the window that lie in both images count, so a point
+    /// near the border keeps its coarse levels. A window had to fit completely
+    /// once: 40 pixels from the border the 21 pixel window left the third level,
+    /// and with it the large motions were lost without notice.
+    ///
     /// The template used to be sampled at the integer `floor(p) + d` while the
     /// next frame was sampled at the fractional `p + flow + d`, so the
     /// fractional part of the point was lost: tracking against an identical
     /// frame moved (60.5, 60.5) and (60.75, 60.25) to (60, 60).
-    fn track_in_pyramids(
+    #[inline(always)]
+    fn track_in_pyramids<S: Simd>(
         &self,
+        simd: S,
         prev_pyr: &[LkLevel],
         next_pyr: &[LkLevel],
         point: (f32, f32),
+        patches: &mut Patches,
     ) -> Option<(f32, f32)> {
-        let (px, py) = (point.0 as f64, point.1 as f64);
-        let half_window = (self.window_size / 2) as i32;
-        let r = half_window as f64;
-
-        // The window must fit at the finest level.
-        if !prev_pyr[0].window_fits(px, py, r) {
+        let (px, py) = (f64::from(point.0), f64::from(point.1));
+        let (w, h) = (prev_pyr[0].w as f64, prev_pyr[0].h as f64);
+        // Also false for NaN.
+        let inside = |x: f64, y: f64| x >= 0.0 && x < w && y >= 0.0 && y < h;
+        if !inside(px, py) {
             return None;
         }
 
-        let eps2 = (self.epsilon as f64) * (self.epsilon as f64);
-        let n = (2 * half_window + 1) as usize;
-        let mut tmpl: Vec<(f64, f64, f64)> = Vec::with_capacity(n * n);
         let mut g = Vector2::<f64>::zeros();
-
         for level in (0..prev_pyr.len()).rev() {
-            let prev = &prev_pyr[level];
-            let next = &next_pyr[level];
             let scale = 1.0 / (1u64 << level) as f64;
-            let (lx, ly) = (px * scale, py * scale);
-
-            let mut v = Vector2::<f64>::zeros();
-            let tracked = 'level: {
-                if !prev.window_fits(lx, ly, r) {
-                    break 'level false;
-                }
-
-                // Template and structure tensor at the feature's own
-                // (fractional) position.
-                tmpl.clear();
-                let mut gm: Matrix2<f64> = Matrix2::zeros();
-                for dy in -half_window..=half_window {
-                    for dx in -half_window..=half_window {
-                        let sx = lx + dx as f64;
-                        let sy = ly + dy as f64;
-                        let i0 = bilinear(&prev.img, prev.w, prev.h, sx, sy);
-                        let ix = bilinear(&prev.gx, prev.w, prev.h, sx, sy);
-                        let iy = bilinear(&prev.gy, prev.w, prev.h, sx, sy);
-                        gm[(0, 0)] += ix * ix;
-                        gm[(0, 1)] += ix * iy;
-                        gm[(1, 1)] += iy * iy;
-                        tmpl.push((i0, ix, iy));
-                    }
-                }
-                gm[(1, 0)] = gm[(0, 1)];
-
-                // Singularity check via the smaller eigenvalue of G.
-                let trace = gm[(0, 0)] + gm[(1, 1)];
-                let det = gm[(0, 0)] * gm[(1, 1)] - gm[(0, 1)] * gm[(1, 0)];
-                let discriminant = trace * trace - 4.0 * det;
-                if discriminant < 0.0 || det < 1e-7 {
-                    break 'level false;
-                }
-                let min_eigenvalue = (trace - discriminant.sqrt()) / 2.0;
-                if min_eigenvalue < 1e-4 {
-                    break 'level false;
-                }
-                let Some(g_inv) = gm.try_inverse() else {
-                    break 'level false;
-                };
-
-                let mut prev_delta = Vector2::<f64>::zeros();
-                for iter in 0..self.max_iterations {
-                    let cx = lx + g[0] + v[0];
-                    let cy = ly + g[1] + v[1];
-                    if !(cx.is_finite() && cy.is_finite()) {
-                        break;
-                    }
-                    let mut b: Vector2<f64> = Vector2::zeros();
-                    let mut k = 0;
-                    for dy in -half_window..=half_window {
-                        for dx in -half_window..=half_window {
-                            let j =
-                                bilinear(&next.img, next.w, next.h, cx + dx as f64, cy + dy as f64);
-                            let (i0, ix, iy) = tmpl[k];
-                            let it = j - i0;
-                            b[0] -= ix * it;
-                            b[1] -= iy * it;
-                            k += 1;
-                        }
-                    }
-                    let delta = g_inv * b;
-                    v += delta;
-                    if delta.norm_squared() < eps2 {
-                        break;
-                    }
-                    // OpenCV's oscillation guard: a step that undoes the
-                    // previous one means the minimum lies between them.
-                    if iter > 0
-                        && (delta[0] + prev_delta[0]).abs() < 0.01
-                        && (delta[1] + prev_delta[1]).abs() < 0.01
-                    {
-                        v -= delta * 0.5;
-                        break;
-                    }
-                    prev_delta = delta;
-                }
-                true
-            };
-
-            if !tracked && level == 0 {
-                return None;
+            let at = Vector2::new(px, py) * scale;
+            match self.track_level(simd, &prev_pyr[level], &next_pyr[level], at, g, patches) {
+                Some(found) => g = found,
+                None if level == 0 => return None,
+                None => {}
             }
-            g += v;
             if level > 0 {
                 g *= 2.0;
             }
         }
 
-        let new_x = px + g[0];
-        let new_y = py + g[1];
-        let (w, h) = (next_pyr[0].w as f64, next_pyr[0].h as f64);
+        let (x, y) = (px + g[0], py + g[1]);
+        inside(x, y).then_some((x as f32, y as f32))
+    }
 
-        // Reject if the tracked point falls outside the image
-        if !(new_x >= 0.0 && new_x < w && new_y >= 0.0 && new_y < h) {
+    /// The motion of the feature at `at` on one level, starting from the motion `g`.
+    /// `None` if the two images share too little texture around it.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn track_level<S: Simd>(
+        &self,
+        simd: S,
+        prev: &LkLevel,
+        next: &LkLevel,
+        at: Vector2<f64>,
+        g: Vector2<f64>,
+        patches: &mut Patches,
+    ) -> Option<Vector2<f64>> {
+        let r = (self.window_size / 2) as i64;
+        let least = ((2 * r + 1).pow(2) as usize / LEAST_SHARE).max(1);
+        // The outermost pixels have no central difference.
+        let window = Window::around(at, r, (prev.w, prev.h), 1);
+        if window.area() < least {
             return None;
         }
+        patches.sample(simd, prev, at, &window);
 
-        Some((new_x as f32, new_y as f32))
+        let mut used = window;
+        let mut inverse = patches.structure_inverse(simd, &window, &used)?;
+        let mut motion = g;
+        let mut last = Vector2::<f64>::zeros();
+        for iteration in 0..self.max_iterations {
+            let there = at + motion;
+            let seen = window.intersection(&Window::around(there, r, (next.w, next.h), 0));
+            if seen.area() < least {
+                return None;
+            }
+            if seen != used {
+                inverse = patches.structure_inverse(simd, &window, &seen)?;
+                used = seen;
+            }
+            let delta = inverse * patches.mismatch(simd, &window, next, there, &used);
+            motion += delta;
+            if delta.norm_squared() < f64::from(self.epsilon).powi(2) {
+                break;
+            }
+            // OpenCV's oscillation guard: a step that undoes the previous one
+            // means the minimum lies between them.
+            if iteration > 0 && (delta + last).amax() < 0.01 {
+                motion -= delta * 0.5;
+                break;
+            }
+            last = delta;
+        }
+        Some(motion)
     }
 
     /// Single-pass (non-iterative, non-pyramidal) Lucas-Kanade tracking.
@@ -281,8 +249,7 @@ impl LucasKanade {
 
     /// Track multiple points.
     ///
-    /// Both pyramids (and the previous frame's gradients) are built once for the
-    /// whole batch, not once per point.
+    /// Both pyramids are built once for the whole batch, not once per point.
     pub fn track_points(
         &self,
         prev_frame: &GrayImage,
@@ -298,11 +265,16 @@ impl LucasKanade {
         if !frames_match(prev_frame, next_frame) {
             return vec![None; points.len()];
         }
-        let prev_pyr = build_lk_pyramid(prev_frame, self.pyramid_levels, true);
-        let next_pyr = build_lk_pyramid(next_frame, self.pyramid_levels, false);
+        let prev_pyr = build_lk_pyramid(prev_frame, self.pyramid_levels);
+        let next_pyr = build_lk_pyramid(next_frame, self.pyramid_levels);
+        let level = Level::new();
         points
-            .iter()
-            .map(|&p| self.track_in_pyramids(&prev_pyr, &next_pyr, p))
+            .par_iter()
+            .map_init(Patches::default, |patches, &p| {
+                dispatch!(level, simd => {
+                 self.track_in_pyramids(simd, &prev_pyr, &next_pyr, p, patches)
+                })
+            })
             .collect()
     }
 
@@ -354,53 +326,280 @@ fn compute_temporal_gradient(prev: &GrayImage, next: &GrayImage, x: u32, y: u32)
     next.get_pixel(x, y)[0] as f32 - prev.get_pixel(x, y)[0] as f32
 }
 
-/// One pyramid level in f32: intensities plus (for the previous frame) the
-/// central-difference gradients, computed once per call and sampled bilinearly.
+/// One pyramid level in f32.
 struct LkLevel {
     w: usize,
     h: usize,
     img: Vec<f32>,
+}
+
+/// A point is tracked by at least one in this many pixels of its window. In a corner
+/// of the image a quarter of the window is left.
+const LEAST_SHARE: usize = 5;
+
+/// Offsets from a point, ends included, of the pixels of its window that count.
+#[derive(Clone, Copy, PartialEq)]
+struct Window {
+    x: (i64, i64),
+    y: (i64, i64),
+}
+
+impl Window {
+    /// The pixels at most `r` from `at` whose samples need nothing but pixels that are
+    /// `margin` or more away from the border.
+    fn around(at: Vector2<f64>, r: i64, (w, h): (usize, usize), margin: i64) -> Self {
+        let range = |c: f64, n: usize| {
+            // Saturates, so that a motion out of all bounds gives an empty window.
+            let first = c.floor() as i64;
+            let low = margin.saturating_sub(first).max(-r);
+            (low, (n as i64 - 2 - margin).saturating_sub(first).min(r))
+        };
+        Self {
+            x: range(at.x, w),
+            y: range(at.y, h),
+        }
+    }
+
+    fn intersection(&self, other: &Self) -> Self {
+        let both = |a: (i64, i64), b: (i64, i64)| (a.0.max(b.0), a.1.min(b.1));
+        Self {
+            x: both(self.x, other.x),
+            y: both(self.y, other.y),
+        }
+    }
+
+    fn columns(&self) -> usize {
+        (self.x.1 - self.x.0 + 1).max(0) as usize
+    }
+
+    fn area(&self) -> usize {
+        self.columns() * (self.y.1 - self.y.0 + 1).max(0) as usize
+    }
+
+    /// Where the rows of `part` start in a patch that was sampled for this window.
+    #[inline(always)]
+    fn starts(&self, part: &Self) -> std::iter::StepBy<std::ops::Range<usize>> {
+        let (stride, left) = (self.columns(), (part.x.0 - self.x.0) as usize);
+        let top = (part.y.0 - self.y.0) as usize;
+        let rows = (part.y.1 - part.y.0 + 1) as usize;
+        (top * stride + left..(top + rows) * stride).step_by(stride)
+    }
+}
+
+const LANES: usize = 8;
+
+/// The blocks of [`LANES`] columns that cover a row: where each starts, and how many of
+/// its columns the block before it had already. A row of less than one block is one
+/// block that reaches beyond it.
+#[inline(always)]
+fn blocks(columns: usize) -> impl Iterator<Item = (usize, usize)> {
+    let last = columns.saturating_sub(LANES);
+    (0..columns).step_by(LANES).map(
+        #[inline(always)]
+        move |start| (start.min(last), start.saturating_sub(last)),
+    )
+}
+
+/// A block of a row, with zeros beyond its end.
+#[inline(always)]
+fn load<S: Simd>(simd: S, row: &[f32], start: usize) -> f32x8<S> {
+    if let Some(block) = row.get(start..start + LANES) {
+        return f32x8::from_slice(simd, block);
+    }
+    let mut block = [0.0; LANES];
+    block[..row.len()].copy_from_slice(row);
+    f32x8::from_slice(simd, &block)
+}
+
+#[inline(always)]
+fn store<S: Simd>(block: f32x8<S>, row: &mut [f32], start: usize) {
+    if let Some(row) = row.get_mut(start..start + LANES) {
+        return block.store_slice(row);
+    }
+    let mut values = [0.0; LANES];
+    block.store_slice(&mut values);
+    let columns = row.len();
+    row.copy_from_slice(&values[..columns]);
+}
+
+/// 0 for the first `seen` lanes of a block, 1 for the others.
+#[inline(always)]
+fn unseen<S: Simd>(simd: S, seen: usize) -> f32x8<S> {
+    const STEP: [f32; 2 * LANES] = {
+        let mut step = [0.0; 2 * LANES];
+        let mut lane = LANES;
+        while lane < 2 * LANES {
+            step[lane] = 1.0;
+            lane += 1;
+        }
+        step
+    };
+    f32x8::from_slice(simd, &STEP[LANES - seen..2 * LANES - seen])
+}
+
+/// Bilinear samples around a point at whole pixel offsets, which therefore all have
+/// the same four weights.
+struct Bilinear<'a> {
+    level: &'a LkLevel,
+    x: i64,
+    y: i64,
+    weights: [f32; 4],
+}
+
+impl<'a> Bilinear<'a> {
+    #[inline(always)]
+    fn new(level: &'a LkLevel, at: Vector2<f64>) -> Self {
+        let (x, y) = (at.x.floor(), at.y.floor());
+        let (ax, ay) = ((at.x - x) as f32, (at.y - y) as f32);
+        Self {
+            level,
+            x: x as i64,
+            y: y as i64,
+            weights: [
+                (1.0 - ax) * (1.0 - ay),
+                ax * (1.0 - ay),
+                (1.0 - ax) * ay,
+                ax * ay,
+            ],
+        }
+    }
+
+    /// The four pixels that belong to each weight, for the row `dy` of a window.
+    #[inline(always)]
+    fn row(&self, dy: i64, window: &Window) -> [&'a [f32]; 4] {
+        let (w, columns) = (self.level.w, window.columns());
+        let first = (self.y + dy) as usize * w + (self.x + window.x.0) as usize;
+        let above = &self.level.img[first..=first + columns];
+        let below = &self.level.img[first + w..=first + w + columns];
+        [
+            &above[..columns],
+            &above[1..],
+            &below[..columns],
+            &below[1..],
+        ]
+    }
+
+    #[inline(always)]
+    fn block<S: Simd>(&self, simd: S, [a, b, c, d]: [&[f32]; 4], start: usize) -> f32x8<S> {
+        load(simd, a, start) * self.weights[0]
+            + load(simd, b, start) * self.weights[1]
+            + load(simd, c, start) * self.weights[2]
+            + load(simd, d, start) * self.weights[3]
+    }
+}
+
+/// Samples of the window of a point in the previous frame. Kept to reuse the memory.
+#[derive(Default)]
+struct Patches {
+    /// The window with one more pixel on every side.
+    wide: Vec<f32>,
+    image: Vec<f32>,
     gx: Vec<f32>,
     gy: Vec<f32>,
 }
 
-impl LkLevel {
-    fn new(w: usize, h: usize, img: Vec<f32>, with_gradients: bool) -> Self {
-        let (mut gx, mut gy) = (Vec::new(), Vec::new());
-        if with_gradients {
-            gx = vec![0.0; w * h];
-            gy = vec![0.0; w * h];
-            for y in 0..h {
-                let (ym, yp) = (y.saturating_sub(1), (y + 1).min(h - 1));
-                for x in 0..w {
-                    let (xm, xp) = (x.saturating_sub(1), (x + 1).min(w - 1));
-                    gx[y * w + x] = (img[y * w + xp] - img[y * w + xm]) * 0.5;
-                    gy[y * w + x] = (img[yp * w + x] - img[ym * w + x]) * 0.5;
-                }
+impl Patches {
+    /// Sample the image, and its gradients with Scharr's filter as in OpenCV: a
+    /// central difference, smoothed across.
+    #[inline(always)]
+    fn sample<S: Simd>(&mut self, simd: S, level: &LkLevel, at: Vector2<f64>, window: &Window) {
+        let wide = Window {
+            x: (window.x.0 - 1, window.x.1 + 1),
+            y: (window.y.0 - 1, window.y.1 + 1),
+        };
+        let bilinear = Bilinear::new(level, at);
+        let stride = wide.columns();
+        self.wide.resize(wide.area(), 0.0);
+        for (dy, out) in (wide.y.0..).zip(self.wide.chunks_exact_mut(stride)) {
+            let row = bilinear.row(dy, &wide);
+            for (start, _) in blocks(stride) {
+                store(bilinear.block(simd, row, start), out, start);
             }
         }
-        Self { w, h, img, gx, gy }
+
+        let columns = window.columns();
+        for patch in [&mut self.image, &mut self.gx, &mut self.gy] {
+            patch.resize(window.area(), 0.0);
+        }
+        let gradients = self.gx.chunks_exact_mut(columns);
+        let gradients = gradients.zip(self.gy.chunks_exact_mut(columns));
+        let rows = self.image.chunks_exact_mut(columns).zip(gradients);
+        for ((image, (gx, gy)), wide) in rows.zip(self.wide.windows(3 * stride).step_by(stride)) {
+            let (up, rest) = wide.split_at(stride);
+            let (middle, down) = rest.split_at(stride);
+            image.copy_from_slice(&middle[1..][..columns]);
+            for (start, _) in blocks(columns) {
+                let falling = load(simd, &down[2..], start) - load(simd, &up[..columns], start);
+                let rising = load(simd, &up[2..], start) - load(simd, &down[..columns], start);
+                let across =
+                    load(simd, &middle[2..], start) - load(simd, &middle[..columns], start);
+                let along = load(simd, &down[1..][..columns], start)
+                    - load(simd, &up[1..][..columns], start);
+                let (near, far) = (10.0 / 32.0, 3.0 / 32.0);
+                store(across * near + (falling + rising) * far, gx, start);
+                store(along * near + (falling - rising) * far, gy, start);
+            }
+        }
     }
 
-    /// Whether a `(2r+1)^2` window centred at `(x, y)` lies inside the level.
-    fn window_fits(&self, x: f64, y: f64, r: f64) -> bool {
-        x - r >= 0.0 && x + r <= (self.w - 1) as f64 && y - r >= 0.0 && y + r <= (self.h - 1) as f64
+    /// The inverse of the structure tensor over the pixels `part` of the window, `None`
+    /// where the gradients have no two directions.
+    #[inline(always)]
+    fn structure_inverse<S: Simd>(
+        &self,
+        simd: S,
+        window: &Window,
+        part: &Window,
+    ) -> Option<Matrix2<f64>> {
+        let columns = part.columns();
+        let [mut xx, mut xy, mut yy] = [f32x8::splat(simd, 0.0); 3];
+        for row in window.starts(part) {
+            let (gx, gy) = (&self.gx[row..][..columns], &self.gy[row..][..columns]);
+            for (start, seen) in blocks(columns) {
+                let (x, y) = (load(simd, gx, start), load(simd, gy, start));
+                let new = unseen(simd, seen);
+                xx += x * x * new;
+                xy += x * y * new;
+                yy += y * y * new;
+            }
+        }
+        let (xx, xy, yy) = (xx.reduce_sum(), xy.reduce_sum(), yy.reduce_sum());
+        let (xx, xy, yy) = (f64::from(xx), f64::from(xy), f64::from(yy));
+        // The smaller eigenvalue.
+        let least = (xx + yy - ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt()) / 2.0;
+        if least.is_nan() || least < 1e-4 {
+            return None;
+        }
+        Matrix2::new(xx, xy, xy, yy).try_inverse()
     }
-}
 
-/// Bilinear interpolation with replicated border.
-fn bilinear(buf: &[f32], w: usize, h: usize, x: f64, y: f64) -> f64 {
-    let x = x.clamp(0.0, (w - 1) as f64);
-    let y = y.clamp(0.0, (h - 1) as f64);
-    let x0 = (x.floor() as usize).min(w - 1);
-    let y0 = (y.floor() as usize).min(h - 1);
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let ax = x - x0 as f64;
-    let ay = y - y0 as f64;
-    let top = buf[y0 * w + x0] as f64 * (1.0 - ax) + buf[y0 * w + x1] as f64 * ax;
-    let bot = buf[y1 * w + x0] as f64 * (1.0 - ax) + buf[y1 * w + x1] as f64 * ax;
-    top * (1.0 - ay) + bot * ay
+    /// The gradients times what the previous frame has more than the next, summed over
+    /// the pixels `part` of the window. The point is `at` in the next frame.
+    #[inline(always)]
+    fn mismatch<S: Simd>(
+        &self,
+        simd: S,
+        window: &Window,
+        next: &LkLevel,
+        at: Vector2<f64>,
+        part: &Window,
+    ) -> Vector2<f64> {
+        let bilinear = Bilinear::new(next, at);
+        let columns = part.columns();
+        let [mut sum_x, mut sum_y] = [f32x8::splat(simd, 0.0); 2];
+        for (dy, row) in (part.y.0..).zip(window.starts(part)) {
+            let moved = bilinear.row(dy, part);
+            let (gx, gy) = (&self.gx[row..][..columns], &self.gy[row..][..columns]);
+            let image = &self.image[row..][..columns];
+            for (start, seen) in blocks(columns) {
+                let less = load(simd, image, start) - bilinear.block(simd, moved, start);
+                let less = less * unseen(simd, seen);
+                sum_x += load(simd, gx, start) * less;
+                sum_y += load(simd, gy, start) * less;
+            }
+        }
+        Vector2::new(sum_x.reduce_sum().into(), sum_y.reduce_sum().into())
+    }
 }
 
 /// OpenCV-style `pyrDown`: 5-tap binomial `[1 4 6 4 1] / 16` blur with
@@ -466,592 +665,16 @@ fn frames_match(prev_frame: &GrayImage, next_frame: &GrayImage) -> bool {
 }
 
 /// Build an f32 Gaussian pyramid, level 0 = finest.
-fn build_lk_pyramid(img: &GrayImage, levels: usize, with_gradients: bool) -> Vec<LkLevel> {
+fn build_lk_pyramid(img: &GrayImage, levels: usize) -> Vec<LkLevel> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let base: Vec<f32> = img.as_raw().iter().map(|&v| v as f32).collect();
-    let mut pyr = vec![LkLevel::new(w, h, base, with_gradients)];
+    let mut pyr = vec![LkLevel { w, h, img: base }];
     for _ in 1..levels.max(1) {
         let last = pyr.last().unwrap();
         let (img, nw, nh) = pyr_down(&last.img, last.w, last.h);
-        pyr.push(LkLevel::new(nw, nh, img, with_gradients));
+        pyr.push(LkLevel { w: nw, h: nh, img });
     }
     pyr
-}
-
-/// Farneback dense optical flow
-///
-/// Estimates motion at every pixel using polynomial expansion
-pub struct Farneback {
-    pub pyramid_scale: f32,
-    pub pyramid_levels: usize,
-    pub window_size: usize,
-    pub iterations: usize,
-    pub poly_n: usize,
-    pub poly_sigma: f32,
-}
-
-impl Default for Farneback {
-    fn default() -> Self {
-        Self {
-            pyramid_scale: 0.5,
-            pyramid_levels: 3,
-            window_size: 15,
-            iterations: 3,
-            poly_n: 5,
-            poly_sigma: 1.2,
-        }
-    }
-}
-
-impl Farneback {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Validate the Farneback parameters that must not be degenerate.
-    ///
-    /// * `pyramid_scale` must be finite and in `(0, 1)`. `0.0` collapses every
-    ///   pyramid level onto the full-resolution image (no multiscale search);
-    ///   `>= 1.0` (or a non-finite value) scales levels *up*, and
-    ///   `scale_image` computes a 0-sized image for scale `0.0`.
-    /// * `poly_sigma` must be finite and `> 0`. `sigma == 0.0` makes
-    ///   `gaussian_weight` evaluate `exp(-r^2 / (2 * 0))`, i.e. `0/0` at the
-    ///   `(0, 0)` tap -> `NaN`, which poisons every 6x6 polynomial solve (all
-    ///   coefficients fall back to zero) and every windowed least-squares solve,
-    ///   yielding an all-zero motion field.
-    /// * `pyramid_levels`, `window_size` and `iterations` must be non-zero, and
-    ///   `poly_n` must be odd and at least 3 so the polynomial expansion has a
-    ///   solvable, centred neighbourhood.
-    pub fn validate(&self) -> Result<()> {
-        if !(self.pyramid_scale.is_finite() && self.pyramid_scale > 0.0 && self.pyramid_scale < 1.0)
-        {
-            return Err(Error::InvalidInput(format!(
-                "Farneback: pyramid_scale must be finite and in (0, 1), got {}. \
-                 0.0 collapses the pyramid and >= 1.0 grows the levels instead of coarsening them",
-                self.pyramid_scale
-            )));
-        }
-        if self.pyramid_levels == 0 {
-            return Err(Error::InvalidInput(
-                "Farneback: pyramid_levels must be greater than 0".to_string(),
-            ));
-        }
-        if self.window_size == 0 {
-            return Err(Error::InvalidInput(
-                "Farneback: window_size must be greater than 0".to_string(),
-            ));
-        }
-        if self.iterations == 0 {
-            return Err(Error::InvalidInput(
-                "Farneback: iterations must be greater than 0".to_string(),
-            ));
-        }
-        if self.poly_n < 3 || self.poly_n.is_multiple_of(2) {
-            return Err(Error::InvalidInput(format!(
-                "Farneback: poly_n must be odd and >= 3, got {}",
-                self.poly_n
-            )));
-        }
-        if !(self.poly_sigma.is_finite() && self.poly_sigma > 0.0) {
-            return Err(Error::InvalidInput(format!(
-                "Farneback: poly_sigma must be finite and > 0, got {}. \
-                 sigma == 0 makes the Gaussian weight at the (0,0) tap evaluate 0/0 = NaN, \
-                 which turns the whole motion field into zeros",
-                self.poly_sigma
-            )));
-        }
-        Ok(())
-    }
-
-    pub fn with_pyramid_levels(mut self, levels: usize) -> Self {
-        self.pyramid_levels = levels;
-        self
-    }
-
-    pub fn with_window_size(mut self, size: usize) -> Self {
-        self.window_size = size;
-        self
-    }
-
-    /// Compute dense optical flow.
-    ///
-    /// # Errors
-    /// Returns [`Error::InvalidInput`] when the parameters are degenerate (see
-    /// [`Farneback::validate`]) or [`Error::DimensionMismatch`] when the frames
-    /// differ in size.
-    pub fn compute(&self, prev_frame: &GrayImage, next_frame: &GrayImage) -> Result<MotionField> {
-        self.validate()?;
-
-        if prev_frame.width() != next_frame.width() || prev_frame.height() != next_frame.height() {
-            return Err(Error::DimensionMismatch(
-                "Frames must have the same dimensions".to_string(),
-            ));
-        }
-
-        let width = prev_frame.width();
-        let height = prev_frame.height();
-
-        // Start with zero motion field
-        let mut flow = MotionField::new(width, height);
-
-        // Build Gaussian pyramid
-        let mut prev_pyramid = vec![prev_frame.clone()];
-        let mut next_pyramid = vec![next_frame.clone()];
-
-        for _ in 1..self.pyramid_levels {
-            let prev_scaled = scale_image(prev_pyramid.last().unwrap(), self.pyramid_scale);
-            let next_scaled = scale_image(next_pyramid.last().unwrap(), self.pyramid_scale);
-            prev_pyramid.push(prev_scaled);
-            next_pyramid.push(next_scaled);
-        }
-
-        // Process from coarse to fine
-        for level in (0..self.pyramid_levels).rev() {
-            let level_width = prev_pyramid[level].width();
-            let level_height = prev_pyramid[level].height();
-
-            // Scale flow to current level
-            if level < self.pyramid_levels - 1 {
-                flow = scale_motion_field(&flow, level_width, level_height);
-            }
-
-            // Compute polynomial expansion
-            let prev_poly =
-                polynomial_expansion(&prev_pyramid[level], self.poly_n, self.poly_sigma);
-            let next_poly =
-                polynomial_expansion(&next_pyramid[level], self.poly_n, self.poly_sigma);
-
-            // Refine flow using iterative method. Each pass samples the
-            // next frame at the displacement already estimated, so it adds
-            // a residual instead of stacking another copy of the full motion.
-            for _ in 0..self.iterations {
-                flow = self.refine_flow(&prev_poly, &next_poly, &flow, level_width, level_height);
-            }
-        }
-
-        Ok(flow)
-    }
-
-    fn refine_flow(
-        &self,
-        prev_poly: &PolynomialExpansion,
-        next_poly: &PolynomialExpansion,
-        flow: &MotionField,
-        width: u32,
-        height: u32,
-    ) -> MotionField {
-        let mut new_flow = MotionField::new(width, height);
-        let half_window = (self.window_size / 2) as i32;
-        // Weight across the flow window, not the polynomial neighbourhood.
-        // `poly_sigma` (~1.2) zeros every tap past a couple of pixels, so
-        // `window_size` never actually entered the fit.
-        let win_sigma = (self.window_size as f32) * 0.3;
-        let win_side = (2 * half_window + 1) as usize;
-        let mut win_weight = vec![0.0f64; win_side * win_side];
-        for dy in -half_window..=half_window {
-            for dx in -half_window..=half_window {
-                let i = ((dy + half_window) as usize) * win_side + (dx + half_window) as usize;
-                win_weight[i] = gaussian_weight(dx as f32, dy as f32, win_sigma) as f64;
-            }
-        }
-
-        for y in 0..height {
-            for x in 0..width {
-                let (u_prev, v_prev) = flow.get_motion(x, y);
-
-                // Correct Farneback formulation:
-                // For each pixel, build A from quadratic coefficients and b from linear terms.
-                // A_k = [[2*coeff.0, coeff.1], [coeff.1, 2*coeff.2]]
-                // b_k = [coeff.3, coeff.4]
-                // Then: A_avg = (A1 + A2) / 2, delta_b = -(b2 - b1) / 2
-                // displacement d = A_avg^{-1} * delta_b
-                //
-                // The next-frame expansion is sampled at the displacement already
-                // estimated for the pixel being refined, so `d` is the residual
-                // of the current field (Farnebäck / Bouguet). Sampling it at the
-                // same pixel as the previous frame makes every iteration
-                // recompute the full displacement, and adding that scales the
-                // field by `iterations`.
-                let mut a_sum: Matrix2<f64> = Matrix2::zeros();
-                let mut db_sum: Vector2<f64> = Vector2::zeros();
-                let mut w_sum: f64 = 0.0;
-
-                for dy in -half_window..=half_window {
-                    for dx in -half_window..=half_window {
-                        let px = (x as i32 + dx) as u32;
-                        let py = (y as i32 + dy) as u32;
-
-                        if px >= width || py >= height {
-                            continue;
-                        }
-
-                        let prev_c = prev_poly.get(px, py);
-                        // One displacement for the window: the estimate at the
-                        // pixel being refined. The next-frame expansion is read
-                        // there, so the solve returns a residual.
-                        let next_c = next_poly.sample(px as f32 + u_prev, py as f32 + v_prev);
-
-                        let weight = win_weight[((dy + half_window) as usize) * win_side
-                            + (dx + half_window) as usize];
-
-                        // A from quadratic coefficients: [[2*A, B], [B, 2*C]]
-                        let a1 = Matrix2::new(
-                            2.0 * prev_c.0 as f64,
-                            prev_c.1 as f64,
-                            prev_c.1 as f64,
-                            2.0 * prev_c.2 as f64,
-                        );
-                        let a2 = Matrix2::new(
-                            2.0 * next_c.0 as f64,
-                            next_c.1 as f64,
-                            next_c.1 as f64,
-                            2.0 * next_c.2 as f64,
-                        );
-                        let a_avg = (a1 + a2) * 0.5;
-
-                        // b from linear terms.
-                        // a = [[2A, B], [B, 2C]] = 2 A_paper, and the
-                        // displacement identity is 2 A d = b1 - b2. The 1/2 on
-                        // the mismatch is a damped step: the undamped step is
-                        // unstable once the remaining motion exceeds the
-                        // polynomial neighbourhood (~2 px).
-                        let b1 = Vector2::new(prev_c.3 as f64, prev_c.4 as f64);
-                        let b2 = Vector2::new(next_c.3 as f64, next_c.4 as f64);
-                        let delta_b = -(b2 - b1) * 0.5;
-
-                        // Accumulate weighted A^T * A and A^T * delta_b for least squares
-                        let a_t = a_avg.transpose();
-                        a_sum += a_t * a_avg * weight;
-                        db_sum += a_t * delta_b * weight;
-                        w_sum += weight;
-                    }
-                }
-
-                if w_sum > 0.0 {
-                    if let Some(a_inv) = a_sum.try_inverse() {
-                        // `d` is only the residual against the displacement the
-                        // next-frame polynomial was sampled at. Add it to the
-                        // estimate this pixel already holds.
-                        let d = a_inv * db_sum;
-                        new_flow.set_motion(
-                            x,
-                            y,
-                            (u_prev as f64 + d[0]) as f32,
-                            (v_prev as f64 + d[1]) as f32,
-                        );
-                    } else {
-                        new_flow.set_motion(x, y, u_prev, v_prev);
-                    }
-                } else {
-                    new_flow.set_motion(x, y, u_prev, v_prev);
-                }
-            }
-        }
-
-        new_flow
-    }
-}
-
-/// Polynomial expansion coefficients for f(x,y) ~ Ax^2 + Bxy + Cy^2 + Dx + Ey.
-///
-/// The constant term `F` of the full quadratic is produced by the 6x6 solve
-/// but is never used by the flow (which only reads the gradients A..E that
-/// feed the structure tensor), so it is dropped here rather than carried as a
-/// dead field.
-#[derive(Clone, Copy)]
-struct PolyCoeffs(f32, f32, f32, f32, f32);
-
-/// Polynomial expansion result
-struct PolynomialExpansion {
-    coeffs: Vec<PolyCoeffs>,
-    width: u32,
-    height: u32,
-}
-
-impl PolynomialExpansion {
-    fn get(&self, x: u32, y: u32) -> PolyCoeffs {
-        let idx = (y * self.width + x) as usize;
-        self.coeffs
-            .get(idx)
-            .copied()
-            .unwrap_or(PolyCoeffs(0.0, 0.0, 0.0, 0.0, 0.0))
-    }
-
-    fn at(&self, x: i32, y: i32) -> PolyCoeffs {
-        if x < 0 || y < 0 || x as u32 >= self.width || y as u32 >= self.height {
-            PolyCoeffs(0.0, 0.0, 0.0, 0.0, 0.0)
-        } else {
-            self.get(x as u32, y as u32)
-        }
-    }
-
-    /// Expansion at a fractional pixel.
-    ///
-    /// Each neighbouring expansion is recentred onto `(x, y)` before the
-    /// bilinear blend. Blending the raw coefficients mixes polynomials that
-    /// are centred on different pixels, so a fractional displacement does not
-    /// describe the image at that point. An integer coordinate inside the
-    /// image is exactly [`PolynomialExpansion::get`].
-    fn sample(&self, x: f32, y: f32) -> PolyCoeffs {
-        if !x.is_finite() || !y.is_finite() {
-            return PolyCoeffs(0.0, 0.0, 0.0, 0.0, 0.0);
-        }
-        let x0 = x.floor() as i32;
-        let y0 = y.floor() as i32;
-        let fx = x - x0 as f32;
-        let fy = y - y0 as f32;
-        let c00 = recenter(self.at(x0, y0), fx, fy);
-        let c10 = recenter(self.at(x0 + 1, y0), fx - 1.0, fy);
-        let c01 = recenter(self.at(x0, y0 + 1), fx, fy - 1.0);
-        let c11 = recenter(self.at(x0 + 1, y0 + 1), fx - 1.0, fy - 1.0);
-        let top = lerp_poly(c00, c10, fx);
-        let bot = lerp_poly(c01, c11, fx);
-        lerp_poly(top, bot, fy)
-    }
-}
-
-/// Re-express a quadratic centred at the origin as one centred at `(-dx, -dy)`,
-/// i.e. shift the expansion point by `(dx, dy)`. Quadratic terms are unchanged;
-/// linear terms pick up `2 A δ`.
-fn recenter(c: PolyCoeffs, dx: f32, dy: f32) -> PolyCoeffs {
-    PolyCoeffs(
-        c.0,
-        c.1,
-        c.2,
-        c.3 + 2.0 * c.0 * dx + c.1 * dy,
-        c.4 + c.1 * dx + 2.0 * c.2 * dy,
-    )
-}
-
-fn lerp_poly(a: PolyCoeffs, b: PolyCoeffs, t: f32) -> PolyCoeffs {
-    PolyCoeffs(
-        a.0 + (b.0 - a.0) * t,
-        a.1 + (b.1 - a.1) * t,
-        a.2 + (b.2 - a.2) * t,
-        a.3 + (b.3 - a.3) * t,
-        a.4 + (b.4 - a.4) * t,
-    )
-}
-
-/// Solve 6x6 system A*x = b using Gaussian elimination with partial pivoting.
-/// Returns None if the matrix is singular (determinant ≈ 0).
-///
-/// This deliberately does *not* call `cv_math::linalg::solve_square`: that helper
-/// routes through nalgebra's generic (const-generic) LU, which measured ~1.7x
-/// slower than this hand-written loop for the 6x6 f32 case on the machine the
-/// consolidation was done on (84-96 ns/solve here vs 140-165 ns/solve for
-/// `nalgebra::linalg::LU` on the same 200k weighted normal-equations systems,
-/// `--release`). This function runs once per pixel, so that is ~20 ms/frame at
-/// VGA. The loop below is unchanged from the previous revision (same partial
-/// pivoting + back substitution), so the coefficients are bit-identical.
-fn solve_6x6_gauss(a: &mut [[f32; 6]; 6], b: &mut [f32; 6]) -> Option<[f32; 6]> {
-    let n = 6;
-
-    // Forward elimination with partial pivoting
-    for col in 0..n {
-        // Find pivot
-        let mut max_row = col;
-        let mut max_val = a[col][col].abs();
-        for row in (col + 1)..n {
-            let v = a[row][col].abs();
-            if v > max_val {
-                max_val = v;
-                max_row = row;
-            }
-        }
-
-        if max_val < 1e-12 {
-            return None; // Singular matrix
-        }
-
-        // Swap rows if needed
-        if max_row != col {
-            a.swap(col, max_row);
-            b.swap(col, max_row);
-        }
-
-        let pivot = a[col][col];
-        for row in (col + 1)..n {
-            let factor = a[row][col] / pivot;
-            if factor.abs() < 1e-15 {
-                continue;
-            }
-            for j in col..n {
-                a[row][j] -= factor * a[col][j];
-            }
-            b[row] -= factor * b[col];
-        }
-    }
-
-    // Back-substitution
-    let mut x = [0.0f32; 6];
-    for i in (0..n).rev() {
-        let mut sum = b[i];
-        for j in (i + 1)..n {
-            sum -= a[i][j] * x[j];
-        }
-        x[i] = sum / a[i][i];
-    }
-
-    Some(x)
-}
-
-/// Compute polynomial expansion of image
-fn polynomial_expansion(img: &GrayImage, poly_n: usize, sigma: f32) -> PolynomialExpansion {
-    let width = img.width();
-    let height = img.height();
-    let mut coeffs = Vec::with_capacity((width * height) as usize);
-
-    let half_n = (poly_n / 2) as i32;
-    let side = (2 * half_n + 1) as usize;
-    // The Gaussian depends only on the offset, so each tap's weight is one
-    // number for the whole image. Interior pixels also share the Gram matrix:
-    // every offset is inside the image, and the basis does not depend on the
-    // pixel. The right-hand side still does.
-    let mut weights = vec![0.0f32; side * side];
-    for dy in -half_n..=half_n {
-        for dx in -half_n..=half_n {
-            let i = ((dy + half_n) as usize) * side + (dx + half_n) as usize;
-            weights[i] = gaussian_weight(dx as f32, dy as f32, sigma);
-        }
-    }
-    let mut a_full = [[0.0f32; 6]; 6];
-    for dy in -half_n..=half_n {
-        for dx in -half_n..=half_n {
-            let xf = dx as f32;
-            let yf = dy as f32;
-            let weight = weights[((dy + half_n) as usize) * side + (dx + half_n) as usize];
-            let basis = [xf * xf, xf * yf, yf * yf, xf, yf, 1.0];
-            for i in 0..6 {
-                for j in 0..6 {
-                    a_full[i][j] += basis[i] * basis[j] * weight;
-                }
-            }
-        }
-    }
-
-    for y in 0..height {
-        for x in 0..width {
-            // Fit quadratic polynomial in neighborhood using weighted least squares
-            let interior = x as i32 >= half_n
-                && y as i32 >= half_n
-                && (x as i32) + half_n < width as i32
-                && (y as i32) + half_n < height as i32;
-            let mut a = if interior { a_full } else { [[0.0f32; 6]; 6] };
-            let mut b = [0.0f32; 6];
-
-            for dy in -half_n..=half_n {
-                for dx in -half_n..=half_n {
-                    let px = (x as i32 + dx) as u32;
-                    let py = (y as i32 + dy) as u32;
-
-                    if px >= width || py >= height {
-                        continue;
-                    }
-
-                    let val = img.get_pixel(px, py)[0] as f32;
-                    let xf = dx as f32;
-                    let yf = dy as f32;
-                    let weight = weights[((dy + half_n) as usize) * side + (dx + half_n) as usize];
-
-                    // Basis functions
-                    let basis = [
-                        xf * xf, // x^2
-                        xf * yf, // xy
-                        yf * yf, // y^2
-                        xf,      // x
-                        yf,      // y
-                        1.0,     // 1
-                    ];
-
-                    if !interior {
-                        for i in 0..6 {
-                            for j in 0..6 {
-                                a[i][j] += basis[i] * basis[j] * weight;
-                            }
-                        }
-                    }
-                    for i in 0..6 {
-                        b[i] += basis[i] * val * weight;
-                    }
-                }
-            }
-
-            // Solve the full 6x6 system A*c = b using Gaussian elimination with partial pivoting
-            // (avoids 614,400 heap allocations of DMatrix/DVector per VGA frame)
-            let c = solve_6x6_gauss(&mut a, &mut b)
-                .map(|sol| {
-                    PolyCoeffs(
-                        sol[0], // A: x^2
-                        sol[1], // B: xy
-                        sol[2], // C: y^2
-                        sol[3], // D: x
-                        sol[4], // E: y
-                                // sol[5] is the constant term F; see PolyCoeffs.
-                    )
-                })
-                .unwrap_or_else(|| PolyCoeffs(0.0, 0.0, 0.0, 0.0, 0.0));
-
-            coeffs.push(c);
-        }
-    }
-
-    PolynomialExpansion {
-        coeffs,
-        width,
-        height,
-    }
-}
-
-/// Gaussian weight function.
-///
-/// `sigma` is validated by [`Farneback::validate`] before this is reached; the
-/// guard below is a defence in depth so a `sigma == 0` can never evaluate
-/// `0 / 0` and poison a whole frame with `NaN`.
-fn gaussian_weight(x: f32, y: f32, sigma: f32) -> f32 {
-    let sigma_sq = sigma * sigma;
-    if !(sigma_sq.is_finite() && sigma_sq > 0.0) {
-        // Degenerate sigma: fall back to a uniform (box) weighting instead of
-        // returning NaN.
-        return 1.0;
-    }
-    let w = (-(x * x + y * y) / (2.0 * sigma_sq)).exp();
-    if w.is_finite() { w } else { 1.0 }
-}
-
-/// Scale image down
-fn scale_image(img: &GrayImage, scale: f32) -> GrayImage {
-    let new_width = (img.width() as f32 * scale) as u32;
-    let new_height = (img.height() as f32 * scale) as u32;
-
-    image::imageops::resize(
-        img,
-        new_width,
-        new_height,
-        image::imageops::FilterType::Gaussian,
-    )
-}
-
-/// Scale motion field
-fn scale_motion_field(flow: &MotionField, new_width: u32, new_height: u32) -> MotionField {
-    let scale_x = new_width as f32 / flow.width as f32;
-    let scale_y = new_height as f32 / flow.height as f32;
-
-    let mut new_flow = MotionField::new(new_width, new_height);
-
-    for y in 0..new_height {
-        for x in 0..new_width {
-            let src_x = (x as f32 / scale_x) as u32;
-            let src_y = (y as f32 / scale_y) as u32;
-
-            if src_x < flow.width && src_y < flow.height {
-                let (u, v) = flow.get_motion(src_x, src_y);
-                new_flow.set_motion(x, y, u * scale_x, v * scale_y);
-            }
-        }
-    }
-
-    new_flow
 }
 
 /// Convenience function for sparse optical flow
@@ -1211,52 +834,20 @@ mod tests {
     /// image by a known amount and checks the estimate against it.
     #[test]
     fn probe_farneback_magnitude() {
-        let (pw, ph) = (120usize, 100usize);
-        let shift = 10i32;
-        let mut a = vec![0f32; pw * ph];
-        for y in 0..ph {
-            for x in 0..pw {
-                a[y * pw + x] = (((x * 37 + y * 91) % 255) as f32) / 255.0;
-            }
-        }
-        let mut b = vec![0f32; pw * ph];
-        for y in 0..ph {
-            for x in 0..pw {
-                let sx = x as i32 - shift;
-                b[y * pw + x] = if sx >= 0 {
-                    a[y * pw + sx as usize]
-                } else {
-                    0.0
-                };
-            }
-        }
-        let to_img = |v: &[f32]| {
-            image::GrayImage::from_raw(
-                pw as u32,
-                ph as u32,
-                v.iter().map(|&x| (x * 255.0) as u8).collect(),
-            )
-            .unwrap()
-        };
+        let shift = 10.0;
+        let (prev, next) = shifted_pair(160, 120, shift, 0.0);
         let fb = Farneback::new().with_pyramid_levels(3).with_window_size(11);
-        let flow = fb.compute(&to_img(&a), &to_img(&b)).unwrap();
-
-        let mut sum = 0f64;
-        let mut n = 0u64;
-        for y in 30..70u32 {
-            for x in 30..80u32 {
-                sum += flow.get_motion(x, y).0 as f64;
-                n += 1;
+        let flow = fb.compute(&prev, &next).unwrap();
+        for y in 30..90u32 {
+            for x in 30..120u32 {
+                let (u, v) = flow.get_motion(x, y);
+                let error = (f64::from(u) - shift).hypot(f64::from(v));
+                assert!(
+                    error < 0.1,
+                    "({u}, {v}) at ({x}, {y}) for a shift of {shift} px"
+                );
             }
         }
-        let mean_u = sum / n as f64;
-        // Assert the magnitude, not just the sign. `test_farneback` asserts
-        // `u > 0.0`, which passes on 0.054 - 0.5% of the true motion.
-        assert!(
-            (mean_u - shift as f64).abs() < 2.0,
-            "Farneback estimated {mean_u:.3} px for a known {shift} px shift; \
-             the field is well-formed but does not estimate translation"
-        );
     }
 
     /// Textured frame pair where `next(x, y) = prev(x - shift, y)`.

@@ -162,6 +162,29 @@ are of the present mapper, the other ORB results of the one before it. A map tak
 63 s with SIFT and 6 or 8 threads for each of three or four runs at a time, on battery.
 COLMAP needs 5 to 25 s with 6 threads.
 
+**Over several random seeds.** A single run can be lucky, and the tables above are of single
+runs of an earlier mapper. This is the median error of four seeds with SIFT, and the
+processor time of a map, before and after the mapper of 27 December 2026. It samples fewer
+poses, stops trying seeds earlier, and cuts maps whose two sides contradict each other:
+
+| views | before | now |
+| --- | ---: | ---: |
+| fr1/room, every 5th image | 3.1 cm, 179 s | 3.0 cm, 83 s |
+| fr1/room, 60, every 6th | 5.1 cm, 195 s | 5.0 cm, 114 s |
+| fr1/room, every 7th | 5.8 cm, 181 s | 5.7 cm, 101 s |
+| fr1/room, 40, every 8th | 5.1 cm, 194 s | 4.3 cm, 54 s |
+| fr1/room, every 9th | 4.3 cm, 170 s | 4.8 cm, 89 s |
+| fr1/room, 40, every 10th | 5.5 cm, 133 s | 7.3 cm, 70 s |
+| fr1/room, every 11th | 7.4 cm, 101 s | 4.8 cm, 59 s |
+| fr1/desk, every 14th | 1.6 cm, 110 s | 1.6 cm, 49 s |
+| fr1/desk, every 18th | 2.0 cm, 109 s | 2.3 cm, 35 s |
+| fr1/desk, every 22nd | 1.2 cm, 50 s | 1.1 cm, 24 s |
+| fr3/long_office_household, every 30th | 1.6 cm, 264 s | 1.6 cm, 91 s |
+
+Of 48 maps of fr1/room (8 seeds for each spacing from 6 to 11), 1 is worse than 10 cm where
+8 were. COLMAP is still steadier there: 3.6 cm for 40 views with each of three seeds, in
+12.5 s of wall time against 22.4 s, matching included.
+
 **Few images for a long way.** The camera of fr1/room turns by 15 to 30 degrees between
 images this far apart, and at some of these turns three images in a row have no feature in
 common. No mapper can then tell from them alone how the parts lie to each other. The largest

@@ -21,7 +21,7 @@ How to read the tables:
 
 1. Structure from motion needs one known, fixed camera and images in order, and it gives no dense model.
 2. Most image filters take 8-bit images only.
-3. The Python package has no trackers, optical flow, background subtraction, plotting or splat training.
+3. The Python package has no plotting, evaluation or splat training.
 4. Several functions that take a GPU context, or sit in a module named `gpu`, do the work on the CPU.
 5. Webcams work only on Linux, only with a build feature, and only in the YUYV format.
 
@@ -54,9 +54,9 @@ How to read the tables:
 | `crates/imgproc/src/grab_cut.rs` | The `Eval` mode learns the colour models again from the mask (documented). OpenCV keeps the models between calls. | A second call can differ from OpenCV. | Low |
 | `crates/features` | Not found: BRISK, FREAK, SURF, MSER, AGAST, a blob detector, and a line segment detector. The LBD line descriptor exists, so you must bring your own lines. | The function is missing. | Medium |
 | `crates/features/src/orb.rs` | ORB has no `first_level`, `edge_threshold` or `wta_k`. | These OpenCV settings cannot be copied. | Low |
-| `crates/video/src/tracking` | The trackers (template, mean shift, KCF, MOSSE) keep the size of the box fixed and use one channel only. Not found: CSRT, CamShift and neural trackers. | The box no longer fits when the object comes closer or moves away. | High |
-| `crates/video/src/mog2.rs` | Colour frames and shadow detection run on the CPU. Not found: the KNN background subtractor. | Less speed with colour video on a GPU. | Low |
-| `crates/video/src/optical_flow.rs` | Dense flow is Farneback only. TV-L1 exists only as a GPU function in `cv-hal`. Not found: DIS flow, video stabilisation. | Fewer methods to choose from. | Low |
+| `crates/video/src/tracking` | The trackers (template, mean shift, KCF, MOSSE) keep the size of the box fixed and use one channel only. KCF does not shrink large objects: one frame takes 1 ms for a box of 40 pixels and 17 ms for one of 160, where OpenCV takes 3 ms. Not found: CSRT, CamShift and neural trackers. | The box no longer fits when the object comes closer or moves away. | High |
+| `crates/video/src/mog2.rs` | Colour frames and shadow detection run on the CPU, 3 to 4 ms for 640x480 where OpenCV takes 1 to 2 ms. Not found: the KNN background subtractor. | Less speed with colour video on a GPU. | Low |
+| `crates/video/src/optical_flow.rs` | Dense flow is Farneback only. TV-L1 exists only as a GPU function in `cv-hal`. `ComputeContext::optical_flow_lk` in `cv-hal`, on every backend, still skips a window that does not fit into a level, so that it loses large motions near the border; `cv_video::LucasKanade` does not. Not found: DIS flow, video stabilisation. | Fewer methods to choose from. | Low |
 | `crates/photo/src/inpaint.rs` | `inpaint_ns` ignores its `radius` and solves a simplified equation step by step. `cv2.INPAINT_NS` marches inwards and uses the radius. | Changing `radius` has no effect, and the result differs from OpenCV. | Medium |
 | `crates/photo` | Not found: seamless cloning, stylisation, pencil sketch, detail enhancement, contrast-preserving decolorisation, alignment of HDR exposures. | HDR photographs taken by hand must be aligned first. | Low |
 
@@ -134,7 +134,7 @@ here.
 
 | Where | What is missing or different | How you notice | Severity |
 |---|---|---|---|
-| `cv_native.video` | It contains `VideoCapture` only. Optical flow, background subtraction, trackers, Kalman filters, image alignment, writing videos and cameras exist in Rust only. | The name does not exist. | High |
+| `cv_native.video` | Cameras, the mean-shift and template trackers and the extended Kalman filter exist in Rust only. | The name does not exist. | Medium |
 | `cv_native` | Not bound: plotting, evaluation, splat rendering and training. | The name does not exist. | High |
 | `cv_native.photo`, `cv_native.imgproc` | Not bound: HDR merging, BM3D, Drago and Mantiuk tone mapping, watershed, GrabCut, flood fill, drawing of shapes and text. | The name does not exist. | Medium |
 | `cv_native.signal`, `cv_native.optimize` | Signal has six functions (`fft`, `ifft`, `welch`, `butter_lowpass`, `filtfilt`, `find_peaks`). The general optimisers other than Nelder-Mead are not bound. | Use SciPy next to it. | Medium |

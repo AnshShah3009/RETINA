@@ -5,6 +5,32 @@ use super::{
     create_cosine_window, create_gaussian_target, extract_patch, fft2, ifft2, preprocess_patch,
 };
 
+/// Standard deviation in pixels of the peak that the filter is trained to answer with.
+/// A tenth of the box, as before, blurs the place of objects of 50 pixels and more.
+const TARGET_SIGMA: f64 = 2.0;
+
+/// The object is lost when the peak is fewer standard deviations of the sidelobe above
+/// it. A followed object has 11 or more, a view without the object 8 at most.
+const LEAST_PSR: f64 = 9.0;
+
+/// Peak to sidelobe ratio of a response whose peak is at `(row, column)`. The sidelobe
+/// is the response without the surroundings of the peak: with them, the best possible
+/// ratio of a small box was 5.6, and noise passed for a lost object.
+fn peak_to_sidelobe(response: &[f64], rows: usize, cols: usize, peak: (usize, usize)) -> f64 {
+    let near = |i: usize, peak: usize, n: usize| {
+        let apart = i.abs_diff(peak);
+        apart.min(n - apart) <= ((3.0 * TARGET_SIGMA) as usize).min(n / 4)
+    };
+    let sidelobe = || {
+        let kept = move |i: &usize| !(near(i / cols, peak.0, rows) && near(i % cols, peak.1, cols));
+        (0..response.len()).filter(kept).map(|i| response[i])
+    };
+    let n = sidelobe().count() as f64;
+    let mean = sidelobe().sum::<f64>() / n;
+    let deviation = (sidelobe().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt();
+    (response[peak.0 * cols + peak.1] - mean) / deviation.max(1e-10)
+}
+
 /// Minimum Output Sum of Squared Error (MOSSE) single-object tracker.
 ///
 /// The MOSSE filter learns an adaptive correlation filter in the frequency domain.
@@ -27,8 +53,6 @@ pub struct MosseTracker {
     cos_window: Vec<f64>,
     patch_rows: usize,
     patch_cols: usize,
-    /// PSR threshold below which tracking is considered lost.
-    psr_threshold: f64,
     initialized: bool,
 }
 
@@ -44,7 +68,6 @@ impl MosseTracker {
             cos_window: Vec::new(),
             patch_rows: 0,
             patch_cols: 0,
-            psr_threshold: 5.0,
             initialized: false,
         }
     }
@@ -63,8 +86,7 @@ impl MosseTracker {
         let n = ph * pw;
 
         // Gaussian target
-        let sigma = (bbox.width.min(bbox.height)) * 0.1;
-        let g = create_gaussian_target(ph, pw, sigma.max(1.0));
+        let g = create_gaussian_target(ph, pw, TARGET_SIGMA);
         let gf = fft2(&g.iter().map(|&v| (v, 0.0)).collect::<Vec<_>>(), ph, pw);
 
         let mut a_sum = vec![(0.0, 0.0); n];
@@ -177,20 +199,16 @@ impl MosseTracker {
             }
         }
 
-        // Compute PSR (Peak to Sidelobe Ratio)
-        let resp_real: Vec<f64> = response.iter().map(|c| c.0).collect();
-        let mean = resp_real.iter().sum::<f64>() / n as f64;
-        let var = resp_real.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64;
-        let std = var.sqrt().max(1e-10);
-        let psr = (best_val - mean) / std;
-
-        if psr < self.psr_threshold {
+        let peak_r = best_idx / cols;
+        let peak_c = best_idx % cols;
+        let response: Vec<f64> = response.iter().map(|c| c.0).collect();
+        // Also lost if the ratio is not a number.
+        let found = peak_to_sidelobe(&response, rows, cols, (peak_r, peak_c)) >= LEAST_PSR;
+        if !found {
             return None;
         }
 
         // Peak displacement
-        let peak_r = best_idx / cols;
-        let peak_c = best_idx % cols;
         let dy = if peak_r > rows / 2 {
             peak_r as f64 - rows as f64
         } else {

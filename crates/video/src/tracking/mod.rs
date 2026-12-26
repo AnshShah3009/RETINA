@@ -16,6 +16,8 @@
 use crate::Result;
 use cv_core::{CpuTensor, Float};
 use image::GrayImage;
+use rustfft::{FftDirection, FftPlanner, num_complex};
+use std::cell::RefCell;
 
 /// Tracker interface
 pub trait Tracker {
@@ -81,7 +83,7 @@ impl BoundingBox {
 }
 
 // ---------------------------------------------------------------------------
-// Inline 2-D DFT / IDFT (small patches only — no cross-crate dependency)
+// 2-D DFT / IDFT
 // ---------------------------------------------------------------------------
 
 /// Complex number (re, im).
@@ -103,64 +105,42 @@ pub(crate) fn complex_div(a: Complex, b: Complex) -> Complex {
     )
 }
 
-/// The DFT matrix `exp(sign * 2 pi i * k * j / n)`, `n` rows of `n`.
-fn dft_matrix(n: usize, inverse: bool) -> Vec<Complex> {
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut matrix = Vec::with_capacity(n * n);
-    for k in 0..n {
-        for j in 0..n {
-            let angle = sign * 2.0 * std::f64::consts::PI * (k * j) as f64 / n as f64;
-            matrix.push((angle.cos(), angle.sin()));
-        }
-    }
-    matrix
-}
-
-/// 2-D DFT via row-then-column 1-D DFTs, each O(n^2) -- fine for small n.
-///
-/// The twiddle factors are tabulated once per axis, and the inner loops run
-/// along contiguous rows; every output still sums its terms in input order.
+/// 2-D DFT, the inverse with its factor `1 / (rows * cols)`.
 pub(crate) fn dft_2d(data: &[Complex], rows: usize, cols: usize, inverse: bool) -> Vec<Complex> {
+    thread_local! {
+        // Keeps the plans of all sizes.
+        static PLANNER: RefCell<FftPlanner<f64>> = RefCell::new(FftPlanner::new());
+    }
     if rows == 0 || cols == 0 {
         return Vec::new();
     }
-    let scale = |n: usize| if inverse { 1.0 / n as f64 } else { 1.0 };
-    let row_matrix = dft_matrix(cols, inverse);
-    let col_matrix = (rows != cols).then(|| dft_matrix(rows, inverse));
-    let col_matrix = col_matrix.as_ref().unwrap_or(&row_matrix);
-
-    // Row transforms
-    let mut buf = vec![(0.0, 0.0); rows * cols];
-    let row_scale = scale(cols);
-    for (out, input) in buf.chunks_exact_mut(cols).zip(data.chunks_exact(cols)) {
-        for (inp, twiddles) in input.iter().zip(row_matrix.chunks_exact(cols)) {
-            for (o, w) in out.iter_mut().zip(twiddles) {
-                o.0 += inp.0 * w.0 - inp.1 * w.1;
-                o.1 += inp.0 * w.1 + inp.1 * w.0;
-            }
-        }
-        for o in out {
-            *o = (o.0 * row_scale, o.1 * row_scale);
-        }
-    }
-    // Column transforms, all columns of an output row at a time
-    let mut result = vec![(0.0, 0.0); rows * cols];
-    let col_scale = scale(rows);
-    for (out, twiddles) in result
-        .chunks_exact_mut(cols)
-        .zip(col_matrix.chunks_exact(rows))
-    {
-        for (input, w) in buf.chunks_exact(cols).zip(twiddles) {
-            for (o, inp) in out.iter_mut().zip(input) {
-                o.0 += inp.0 * w.0 - inp.1 * w.1;
-                o.1 += inp.0 * w.1 + inp.1 * w.0;
-            }
-        }
-        for o in out {
-            *o = (o.0 * col_scale, o.1 * col_scale);
-        }
-    }
-    result
+    let direction = if inverse {
+        FftDirection::Inverse
+    } else {
+        FftDirection::Forward
+    };
+    let plan = |n| PLANNER.with_borrow_mut(|planner| planner.plan_fft(n, direction));
+    let scale = if inverse {
+        1.0 / (rows * cols) as f64
+    } else {
+        1.0
+    };
+    let mut buffer: Vec<_> = data
+        .iter()
+        .map(|&(re, im)| num_complex::Complex::new(re * scale, im * scale))
+        .collect();
+    let transposed = |m: &[num_complex::Complex<f64>], cols: usize| -> Vec<_> {
+        (0..cols)
+            .flat_map(|c| m.iter().skip(c).step_by(cols).copied())
+            .collect()
+    };
+    plan(cols).process(&mut buffer);
+    let mut buffer = transposed(&buffer, cols);
+    plan(rows).process(&mut buffer);
+    transposed(&buffer, rows)
+        .iter()
+        .map(|c| (c.re, c.im))
+        .collect()
 }
 
 pub(crate) fn fft2(data: &[Complex], rows: usize, cols: usize) -> Vec<Complex> {
@@ -208,13 +188,18 @@ pub(crate) fn extract_patch<T: Float>(
     patch
 }
 
-/// Normalize patch values to [0, 1] range (for KCF).
+/// Zero mean and a standard deviation of a quarter, so that neither the light nor the
+/// range of the values matters. The kernel width and the regularisation of KCF are made
+/// for images from 0 to 1. A flat patch becomes zero.
 pub(crate) fn normalize_patch(patch: &mut [f64]) {
-    let max_val = patch.iter().copied().fold(0.0f64, f64::max);
-    if max_val > 0.0 {
-        for v in patch.iter_mut() {
-            *v /= max_val;
-        }
+    let n = patch.len() as f64;
+    let mean = patch.iter().sum::<f64>() / n;
+    let deviation = (patch.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n).sqrt();
+    // Rounding leaves about this much in a flat patch.
+    let flat = deviation <= 1e-9 * mean.abs();
+    let scale = if flat { 0.0 } else { 0.25 / deviation };
+    for v in patch.iter_mut() {
+        *v = (*v - mean) * scale;
     }
 }
 
@@ -277,7 +262,9 @@ pub(crate) fn create_gaussian_target(rows: usize, cols: usize, sigma: f64) -> Ve
 }
 
 /// Gaussian kernel correlation in the frequency domain (element-wise).
-/// k = exp(-max(0, ||x||^2 + ||z||^2 - 2 * <x, S_tau z>) / sigma^2)
+/// k = exp(-max(0, ||x||^2 + ||z||^2 - 2 * <x, S_tau z>) / (sigma^2 * N)), as in the
+/// program of Henriques et al. Without the number of elements `N` nearly all of k is 0
+/// for real images, and the response has no peak.
 pub(crate) fn gaussian_correlation(
     xf: &[Complex],
     zf: &[Complex],
@@ -294,12 +281,9 @@ pub(crate) fn gaussian_correlation(
         xzf[i] = complex_mul(complex_conj(xf[i]), zf[i]);
     }
     let xz = ifft2(&xzf, rows, cols);
-    let sigma2 = sigma * sigma;
+    let sigma2 = sigma * sigma * n as f64;
     let mut k = vec![0.0; n];
     for i in 0..n {
-        // NOTE: ifft2 already carries the 1/N scale, so these are true
-        // spatial norms; an earlier revision divided by numel, silently
-        // inflating the effective kernel bandwidth by sqrt(N).
         let val = (x_energy + z_energy - 2.0 * xz[i].0).max(0.0);
         k[i] = (-val / sigma2).exp();
     }
@@ -346,47 +330,27 @@ mod tests {
     /// The tabulated, row-major transform sums exactly the terms of the
     /// definition, in the same order: equal to the last bit.
     #[test]
-    fn dft_2d_is_the_direct_sum_to_the_bit() {
-        fn direct(input: &[Complex], inverse: bool) -> Vec<Complex> {
-            let n = input.len() as f64;
-            let (sign, scale) = if inverse { (1.0, 1.0 / n) } else { (-1.0, 1.0) };
-            (0..input.len())
-                .map(|k| {
-                    let mut sum = (0.0, 0.0);
-                    for (j, v) in input.iter().enumerate() {
-                        let angle = sign * 2.0 * std::f64::consts::PI * (k * j) as f64 / n;
-                        let w = (angle.cos(), angle.sin());
-                        sum.0 += v.0 * w.0 - v.1 * w.1;
-                        sum.1 += v.0 * w.1 + v.1 * w.0;
-                    }
-                    (sum.0 * scale, sum.1 * scale)
-                })
-                .collect()
-        }
-        let mut s = 1u32;
-        let mut next = || {
-            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
-            (s >> 24) as f64 / 255.0 - 0.5
-        };
-        for (rows, cols) in [(1, 1), (1, 6), (5, 1), (4, 4), (7, 12), (15, 10)] {
-            let data: Vec<Complex> = (0..rows * cols).map(|_| (next(), next())).collect();
+    fn dft_2d_is_the_direct_sum() {
+        for (rows, cols) in [(1, 1), (1, 7), (6, 1), (5, 8), (9, 9), (12, 10)] {
+            let data: Vec<Complex> = (0..rows * cols)
+                .map(|i| ((i as f64 * 0.7).sin(), (i as f64 * 1.3).cos()))
+                .collect();
             for inverse in [false, true] {
-                let by_row: Vec<Complex> = data
-                    .chunks_exact(cols)
-                    .flat_map(|r| direct(r, inverse))
-                    .collect();
-                let mut want = vec![(0.0, 0.0); rows * cols];
-                for c in 0..cols {
-                    let column: Vec<Complex> = (0..rows).map(|r| by_row[r * cols + c]).collect();
-                    for (r, v) in direct(&column, inverse).into_iter().enumerate() {
-                        want[r * cols + c] = v;
-                    }
-                }
+                let sign = if inverse { 1.0 } else { -1.0 };
+                let scale = if inverse { (rows * cols) as f64 } else { 1.0 };
                 let got = dft_2d(&data, rows, cols, inverse);
-                let bits = |v: &[Complex]| -> Vec<(u64, u64)> {
-                    v.iter().map(|c| (c.0.to_bits(), c.1.to_bits())).collect()
-                };
-                assert_eq!(bits(&got), bits(&want), "{rows}x{cols} inverse={inverse}");
+                for (k, got) in got.iter().enumerate() {
+                    let mut sum = (0.0, 0.0);
+                    for (i, &value) in data.iter().enumerate() {
+                        let turns = (k / cols * (i / cols)) as f64 / rows as f64
+                            + (k % cols * (i % cols)) as f64 / cols as f64;
+                        let (sin, cos) = (sign * std::f64::consts::TAU * turns).sin_cos();
+                        let term = complex_mul(value, (cos, sin));
+                        sum = (sum.0 + term.0 / scale, sum.1 + term.1 / scale);
+                    }
+                    let off = (got.0 - sum.0).hypot(got.1 - sum.1);
+                    assert!(off < 1e-11, "{rows}x{cols} inverse={inverse} {k}: {off}");
+                }
             }
         }
     }

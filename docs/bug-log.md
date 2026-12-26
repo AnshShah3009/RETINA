@@ -1867,6 +1867,15 @@ result, and each fix was reviewed by a second agent.
 | FactorGraph.optimize with 'lm' returned the start as the solution when a measurement or estimate was NaN. | Audit with nanfg.py | Values are checked where they enter, also for Isam2, minimize_nelder_mead and solve_cg. |
 | Arrays that are not C-contiguous were read one element at a time with the GIL held. | Audit with strided.py | NumPy makes the ordered copy, and Rust copies one block. |
 | Each item of a loop over KeyPoints built an index array as long as the list. | Audit with speed.py | Plain integers are looked up directly; all other indices still go through NumPy. |
+| One map in four of fr1/room (every sixth image) was bent by 12 to 15 cm: a view was placed wrongly at a fast turn and the rest of the map was built on it. With fewer PnP samples some maps had two halves about 80 cm wrong. | 12 random seeds for each selection, then the share of agreeing matches for each pair across the turn: 0 of 137 in a folded map, 60 to 78 % for the best pair in a good one | Pairs that agree with the map have to hold it together. A map with two contradicting sides is cut to the larger one, and a join is undone if three pairs contradict it, or one pair when the sides share fewer than 8 landmarks. |
+| PnP RANSAC always drew all max_iters samples, which was most of the mapping time (14.3 million samples for 40 views). | Profile of the tum_sfm example on fr1/room | The search ends after ten times the samples that give an outlier-free one with a certainty of 0.9999. In a review check with 12 to 100 noisy points this finds at most 2 % fewer inliers than 2000 samples and never loses a pose. |
+| The mapper tried all 8 seeds when every map lacked the same one or two views that no seed can reach. | Seed counts of fr1/room, 40 views, every eighth image | It stops once two reliable maps lack the same one or two views. |
+| The last view of fr1/room (every eighth image) was rarely placed by the usual limits: a rolling shutter in a turn of 65 degrees per second shifts its rows by up to 19 px. | Comparing the matches with the epipolar lines of the ground-truth poses | The last one or two views are placed with limits three times as wide and with temporary rough landmarks. This registers the view in 3 of 8 seeds, the default one included. |
+| With several badly seen cameras, `calibrate_cameras` named any of them, depending on which thread was first. | A Python test that failed once | The camera with the lowest index is named |
+| `LucasKanade` skipped every pyramid level that its window did not fit into, so within 40 pixels of the border large motions were lost without notice, and points at the border always. | Comparison with cv2 while binding it to Python: 59 % of the points 10 to 40 pixels from the border were lost or wrong for the motion (12, -6), cv2 8.5 % | The pixels that lie in both images count. 6.0 % near the border; at the border 7.3 %, cv2 20 % |
+| The kernel of `KcfTracker` lacked the division by the number of pixels, so every response was 0, the peak ratio infinite and the box stood still. | A drawn object that moves: up to 88 pixels off | The distance is per pixel, patches are normalised, and a flat response means that the object is lost |
+| `MosseTracker` measured its peak against a neighbourhood that contained the peak, so a perfect match reached 5.6 where 5 meant lost. | Printing the ratio on the same drawn sequence | The surroundings of the peak are left out; the limit is 9 |
+| `Farneback` compared content that left the frame with zeros, which bent the flow within 20 pixels of the border by 1.4 pixels on average. | Comparison with cv2 on moved frames of an office | Such pixels do not count: 0.53 pixels, cv2 2.24 |
 | `ComputeContext::resize_with` on the CPU ignored the interpolation asked for | review of the open gaps | `NotSupported` for modes it does not have |
 
 ## A crash after the last line of a program
@@ -1900,6 +1909,6 @@ On 27 December 2026.
 | | |
 | --- | ---: |
 | Defects in the tables above | about 500 |
-| Rust tests, on an NVIDIA GPU | 4,623 (from 1,267) |
-| Python tests | 870 |
+| Rust tests, on an NVIDIA GPU | 4,650 (from 1,267) |
+| Python tests | 884 |
 | Duplicate implementations removed | 12 |

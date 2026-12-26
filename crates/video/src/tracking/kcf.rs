@@ -6,6 +6,11 @@ use super::{
     vec_energy,
 };
 
+/// The object is lost when the peak of the response is fewer standard deviations above
+/// the mean. With the default configuration the perfect response has 14, a followed
+/// object 11 or more, and a view without the object 6.5 at most.
+const LEAST_PSR: f64 = 7.0;
+
 /// Configuration for the KCF (Kernelized Correlation Filters) tracker.
 pub struct KcfConfig {
     /// Extra area around the target as a multiplier of the bbox size (default 2.5).
@@ -16,7 +21,8 @@ pub struct KcfConfig {
     pub sigma: f64,
     /// Model interpolation (learning) rate (default 0.075).
     pub interp_factor: f64,
-    /// Spatial bandwidth factor for the regression target (default 0.1).
+    /// Width of the peak that the filter is trained to answer with, as a part of the
+    /// size of the target (default 0.1).
     pub output_sigma_factor: f64,
 }
 
@@ -82,13 +88,12 @@ impl KcfTracker {
         self.cos_window = create_cosine_window(ph, pw);
 
         // Regression target
-        let output_sigma = (bbox.width * bbox.height).sqrt() * self.config.output_sigma_factor
-            / self.config.padding;
+        let output_sigma = (bbox.width * bbox.height).sqrt() * self.config.output_sigma_factor;
         let target = create_gaussian_target(ph, pw, output_sigma);
         let target_c: Vec<Complex> = target.iter().map(|&v| (v, 0.0)).collect();
         self.target_f = Some(fft2(&target_c, ph, pw));
 
-        // Extract, normalize to [0,1], and apply cosine window
+        // Extract, normalize, and apply cosine window
         let mut patch = extract_patch(frame, bbox.cx(), bbox.cy(), pw, ph);
         normalize_patch(&mut patch);
         for (p, w) in patch.iter_mut().zip(self.cos_window.iter()) {
@@ -184,17 +189,19 @@ impl KcfTracker {
         let psr = if std > 1e-12 {
             (best_val - mean) / std
         } else {
-            f64::INFINITY
+            0.0
         };
-        if psr < 5.0 {
+        if psr < LEAST_PSR {
             // A flat response means the model has no opinion. Treat it as lost
             // rather than committing to an arbitrary peak.
             return None;
         }
 
-        // And refuse to move the box off the frame entirely.
+        // And refuse to move the box off the frame: its centre stays inside.
         let (nx, ny) = (self.bbox.x + dx, self.bbox.y + dy);
-        if nx < 0.0 || ny < 0.0 {
+        let centre = (nx + self.bbox.width / 2.0, ny + self.bbox.height / 2.0);
+        let (height, width) = frame.shape.hw();
+        if !(0.0..width as f64).contains(&centre.0) || !(0.0..height as f64).contains(&centre.1) {
             return None;
         }
         self.bbox.x = nx;

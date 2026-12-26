@@ -109,7 +109,7 @@ pub struct Mog2 {
 
     /// Persistent model storage: [H * W * N_MIXTURES * 3] flattened
     /// Contains weight, mean, and variance for each mixture component
-    model: Option<Box<dyn std::any::Any>>, // Stores Tensor<f32, S>
+    model: Option<Box<dyn std::any::Any + Send>>, // Stores Tensor<f32, S>
     /// Model for colour frames and shadows
     mixture: GaussianMixture,
     /// Cached frame width to detect dimension changes

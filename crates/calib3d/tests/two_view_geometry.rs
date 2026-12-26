@@ -260,6 +260,59 @@ fn the_result_is_reproducible() {
     assert_eq!(a.inliers, b.inliers);
 }
 
+/// Where nearly every point has to be an inlier, a few samples show that no motion has
+/// enough of them. All that the limits allow used to be drawn, here without an end.
+#[test]
+fn unrelated_points_are_given_up_early() {
+    let mut rng = Lcg(5);
+    let mut random = || -> Vec<Point2<f64>> {
+        (0..18)
+            .map(|_| Point2::new(320.0 + 320.0 * rng.signed(), 240.0 + 240.0 * rng.signed()))
+            .collect()
+    };
+    let config = TwoViewConfig {
+        essential_iterations: usize::MAX,
+        homography_iterations: usize::MAX,
+        ..TwoViewConfig::default()
+    };
+    let k = camera();
+    let found = estimate_two_view_geometry(&random(), &random(), &k, &k, &config).unwrap();
+    assert!(found.is_none(), "{found:?}");
+}
+
+/// Where all 15 points have to be inliers, one sample without an outlier is certain, but
+/// five noisy points often miss the threshold for one of the others. Three samples, which
+/// was the limit for a while, find a motion for 176 of these pairs. Samples without a limit
+/// find one for 190.
+#[test]
+fn few_noisy_points_get_more_than_a_few_samples() {
+    let r = Rotation3::from_euler_angles(0.05, -0.1, 0.03).into_inner();
+    let t = Vector3::new(0.6, 0.1, 0.2);
+    let k = camera();
+    let k_inv = k.matrix().try_inverse().unwrap();
+    let f = k_inv.transpose() * t.cross_matrix() * r * k_inv;
+    let within = |(a, b): (&Point2<f64>, &Point2<f64>)| {
+        let (a, b) = (a.to_homogeneous(), b.to_homogeneous());
+        let (line_b, line_a) = (f * a, f.transpose() * b);
+        let gradient = line_a.xy().norm_squared() + line_b.xy().norm_squared();
+        b.dot(&line_b).abs() <= 1.5 * gradient.sqrt()
+    };
+    let (mut right, mut found) = (0, 0);
+    for seed in 0..200 {
+        let c = case(cloud, &r, &t, (15, 0.5, 0), seed);
+        // The true motion has enough inliers.
+        if !c.first.iter().zip(&c.second).all(within) {
+            continue;
+        }
+        right += 1;
+        let config = TwoViewConfig::default();
+        let geometry = estimate_two_view_geometry(&c.first, &c.second, &k, &k, &config).unwrap();
+        found += usize::from(geometry.is_some());
+    }
+    assert_eq!(right, 198);
+    assert!(found >= 188, "{found} of {right}");
+}
+
 /// `H` is `-2.7 * K (R + t n') K^-1`: the scale and sign of a homography are
 /// arbitrary.
 #[test]

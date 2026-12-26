@@ -638,7 +638,7 @@ fn locate(
         intrinsics,
         None,
         config.pnp_ransac_threshold_px,
-        config.pnp_ransac_iters,
+        pnp_samples(least_inliers(entries.len(), config), entries.len(), config),
     )
     .ok()?;
     let placed: Vec<(usize, usize)> = entries
@@ -646,7 +646,7 @@ fn locate(
         .zip(flags)
         .filter_map(|(&entry, ok)| ok.then_some(entry))
         .collect();
-    if (placed.len() as f64) < config.min_pnp_inlier_ratio * entries.len() as f64
+    if placed.len() < least_inliers(entries.len(), config)
         || support(est, &placed) < MIN_LOCATED_SUPPORT
         || !pose_is_finite(&pose)
     {
