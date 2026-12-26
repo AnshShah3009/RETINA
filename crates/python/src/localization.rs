@@ -8,6 +8,7 @@ use cv_localization::{
 use nalgebra::Point3;
 use numpy::{PyArray1, PyArray2};
 use pyo3::prelude::*;
+use std::collections::HashMap;
 
 use crate::errors::Error;
 use crate::features::PyKeyPoints;
@@ -342,8 +343,13 @@ fn with_points(
     views: &[PosedView],
     kept: &Kept,
 ) -> Triangulation {
+    let index_of: HashMap<usize, usize> = kept
+        .iter()
+        .enumerate()
+        .map(|(i, (number, _))| (*number, i))
+        .collect();
     let place = |&(view, keypoint): &(usize, usize)| {
-        let index = kept.iter().position(|(number, _)| *number == view)?;
+        let index = *index_of.get(&view)?;
         Some((index, kept[index].1.binary_search(&keypoint).ok()?))
     };
     let mut found = Triangulation::default();

@@ -174,6 +174,19 @@ fn non_finite_correspondences_are_left_out() {
     assert!(result.is_none());
 }
 
+/// Without an image size the extent comes from the keypoints. One at infinity put all others
+/// into the first cell, and the pose was refused.
+#[test]
+fn an_infinite_keypoint_does_not_hide_the_others() {
+    let (db, mut keypoints, descriptors) = tiny_scene(20);
+    keypoints[2] = KeyPoint::new(f64::INFINITY, f64::INFINITY);
+    let camera = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 0, 0);
+    let found = Localizer::new(&db, LocalizerConfig::default())
+        .localize(&keypoints, &descriptors, &camera)
+        .expect("19 exact matches");
+    assert_eq!(found.inliers, 19);
+}
+
 /// Success rate is `succeeded / queries`: a real 0.0 when queries were asked and
 /// all failed, 1.0 when the only query succeeded, and NaN - not 0.0 - when
 /// nothing was asked, so an empty batch cannot read as "everything failed".

@@ -128,7 +128,8 @@ impl Triangulation {
         out
     }
 
-    /// A built [`Database`] of `views`, with their indices as image ids.
+    /// A built [`Database`] of `views`, with their indices as image ids. They have to be the
+    /// views that the landmarks were made from; observations of others are left out.
     pub fn into_database(self, views: Vec<PosedView>, vocabulary: Option<Vocabulary>) -> Database {
         let mut of_keypoint: Vec<Vec<Option<usize>>> = views
             .iter()
@@ -136,7 +137,9 @@ impl Triangulation {
             .collect();
         for (landmark, seen) in self.observations.iter().enumerate() {
             for &(view, keypoint) in seen {
-                of_keypoint[view][keypoint] = Some(landmark);
+                if let Some(slot) = of_keypoint.get_mut(view).and_then(|v| v.get_mut(keypoint)) {
+                    *slot = Some(landmark);
+                }
             }
         }
         let mut database = Database::new(vocabulary);
@@ -224,12 +227,18 @@ fn neighbor_pairs(cameras: &[Camera], count: usize) -> Vec<(usize, usize)> {
     pairs
 }
 
-/// `F` with `x_b^T F x_a = 0` for the pixels of a common point.
+/// `F` with `x_b^T F x_a = 0` for the pixels of a common point, or `None` if both views are
+/// from the same place.
 fn fundamental(a: &Camera, b: &Camera) -> Option<Matrix3<f64>> {
     // The epipole of `a` in `b`, and the ray of a pixel of `a` seen by `b`.
     let m_a = a.projection.fixed_view::<3, 3>(0, 0).into_owned();
     let m_b = b.projection.fixed_view::<3, 3>(0, 0).into_owned();
-    let epipole = b.projection * a.centre.push(1.0);
+    let (turned, shift) = (m_b * a.centre, b.projection.column(3));
+    let epipole = turned + shift;
+    // The rest of two equal vectors is rounding, and its direction means nothing.
+    if epipole.norm() <= 1e-12 * (turned.norm() + shift.norm()) {
+        return None;
+    }
     let f = epipole.cross_matrix() * m_b * m_a.try_inverse()?;
     let norm = f.norm();
     (norm.is_finite() && norm > 0.0).then(|| f / norm)
@@ -385,8 +394,12 @@ fn compatible(a: &[Observation], b: &[Observation], points: &[Vec<Point2<f64>>])
 }
 
 /// Pairs of observations that a landmark is triangulated from, those with the widest
-/// angle first. A wrong match in a track spoils some of them, hardly all.
+/// angle first.
 const MAX_HYPOTHESES: usize = 12;
+
+/// How many of these pairs may share an observation. The ray of a wrong match is far from
+/// all others, so without this bound it is in every one of the widest pairs.
+const MAX_SHARED: usize = 3;
 
 /// The point that most of a track agrees on, and the observations that do, one per view.
 fn triangulate_track(
@@ -419,6 +432,16 @@ fn triangulate_track(
         .map(|(i, j)| (rays[i].dot(&rays[j]), i, j))
         .collect();
     pairs.sort_by(|x, y| x.0.total_cmp(&y.0).then((x.1, x.2).cmp(&(y.1, y.2))));
+
+    let mut uses = vec![0; track.len()];
+    pairs.retain(|&(_, i, j)| {
+        let free = uses[i] < MAX_SHARED && uses[j] < MAX_SHARED;
+        if free {
+            uses[i] += 1;
+            uses[j] += 1;
+        }
+        free
+    });
 
     let mut best: Option<(f64, Vector3<f64>)> = None;
     for &(_, i, j) in pairs.iter().take(MAX_HYPOTHESES) {
@@ -622,6 +645,66 @@ mod tests {
         points[0][1] = Point2::new(11.0, 12.0);
         let all = tracks(&points, &pairs, &links);
         assert_eq!(all, [[(0, 0), (0, 1), (1, 0), (2, 0)]]);
+    }
+
+    /// The rays of a wrong match differ most from all others, so the pairs with the widest
+    /// angle are those with it. It must not take the landmark with it.
+    #[test]
+    fn a_wrong_match_does_not_spoil_a_long_track() {
+        let (views, truth) = scene(20, 0.02, 60);
+        let cameras: Vec<Camera> = views
+            .iter()
+            .map(|v| Camera::new(&v.pose, &intrinsics()))
+            .collect();
+        let config = TriangulationConfig {
+            min_parallax_deg: 0.5,
+            ..TriangulationConfig::default()
+        };
+        for (i, truth) in truth.iter().enumerate() {
+            let mut points: Vec<Vec<Point2<f64>>> = cameras
+                .iter()
+                .map(|c| {
+                    let seen = c.projection * truth.to_homogeneous();
+                    vec![Point2::new(seen.x / seen.z, seen.y / seen.z)]
+                })
+                .collect();
+            let wrong = i % 20;
+            points[wrong][0].x += if i % 2 == 0 { 250.0 } else { -250.0 };
+            let track: Vec<Observation> = (0..20).map(|v| (v, 0)).collect();
+            let (point, seen) = triangulate_track(&track, &cameras, &points, &config)
+                .unwrap_or_else(|| panic!("point {i} is lost"));
+            assert!((point - truth).norm() < 1e-6);
+            assert_eq!(seen.len(), 19);
+            assert!(seen.iter().all(|o| o.0 != wrong));
+        }
+    }
+
+    /// A camera that only turns gives no epipolar lines, and rounding must not make some up.
+    #[test]
+    fn views_from_one_place_are_not_matched() {
+        let (mut views, _) = scene(4, 0.0, 60);
+        let shift = Vector3::new(1.3, -0.7, 2.9);
+        for view in &mut views {
+            let turn = view.pose.rotation_matrix();
+            view.pose = Pose::new(turn, turn * shift);
+        }
+        let config = TriangulationConfig {
+            min_parallax_deg: 0.0,
+            ..TriangulationConfig::default()
+        };
+        let found = Triangulation::new(&views, &intrinsics(), &config);
+        assert_eq!((found.tracks, found.landmarks.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_database_of_fewer_views_leaves_out_the_missing_ones() {
+        let (mut views, _) = scene(4, 0.3, 30);
+        let found = Triangulation::new(&views, &intrinsics(), &TriangulationConfig::default());
+        views.truncate(2);
+        views[1].descriptors.descriptors.truncate(10);
+        let database = found.into_database(views, None);
+        let seen = |i: usize| database.images()[i].landmarks.iter().flatten().count();
+        assert_eq!((seen(0), seen(1)), (30, 10));
     }
 
     #[test]

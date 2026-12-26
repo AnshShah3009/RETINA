@@ -1,7 +1,7 @@
 //! Query-to-pose estimation on top of a [`Database`].
 
 use crate::database::{Database, DatabaseImage};
-use crate::evaluate::rotation_error_degrees;
+use crate::evaluate::{rotation_error_degrees, translation_error};
 use crate::refine::{Match, Refined, Residual, refine};
 use cv_calib3d::{UsacOptions, solve_pnp_usac};
 use cv_core::{CameraIntrinsics, Descriptor, Descriptors, Distortion, KeyPoint, Matches, Pose};
@@ -325,7 +325,8 @@ impl<'a> Localizer<'a> {
 
     /// Whether the matches in the whole image speak for `pose` and for no other.
     fn is_certain(&self, pose: &Pose, all: &[Correspondence], query: &Query<'_>) -> bool {
-        /// A pose that is turned by less, in degrees, is the same one.
+        /// A pose that is turned by less, in degrees, and moved by so little that the place
+        /// shifts by less than this in the image, is the same one.
         const SAME_POSE_DEG: f64 = 5.0;
         /// Another pose casts doubt with this share of the inliers.
         const RIVAL: f64 = 2.0 / 3.0;
@@ -353,10 +354,27 @@ impl<'a> Localizer<'a> {
         // Enough samples of four to find a pose with as many inliers as that.
         let samples = (0.001_f64.ln() / (-share.powi(4)).ln_1p()).ceil() as usize;
         let samples = samples.clamp(50, self.config.ransac_iterations.max(50));
+        let near =
+            SAME_POSE_DEG.to_radians().tan() * self.median_depth(pose, chosen(all, &support.mask));
         self.sample(&rest, samples, query).is_none_or(|other| {
-            rotation_error_degrees(&other, pose) < SAME_POSE_DEG
-                || self.support(&other, all, query).inliers < needed
+            let same = rotation_error_degrees(&other, pose) < SAME_POSE_DEG
+                && translation_error(&other.inverse(), &pose.inverse()) < near;
+            same || self.support(&other, all, query).inliers < needed
         })
+    }
+
+    /// How far the landmarks of some correspondences typically are from the camera.
+    fn median_depth<'c>(
+        &self,
+        pose: &Pose,
+        found: impl Iterator<Item = &'c Correspondence>,
+    ) -> f64 {
+        let landmarks = self.database.landmarks();
+        let mut depths: Vec<f64> = found
+            .map(|c| (pose.rotation * landmarks[c.landmark].position.coords + pose.translation).z)
+            .collect();
+        depths.sort_unstable_by(f64::total_cmp);
+        depths.get(depths.len() / 2).copied().unwrap_or(0.0)
     }
 
     /// Which correspondences agree with `pose`. A keypoint keeps only the
@@ -582,7 +600,10 @@ fn chosen<'c>(
 /// correspondences. Without an image size in the intrinsics the grid spans the keypoints.
 fn cells<'c>(found: impl Iterator<Item = &'c Correspondence>, query: &Query<'_>) -> usize {
     let extent = |size: u32, of: fn(&KeyPoint) -> f64| match size {
-        0 => query.keypoints.iter().map(of).fold(1.0, f64::max),
+        0 => {
+            let places = query.keypoints.iter().map(of);
+            places.filter(|v| v.is_finite()).fold(1.0, f64::max)
+        }
         size => f64::from(size),
     };
     let width = extent(query.intrinsics.width, |k| k.x);

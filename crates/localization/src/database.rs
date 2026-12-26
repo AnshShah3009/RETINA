@@ -271,11 +271,10 @@ impl Database {
 
     /// Rank images by how many query descriptors each one can match.
     ///
-    /// For binary descriptors the count is the number of query descriptors whose
-    /// nearest descriptor *within that image* lies within a Hamming threshold of
-    /// `25%` of the descriptor length. No such fixed threshold separates SIFT
-    /// descriptors, so for those it is the number that pass Lowe's ratio test at
-    /// 0.8, by L2 distance. Images with a non-zero count are returned
+    /// The count is the number of query descriptors that pass Lowe's ratio test at
+    /// 0.8 against the descriptors of that image, by Hamming distance or, for SIFT,
+    /// by L2 distance. A binary descriptor must also differ from its match in no
+    /// more than 25 % of the bits. Images with a non-zero count are returned
     /// best-first with ties broken by ascending image id, truncated to `k`.
     ///
     /// This is the fallback retrieval path used when no vocabulary is available.

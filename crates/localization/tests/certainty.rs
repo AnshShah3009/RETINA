@@ -133,6 +133,35 @@ fn two_poses_with_equal_support_give_none() {
     assert!(localize(27).is_none(), "30 against 27");
 }
 
+/// A map of repeated rooms: the two poses look the same way and are only moved. Neither of
+/// two places that are 2 m apart is believed. Poses 10 cm or 2 degrees apart, at landmarks 3
+/// to 5 m away, are the same one, however far the origin of the map is.
+#[test]
+fn a_place_that_is_there_twice_gives_none() {
+    let localize = |degrees: f64, apart: f64| {
+        let at = |degrees: f64, x: f64| {
+            let turn = pose(degrees, 0.0).rotation_matrix();
+            Pose::new(turn, -turn * Vector3::new(100.0 + x, 0.0, 0.0))
+        };
+        let poses = [at(0.0, 0.0), at(degrees, apart)];
+        let places = places(60, 600.0);
+        let positions: Vec<_> = places
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y))| landmark(&poses[i % 2], x, y, depth(i)))
+            .collect();
+        let (keypoints, descriptors) = features(&places);
+        Localizer::new(&database(&positions), LocalizerConfig::default()).localize(
+            &keypoints,
+            &descriptors,
+            &camera(),
+        )
+    };
+    assert!(localize(0.0, 2.0).is_none(), "30 against 30, 2 m apart");
+    assert!(localize(0.0, 0.1).is_some());
+    assert!(localize(2.0, 0.0).is_some());
+}
+
 /// Half of the landmarks were seen by cameras 5 cm apart only, and their depth is wrong by
 /// 3 percent. A query from the side sees them up to 3 pixels off, each to the same side. The
 /// other half was seen from 2 m apart, and is right.
