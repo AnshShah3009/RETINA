@@ -82,8 +82,8 @@ fn vs_main(input: VertexIn, @builtin(vertex_index) vi: u32) -> VertexOut {
     // Everything in front of the camera is visible, at any scale: clip space
     // keeps `0 <= z <= w`, and `z / w = depth / (depth + 1)` runs from 0 at the
     // camera to 1 at infinity. Fixed near and far planes cannot serve a scan of
-    // a coin and one of a city alike. The value grows with the depth, so a depth
-    // buffer could use it. A point behind the camera has `w < 0` and is clipped.
+    // a coin and one of a city alike. The value grows with the depth, which is
+    // what the depth buffer needs. A point behind the camera has `w < 0` and is clipped.
     let depth = max(center.w, 0.0);
     let z = depth * depth / (depth + 1.0);
 
@@ -94,6 +94,16 @@ fn vs_main(input: VertexIn, @builtin(vertex_index) vi: u32) -> VertexOut {
     // distinguishes an inferred colour from a real one at a glance.
     out.color = vec4<f32>(input.color, select(1.0, 0.85, input.has_color < 0.5));
     return out;
+}
+
+// The disc without the soft edge, for a pass with a depth buffer: a translucent
+// edge would be written there like the rest and hide what comes after it.
+@fragment
+fn fs_hard_edge(input: VertexOut) -> @location(0) vec4<f32> {
+    if dot(input.sprite_uv, input.sprite_uv) > 1.0 {
+        discard;
+    }
+    return input.color;
 }
 
 @fragment

@@ -116,7 +116,23 @@ impl PointCloudRenderer {
     /// Takes the device egui already created rather than requesting a second
     /// one: the callback's render pass targets egui's own textures, and two
     /// devices on the same adapter cannot share them.
+    ///
+    /// This is for a window without a depth buffer: the points of the cloud drawn
+    /// last lie on top. See [`Self::with_depth_format`].
     pub fn new(state: &egui_wgpu::RenderState) -> Option<Self> {
+        Self::with_depth_format(state, None)
+    }
+
+    /// Like [`Self::new`], for a window whose depth buffer has this format, so
+    /// that near points hide the far ones.
+    ///
+    /// It has to be the format eframe chose, or wgpu stops the program at the
+    /// first frame: `egui_wgpu::depth_format_from_bits` of the `depth_buffer` and
+    /// `stencil_buffer` in `eframe::NativeOptions`.
+    pub fn with_depth_format(
+        state: &egui_wgpu::RenderState,
+        depth_format: Option<eframe::wgpu::TextureFormat>,
+    ) -> Option<Self> {
         let device = state.device.clone();
         let queue = state.queue.clone();
         let format = state.target_format;
@@ -160,11 +176,23 @@ impl PointCloudRenderer {
                 topology: eframe::wgpu::PrimitiveTopology::TriangleList,
                 ..Default::default()
             },
-            depth_stencil: None,
+            depth_stencil: depth_format.map(|format| eframe::wgpu::DepthStencilState {
+                format,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(eframe::wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
             multisample: Default::default(),
             fragment: Some(eframe::wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                // A soft edge would hide what is behind it and show the
+                // background instead.
+                entry_point: Some(if depth_format.is_some() {
+                    "fs_hard_edge"
+                } else {
+                    "fs_main"
+                }),
                 compilation_options: Default::default(),
                 // Alpha blending, so a sparse cloud needs no depth sorting to
                 // look right.
@@ -422,6 +450,135 @@ fn height_ramp(z: f32, min: f32, max: f32) -> [f32; 3] {
 mod tests {
     use super::*;
     use nalgebra::Point3;
+
+    /// The middle pixel of a frame with a red point and, added after it, a blue
+    /// one further away on the same ray. `None` without a GPU.
+    fn red_before_blue(depth_format: Option<eframe::wgpu::TextureFormat>) -> Option<[u8; 4]> {
+        use eframe::wgpu;
+        let config = egui_wgpu::WgpuConfiguration::default();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let state = pollster::block_on(egui_wgpu::RenderState::create(
+            &config,
+            &instance,
+            None,
+            egui_wgpu::RendererOptions {
+                depth_stencil_format: depth_format,
+                ..Default::default()
+            },
+        ))
+        .map_err(|e| eprintln!("skipping: {e}"))
+        .ok()?;
+        let mut renderer = PointCloudRenderer::with_depth_format(&state, depth_format).unwrap();
+        for (z, color) in [(2.0, [1.0, 0.0, 0.0]), (5.0, [0.0, 0.0, 1.0])] {
+            let mut pc = PointCloud::default();
+            pc.points.push(Point3::new(0.0, 0.0, z));
+            pc.colors = Some(vec![Point3::from(color)]);
+            renderer.upload(&pc).unwrap();
+        }
+        let mut view = identity();
+        view[3] = [0.0, 0.0, 1.0, 0.0];
+        renderer.set_camera(view, 6.0);
+
+        let side = 64;
+        let size = wgpu::Extent3d {
+            width: side,
+            height: side,
+            depth_or_array_layers: 1,
+        };
+        let texture = |format, usage| {
+            state.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+                view_formats: &[],
+            })
+        };
+        let target = texture(state.target_format, wgpu::TextureUsages::COPY_SRC);
+        let target_view = target.create_view(&Default::default());
+        let depth_view = depth_format.map(|format| {
+            texture(format, wgpu::TextureUsages::empty()).create_view(&Default::default())
+        });
+        let mut encoder = state.device.create_command_encoder(&Default::default());
+        let mut pass = encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: Default::default(),
+                })],
+                // As in `egui_wgpu::winit::Painter`.
+                depth_stencil_attachment: depth_view.as_ref().map(|view| {
+                    wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }
+                }),
+                ..Default::default()
+            })
+            .forget_lifetime();
+        renderer.draw_into(&mut pass, [side as f32; 2]);
+        drop(pass);
+        let buffer = state.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(side) * 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+            },
+            size,
+        );
+        state.queue.submit([encoder.finish()]);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        state
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let data = buffer.slice(..).get_mapped_range().unwrap();
+        let middle = (side / 2 * 256 + side / 2 * 4) as usize;
+        let mut pixel: [u8; 4] = data[middle..middle + 4].try_into().unwrap();
+        if matches!(
+            state.target_format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            pixel.swap(0, 2);
+        }
+        Some(pixel)
+    }
+
+    /// Clouds are drawn one after the other, so without a depth buffer the last
+    /// one covers a nearer one.
+    #[test]
+    fn near_points_hide_far_ones_with_a_depth_buffer() {
+        let Some([red, _, blue, _]) = red_before_blue(None) else {
+            return;
+        };
+        assert!(blue > 200 && red < 50, "the last cloud lies on top");
+        for bits in [24, 32] {
+            let format = egui_wgpu::depth_format_from_bits(bits, 0);
+            let [red, _, blue, _] = red_before_blue(format).unwrap();
+            assert!(red > 200 && blue < 50, "{format:?}: red {red}, blue {blue}");
+        }
+    }
 
     /// The attribute fetch advances once per **instance**, because that is what
     /// `CORNERS[vertex_index]` + a six-vertex draw needs.

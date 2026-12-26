@@ -114,7 +114,17 @@ pub struct NativeViewer {
 }
 
 impl NativeViewer {
+    /// A viewer in a window without a depth buffer, the default of eframe.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::with_depth_format(cc, None)
+    }
+
+    /// A viewer in a window whose depth buffer has this format, so that near
+    /// points hide the far ones. See [`PointCloudRenderer::with_depth_format`].
+    pub fn with_depth_format(
+        cc: &eframe::CreationContext<'_>,
+        depth_format: Option<eframe::wgpu::TextureFormat>,
+    ) -> Self {
         Self {
             clouds: Vec::new(),
             // `PointCloudRenderer::new` returns `Option` because building the
@@ -124,7 +134,7 @@ impl NativeViewer {
             renderer: cc
                 .wgpu_render_state
                 .as_ref()
-                .and_then(PointCloudRenderer::new)
+                .and_then(|state| PointCloudRenderer::with_depth_format(state, depth_format))
                 // `Arc` because egui keeps the paint callback for the life of
                 // the window while this struct owns the renderer: the callback
                 // can only see it through a shared pointer.
@@ -893,14 +903,17 @@ pub fn run_native_viewer() -> Result<(), eframe::Error> {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1000.0, 800.0]),
+        depth_buffer: 32,
         ..Default::default()
     };
+    let depth_format =
+        egui_wgpu::depth_format_from_bits(options.depth_buffer, options.stencil_buffer);
 
     eframe::run_native(
         "Rust CV Viewer",
         options,
         Box::new(move |cc| {
-            let mut viewer = NativeViewer::new(cc);
+            let mut viewer = NativeViewer::with_depth_format(cc, depth_format);
 
             let add_demo = |viewer: &mut NativeViewer| {
                 // The demo cube has no colours of its own.
