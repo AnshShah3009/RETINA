@@ -83,6 +83,8 @@ pub(crate) trait Problem {
     type Model: Clone;
     /// Size of a minimal sample.
     const SAMPLE: usize;
+    /// How many points of a sample must be inliers for a good model.
+    const CLEAN: usize = Self::SAMPLE;
 
     fn len(&self) -> usize;
 
@@ -91,6 +93,12 @@ pub(crate) trait Problem {
 
     /// The least-squares model of `inliers`, near `start`.
     fn refit(&self, inliers: &[usize], start: &Self::Model) -> Option<Self::Model>;
+
+    /// A last step from the least-squares model of all `inliers`, for a problem
+    /// with a better estimate than that. Its result is not compared by score.
+    fn polish(&self, _inliers: &[usize], _model: &Self::Model) -> Option<Self::Model> {
+        None
+    }
 
     /// Squared errors of at most [`BLOCK`] points. `NaN` counts as an outlier.
     fn squared_errors(
@@ -117,7 +125,7 @@ impl Sampler {
     }
 
     /// `out.len()` distinct indices below `n`.
-    fn draw(&mut self, n: usize, out: &mut [usize]) {
+    pub(crate) fn draw(&mut self, n: usize, out: &mut [usize]) {
         for i in 0..out.len() {
             loop {
                 let index = self.below(n);
@@ -390,7 +398,7 @@ pub(crate) fn search<P: Problem>(
             search.optimize(best, options.local_optim, sampler.0);
         }
         let inliers = search.inliers(&best.0, search.band(best.1)).len();
-        needed = needed.min(draws * samples_needed(inliers, n, P::SAMPLE, options.confidence));
+        needed = needed.min(draws * samples_needed(inliers, n, P::CLEAN, options.confidence));
     }
     let Some(mut best) = best else {
         return Err(Error::AlgorithmError(
@@ -417,6 +425,11 @@ pub(crate) fn search<P: Problem>(
             break;
         }
         inliers = found;
+    }
+    if let Some(polished) = problem.polish(&inliers, &model) {
+        score = search.cost(&polished, f64::INFINITY);
+        inliers = search.inliers(&polished, band);
+        model = polished;
     }
     if inliers.len() < P::SAMPLE {
         return Err(Error::AlgorithmError("no model has enough inliers".into()));

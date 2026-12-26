@@ -399,7 +399,7 @@ impl Motion {
         skew_symmetric(&self.t) * self.r
     }
 
-    fn pose(&self) -> Pose {
+    pub(crate) fn pose(&self) -> Pose {
         Pose::new(self.r, self.t)
     }
 

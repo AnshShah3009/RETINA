@@ -82,6 +82,13 @@ pub use two_view::{
     estimate_two_view_geometry,
 };
 
+pub mod rig;
+pub use rig::{
+    PosePrior, PoseRefineOptions, RefinedPose, RigCamera, estimate_rig_motion_usac,
+    refine_rig_pose, solve_pnp_refine_prior, solve_rig_p3p, solve_rig_p4p_scale,
+    solve_rig_pnp_scale_usac, solve_rig_pnp_usac,
+};
+
 pub mod triangulation;
 pub use triangulation::{recover_pose_from_essential, triangulate_points};
 
