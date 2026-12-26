@@ -5,6 +5,7 @@
 //! 2. A grid grows from a candidate to its neighbours along these edges. An edge between two
 //!    corners of a board has one side dark and the other bright over its whole length.
 //! 3. Where the pattern fits into a grid without a hole, and at one place only, is the board.
+//! 4. Each corner, refined to a fraction of a pixel, must be where those around it say.
 //!
 //! Every step looks at one square at a time. So neither other things in the image matter nor a
 //! lens that bends the lines of the board.
@@ -13,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 
 use cv_imgproc::corner_subpix::corner_subpix;
 use image::GrayImage;
-use nalgebra::{Point2, Vector2};
+use nalgebra::{Point2, SMatrix, SVector, Vector2};
 use rayon::prelude::*;
 
 use crate::Result;
@@ -29,6 +30,11 @@ const MIN_DISTANCE: f64 = 3.0;
 /// camera, d sides from it, is (d + 2) / d times as long in the image as the next one: 1.4
 /// times at 5 sides.
 const MAX_RATIO: f64 = 1.6;
+/// How far a corner may be from where those around it say, in sides of a square, before it is
+/// refined a second time.
+const DOUBTFUL: f64 = 0.05;
+/// The same for a board that is refused.
+const WRONG: f64 = 0.15;
 
 /// Find the inner corners of a chessboard, refined to a fraction of a pixel.
 ///
@@ -89,16 +95,18 @@ pub fn find_chessboard_corners(
             continue;
         };
         let mut window = 5;
-        refine(&levels[level], &mut corners, cols, window)?;
+        let mut regular = refine(&levels[level], &mut corners, cols, window)?;
         for finer in levels[..level].iter().rev() {
             for corner in &mut corners {
                 *corner *= 2.0;
             }
             // The same part of the board: its edges are twice as wide in pixels.
             window *= 2;
-            refine(finer, &mut corners, cols, window)?;
+            regular = regular && refine(finer, &mut corners, cols, window)?;
         }
-        return Ok(corners);
+        if regular {
+            return Ok(corners);
+        }
     }
     Err(cv_core::Error::AlgorithmError(format!(
         "the image shows no whole chessboard of {cols} x {rows} inner corners"
@@ -106,12 +114,15 @@ pub fn find_chessboard_corners(
 }
 
 /// [`corner_subpix`] with a window of at most `window` that stays away from the other corners.
+///
+/// A corner that ends far from where the others say it is starts again from there. `false` if
+/// one is still too far from there at the end.
 fn refine(
     image: &GrayImage,
     corners: &mut [Point2<f64>],
     cols: usize,
     window: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let row = corners.chunks(cols).flat_map(|row| row.windows(2));
     let across = row.map(|w| (w[0] - w[1]).norm());
     let down = corners
@@ -120,7 +131,125 @@ fn refine(
         .map(|(a, b)| (a - b).norm());
     let spacing = across.chain(down).fold(f64::INFINITY, f64::min);
     let window = ((spacing / 4.0) as usize).clamp(2, window);
-    corner_subpix(image, corners, window, 40, 1e-3)
+    let refined = |corners: &mut [Point2<f64>]| corner_subpix(image, corners, window, 40, 1e-3);
+    refined(corners)?;
+
+    let mut expected: Vec<_> = (0..corners.len())
+        .map(|i| Expected::of(corners, cols, i))
+        .collect();
+    let mut stays = vec![false; corners.len()];
+    loop {
+        // The worst first, as it spoils what the others say about their neighbours.
+        let worst = (0..corners.len())
+            .filter(|&i| !stays[i])
+            .filter_map(|i| Some((i, expected[i].as_ref()?)))
+            .filter(|(_, expected)| expected.off > DOUBTFUL)
+            .max_by(|a, b| a.1.off.total_cmp(&b.1.off));
+        let Some((i, &Expected { at, side, off })) = worst else {
+            break;
+        };
+        stays[i] = true;
+        let mut again = [at];
+        refined(&mut again)?;
+        // corner_subpix gives back the start, in f32, where it finds nothing nearby.
+        let found = again[0] != at.cast::<f32>().cast::<f64>();
+        if found && (again[0] - at).norm() < off * side {
+            corners[i] = again[0];
+            // No other corner lies in a block of 3 x 3 with this one.
+            let near = |j: usize| {
+                (j % cols)
+                    .abs_diff(i % cols)
+                    .max((j / cols).abs_diff(i / cols))
+            };
+            for j in (0..corners.len()).filter(|&j| near(j) <= 2) {
+                expected[j] = Expected::of(corners, cols, j);
+            }
+        }
+    }
+    Ok(expected.iter().flatten().all(|corner| corner.off <= WRONG))
+}
+
+/// Where a corner should be, as the up to 8 corners around it say.
+struct Expected {
+    at: Point2<f64>,
+    /// The mean side of the squares there.
+    side: f64,
+    /// How far the corner is from `at`, in sides.
+    off: f64,
+}
+
+impl Expected {
+    /// `None` for patterns of two columns or rows, which have too few corners around one.
+    ///
+    /// A homography is exact for a tilted board and a quadratic polynomial follows the bend of
+    /// a strong lens. The one that comes closer to corner `i` counts.
+    fn of(corners: &[Point2<f64>], cols: usize, i: usize) -> Option<Self> {
+        let rows = corners.len() / cols;
+        if cols < 3 || rows < 3 {
+            return None;
+        }
+        // The 3 x 3 corners around it, or those next to it at the border.
+        let (column, row) = (i % cols, i / cols);
+        let first = |at: usize, length: usize| at.saturating_sub(1).min(length - 3);
+        let (left, top) = (first(column, cols), first(row, rows));
+        let corner = |c: usize, r: usize| corners[(top + r) * cols + left + c];
+        // From one end of a diagonal to the other, along the border.
+        let side =
+            ((corner(2, 0) - corner(0, 0)).norm() + (corner(2, 2) - corner(2, 0)).norm()) / 4.0;
+
+        // Position on the board and in the image, with the corner itself as the origin of both.
+        let own = (column - left, row - top);
+        let around: Vec<([f64; 2], Vector2<f64>)> = (0..9)
+            .map(|k| (k % 3, k / 3))
+            .filter(|&at| at != own)
+            .map(|(c, r)| {
+                let on_board = [c as f64 - own.0 as f64, r as f64 - own.1 as f64];
+                (on_board, (corner(c, r) - corners[i]) / side)
+            })
+            .collect();
+        let nearest = [by_homography(&around), by_polynomial(&around)]
+            .into_iter()
+            .flatten()
+            .filter(|shift| shift.norm().is_finite())
+            .min_by(|a, b| a.norm().total_cmp(&b.norm()))?;
+        Some(Self {
+            at: corners[i] + nearest * side,
+            side,
+            off: nearest.norm(),
+        })
+    }
+}
+
+/// The image of the origin by (u, v) = (a x + b y + c, d x + e y + f) / (g x + h y + 1), fitted
+/// to pairs of (x, y) and (u, v).
+fn by_homography(pairs: &[([f64; 2], Vector2<f64>)]) -> Option<Vector2<f64>> {
+    let mut normal = SMatrix::<f64, 8, 8>::zeros();
+    let mut right = SVector::<f64, 8>::zeros();
+    for &([x, y], p) in pairs {
+        for (equation, value) in [
+            ([x, y, 1.0, 0.0, 0.0, 0.0, -p.x * x, -p.x * y], p.x),
+            ([0.0, 0.0, 0.0, x, y, 1.0, -p.y * x, -p.y * y], p.y),
+        ] {
+            let equation = SVector::from(equation);
+            normal.ger(1.0, &equation, &equation, 1.0);
+            right.axpy(value, &equation, 1.0);
+        }
+    }
+    let h = normal.cholesky()?.solve(&right);
+    Some(Vector2::new(h[2], h[5]))
+}
+
+/// The image of the origin by two polynomials of degree 2 in x and y, fitted to the same pairs.
+fn by_polynomial(pairs: &[([f64; 2], Vector2<f64>)]) -> Option<Vector2<f64>> {
+    let mut normal = SMatrix::<f64, 6, 6>::zeros();
+    let mut right = SMatrix::<f64, 6, 2>::zeros();
+    for &([x, y], p) in pairs {
+        let terms = SVector::from([1.0, x, y, x * x, x * y, y * y]);
+        normal.ger(1.0, &terms, &terms, 1.0);
+        right.ger(1.0, &terms, &p, 1.0);
+    }
+    let fit = normal.cholesky()?.solve(&right);
+    Some(Vector2::new(fit[(0, 0)], fit[(0, 1)]))
 }
 
 fn find_in(image: &GrayImage, (cols, rows): (usize, usize)) -> Option<Vec<Point2<f64>>> {
@@ -406,13 +535,8 @@ fn neighbour(
             && bright_side(image, start, corners[i].at).is_some()
     };
 
-    let largest = f64::from(image.width().max(image.height()));
-    let mut seen = 0;
-    let mut reach = 0.0;
-    while reach < largest && seen < MOST {
-        // From one arc to the next, each twice as far.
-        let (near, far) = (reach, if reach == 0.0 { 40.0 } else { 2.0 * reach });
-        reach = far;
+    // The corners ahead that are more than `near` and at most `far` away, by distance.
+    let between = |near: f64, far: f64| {
         let ends = [near, far].map(|along| start + direction * along);
         let side = Vector2::repeat(widest * far);
         let low = cell(ends[0].inf(&ends[1]) - side);
@@ -429,10 +553,27 @@ fn neighbour(
             })
             .collect();
         ahead.sort_by(|a, b| a.0.total_cmp(&b.0));
+        ahead
+    };
+
+    let largest = f64::from(image.width().max(image.height()));
+    let mut seen = 0;
+    let mut reach = 0.0;
+    while reach < largest && seen < MOST {
+        // From one arc to the next, each twice as far.
+        let (near, far) = (reach, if reach == 0.0 { 40.0 } else { 2.0 * reach });
+        reach = far;
+        let mut ahead = between(near, far);
         ahead.truncate(MOST - seen);
         seen += ahead.len();
-        if let Some(&(_, next)) = ahead.iter().find(|&&(_, i)| is_next(i)) {
-            return Some(next);
+        if let Some(&(along, next)) = ahead.iter().find(|&&(_, i)| is_next(i)) {
+            // It may be noise on the edge to the neighbour, which is more distinct. The corner
+            // after that is further away, and the edge changes its sides before it.
+            let others = between(along, MAX_RATIO * along)
+                .into_iter()
+                .map(|(_, i)| i);
+            let stronger = others.filter(|&i| i < next && is_next(i)).min();
+            return Some(stronger.unwrap_or(next));
         }
     }
     None
