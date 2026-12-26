@@ -49,7 +49,7 @@ def test_a_forked_pool_gives_the_results_of_the_parent():
 
         def work(_):
             small = imgproc.resize(image, (320, 240))
-            distances, _ = geometry.KDTree(points).query(points, 3)
+            _, distances = geometry.KDTree(points).query(points, 3)
             edges = imgproc.canny(image, 50, 99)
             return int(imgproc.blur(image, (5, 5)).sum()), int(small.sum()), \\
                 int(edges.sum()), float(distances.sum())
@@ -124,6 +124,71 @@ def test_a_forked_child_keeps_the_device_and_refuses_the_gpu():
             finally:
                 os._exit(code)
         assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+    """)
+
+
+@needs_fork
+def test_a_parent_that_only_counted_its_threads_has_started_them():
+    assert_passes("""
+        import os, signal
+        import numpy as np
+        from cv_native import geometry, runtime
+
+        threads = runtime.num_threads()
+        child = os.fork()
+        if child == 0:
+            code = 1
+            try:
+                signal.alarm(60)
+                assert runtime.num_threads() == threads
+                points = np.random.default_rng(0).random((5000, 3), np.float32)
+                _, distances = geometry.KDTree(points).query(points, 1)
+                assert not distances.any()
+                code = 0
+            finally:
+                os._exit(code)
+        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+    """)
+
+
+@needs_fork
+def test_a_tracker_of_the_parent_is_refused_in_a_forked_child():
+    # Its loop closer has threads of its own, and an outcome of theirs would never come.
+    assert_passes("""
+        import os, signal
+        import numpy as np
+        from cv_native import imgproc, slam
+
+        camera = np.array([[260.0, 0, 160], [0, 260, 120], [0, 0, 1]])
+        noise = np.random.default_rng(0).integers(0, 256, (240, 320), np.uint8)
+        image = imgproc.gaussian_blur(noise, (5, 5), 1.0)
+        depth = np.full((240, 320), 2.0, np.float32)
+        tracker = slam.Slam((320, 240), camera)
+        tracker.process_frame(image, depth)
+        points = tracker.num_map_points
+        child = os.fork()
+        if child == 0:
+            code = 1
+            try:
+                signal.alarm(60)
+                assert tracker.num_map_points == points > 0
+                for call in (tracker.finish, tracker.trajectory,
+                             lambda: tracker.process_frame(image, depth)):
+                    try:
+                        call()
+                    except RuntimeError as error:
+                        assert "fork()" in str(error), error
+                    else:
+                        raise AssertionError("not refused")
+                own = slam.Slam((320, 240), camera)
+                own.process_frame(image, depth)
+                own.finish()
+                assert own.num_map_points == points
+                code = 0
+            finally:
+                os._exit(code)
+        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+        tracker.finish()
     """)
 
 
@@ -319,6 +384,9 @@ def test_sizes_without_a_meaning_are_refused(call, message):
         "imgproc.structuring_element('rect', (15000, 15000))",
         "calib.undistort_maps(K, np.zeros(4), (65535, 65535))",
         "calib.undistort_maps(K, np.zeros(4), (20000, 20000))",
+        "dnn.blob_from_images(image, size=(20000, 20000))",
+        "objdetect.CharucoBoard((5, 4), 1.0, 0.7, '4x4_50').draw((60000, 60000))",
+        "objdetect.draw_marker('4x4_50', 0, 60000)",
         "geometry.create_sphere((0, 0, 0), 1.0, 10**8)",
         "geometry.create_sphere((0, 0, 0), 1.0, 10**13)",
         "geometry.create_sphere((0, 0, 0), 1.0, 2**63 - 1)",
@@ -333,7 +401,7 @@ def test_a_result_that_does_not_fit_raises_memory_error(call):
         import os, resource
         os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:1])
         import numpy as np
-        from cv_native import calib, geometry, imgproc
+        from cv_native import calib, dnn, geometry, imgproc, objdetect
 
         image = np.zeros((20, 20), np.uint8)
         K = np.array([[50.0, 0, 10], [0, 50, 10], [0, 0, 1]])

@@ -6,7 +6,8 @@ use numpy::{PyArray1, PyArray2, PyArray3};
 use pyo3::prelude::*;
 
 use crate::helpers::{
-    array1, matrix_to_py, pose, poses_to_py, positive, read, rows, run, same_length, value_error,
+    array1, matrix_to_py, pose, poses_to_py, positive, read, read_finite, rows, run, same_length,
+    value_error,
 };
 
 /// The bias from a (6,) array, zero without one.
@@ -23,12 +24,7 @@ fn bias_to_py<'py>(py: Python<'py>, bias: &ImuBias) -> Bound<'py, PyArray1<f64>>
 }
 
 fn finite(name: &str, obj: &Bound<'_, PyAny>, shape: &str) -> PyResult<Vec<f64>> {
-    let data = read::<f64>(name, obj, shape)?.data;
-    if data.iter().all(|v| v.is_finite()) {
-        Ok(data)
-    } else {
-        Err(value_error(name, "expected finite numbers"))
-    }
+    Ok(read_finite(name, obj, shape)?.data)
 }
 
 /// A finite `(3,)` array.

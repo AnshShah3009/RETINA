@@ -15,7 +15,7 @@ use pyo3::types::{PyBytes, PyDict};
 
 use crate::functions;
 use crate::helpers::{
-    Gray, Input, array_nd, array1, choice, points2, read, read_rgb, rows, run,
+    Gray, Input, array_nd, array1, choice, fits_in_memory, points2, read, read_rgb, rows, run,
     size as checked_size, value_error,
 };
 
@@ -357,6 +357,12 @@ fn blob_from_images<'py>(
     };
     if images.is_empty() {
         return Err(value_error("images", "expected at least one image"));
+    }
+    if let Some((width, height)) = params.size {
+        // An image is resized to 8-bit colors, and its planes are float32.
+        let pixels = width as usize * height as usize;
+        let planes = images.len().saturating_mul(3 * size_of::<f32>());
+        fits_in_memory("size", pixels, planes.saturating_add(3))?;
     }
     let blob = run(py, "blob_from_images", || {
         Ok(cv_dnn::blob_from_images(&images, &params)?)

@@ -47,7 +47,8 @@ impl Counts {
 /// which refines the returned pose; everything else runs on the CPU.
 ///
 /// Several threads may use one tracker. Their calls take turns, except for `num_map_points`,
-/// `num_keyframes` and `num_loops`, which give the state after the last frame at once.
+/// `num_keyframes` and `num_loops`, which give the state after the last frame at once. A process
+/// made with `fork()` cannot go on with a tracker of its parent, and gets a RuntimeError.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -60,6 +61,8 @@ pub struct Slam {
     inner: Mutex<cv_slam::Slam>,
     /// Apart from `inner`, so that a viewer need not wait for the end of a frame.
     counts: Mutex<Counts>,
+    /// The process that the threads of its loop closer are in.
+    process: u32,
     width: u32,
     height: u32,
 }
@@ -89,6 +92,7 @@ impl Slam {
         Ok(Self {
             counts: Mutex::new(Counts::of(&inner)),
             inner: Mutex::new(inner),
+            process: std::process::id(),
             width,
             height,
         })
@@ -248,6 +252,13 @@ impl Slam {
         what: &str,
         f: impl FnOnce(&mut cv_slam::Slam) -> Result<T> + Send,
     ) -> PyResult<T> {
+        if self.process != std::process::id() {
+            return Err(Error::Runtime(format!(
+                "{what}: this tracker belongs to the parent process, where its threads are; \
+                 make a new one after fork()"
+            ))
+            .into());
+        }
         run_locked(py, what, &self.inner, |slam| {
             let result = f(slam);
             // A frame without a pose may have changed the map as well.

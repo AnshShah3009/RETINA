@@ -321,8 +321,10 @@ fn gpu_available(py: Python<'_>) -> PyResult<bool> {
 ///     >>> runtime.num_threads() >= 1
 ///     True
 #[pyfunction]
-fn num_threads() -> usize {
-    rayon::current_num_threads()
+fn num_threads(py: Python<'_>) -> PyResult<usize> {
+    // Counting starts the threads, so this is a use like any other: a child made
+    // with `fork()` has to know that they are not its own.
+    run(py, "num_threads", || Ok(rayon::current_num_threads()))
 }
 
 // ── Scheduling hints ─────────────────────────────────────────────────────────
