@@ -193,6 +193,37 @@ fn mesh_does_not_depend_on_the_unit() {
     }
 }
 
+/// Rounding grows with the distance from the origin and must not open cracks.
+#[test]
+fn mesh_far_from_the_origin_is_closed() {
+    for offset in [0.0, 300.0, 1000.0] {
+        let shift = Vector3::new(offset, -0.7 * offset, 0.4 * offset);
+        let mut cloud = ball(1.0, 600);
+        for splat in &mut cloud.gaussians {
+            splat.position += shift;
+        }
+        let mut cameras = cameras(3.0);
+        for camera in &mut cameras {
+            let pose = cv_core::Pose::new(
+                camera
+                    .view_matrix
+                    .fixed_view::<3, 3>(0, 0)
+                    .transpose()
+                    .cast(),
+                (camera.center().coords + shift).cast(),
+            );
+            *camera = camera.clone().with_pose(&pose);
+        }
+        let mesh = mesh_from_splats(&cloud, &cameras, &SplatMeshOptions::new(0.08)).unwrap();
+        let near: Vec<_> = mesh.vertices.iter().map(|v| v - shift).collect();
+        let (max, mean) = errors(&near, 1.0);
+        let (v, f) = (mesh.num_vertices() as i64, mesh.num_faces() as i64);
+        println!("{offset}: {v} vertices, {f} faces, {max} {mean}");
+        assert!(max < 0.054 && mean < 0.0175, "{max} {mean} at {offset}");
+        assert_eq!(2 * v - f, 4, "not closed at {offset}");
+    }
+}
+
 #[test]
 fn stray_splats_and_far_surfaces_are_left_out() {
     let mut cloud = ball(1.0, 800);

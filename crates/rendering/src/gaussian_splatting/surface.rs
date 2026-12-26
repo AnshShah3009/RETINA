@@ -16,12 +16,8 @@ use cv_runtime::orchestrator::RuntimeRunner;
 use nalgebra::{Matrix4, Point3, Vector3};
 use rayon::prelude::*;
 
-use super::rasterize::{Camera, GaussianRasterizer, TILE};
+use super::rasterize::{Camera, GaussianRasterizer, RasterizationResult, TILE};
 use super::types::GaussianCloud;
-
-/// Largest depth in the units of the volume. [`TSDFVolume`] is made for rooms
-/// in metres, and a reconstruction from photographs has any unit.
-const VOLUME_DEPTH: f32 = 8.0;
 
 /// Settings of [`mesh_from_splats`]. Lengths are in the units of the splats.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,8 +28,8 @@ pub struct SplatMeshOptions {
     /// Less leaves holes, more moves curved surfaces towards the cameras.
     pub truncation: f32,
     /// Ignore surfaces farther than this from a camera; no limit by default.
-    /// Photographs of the outdoors need one: a distant background fills a large
-    /// volume, and surfaces nearer than 1/800 of the farthest are lost.
+    /// Photographs of the outdoors need one, or the distant background fills a
+    /// large volume.
     pub max_depth: f32,
     /// Leave out connected parts with fewer triangles than this, which are
     /// mostly stray splats; 50 by default.
@@ -109,7 +105,6 @@ pub fn mesh_from_splats(
             options.max_depth
         )));
     }
-
     if !(options.footprint_blur >= 0.0 && options.footprint_blur.is_finite()) {
         return Err(Error::InvalidInput(format!(
             "footprint_blur is {}, not a number from 0 up",
@@ -117,70 +112,48 @@ pub fn mesh_from_splats(
         )));
     }
 
-    // Two passes over the cameras. Keeping the frames of the first would take 7
-    // bytes per pixel, gigabytes for the photographs of a normal scene.
-    let rasterizer = |camera: &Camera| {
-        GaussianRasterizer::new(camera.clone(), TILE, TILE)
-            .with_footprint_blur(options.footprint_blur)
-    };
-    let farthest = cameras
-        .iter()
-        .flat_map(|camera| rasterizer(camera).render_surface_depth(cloud))
-        .filter(|&d| d <= options.max_depth)
-        .fold(0.0f32, f32::max);
-    if farthest == 0.0 {
-        return Ok(TriangleMesh::new());
-    }
-    let unit = farthest / VOLUME_DEPTH;
-
-    let mut volume = TSDFVolume::new(options.voxel_size / unit, options.truncation / unit)
-        .with_depth_scale(unit);
+    let mut volume = TSDFVolume::new(options.voxel_size, options.truncation)
+        .with_depth_scale(1.0)
+        .with_max_depth(options.max_depth);
     // The volume runs on the calling thread's pool. Asking the runtime for a
     // runner would start the GPU, which this does not use.
     let runner = RuntimeRunner::Sync(DeviceId(0));
     for camera in cameras {
-        let frame = Frame::render(cloud, &rasterizer(camera), options.max_depth);
+        let rasterizer = GaussianRasterizer::new(camera.clone(), TILE, TILE)
+            .with_footprint_blur(options.footprint_blur);
+        let (depth, image) = rasterizer.render_surface(cloud);
         volume.integrate_ctx(
-            &frame.depth,
-            Some(&frame.color),
+            &depth,
+            Some(&surface_colors(&image)),
             &intrinsics(camera),
-            &camera_to_volume(camera, unit),
+            &camera_to_world(camera),
             camera.width as usize,
             camera.height as usize,
             &runner,
         )?;
     }
 
-    let mesh = weld(&volume.extract_mesh(), 1e-3 * options.voxel_size / unit);
+    let triangles = volume.extract_mesh();
+    // Far from the origin, rounding moves the copies of a vertex apart.
+    let farthest = triangles
+        .iter()
+        .flat_map(|t| &t.vertices)
+        .fold(0.0f32, |far, v| far.max(v.coords.amax()));
+    let tolerance = 1e-3 * options.voxel_size + 4.0 * f32::EPSILON * farthest;
+    let mesh = weld(&triangles, tolerance);
     let mut mesh = without_small_parts(mesh, options.min_part);
-    for v in &mut mesh.vertices {
-        *v *= unit;
-    }
     mesh.compute_vertex_normals();
     Ok(mesh)
 }
 
-/// What one camera sees: 0 in `depth` is nothing.
-struct Frame {
-    depth: Vec<f32>,
-    color: Vec<Vector3<u8>>,
-}
-
-impl Frame {
-    fn render(cloud: &GaussianCloud, rasterizer: &GaussianRasterizer, max_depth: f32) -> Self {
-        let (mut depth, image) = rasterizer.render_surface(cloud);
-        for d in depth.iter_mut().filter(|d| **d > max_depth) {
-            *d = 0.0;
-        }
-        let color = image
-            .color
-            .iter()
-            .zip(&image.alpha)
-            // Without the share of the black background.
-            .map(|(c, &alpha)| c.map(|v| (v / alpha.max(1e-3) * 255.0).round() as u8))
-            .collect();
-        Self { depth, color }
-    }
+/// The colours without the share of the black background.
+fn surface_colors(image: &RasterizationResult) -> Vec<Vector3<u8>> {
+    image
+        .color
+        .iter()
+        .zip(&image.alpha)
+        .map(|(c, &alpha)| c.map(|v| (v / alpha.max(1e-3) * 255.0).round() as u8))
+        .collect()
 }
 
 fn intrinsics(camera: &Camera) -> CameraIntrinsicsF32 {
@@ -194,13 +167,12 @@ fn intrinsics(camera: &Camera) -> CameraIntrinsicsF32 {
     )
 }
 
-/// The pose of the camera in a volume whose unit is `unit` scene units long.
-fn camera_to_volume(camera: &Camera, unit: f32) -> Matrix4<f32> {
+fn camera_to_world(camera: &Camera) -> Matrix4<f32> {
     let rotation = camera.view_matrix.fixed_view::<3, 3>(0, 0).transpose();
     let mut pose = Matrix4::identity();
     pose.fixed_view_mut::<3, 3>(0, 0).copy_from(&rotation);
-    let center = camera.center().coords / unit;
-    pose.fixed_view_mut::<3, 1>(0, 3).copy_from(&center);
+    pose.fixed_view_mut::<3, 1>(0, 3)
+        .copy_from(&camera.center().coords);
     pose
 }
 
