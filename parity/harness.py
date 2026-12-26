@@ -110,33 +110,6 @@ def filter_inputs() -> dict[str, np.ndarray]:
     }
 
 
-def morph_kernel(shape: str, k: int) -> np.ndarray:
-    """Mirror of `cv_imgproc::create_morph_kernel`.
-
-    The rectangle is the full k x k window. The ellipse uses cx = k/2 with the
-    *inclusive* radius (dx^2/rx^2 + dy^2/ry^2 <= 1) evaluated on the same grid -
-    which is exactly what the Rust code does. OpenCV's `getStructuringElement`
-    uses a different (radius - 0.5) convention, so the harness compares both
-    the same-kernel case and OpenCV's own kernel and reports the difference.
-    """
-    m = np.zeros((k, k), dtype=np.float64)
-    cx = k // 2
-    if shape == "rect":
-        m[:, :] = 1.0
-    elif shape == "ellipse":
-        rx = k / 2.0
-        ry = k / 2.0
-        for y in range(k):
-            for x in range(k):
-                dx = float(x - cx)
-                dy = float(y - cx)
-                if (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1.0:
-                    m[y, x] = 1.0
-    else:
-        raise ValueError(shape)
-    return m
-
-
 W_G, H_G = 48, 36
 
 

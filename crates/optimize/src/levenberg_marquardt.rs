@@ -1,5 +1,6 @@
 //! Levenberg-Marquardt curve fitting.
 
+use crate::differences::{STEP, derivative};
 use nalgebra::{DMatrix, DVector};
 
 /// Result of a curve-fitting run.
@@ -7,7 +8,8 @@ use nalgebra::{DMatrix, DVector};
 pub struct CurveFitResult {
     /// Optimal parameter vector.
     pub params: Vec<f64>,
-    /// Approximate parameter covariance matrix (row-major, n x n).
+    /// Approximate parameter covariance matrix (row-major, n x n). Infinite when there are no
+    /// more points than parameters, and for a parameter without influence on the model.
     pub covariance: Vec<Vec<f64>>,
     /// Residuals at the solution (y_data - model).
     pub residuals: Vec<f64>,
@@ -23,6 +25,24 @@ pub struct CurveFitResult {
 /// * `y_data` - Dependent variable data (same length as `x_data`).
 /// * `p0` - Initial parameter guess.
 /// * `max_iters` - Maximum number of LM iterations.
+///
+/// The units of the parameters and of the data do not matter: a parameter may be of the
+/// order of 1e-12 as well as of 1e12, and both may occur in one model.
+/// Start such a parameter at its order of magnitude: from exactly 0 its unit is unknown, and
+/// one above about 1e9 is not found.
+///
+/// # Errors
+/// When the lengths of the data differ, when there are fewer points than parameters, and
+/// when the residuals at `p0` are not finite.
+///
+/// ```
+/// use cv_optimize::general::curve_fit;
+/// // Binding curve with a constant of 50 picomolar.
+/// let x: Vec<f64> = (1..=20).map(|i| i as f64 * 1e-11).collect();
+/// let y: Vec<f64> = x.iter().map(|x| x / (x + 5e-11)).collect();
+/// let fit = curve_fit(|x, p| x / (x + p[0]), &x, &y, &[1e-11], 100).unwrap();
+/// assert!((fit.params[0] / 5e-11 - 1.0).abs() < 1e-9);
+/// ```
 #[allow(clippy::needless_range_loop)]
 pub fn curve_fit(
     model: impl Fn(f64, &[f64]) -> f64,
@@ -66,118 +86,86 @@ pub fn curve_fit(
     if np == 0 {
         let residuals: Vec<f64> = (0..m).map(|i| y_data[i] - model(x_data[i], p0)).collect();
         let cost: f64 = residuals.iter().map(|v| v * v).sum();
-        let y_mean: f64 = if m == 0 {
-            0.0
-        } else {
-            y_data.iter().sum::<f64>() / m as f64
-        };
-        let ss_tot: f64 = y_data.iter().map(|&y| (y - y_mean).powi(2)).sum();
         return Ok(CurveFitResult {
             params: p0.to_vec(),
             covariance: Vec::new(),
-            r_squared: if ss_tot > 1e-30 {
-                1.0 - cost / ss_tot
-            } else {
-                1.0
-            },
+            r_squared: r_squared(cost, y_data),
             residuals,
         });
     }
 
     let mut params = p0.to_vec();
     let mut lambda = 1e-3;
-    let eps = 1e-8; // finite-difference step
 
     let residuals =
         |p: &[f64]| -> Vec<f64> { (0..m).map(|i| y_data[i] - model(x_data[i], p)).collect() };
 
-    let jacobian = |p: &[f64]| -> Vec<Vec<f64>> {
-        // J[i][j] = d(model(x_i, p)) / d(p_j)  (note: d(residual)/dp = -J)
-        let mut j = vec![vec![0.0; np]; m];
+    // J[i][k] = d(model(x_i, p)) / d(p_k)
+    let jacobian = |p: &[f64]| -> DMatrix<f64> {
+        let mut j = DMatrix::zeros(m, np);
+        let here = DVector::from_iterator(m, x_data.iter().map(|&x| model(x, p)));
         for k in 0..np {
-            let mut p_plus = p.to_vec();
-            let h = if p[k].abs() > 1e-12 {
-                eps * p[k].abs()
-            } else {
-                eps
-            };
-            p_plus[k] += h;
-            for i in 0..m {
-                j[i][k] = (model(x_data[i], &p_plus) - model(x_data[i], p)) / h;
-            }
+            j.set_column(k, &slope(&model, x_data, p, k, &here));
         }
         j
+    };
+    // J^T J and J^T r
+    let normal_equations = |j: &DMatrix<f64>, r: &[f64]| -> (DMatrix<f64>, DVector<f64>) {
+        (j.tr_mul(j), j.tr_mul(&DVector::from_column_slice(r)))
     };
 
     let mut r = residuals(&params);
     let mut cost: f64 = r.iter().map(|v| v * v).sum();
+    if !cost.is_finite() {
+        return Err("the residuals at the initial parameters are not finite".into());
+    }
+    let mut j = jacobian(&params);
+    let (mut jtj, mut jtr) = normal_equations(&j, &r);
 
     for _ in 0..max_iters {
-        let j = jacobian(&params);
-
-        // J^T J  (np x np)
-        let mut jtj = vec![vec![0.0; np]; np];
-        for i in 0..np {
-            for k in 0..np {
-                let mut s = 0.0;
-                for row in 0..m {
-                    s += j[row][i] * j[row][k];
-                }
-                jtj[i][k] = s;
-            }
+        if cost == 0.0 {
+            break;
         }
-
-        // J^T r  (np)
-        let mut jtr = vec![0.0; np];
-        for i in 0..np {
-            let mut s = 0.0;
-            for row in 0..m {
-                s += j[row][i] * r[row];
-            }
-            jtr[i] = s;
-        }
-
-        // Solve (J^T J + lambda * diag(J^T J)) * dp = J^T r
-        let mut a = jtj.clone();
-        for i in 0..np {
-            a[i][i] += lambda * (jtj[i][i].max(1e-12));
-        }
-
-        let dp = match solve_linear(&a, &jtr) {
-            Some(v) => v,
-            None => break,
+        // Solve (J^T J + lambda * diag(J^T J)) * dp = J^T r, scaled to a unit diagonal so
+        // that parameters of different units do not lose digits to each other.
+        let scale = jtj.diagonal().map(|d| if d > 0.0 { d.sqrt() } else { 1.0 });
+        let a = DMatrix::from_fn(np, np, |i, k| {
+            let damping = if i == k { lambda } else { 0.0 };
+            jtj[(i, k)] / scale[i] / scale[k] + damping
+        });
+        let Ok(scaled) = cv_math::linalg::solve(&a, &jtr.component_div(&scale)) else {
+            break;
         };
 
-        let new_params: Vec<f64> = (0..np).map(|i| params[i] + dp[i]).collect();
+        let new_params: Vec<f64> = (0..np).map(|i| params[i] + scaled[i] / scale[i]).collect();
         let new_r = residuals(&new_params);
         let new_cost: f64 = new_r.iter().map(|v| v * v).sum();
 
-        if new_cost < cost {
+        // The change of the model by the step, against that by the parameters as a whole
+        // and against the residual. None of these has the units of a parameter.
+        let step = scaled.norm();
+        let whole = (0..np)
+            .map(|i| (params[i] * scale[i]).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let accepted = new_cost < cost;
+        let settled = step <= 1e-12 * whole || (!accepted && step * step <= 1e-14 * cost);
+        let last_lambda = lambda;
+
+        if accepted {
             params = new_params;
             r = new_r;
             cost = new_cost;
             lambda *= 0.1;
+            j = jacobian(&params);
+            (jtj, jtr) = normal_equations(&j, &r);
         } else {
-            lambda *= 10.0;
+            lambda = lambda.max(1e-15) * 10.0;
         }
 
-        // Convergence check
-        let dp_norm: f64 = dp.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if dp_norm < 1e-10 {
+        // A short step means little when it was the damping that made it short.
+        if (settled && (!accepted || last_lambda <= 1.0)) || lambda > 1e16 {
             break;
-        }
-    }
-
-    // Covariance approximation: (J^T J)^{-1} * (cost / (m - np))
-    let j = jacobian(&params);
-    let mut jtj = vec![vec![0.0; np]; np];
-    for i in 0..np {
-        for k in 0..np {
-            let mut s = 0.0;
-            for row in 0..m {
-                s += j[row][i] * j[row][k];
-            }
-            jtj[i][k] = s;
         }
     }
 
@@ -192,48 +180,14 @@ pub fn curve_fit(
     let s2 = cost / (m - np).max(1) as f64;
 
     // Covariance approximation: (J^T J)^{-1} * cost / (m - np).
-    //
-    // When J^T J is singular — two parameters that only appear in a product, a
-    // parameter the model ignores, a redundant parameterisation — the inverse
-    // does not exist, but `(J^T J)^+` (the Moore-Penrose pseudo-inverse) is the
-    // correct limit: it is the minimum-norm solution of the normal equations and
-    // its diagonal is large exactly where the parameters are unidentifiable. A
-    // zero matrix is not: it reports a covariance of zero, i.e. parameters known
-    // exactly, in the one case where they are not determined at all.
     let covariance = if m <= np {
         vec![vec![f64::INFINITY; np]; np]
     } else {
-        match invert_matrix(&jtj) {
-            Some(inv) => inv
-                .iter()
-                .map(|row| row.iter().map(|v| v * s2).collect())
-                .collect(),
-            None => {
-                // SVD failed to converge: leave the covariance at zero rather than
-                // fabricate numbers, but say so on stderr.
-                match DMatrix::from_fn(np, np, |i, j| jtj[i][j]).pseudo_inverse(1e-12) {
-                    Ok(pinv) => (0..np)
-                        .map(|i| (0..np).map(|j| pinv[(i, j)] * s2).collect())
-                        .collect(),
-                    Err(e) => {
-                        eprintln!(
-                            "curve_fit: pseudo-inverse of J^T J failed ({e:?}); covariance unset"
-                        );
-                        vec![vec![0.0; np]; np]
-                    }
-                }
-            }
-        }
+        rows_of(&covariance(j, s2))
     };
 
     // R-squared
-    let y_mean: f64 = y_data.iter().sum::<f64>() / m as f64;
-    let ss_tot: f64 = y_data.iter().map(|&y| (y - y_mean).powi(2)).sum();
-    let r_squared = if ss_tot > 1e-30 {
-        1.0 - cost / ss_tot
-    } else {
-        1.0
-    };
+    let r_squared = r_squared(cost, y_data);
 
     let residuals = r;
     Ok(CurveFitResult {
@@ -244,38 +198,109 @@ pub fn curve_fit(
     })
 }
 
-/// Solve A * x = b via Gaussian elimination with partial pivoting.
-/// Returns None if the system is singular.
-///
-/// Thin adapter over [`cv_math::linalg::solve`]: the elimination itself (and the
-/// Gauss-Jordan inversion below) used to be implemented locally here; both are
-/// now the shared `cv-math` linear-algebra routines.
-#[allow(clippy::needless_range_loop)]
-fn solve_linear(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
-    let n = b.len();
-    if a.len() != n || a.iter().any(|row| row.len() != n) {
-        return None;
+/// Derivative of the model by parameter `k` at every `x`, where its values are `here`.
+fn slope(
+    model: &impl Fn(f64, &[f64]) -> f64,
+    x_data: &[f64],
+    params: &[f64],
+    k: usize,
+    here: &DVector<f64>,
+) -> DVector<f64> {
+    let mut p = params.to_vec();
+    let mut at = |step: f64| {
+        p[k] = params[k] + step;
+        DVector::from_iterator(x_data.len(), x_data.iter().map(|&x| model(x, &p)))
+    };
+    let size = params[k].abs();
+    // The step in proportion to the parameter comes first. It is too short for a parameter
+    // close to zero for its scale, and too long for the position of a narrow peak.
+    let shares = (0..5).map(|i| 1e-2f64.powi(i) * STEP * size);
+    let absolute = (0..7).map(|i| 1e-2f64.powi(i) * STEP);
+    let mut best = (f64::INFINITY, None);
+    for step in shares.chain(absolute) {
+        let (above, below) = (at(step), at(-step));
+        let difference = &above - &below;
+        let bend = (&above + &below - 2.0 * here).amax() / difference.amax();
+        if !difference.iter().all(|v| v.is_finite()) || !bend.is_finite() {
+            continue;
+        }
+        // Of the difference: by the curvature, and by the rounding of model and parameter.
+        let rounding = above.amax().max(below.amax()) / difference.amax() + size / step;
+        let error = bend * bend + f64::EPSILON * rounding;
+        if error < best.0 {
+            best = (error, Some(difference / (2.0 * step)));
+        }
+        if error < 1e-7 {
+            break;
+        }
     }
-    let mat = DMatrix::from_fn(n, n, |i, j| a[i][j]);
-    let rhs = DVector::from_row_slice(b);
-    cv_math::linalg::solve(&mat, &rhs)
-        .ok()
-        .map(|x| x.iter().copied().collect())
+    if let (0.0..1e-2, Some(slope)) = best {
+        return slope;
+    }
+    let central = derivative(&mut at, size);
+    if central.iter().all(|v| v.is_finite()) {
+        return central;
+    }
+    // The model may be defined on one side only, like a square root at zero.
+    let step = 1e-8 * size.max(1.0);
+    (at(step) - here) / step
 }
 
-/// Invert a square matrix via Gauss-Jordan elimination.
-#[allow(clippy::needless_range_loop)]
-fn invert_matrix(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
-    let n = a.len();
-    if n == 0 || a.iter().any(|row| row.len() != n) {
-        return None;
+/// `variance` times the inverse of `J^T J`.
+///
+/// When `J^T J` is singular, as for two parameters that only appear in a product, the
+/// inverse does not exist. The directions that the data do not determine are then left out
+/// (the pseudo-inverse for columns of `J` scaled to length 1, which have no units), so the
+/// other parameters keep their covariance. A parameter that the model ignores has an
+/// infinite variance.
+fn covariance(mut j: DMatrix<f64>, variance: f64) -> DMatrix<f64> {
+    // The columns are differences, which are good to about 1e-11.
+    const LEAST: f64 = 1e-9;
+    let n = j.ncols();
+    let lengths: Vec<f64> = j.column_iter().map(|c| c.norm()).collect();
+    if !lengths.iter().all(|l| l.is_finite()) {
+        return DMatrix::from_element(n, n, f64::NAN);
     }
-    let mat = DMatrix::from_fn(n, n, |i, j| a[i][j]);
-    cv_math::linalg::inv(&mat).ok().map(|inv| {
-        (0..n)
-            .map(|i| (0..n).map(|j| inv[(i, j)]).collect())
-            .collect()
-    })
+    let scale = |i: usize| if lengths[i] > 0.0 { lengths[i] } else { 1.0 };
+    for (i, mut column) in j.column_iter_mut().enumerate() {
+        column /= scale(i);
+    }
+    let svd = j.svd(false, true);
+    let mut out = DMatrix::zeros(n, n);
+    for (s, v) in svd
+        .singular_values
+        .iter()
+        .zip(svd.v_t.iter().flat_map(|v| v.row_iter()))
+    {
+        if *s > LEAST {
+            out += v.tr_mul(&v) * (variance / s / s);
+        }
+    }
+    for i in 0..n {
+        for k in 0..n {
+            out[(i, k)] = out[(i, k)] / scale(i) / scale(k);
+        }
+        if lengths[i] == 0.0 {
+            out[(i, i)] = f64::INFINITY;
+        }
+    }
+    out
+}
+
+fn rows_of(a: &DMatrix<f64>) -> Vec<Vec<f64>> {
+    a.row_iter().map(|r| r.iter().copied().collect()).collect()
+}
+
+/// Coefficient of determination; 1 for data that do not vary.
+fn r_squared(cost: f64, y_data: &[f64]) -> f64 {
+    let mean = y_data.iter().sum::<f64>() / y_data.len().max(1) as f64;
+    let total: f64 = y_data.iter().map(|&y| (y - mean).powi(2)).sum();
+    let rounding: f64 = y_data.iter().map(|&y| (f64::EPSILON * y).powi(2)).sum();
+    if total > rounding {
+        1.0 - cost / total
+    } else {
+        1.0
+    }
 }
 
 #[cfg(test)]

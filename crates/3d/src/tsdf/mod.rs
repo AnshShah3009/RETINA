@@ -13,8 +13,9 @@ use cv_runtime::orchestrator::RuntimeRunner;
 /// Re-export the canonical f32 camera intrinsics from cv-core.
 pub type CameraIntrinsics = CameraIntrinsicsF32;
 
-/// Depths beyond this (metres, after `depth_scale`) are treated as invalid.
-const MAX_INTEGRATION_DEPTH: f32 = 10.0;
+/// Voxels farther than this many voxels from the origin are not stored: f32
+/// coordinates cannot tell one from the next.
+const MAX_VOXEL: f32 = (1 << 23) as f32;
 
 /// Voxel block for TSDF volume
 #[derive(Debug, Clone)]
@@ -79,28 +80,63 @@ impl VoxelBlock {
     }
 }
 
+/// Up to this number of blocks per frame, about 400 MB, nothing is wrong with
+/// blocks that few pixels reach.
+const MAX_SPARSE_BLOCKS: usize = 1 << 16;
+
 /// TSDF Volume for RGBD integration
 pub struct TSDFVolume {
     voxel_size: f32,
     truncation_distance: f32,
     blocks: HashMap<(i32, i32, i32), VoxelBlock>,
     depth_scale: f32,
+    max_depth: f32,
     max_weight: f32,
 }
 
 impl TSDFVolume {
+    /// An empty volume. [`integrate`](Self::integrate) returns an error if
+    /// `voxel_size` or `truncation_distance` is not a positive number.
     pub fn new(voxel_size: f32, truncation_distance: f32) -> Self {
         Self {
             voxel_size,
             truncation_distance,
             blocks: HashMap::new(),
             depth_scale: 1000.0, // Default: depth in mm
+            max_depth: f32::INFINITY,
             max_weight: 100.0,
         }
     }
 
     pub fn with_depth_scale(mut self, scale: f32) -> Self {
         self.depth_scale = scale;
+        self
+    }
+
+    /// Ignore depths beyond `max_depth`, in the units of the volume (after
+    /// `depth_scale`). There is no limit by default; set one when the sensor
+    /// gets too noisy with distance, or marks missing depth with a large value.
+    /// A frame that consists mostly of such values is an error without a limit.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use cv_3d::{CameraIntrinsics, TSDFVolume};
+    /// use nalgebra::Matrix4;
+    ///
+    /// let camera = CameraIntrinsics::new(60.0, 60.0, 32.0, 24.0, 64, 48);
+    /// let wall = vec![20.0; 64 * 48];
+    /// let faces = |volume: TSDFVolume| {
+    ///     let mut volume = volume.with_depth_scale(1.0);
+    ///     volume.integrate(&wall, None, &camera, &Matrix4::identity(), 64, 48)?;
+    ///     Ok::<_, cv_core::Error>(volume.extract_mesh().len())
+    /// };
+    /// assert!(faces(TSDFVolume::new(0.1, 0.4))? > 10_000);
+    /// assert_eq!(faces(TSDFVolume::new(0.1, 0.4).with_max_depth(10.0))?, 0);
+    /// # Ok::<(), cv_core::Error>(())
+    /// ```
+    pub fn with_max_depth(mut self, max_depth: f32) -> Self {
+        self.max_depth = max_depth;
         self
     }
 
@@ -220,6 +256,19 @@ impl TSDFVolume {
             )));
         }
 
+        // A step of zero along the ray would never arrive.
+        for (name, value) in [
+            ("voxel_size", self.voxel_size),
+            ("truncation_distance", self.truncation_distance),
+            ("depth_scale", self.depth_scale),
+        ] {
+            if !(value > 0.0 && value.is_finite()) {
+                return Err(cv_core::Error::InvalidInput(format!(
+                    "{name} is {value}, not a positive number"
+                )));
+            }
+        }
+
         // KinectFusion projective TSDF, integrated per voxel.
         //
         // Convention: **positive is free space**. `sdf = depth - z_voxel`, where
@@ -242,9 +291,9 @@ impl TSDFVolume {
         //   than of the voxel centre the mesh is built on.
         //
         // Integration is now two passes: find the blocks the truncation band
-        // reaches (walking each pixel's ray in *z*, so off-axis rays reach
-        // `z = depth`), then project every voxel centre of those blocks into the
-        // image and update it from the pixel it lands on.
+        // reaches (following each pixel's ray in *z* from block to block, so
+        // off-axis rays reach `z = depth`), then project every voxel centre of
+        // those blocks into the image and update it from the pixel it lands on.
         let bs = VoxelBlock::BLOCK_SIZE as i32;
         let vs = self.voxel_size;
         let trunc = self.truncation_distance;
@@ -252,7 +301,9 @@ impl TSDFVolume {
         let max_weight = self.max_weight;
         let (fx, fy, cx, cy) = (intrinsics.fx, intrinsics.fy, intrinsics.cx, intrinsics.cy);
         // Written to reject NaN as well as out-of-range depths.
-        let valid_depth = |d: f32| d > 0.0 && d <= MAX_INTEGRATION_DEPTH;
+        let max_depth = self.max_depth.min(f32::MAX);
+        let valid_depth = |d: f32| d > 0.0 && d <= max_depth;
+        let block_size = bs as f32 * vs;
 
         let touched: hashbrown::HashSet<(i32, i32, i32)> = group.run(|| {
             (0..height)
@@ -273,30 +324,21 @@ impl TSDFVolume {
                         // point at camera depth z is `(rx * z, ry * z, z)`.
                         let rx = (u as f32 - cx) / fx;
                         let ry = (v as f32 - cy) / fy;
-                        let z0 = (depth - trunc).max(0.01);
+                        let z0 = (depth - trunc).max(0.0);
                         let z1 = depth + trunc;
-                        // Samples at most half a voxel apart in 3D.
-                        let len = (rx * rx + ry * ry + 1.0).sqrt();
-                        let steps = ((z1 - z0) * len / (0.5 * vs)).ceil().max(1.0) as usize;
-                        let mut met = 0;
-                        for i in 0..=steps {
-                            let z = z0 + (z1 - z0) * i as f32 / steps as f32;
+                        let end = |z: f32| {
                             let p = extrinsics.transform_point(&Point3::new(rx * z, ry * z, z));
-                            let block = (
-                                ((p.x / vs).floor() as i32).div_euclid(bs),
-                                ((p.y / vs).floor() as i32).div_euclid(bs),
-                                ((p.z / vs).floor() as i32).div_euclid(bs),
-                            );
-                            if met > 0 && previous[met - 1] == block {
-                                continue;
-                            }
+                            p.coords / block_size
+                        };
+                        let mut met = 0;
+                        for_each_block(end(z0), end(z1), |block| {
                             if previous.get(met) != Some(&block) {
                                 previous.truncate(met);
                                 previous.push(block);
                                 set.insert(block);
                             }
                             met += 1;
-                        }
+                        });
                     }
                     set
                 })
@@ -307,6 +349,17 @@ impl TSDFVolume {
                 })
         });
 
+        // Blocks that outnumber the pixels are what missing depth marked with a
+        // large number looks like, or millimetres taken for metres. They would
+        // take gigabytes and hold single points.
+        if touched.len() > MAX_SPARSE_BLOCKS && touched.len() * 4 > expected {
+            return Err(cv_core::Error::InvalidInput(format!(
+                "the {width}x{height} depth image reaches {} voxel blocks, so its points are \
+                 too far apart for a voxel_size of {vs}; check depth_scale, or leave out far \
+                 depths using with_max_depth",
+                touched.len()
+            )));
+        }
         for &c in &touched {
             self.blocks.entry(c).or_insert_with(|| VoxelBlock::new(c));
         }
@@ -317,18 +370,21 @@ impl TSDFVolume {
             .map(|(_, b)| b)
             .collect();
 
+        let along_x = extrinsics_inv.transform_vector(&Vector3::new(vs, 0.0, 0.0));
         group.run(|| {
             targets.par_iter_mut().for_each(|block| {
                 let n = VoxelBlock::BLOCK_SIZE;
                 for lz in 0..n {
                     for ly in 0..n {
+                        // The row of voxel centres in the camera frame.
+                        let first = Point3::new(
+                            ((block.coords.0 * bs) as f32 + 0.5) * vs,
+                            ((block.coords.1 * bs + ly as i32) as f32 + 0.5) * vs,
+                            ((block.coords.2 * bs + lz as i32) as f32 + 0.5) * vs,
+                        );
+                        let first = extrinsics_inv.transform_point(&first);
                         for lx in 0..n {
-                            let centre = Point3::new(
-                                ((block.coords.0 * bs + lx as i32) as f32 + 0.5) * vs,
-                                ((block.coords.1 * bs + ly as i32) as f32 + 0.5) * vs,
-                                ((block.coords.2 * bs + lz as i32) as f32 + 0.5) * vs,
-                            );
-                            let pc = extrinsics_inv.transform_point(&centre);
+                            let pc = first + along_x * lx as f32;
                             if pc.z <= 0.0 {
                                 continue;
                             }
@@ -581,6 +637,49 @@ impl TSDFVolume {
             (vy as f32 + 0.5) * self.voxel_size,
             (vz as f32 + 0.5) * self.voxel_size,
         )
+    }
+}
+
+/// Calls `f` for each unit cube that the segment from `start` to `end` passes
+/// through, in order (Amanatides and Woo, *A Fast Voxel Traversal Algorithm for
+/// Ray Tracing*, 1987). A segment that leaves the storable range has none.
+///
+/// The band around a surface is seldom longer than two blocks. Sampling it every
+/// half voxel instead took 20 and more steps per pixel, most of the time of
+/// [`TSDFVolume::integrate`], and could step over the corner of a block.
+fn for_each_block(start: Vector3<f32>, end: Vector3<f32>, mut f: impl FnMut((i32, i32, i32))) {
+    let limit = MAX_VOXEL / VoxelBlock::BLOCK_SIZE as f32;
+    if !start.iter().chain(end.iter()).all(|c| c.abs() < limit) {
+        return;
+    }
+    let mut block = start.map(|c| c.floor() as i32);
+    let last = end.map(|c| c.floor() as i32);
+    f((block.x, block.y, block.z));
+    if block == last {
+        return;
+    }
+    let along = end - start;
+    let step = (last - block).map(i32::signum);
+    // Where on the segment, 0 to 1, the next border along each axis is.
+    let border = |axis: usize, block: i32| -> f32 {
+        if block == last[axis] {
+            f32::INFINITY
+        } else {
+            let next = block + i32::from(step[axis] > 0);
+            (next as f32 - start[axis]) / along[axis]
+        }
+    };
+    let mut next: [f32; 3] = core::array::from_fn(|axis| border(axis, block[axis]));
+    while block != last {
+        let mut axis = 0;
+        for other in 1..3 {
+            if next[other] < next[axis] {
+                axis = other;
+            }
+        }
+        block[axis] += step[axis];
+        next[axis] = border(axis, block[axis]);
+        f((block.x, block.y, block.z));
     }
 }
 

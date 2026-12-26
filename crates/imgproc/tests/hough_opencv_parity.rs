@@ -106,6 +106,24 @@ fn segments_match_opencv() {
     );
 }
 
+/// An accumulator too large to allocate used to abort the process.
+#[test]
+fn resolutions_too_fine_for_the_memory_are_an_error() {
+    let img = GrayImage::from_fn(10, 10, |_, y| image::Luma([if y == 5 { 255 } else { 0 }]));
+    for (rho, theta) in [(1e-6, 0.01), (1.0, 1e-9), (1e-8, 0.001), (1e-45, 1e-45)] {
+        let lines = hough_lines(&img, rho, theta, 3);
+        assert!(
+            matches!(lines, Err(cv_core::Error::InvalidInput(_))),
+            "hough_lines at {rho}, {theta}"
+        );
+        let segments = hough_lines_p(&img, rho, theta, 3, 0.0, 0.0);
+        assert!(
+            matches!(segments, Err(cv_core::Error::InvalidInput(_))),
+            "hough_lines_p at {rho}, {theta}"
+        );
+    }
+}
+
 #[test]
 fn empty_and_zero_sized_inputs_give_no_lines() {
     let blank = GrayImage::new(30, 20);
@@ -132,7 +150,7 @@ fn empty_and_zero_sized_inputs_give_no_lines() {
 
 // HLINE: cv2.HoughLinesWithAccumulator(img, 1.0, pi/180, 50)
 const HLINE: &[(f32, f32, u32)] = &[
-    (50.0, 1.570_796_4, 100),
+    (50.0, std::f32::consts::FRAC_PI_2, 100),
     (51.0, 1.553_343, 57),
     (49.0, 1.588_249_6, 57),
 ];
@@ -171,7 +189,10 @@ const MULTI_COARSE: &[(f32, f32, u32)] = &[
     (-6.0, 2.443_461, 26),
 ];
 // DASHED: cv2.HoughLinesWithAccumulator(img, 1.0, pi/180, 40)
-const DASHED: &[(f32, f32, u32)] = &[(71.0, 0.785_398_2, 90), (30.0, 1.570_796_4, 81)];
+const DASHED: &[(f32, f32, u32)] = &[
+    (71.0, std::f32::consts::FRAC_PI_4, 90),
+    (30.0, std::f32::consts::FRAC_PI_2, 81),
+];
 // P_HLINE: cv2.HoughLinesP(img, 1.0, pi/180, 50, minLineLength=30, maxLineGap=5)
 const P_HLINE: &[(i32, i32, i32, i32)] = &[(0, 50, 99, 50)];
 // P_MULTI: cv2.HoughLinesP(img, 1.0, pi/180, 20, minLineLength=15, maxLineGap=3)

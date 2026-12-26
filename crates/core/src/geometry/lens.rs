@@ -49,6 +49,37 @@ pub trait LensModel: Copy + Send + Sync + std::fmt::Debug {
     /// model has no inverse there.
     fn undistort(&self, x: f64, y: f64) -> Option<(f64, f64)>;
 
+    /// Whether the radial part of the model turns back, or has a pole, at a
+    /// point up to `radius` from the axis. No real lens does, and the model
+    /// has no inverse beyond that point.
+    ///
+    /// ```
+    /// use cv_core::{Distortion, LensModel};
+    ///
+    /// // r (1 - r^2 / 2) grows up to r = sqrt(2 / 3) = 0.816.
+    /// let barrel = Distortion::new(-0.5, 0.0, 0.0, 0.0, 0.0);
+    /// assert!(!barrel.folds_within(0.81));
+    /// assert!(barrel.folds_within(0.82));
+    /// ```
+    fn folds_within(&self, radius: f64) -> bool {
+        !self.rises_within(radius, 0.0)
+    }
+
+    /// Whether the radial part of the model has no pole and rises by more than
+    /// `slope` times the distance from the axis, everywhere up to `radius`.
+    /// The inverse stretches by less than `1 / slope` there. For a fisheye
+    /// lens, distances are angles.
+    ///
+    /// ```
+    /// use cv_core::{Distortion, LensModel};
+    ///
+    /// // The slope of r (1 - r^2 / 2) is 0.625 at r = 0.5.
+    /// let barrel = Distortion::new(-0.5, 0.0, 0.0, 0.0, 0.0);
+    /// assert!(barrel.rises_within(0.5, 0.62));
+    /// assert!(!barrel.rises_within(0.5, 0.63));
+    /// ```
+    fn rises_within(&self, radius: f64, slope: f64) -> bool;
+
     /// The same lens as the five-coefficient model, when that is exact.
     fn as_brown_conrady(&self) -> Option<Distortion> {
         None
@@ -92,6 +123,11 @@ impl LensModel for Distortion {
 
     fn undistort(&self, x: f64, y: f64) -> Option<(f64, f64)> {
         self.remove_checked(x, y)
+    }
+
+    fn rises_within(&self, radius: f64, slope: f64) -> bool {
+        let rise = [1.0 - slope, 3.0 * self.k1, 5.0 * self.k2, 7.0 * self.k3];
+        is_positive(rise, radius * radius)
     }
 
     fn as_brown_conrady(&self) -> Option<Distortion> {
@@ -202,6 +238,12 @@ impl LensModel for FisheyeDistortion {
             return None;
         }
         Some((x * (r / r_d), y * (r / r_d)))
+    }
+
+    fn rises_within(&self, radius: f64, slope: f64) -> bool {
+        let [k1, k2, k3, k4] = self.coefficients();
+        let rise = [1.0 - slope, 3.0 * k1, 5.0 * k2, 7.0 * k3, 9.0 * k4];
+        is_positive(rise, radius.atan().powi(2))
     }
 }
 
@@ -435,12 +477,93 @@ impl LensModel for ExtendedDistortion {
         )
     }
 
+    fn rises_within(&self, radius: f64, slope: f64) -> bool {
+        let [k1, k2, _, _, k3, k4, k5, k6, ..] = self.c;
+        let above = [1.0, k1, k2, k3];
+        let below = [1.0, k4, k5, k6];
+        // What the slope of r above / below exceeds `slope` by, times below^2,
+        // by the powers of r^2.
+        let mut rise = [0.0; 7];
+        for (i, a) in above.iter().enumerate() {
+            for (j, b) in below.iter().enumerate() {
+                rise[i + j] += ((1.0 + 2.0 * (i as f64 - j as f64)) * a - slope * below[i]) * b;
+            }
+        }
+        let end = radius * radius;
+        is_positive(below, end) && is_positive(rise, end)
+    }
+
     fn as_brown_conrady(&self) -> Option<Distortion> {
         let [k1, k2, p1, p2, k3, rest @ ..] = self.c;
         rest.iter()
             .all(|&v| v == 0.0)
             .then(|| Distortion::new(k1, k2, p1, p2, k3))
     }
+}
+
+/// Whether the polynomial `c[0] + c[1] s + ...` is positive on all of
+/// `[0, end]`, where `end` may be infinite.
+fn is_positive<const N: usize>(mut c: [f64; N], end: f64) -> bool {
+    if end.is_nan() || !c.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    if end <= 1.0 {
+        let mut power = 1.0;
+        for c in &mut c {
+            *c *= power;
+            power *= end;
+        }
+        return is_positive_bernstein(bernstein(c), 50);
+    }
+    // Beyond one, over a power of s: a polynomial in 1 / s on [1 / end, 1].
+    // Without its zeros at the front it has the sign of `c` at infinity too.
+    let mut beyond = c;
+    beyond.reverse();
+    let zeros = beyond.iter().take_while(|&&v| v == 0.0).count();
+    beyond.rotate_left(zeros % N);
+    let (_, beyond) = split(bernstein(beyond), 1.0 / end);
+    is_positive_bernstein(bernstein(c), 50) && is_positive_bernstein(beyond, 50)
+}
+
+/// The Bernstein coefficients on `[0, 1]` of `c[0] + c[1] s + ...`.
+fn bernstein<const N: usize>(c: [f64; N]) -> [f64; N] {
+    // Entry j is the sum over i <= j of binomial(j, i) / binomial(N - 1, i) c[i].
+    std::array::from_fn(|j| {
+        let mut weight = 1.0;
+        let mut sum = 0.0;
+        for (i, c) in c.iter().enumerate().take(j + 1) {
+            sum += weight * c;
+            weight *= (j - i) as f64 / (N - 1 - i).max(1) as f64;
+        }
+        sum
+    })
+}
+
+/// The coefficients on both parts of an interval cut at this fraction of it.
+fn split<const N: usize>(mut b: [f64; N], at: f64) -> ([f64; N], [f64; N]) {
+    let mut left = b;
+    for (i, left) in left.iter_mut().enumerate().skip(1) {
+        for j in 0..N - i {
+            b[j] = (1.0 - at) * b[j] + at * b[j + 1];
+        }
+        *left = b[0];
+    }
+    (left, b)
+}
+
+/// A polynomial lies between its smallest and its largest Bernstein
+/// coefficient, so halving the interval until they agree on the sign finds even
+/// the narrowest dip.
+fn is_positive_bernstein<const N: usize>(b: [f64; N], halvings: usize) -> bool {
+    if b.iter().all(|&v| v > 0.0) {
+        return true;
+    }
+    // The first and the last coefficient are values of the polynomial.
+    if !(b[0] > 0.0 && b[N - 1] > 0.0) || halvings == 0 {
+        return false;
+    }
+    let (left, right) = split(b, 0.5);
+    is_positive_bernstein(left, halvings - 1) && is_positive_bernstein(right, halvings - 1)
 }
 
 const IDENTITY: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -613,6 +736,117 @@ mod tests {
             assert_eq!(ExtendedDistortion::none().undistort(0.0, bad), None);
             assert_eq!(fisheye.undistort(bad, 0.0), None);
         }
+    }
+
+    /// Against the slope at many radii, for lenses of every kind of turn.
+    #[test]
+    fn folds_are_where_the_slope_changes_sign() {
+        fn first_fold<L: LensModel>(lens: L) -> Option<f64> {
+            (1..=20_000).map(|i| f64::from(i) * 1e-4).find(|&r| {
+                let [[along, _], _] = lens.point_jacobian(r, 0.0);
+                along <= 0.0 || lens.distort(r, 0.0).0 <= 0.0
+            })
+        }
+        fn check<L: LensModel>(lens: L) -> bool {
+            match first_fold(lens) {
+                Some(r) => {
+                    assert!(!lens.folds_within(r - 2e-4), "{lens:?} before {r}");
+                    assert!(lens.folds_within(r), "{lens:?} at {r}");
+                    true
+                }
+                None => {
+                    assert!(!lens.folds_within(2.0), "{lens:?}");
+                    false
+                }
+            }
+        }
+        let mut seed = 1u64;
+        let mut random = |scale: f64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            scale * ((seed >> 33) as f64 / f64::from(1u32 << 30) - 1.0)
+        };
+        let mut folded = 0;
+        for _ in 0..300 {
+            let k = [0.4, 0.2, 0.1, 0.4, 0.2, 0.1].map(&mut random);
+            folded += usize::from(check(Distortion::new(k[0], k[1], 0.0, 0.0, k[2])));
+            folded += usize::from(check(FisheyeDistortion::new(k[0], k[1], k[2], k[5])));
+            let radial = [k[0], k[1], 0.0, 0.0, k[2], k[3], k[4], k[5]];
+            folded += usize::from(check(ExtendedDistortion::from_slice(&radial).unwrap()));
+        }
+        assert!((200..700).contains(&folded), "{folded} of 900");
+    }
+
+    /// Two poles that a zero between them all but hides: what
+    /// `cv2.calibrateCamera` 5.1.0 makes of the left photos in OpenCV's
+    /// samples with `CALIB_RATIONAL_MODEL`.
+    #[test]
+    fn a_narrow_pole_is_a_fold() {
+        let lens = |k5| {
+            let c = [-24.1973, 147.1361, 0.0, 0.0, -9.1413, -23.9233, k5, 30.8139];
+            let mut full = [0.0; 14];
+            full[..8].copy_from_slice(&c);
+            ExtendedDistortion::from_coefficients(full)
+        };
+        let photos = lens(140.5178);
+        assert!(photos.folds_within(0.4) && !photos.folds_within(0.25));
+        let r2: f64 = 0.0834;
+        let below = |k5: f64| 1.0 + r2 * (-23.9233 + r2 * (k5 + r2 * 30.8139));
+        assert!(below(140.5178).abs() < 1e-3);
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert!(lens(bad).folds_within(1.0));
+        }
+    }
+
+    #[test]
+    fn the_rise_is_the_smallest_slope() {
+        fn check<L: LensModel>(lens: L, radius: f64, slope: impl Fn(f64) -> f64) {
+            let least = (0..=100_000)
+                .map(|i| slope(radius * f64::from(i) * 1e-5))
+                .fold(f64::INFINITY, f64::min);
+            assert!(least > 0.1 && least < 0.95, "{least}");
+            assert!(lens.rises_within(radius, least - 1e-6), "{lens:?} {least}");
+            assert!(!lens.rises_within(radius, least + 1e-6), "{lens:?} {least}");
+        }
+        let along = |lens: ExtendedDistortion| move |r| lens.point_jacobian(r, 0.0)[0][0];
+        for c in [
+            &[-0.3, 0.3, 0.0, 0.0, 0.0][..],
+            &[0.9, 0.3, 0.0, 0.0, 0.02, 1.2, 0.5, 0.08],
+            &[-1.0, 0.5, 0.0, 0.0, 0.1, -0.7, 0.3, 0.2],
+        ] {
+            let lens = ExtendedDistortion::from_slice(c).unwrap();
+            check(lens, 0.8, along(lens));
+            if let Some(brown) = lens.as_brown_conrady() {
+                check(brown, 0.8, along(lens));
+            }
+        }
+        let fisheye = FisheyeDistortion::new(-0.2, 0.1, 0.0, 0.0);
+        check(fisheye, 1.5, |r| fisheye.angle(r.atan()).1);
+    }
+
+    /// Radii where the powers overflow, or where a fold near the axis is a
+    /// tiny part of the interval.
+    #[test]
+    fn folds_are_found_out_to_infinity() {
+        let brown = |k1, k2, k3| Distortion::new(k1, k2, 0.0, 0.0, k3);
+        let rational = |c: &[f64]| ExtendedDistortion::from_slice(c).unwrap();
+        for radius in [1e3, 1e9, 1e60, f64::INFINITY] {
+            assert!(!brown(0.0, 0.0, 0.0).folds_within(radius));
+            assert!(!ExtendedDistortion::none().folds_within(radius));
+            // 1 - 0.3 s + 0.5 s^2 has no root, 1 - 1.5 s + 0.5 s^2 has 1 and 2.
+            assert!(!brown(-0.1, 0.1, 0.0).folds_within(radius));
+            assert!(brown(-0.5, 0.1, 0.0).folds_within(radius));
+            // r / (1 + s / 2) turns back at s = 2.
+            let turns = rational(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0]);
+            assert!(turns.folds_within(radius) && !turns.folds_within(1.41));
+            // r (1 + s) / (1 + s / 2) never does.
+            let grows = rational(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0]);
+            assert!(!grows.folds_within(radius));
+            assert!(!FisheyeDistortion::new(0.0, 0.0, 0.0, 0.0).folds_within(radius));
+        }
+        assert!(brown(-0.1, 0.1, 0.0).folds_within(f64::NAN));
+        assert!(!brown(-0.5, 0.0, 0.0).folds_within(0.0));
     }
 
     #[test]

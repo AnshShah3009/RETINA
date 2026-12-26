@@ -1,4 +1,4 @@
-use super::LoadCoordinator;
+use super::{LoadCoordinator, process};
 use cv_hal::DeviceId;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -60,7 +60,7 @@ impl LoadCoordinator for FileCoordinator {
                     && now.duration_since(modified).unwrap_or(Duration::ZERO) > stale_timeout
                     && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
                     && let Ok(pid) = stem.parse::<u32>()
-                    && !is_process_alive(pid)
+                    && !process::is_running(pid, 0)
                 {
                     let _ = fs::remove_file(&path);
                     continue;
@@ -104,12 +104,31 @@ impl LoadCoordinator for FileCoordinator {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn is_process_alive(pid: u32) -> bool {
-    std::path::Path::new(&format!("/proc/{}", pid)).exists()
-}
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
 
-#[cfg(not(target_os = "linux"))]
-fn is_process_alive(_pid: u32) -> bool {
-    true
+    /// A child that has ended stays in `/proc` until its parent waits for it.
+    #[test]
+    fn the_load_of_an_ended_child_is_dropped_before_the_wait() {
+        let dir = std::env::temp_dir().join(format!("cv_dist_file_{}", std::process::id()));
+        let coordinator = FileCoordinator::new(dir.clone());
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let start = std::time::Instant::now();
+        while process::is_running(child.id(), 0) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for (pid, load) in [(child.id(), 5), (std::process::id(), 3)] {
+            let path = dir.join(format!("{pid}.load"));
+            fs::write(&path, format!("1:{load}\n")).unwrap();
+            let long_ago = SystemTime::now() - Duration::from_secs(60);
+            let file = File::options().write(true).open(&path).unwrap();
+            file.set_modified(long_ago).unwrap();
+        }
+        let load = coordinator.get_global_load();
+        fs::remove_dir_all(&dir).unwrap();
+        child.wait().unwrap();
+        assert_eq!(load.unwrap(), HashMap::from([(DeviceId(1), 3)]));
+    }
 }
