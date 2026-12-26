@@ -1,15 +1,36 @@
 //! `cv_native.slam`: visual SLAM (cv-slam).
 
+use std::sync::{Mutex, PoisonError};
+
 use cv_core::CameraIntrinsics;
 use numpy::{PyArray1, PyArray2, PyArray3};
 use pyo3::prelude::*;
 
-use crate::errors::Error;
+use crate::errors::{Error, Result};
 use crate::helpers::{
-    Gray, index_array, lens, matrix_to_py, pinhole, poses_to_py, read, require, run,
+    Gray, index_array, lens, matrix_to_py, pinhole, poses_to_py, read, require, run, run_locked,
     size as checked_size, value_error,
 };
 use crate::runtime;
+
+/// What the getters report.
+#[derive(Debug, Clone, Copy, Default)]
+struct Counts {
+    loops: usize,
+    points: usize,
+    keyframes: usize,
+}
+
+impl Counts {
+    fn of(slam: &cv_slam::Slam) -> Self {
+        let closer = slam.loop_closer.as_ref();
+        Self {
+            loops: closer.map_or(0, |closer| closer.closures.len()),
+            points: slam.map.points.len(),
+            keyframes: slam.map.keyframes.len(),
+        }
+    }
+}
 
 /// Tracks a camera through a sequence of gray images, with or without depth.
 ///
@@ -25,15 +46,23 @@ use crate::runtime;
 /// while `runtime.set_device` selects a GPU also aligns each depth image with the last one there,
 /// which refines the returned pose; everything else runs on the CPU.
 ///
+/// Several threads may use one tracker. Their calls take turns, except for `num_map_points`,
+/// `num_keyframes` and `num_loops`, which give the state after the last frame at once. A process
+/// made with `fork()` cannot go on with a tracker of its parent, and gets a RuntimeError.
+///
 /// Example:
 ///     >>> import numpy as np
 ///     >>> from cv_native import slam
 ///     >>> K = np.array([[525.0, 0, 319.5], [0, 525.0, 239.5], [0, 0, 1]])
 ///     >>> slam.Slam((640, 480), K).num_map_points
 ///     0
-#[pyclass(module = "cv_native.slam")]
+#[pyclass(module = "cv_native.slam", frozen)]
 pub struct Slam {
-    inner: cv_slam::Slam,
+    inner: Mutex<cv_slam::Slam>,
+    /// Apart from `inner`, so that a viewer need not wait for the end of a frame.
+    counts: Mutex<Counts>,
+    /// The process that the threads of its loop closer are in.
+    process: u32,
     width: u32,
     height: u32,
 }
@@ -61,7 +90,9 @@ impl Slam {
             Ok(slam)
         })?;
         Ok(Self {
-            inner,
+            counts: Mutex::new(Counts::of(&inner)),
+            inner: Mutex::new(inner),
+            process: std::process::id(),
             width,
             height,
         })
@@ -84,7 +115,7 @@ impl Slam {
     #[pyo3(signature = (image, depth=None))]
     #[allow(clippy::type_complexity)]
     fn process_frame<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         image: &Bound<'py, PyAny>,
         depth: Option<&Bound<'py, PyAny>>,
@@ -92,11 +123,10 @@ impl Slam {
         let gray = self.frame("image", image)?;
         let shape = format!("({}, {})", self.height, self.width);
         let depth = depth.map(|d| read::<f32>("depth", d, &shape)).transpose()?;
-        let inner = &mut self.inner;
-        let (pose, tracked) = run(py, "Slam.process_frame", || {
+        let (pose, tracked) = self.work(py, "Slam.process_frame", |slam| {
             match &depth {
-                Some(d) => inner.process_image_with_depth(&gray, &d.data),
-                None => inner.process_image(&gray),
+                Some(d) => slam.process_image_with_depth(&gray, &d.data),
+                None => slam.process_image(&gray),
             }
             .map_err(Error::Runtime)
         })?;
@@ -121,7 +151,7 @@ impl Slam {
     #[pyo3(signature = (left, right, baseline, max_disparity=128))]
     #[allow(clippy::type_complexity)]
     fn process_stereo<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         left: &Bound<'py, PyAny>,
         right: &Bound<'py, PyAny>,
@@ -142,10 +172,8 @@ impl Slam {
             max_disparity,
             ..cv_slam::StereoRig::new(baseline)
         };
-        let inner = &mut self.inner;
-        let (pose, tracked) = run(py, "Slam.process_stereo", || {
-            inner
-                .process_stereo_images(&left, &right, &rig)
+        let (pose, tracked) = self.work(py, "Slam.process_stereo", |slam| {
+            slam.process_stereo_images(&left, &right, &rig)
                 .map_err(Error::Runtime)
         })?;
         Ok((matrix_to_py(py, &pose.matrix())?, index_array(py, tracked)))
@@ -168,11 +196,13 @@ impl Slam {
     ///     (N,) int64. A frame that got no pose is all NaN, in part -1.
     #[allow(clippy::type_complexity)]
     fn trajectory<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyArray3<f64>>, Bound<'py, PyArray1<i64>>)> {
-        self.finish(py)?;
-        let places = self.inner.trajectory();
+        let places = self.work(py, "Slam.trajectory", |slam| {
+            slam.finish();
+            Ok(slam.trajectory())
+        })?;
         let missing = nalgebra::Matrix4::from_element(f64::NAN);
         let pose = |place: &Option<cv_slam::Place>| {
             let place = place.as_ref();
@@ -188,10 +218,9 @@ impl Slam {
     ///
     /// Loops are closed in the background, and the map is corrected some frames after the
     /// one that came back to a known place. More frames can follow.
-    fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
-        let inner = &mut self.inner;
-        run(py, "Slam.finish", || {
-            inner.finish();
+    fn finish(&self, py: Python<'_>) -> PyResult<()> {
+        self.work(py, "Slam.finish", |slam| {
+            slam.finish();
             Ok(())
         })
     }
@@ -199,24 +228,49 @@ impl Slam {
     /// Number of loops closed and parts of the map joined so far.
     #[getter]
     fn num_loops(&self) -> usize {
-        let closer = self.inner.loop_closer.as_ref();
-        closer.map_or(0, |closer| closer.closures.len())
+        self.counts().loops
     }
 
     /// Number of points in the map.
     #[getter]
     fn num_map_points(&self) -> usize {
-        self.inner.map.points.len()
+        self.counts().points
     }
 
     /// Number of keyframes in the map.
     #[getter]
     fn num_keyframes(&self) -> usize {
-        self.inner.map.keyframes.len()
+        self.counts().keyframes
     }
 }
 
 impl Slam {
+    /// Run `f` on the tracker, after the calls of other threads.
+    fn work<T: Send>(
+        &self,
+        py: Python<'_>,
+        what: &str,
+        f: impl FnOnce(&mut cv_slam::Slam) -> Result<T> + Send,
+    ) -> PyResult<T> {
+        if self.process != std::process::id() {
+            return Err(Error::Runtime(format!(
+                "{what}: this tracker belongs to the parent process, where its threads are; \
+                 make a new one after fork()"
+            ))
+            .into());
+        }
+        run_locked(py, what, &self.inner, |slam| {
+            let result = f(slam);
+            // A frame without a pose may have changed the map as well.
+            *self.counts.lock().unwrap_or_else(PoisonError::into_inner) = Counts::of(slam);
+            result
+        })
+    }
+
+    fn counts(&self) -> Counts {
+        *self.counts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// A gray image of the size the tracker was made for.
     fn frame(&self, name: &str, image: &Bound<'_, PyAny>) -> PyResult<image::GrayImage> {
         let gray = Gray::read(name, image)?.image;

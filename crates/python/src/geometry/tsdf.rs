@@ -1,12 +1,14 @@
 //! `TSDFVolume`: fuse depth images into one surface.
 
+use std::sync::Mutex;
+
 use cv_3d::mesh::TriangleMesh;
 use nalgebra::{Matrix4, Point3, Vector3};
 use pyo3::prelude::*;
 
 use super::cloud::PyPointCloud;
 use super::mesh::PyTriangleMesh;
-use crate::helpers::{image_size, matrix, pinhole, positive, read, run};
+use crate::helpers::{image_size, matrix, pinhole, positive, read, run_locked};
 use crate::runtime;
 
 /// A volume that merges depth images from known camera poses.
@@ -28,8 +30,8 @@ use crate::runtime;
 ///     >>> mesh = volume.extract_mesh()
 ///     >>> bool(np.allclose(mesh.vertices[:, 2], 1.0, atol=0.01))
 ///     True
-#[pyclass(module = "cv_native.geometry")]
-pub struct TSDFVolume(cv_3d::TSDFVolume);
+#[pyclass(module = "cv_native.geometry", frozen)]
+pub struct TSDFVolume(Mutex<cv_3d::TSDFVolume>);
 
 #[pymethods]
 impl TSDFVolume {
@@ -50,7 +52,7 @@ impl TSDFVolume {
             positive("max_depth", max_depth)?;
             volume = volume.with_max_depth(max_depth);
         }
-        Ok(Self(volume))
+        Ok(Self(Mutex::new(volume)))
     }
 
     /// Merge one depth image.
@@ -62,7 +64,7 @@ impl TSDFVolume {
     ///     color: (H, W, 3) uint8 image to color the surface with.
     #[pyo3(signature = (depth, camera_matrix, pose=None, color=None))]
     fn integrate(
-        &mut self,
+        &self,
         py: Python<'_>,
         depth: &Bound<'_, PyAny>,
         camera_matrix: &Bound<'_, PyAny>,
@@ -84,8 +86,7 @@ impl TSDFVolume {
                 Ok::<_, PyErr>(pixels.iter().map(|&p| p.into()).collect())
             })
             .transpose()?;
-        let volume = &mut self.0;
-        run(py, "TSDFVolume.integrate", || {
+        run_locked(py, "TSDFVolume.integrate", &self.0, |volume| {
             let runner = runtime::runner()?;
             Ok(volume.integrate_ctx(
                 &depth.data,
@@ -103,8 +104,8 @@ impl TSDFVolume {
     ///
     /// Triangles do not share vertices: vertices 3 i to 3 i + 2 belong to triangle i.
     fn extract_mesh(&self, py: Python<'_>) -> PyResult<PyTriangleMesh> {
-        run(py, "TSDFVolume.extract_mesh", || {
-            let triangles = self.0.extract_mesh();
+        run_locked(py, "TSDFVolume.extract_mesh", &self.0, |volume| {
+            let triangles = volume.extract_mesh();
             let faces = (0..triangles.len())
                 .map(|i| [3 * i, 3 * i + 1, 3 * i + 2])
                 .collect();
@@ -124,8 +125,8 @@ impl TSDFVolume {
 
     /// Extract the surface as a PointCloud with normals and colors.
     fn extract_point_cloud(&self, py: Python<'_>) -> PyResult<PyPointCloud> {
-        run(py, "TSDFVolume.extract_point_cloud", || {
-            let points = self.0.extract_point_cloud();
+        run_locked(py, "TSDFVolume.extract_point_cloud", &self.0, |volume| {
+            let points = volume.extract_point_cloud();
             Ok(PyPointCloud(cv_core::PointCloud {
                 points: points.iter().map(|p| p.0).collect(),
                 normals: Some(points.iter().map(|p| p.1).collect()),

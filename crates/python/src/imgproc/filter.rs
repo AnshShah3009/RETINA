@@ -8,14 +8,19 @@ use pyo3::prelude::*;
 
 use super::border_mode;
 use crate::errors::Result;
-use crate::helpers::{Gray, array2, choice, read, require, run, size, value_error};
+use crate::helpers::{Gray, array2, choice, fits_in_memory, read, require, run, size, value_error};
 use crate::runtime::{self, runner, runner_if};
 
 type Image<'py> = Bound<'py, PyArrayDyn<u8>>;
 
+/// Longest side of a kernel. The one that `gaussian_blur` makes for its largest
+/// sigma fits; anything far beyond an image would only take memory and time.
+const MAX_SIDE: usize = 65535;
+
 /// Check that a kernel side is odd; OpenCV's smoothing filters need a centre.
 fn odd(name: &str, n: usize) -> PyResult<usize> {
-    require(name, n, n % 2 == 1, "an odd number")
+    require(name, n, n % 2 == 1, "an odd number")?;
+    require(name, n, n <= MAX_SIDE, "at most 65535")
 }
 
 /// Run a separable filter on the CPU, the only place it exists.
@@ -150,7 +155,7 @@ fn gaussian_blur<'py>(
 ///
 /// Args:
 ///     image: (H, W) or (H, W, 1) uint8.
-///     d: diameter of the neighbourhood; 0 derives it from sigma_space.
+///     d: diameter of the neighbourhood, up to 2001; 0 derives it from sigma_space.
 ///     sigma_color: difference in gray level at which a neighbour counts as another surface.
 ///     sigma_space: standard deviation in pixels of the spatial weight.
 ///
@@ -173,6 +178,10 @@ fn bilateral_filter<'py>(
 ) -> PyResult<Image<'py>> {
     crate::helpers::positive("sigma_color", sigma_color)?;
     crate::helpers::positive("sigma_space", sigma_space)?;
+    // The list of neighbours grows with the square of the diameter.
+    require("d", d, d <= 2001, "at most 2001")?;
+    let ok = d > 0 || sigma_space <= 666.0;
+    require("sigma_space", sigma_space, ok, "at most 666 when d is 0")?;
     Gray::read("image", image)?.filter(py, "bilateral_filter", |src| {
         Ok(cv_imgproc::bilateral_filter_gray(
             src,
@@ -517,6 +526,9 @@ fn structuring_element<'py>(
 ) -> PyResult<Bound<'py, PyArray2<u8>>> {
     let shape = choice("shape", shape, ELEMENT_SHAPES)?;
     let (w, h) = size("ksize", ksize)?;
+    // The result, and a list of offsets that doubles when it is full.
+    let offset = size_of::<(i32, i32)>();
+    fits_in_memory("ksize", w as usize * h as usize, 1 + 3 * offset)?;
     let mut cells = vec![0u8; w as usize * h as usize];
     for (dx, dy) in cv_imgproc::create_morph_kernel(shape, w, h) {
         let (x, y) = (dx + w as i32 / 2, dy + h as i32 / 2);
