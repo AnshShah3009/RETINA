@@ -30,7 +30,9 @@ def calibrate_cameras(
     fisheye: bool | Sequence[bool] | None = None,
     refine_cameras: bool = False,
     rational: bool = False,
-    fix_k3: bool = False,
+    thin_prism: bool = False,
+    tilted: bool = False,
+    fix_coefficients: Sequence[_Coefficient] = (),
     outlier_scale: float | None = None,
 ) -> tuple[
     _F64, float, list[tuple[_F64, _F64]], _F64, _F64, list[tuple[_F64, _F64, _F64]]

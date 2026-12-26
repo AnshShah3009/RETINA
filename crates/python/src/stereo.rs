@@ -5,7 +5,7 @@ use cv_calib3d::{
     RigCalibration, RigCamera, SgmMatcher, StereoCalibrationResult, StereoMatcherCtx,
     StereoRectifyOptions,
 };
-use cv_core::{ExtendedDistortion, FisheyeDistortion, LensModel, Pose, Rect};
+use cv_core::{CameraIntrinsics, ExtendedDistortion, FisheyeDistortion, LensModel, Pose, Rect};
 use cv_slam::Lens;
 use nalgebra::{Matrix4, Point2};
 use numpy::{PyArray1, PyArray2, PyArray3};
@@ -41,6 +41,63 @@ fn lens(name: &str, coefficients: Option<&Bound<'_, PyAny>>, fisheye: bool) -> P
         Some(c) => read_lens(name, c, fisheye),
         None if fisheye => Ok(FisheyeDistortion::none().into()),
         None => Ok(ExtendedDistortion::none().into()),
+    }
+}
+
+/// Which coefficients of a perspective lens to fit.
+struct Choice {
+    rational: bool,
+    thin_prism: bool,
+    tilted: bool,
+    /// Those that stay as they are.
+    kept: [bool; 14],
+}
+
+impl Choice {
+    /// `None` if the caller chose nothing.
+    fn new(
+        rational: bool,
+        thin_prism: bool,
+        tilted: bool,
+        fix_coefficients: &[String],
+    ) -> PyResult<Option<Self>> {
+        let any = rational || thin_prism || tilted || !fix_coefficients.is_empty();
+        let kept = read_coefficients(fix_coefficients)?;
+        Ok(any.then_some(Self {
+            rational,
+            thin_prism,
+            tilted,
+            kept,
+        }))
+    }
+
+    /// Number of coefficients of the chosen model.
+    fn count(&self) -> usize {
+        coefficient_count(self.rational, self.thin_prism, self.tilted)
+    }
+
+    /// Improves a known camera. A coefficient that is 0 stays 0, unless its
+    /// part of the model was chosen.
+    fn improve(
+        &self,
+        k: CameraIntrinsics,
+        lens: &ExtendedDistortion,
+    ) -> ExtendedCalibrationOptions {
+        let c = lens.coefficients();
+        let chosen = |i: usize| match i {
+            0..5 => false,
+            5..8 => self.rational,
+            8..12 => self.thin_prism,
+            _ => self.tilted,
+        };
+        ExtendedCalibrationOptions {
+            rational: true,
+            thin_prism: true,
+            tilted: true,
+            initial: Some((k, *lens)),
+            fix_coefficients: std::array::from_fn(|i| self.kept[i] || (c[i] == 0.0 && !chosen(i))),
+            ..Default::default()
+        }
     }
 }
 
@@ -122,14 +179,13 @@ fn calibrate_stereo<'py>(
     let right_k = read_camera("right_camera_matrix", right_camera_matrix, (0, 0))?;
     let left_lens = lens("left_dist_coeffs", left_dist_coeffs, fisheye)?;
     let right_lens = lens("right_dist_coeffs", right_dist_coeffs, fisheye)?;
-    let choose = rational || thin_prism || tilted || !fix_coefficients.is_empty();
-    if choose && (fisheye || !refine_cameras) {
+    let choice = Choice::new(rational, thin_prism, tilted, &fix_coefficients)?;
+    if choice.is_some() && (fisheye || !refine_cameras) {
         return Err(value_error(
             "refine_cameras",
             "a choice of coefficients needs refine_cameras=True and fisheye=False",
         ));
     }
-    let kept = read_coefficients(&fix_coefficients)?;
     let least = if refine_cameras { 3 } else { 1 };
     let left = read_images("left_points", left_points, least)?;
     let right = read_images("right_points", right_points, least)?;
@@ -150,24 +206,10 @@ fn calibrate_stereo<'py>(
         None => Ok(if fisheye { 4 } else { 5 }),
     };
     let mut lengths = (length(left_dist_coeffs)?, length(right_dist_coeffs)?);
-    if let (Lens::Perspective(l), Lens::Perspective(r), true) = (&left_lens, &right_lens, choose) {
-        let fitted = |i: usize| match i {
-            0..5 => false,
-            5..8 => rational,
-            8..12 => thin_prism,
-            _ => tilted,
-        };
-        let options = [(left_k, l), (right_k, r)].map(|(k, lens)| {
-            let c = lens.coefficients();
-            ExtendedCalibrationOptions {
-                rational: true,
-                thin_prism: true,
-                tilted: true,
-                initial: Some((k, *lens)),
-                fix_coefficients: std::array::from_fn(|i| kept[i] || (c[i] == 0.0 && !fitted(i))),
-                ..Default::default()
-            }
-        });
+    if let (Lens::Perspective(l), Lens::Perspective(r), Some(choice)) =
+        (&left_lens, &right_lens, &choice)
+    {
+        let options = [choice.improve(left_k, l), choice.improve(right_k, r)];
         let result = run(py, "calibrate_stereo", || {
             let sizes = [(0, 0); 2]; // Only an estimate of the cameras would need them.
             let options = [&options[0], &options[1]];
@@ -175,7 +217,7 @@ fn calibrate_stereo<'py>(
                 &boards, &left, &right, sizes, options,
             )?)
         })?;
-        let least = coefficient_count(rational, thin_prism, tilted);
+        let least = choice.count();
         lengths = (lengths.0.max(least), lengths.1.max(least));
         return result_to_py(py, &result, lengths);
     }
@@ -246,10 +288,12 @@ type Uncertainty<'py> = (
 ///         `calib.calibrate_camera`, where dist_coeffs may be None. If given, one common view is
 ///         enough. Otherwise each camera needs 3 views, better 10 or more.
 ///     fisheye: the cameras have OpenCV's `fisheye` model: one bool for all or one for each.
-///     refine_cameras: also improve `cameras`. A coefficient that is 0 stays 0.
-///     rational: without `cameras`, also fit k4, k5 and k6 of those that are not `fisheye`.
-///     fix_k3: without `cameras`, keep k3 of those that are not `fisheye` at 0, which is safer
-///         with few views.
+///     refine_cameras: also improve `cameras`. A coefficient that is 0 stays 0, unless its model
+///         is asked for next.
+///     rational, thin_prism, tilted: also fit k4 to k6, s1 to s4, or the tilt of the sensor.
+///     fix_coefficients: names of coefficients to keep as they are, 0 without `cameras`, see
+///         `calib.calibrate_camera`. Keeping k3 is safer with few views. These four are for the
+///         cameras that are not `fisheye`, and with `cameras` they need `refine_cameras`.
 ///     outlier_scale: an error of this many pixels counts half, and larger ones less, so that
 ///         wrong corners do little harm. A few times the usual error is a good choice. None
 ///         counts all points the same.
@@ -279,8 +323,10 @@ type Uncertainty<'py> = (
 #[pyfunction]
 #[pyo3(signature = (
     object_points, image_points, sizes=None, cameras=None, fisheye=None, refine_cameras=false,
-    rational=false, fix_k3=false, outlier_scale=None
-))]
+    rational=false, thin_prism=false, tilted=false, fix_coefficients=vec![], outlier_scale=None
+), text_signature = "(object_points, image_points, sizes=None, cameras=None, fisheye=None, \
+    refine_cameras=False, rational=False, thin_prism=False, tilted=False, fix_coefficients=(), \
+    outlier_scale=None)")]
 #[allow(clippy::too_many_arguments)]
 fn calibrate_cameras<'py>(
     py: Python<'py>,
@@ -291,32 +337,45 @@ fn calibrate_cameras<'py>(
     fisheye: Option<&Bound<'py, PyAny>>,
     refine_cameras: bool,
     rational: bool,
-    fix_k3: bool,
+    thin_prism: bool,
+    tilted: bool,
+    fix_coefficients: Vec<String>,
     outlier_scale: Option<f64>,
 ) -> PyResult<CameraRig<'py>> {
     let images = read_sightings(image_points)?;
     let count = images.len();
     let views = images[0].len();
     let fisheye = one_or_each("fisheye", fisheye, count)?;
-    let known = cameras.map(|cameras| {
-        same_length("cameras", cameras.len(), count)?;
-        let cameras = cameras.iter().zip(&fisheye).enumerate();
-        cameras
-            .map(|(i, ((k, coefficients), &fisheye))| {
-                let name = format!("cameras[{i}]");
-                let intrinsics = read_camera(&name, k, (0, 0))?;
-                let camera = RigCamera::Known {
-                    intrinsics,
-                    lens: lens(&name, coefficients.as_ref(), fisheye)?,
-                    refine: refine_cameras,
-                };
-                let length = coefficients.as_ref().map(PyAnyMethods::len).transpose()?;
-                Ok((camera, length.unwrap_or(if fisheye { 4 } else { 5 })))
-            })
-            .collect::<PyResult<Vec<_>>>()
-    });
-    let cameras = match (known, sizes) {
-        (Some(known), _) => known?,
+    let choice = Choice::new(rational, thin_prism, tilted, &fix_coefficients)?;
+    if choice.is_some() && !fisheye.contains(&false) {
+        return Err(value_error(
+            "fisheye",
+            "a choice of coefficients needs a camera that is not fisheye",
+        ));
+    }
+    if choice.is_some() && cameras.is_some() && !refine_cameras {
+        return Err(value_error(
+            "refine_cameras",
+            "a choice of coefficients for known cameras needs refine_cameras=True",
+        ));
+    }
+    let cameras: Vec<(RigCamera, usize)> = match (cameras, sizes) {
+        (Some(cameras), _) => {
+            same_length("cameras", cameras.len(), count)?;
+            let cameras = cameras.iter().zip(&fisheye).enumerate();
+            cameras
+                .map(|(i, (camera, &fisheye))| {
+                    let choice = choice.as_ref();
+                    known_camera(
+                        &format!("cameras[{i}]"),
+                        camera,
+                        fisheye,
+                        refine_cameras,
+                        choice,
+                    )
+                })
+                .collect::<PyResult<_>>()?
+        }
         (None, None) => {
             return Err(value_error("sizes", "expected sizes or cameras, got None"));
         }
@@ -324,7 +383,7 @@ fn calibrate_cameras<'py>(
             same_length("sizes", sizes.len(), count)?;
             let cameras = sizes.into_iter().zip(&fisheye);
             cameras
-                .map(|(size, &fisheye)| unknown_camera(size, fisheye, rational, fix_k3))
+                .map(|(size, &fisheye)| unknown_camera(size, fisheye, choice.as_ref()))
                 .collect::<PyResult<_>>()?
         }
     };
@@ -385,12 +444,38 @@ fn one_or_each(name: &str, flag: Option<&Bound<'_, PyAny>>, count: usize) -> PyR
     Ok(flags)
 }
 
+/// A camera that was calibrated before, and how many coefficients to return.
+fn known_camera(
+    name: &str,
+    (k, coefficients): &KnownCamera<'_>,
+    fisheye: bool,
+    refine: bool,
+    choice: Option<&Choice>,
+) -> PyResult<(RigCamera, usize)> {
+    let intrinsics = read_camera(name, k, (0, 0))?;
+    let lens = lens(name, coefficients.as_ref(), fisheye)?;
+    let given = coefficients.as_ref().map(PyAnyMethods::len).transpose()?;
+    let length = given.unwrap_or(if fisheye { 4 } else { 5 });
+    if let (Lens::Perspective(lens), Some(choice)) = (&lens, choice) {
+        let camera = RigCamera::Perspective {
+            image_size: (0, 0), // Only an estimate of the camera would need it.
+            options: choice.improve(intrinsics, lens),
+        };
+        return Ok((camera, length.max(choice.count())));
+    }
+    let camera = RigCamera::Known {
+        intrinsics,
+        lens,
+        refine,
+    };
+    Ok((camera, length))
+}
+
 /// A camera to calibrate, and how many coefficients its lens has.
 fn unknown_camera(
     size: (u32, u32),
     fisheye: bool,
-    rational: bool,
-    fix_k3: bool,
+    choice: Option<&Choice>,
 ) -> PyResult<(RigCamera, usize)> {
     let image_size = checked_size("sizes", size)?;
     if fisheye {
@@ -403,20 +488,20 @@ fn unknown_camera(
             4,
         ));
     }
-    let base = CameraCalibrationOptions {
-        fix_k3,
-        ..Default::default()
-    };
-    let options = ExtendedCalibrationOptions {
-        base,
-        rational,
-        ..Default::default()
-    };
+    let options = choice.map_or_else(ExtendedCalibrationOptions::default, |choice| {
+        ExtendedCalibrationOptions {
+            rational: choice.rational,
+            thin_prism: choice.thin_prism,
+            tilted: choice.tilted,
+            fix_coefficients: choice.kept,
+            ..Default::default()
+        }
+    });
     let camera = RigCamera::Perspective {
         image_size,
         options,
     };
-    Ok((camera, if rational { 8 } else { 5 }))
+    Ok((camera, choice.map_or(5, Choice::count)))
 }
 
 fn rig_to_py<'py>(
