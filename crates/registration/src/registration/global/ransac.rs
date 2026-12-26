@@ -8,7 +8,7 @@
 
 use cv_core::point_cloud::PointCloud;
 use cv_core::{Error, Result};
-use nalgebra::{Matrix4, Point3, Vector3};
+use nalgebra::{Matrix4, Point3};
 use rayon::prelude::*;
 use std::collections::HashSet;
 
@@ -445,18 +445,7 @@ fn match_features(
     target: &[FPFHFeature],
     mutual: bool,
 ) -> Vec<(usize, usize)> {
-    // Exact nearest neighbour in FPFH space; a tie names the lower index.
-    let nearest = |features: &[FPFHFeature], queries: &[Option<&FPFHFeature>]| {
-        let tree = FpfhNn::build(features);
-        queries
-            .par_iter()
-            .map(|query| {
-                let (index, distance) = tree.nearest(&(*query)?.histogram);
-                (distance < f32::MAX).then_some(index)
-            })
-            .collect::<Vec<Option<usize>>>()
-    };
-    let to_target = nearest(target, &source.iter().map(Some).collect::<Vec<_>>());
+    let to_target = nearest_features(target, &source.iter().map(Some).collect::<Vec<_>>());
     let all: Vec<(usize, usize)> = to_target
         .iter()
         .enumerate()
@@ -465,12 +454,22 @@ fn match_features(
     if !mutual {
         return all;
     }
+    mutual_matches(all, source, target)
+}
+
+/// The pairs of `all` where the source feature is also the nearest one of the
+/// target feature, or all of them if fewer than a tenth are.
+fn mutual_matches(
+    all: Vec<(usize, usize)>,
+    source: &[FPFHFeature],
+    target: &[FPFHFeature],
+) -> Vec<(usize, usize)> {
     // Only a target feature that was matched can be matched mutually.
     let mut asked = vec![None; target.len()];
     for &(_, t) in &all {
         asked[t] = Some(&target[t]);
     }
-    let to_source = nearest(source, &asked);
+    let to_source = nearest_features(source, &asked);
     let both: Vec<_> = all
         .iter()
         .copied()
@@ -481,6 +480,21 @@ fn match_features(
     } else {
         both
     }
+}
+
+/// Exact nearest neighbour of each query in FPFH space; a tie names the lower index.
+fn nearest_features(
+    features: &[FPFHFeature],
+    queries: &[Option<&FPFHFeature>],
+) -> Vec<Option<usize>> {
+    let tree = FpfhNn::build(features);
+    queries
+        .par_iter()
+        .map(|query| {
+            let (index, distance) = tree.nearest(&(*query)?.histogram);
+            (distance < f32::MAX).then_some(index)
+        })
+        .collect()
 }
 
 /// `count` different numbers below `len`, chosen by the seed and the number of
@@ -634,17 +648,30 @@ impl Score {
     }
 }
 
-/// Fast Global Registration (FGR) using graduated non-convexity.
+/// Fast global registration of features: Zhou, Park & Koltun, ECCV 2016.
 ///
-/// Implements Zhou, Park & Koltun (ECCV 2016):
-/// 1. Find feature correspondences via nearest-neighbour in FPFH space.
-/// 2. Graduated optimisation with a scaled Geman-McClure kernel:
-///    - Start with a large `mu` (convex surrogate of the robust cost).
-///    - At each iteration compute line-process weights
-///      `l_ij = mu / (mu + r_ij^2)` and solve a weighted least-squares
-///      rigid transform via SVD.
-///    - Shrink `mu` by a factor (div_factor) each outer iteration,
-///      gradually sharpening outlier rejection.
+/// Much quicker than [`registration_ransac`], but it needs a larger share of right
+/// matches. Refine the result with ICP.
+///
+/// 1. Match every source feature with the nearest target feature, and keep the
+///    matches that are unambiguous and hold in both directions.
+/// 2. Draw triples of matches and keep those with edges of the same length in both
+///    clouds (the tuple test).
+/// 3. Minimise the scaled Geman-McClure cost `sum mu r^2 / (mu + r^2)` of the
+///    matches left. Each iteration weights a match by `(mu / (mu + r^2))^2`, fits
+///    the rigid motion in closed form and shrinks `mu`: from the largest
+///    residual, where all matches count, to the square of
+///    `maximum_correspondence_distance`.
+/// 4. Fit the motion again to all matches that agree with it.
+///
+/// A result is not a success by itself: check its `fitness`, as for
+/// [`registration_ransac`]. Equal input gives equal results.
+///
+/// # Errors
+///
+/// `InvalidInput` for a distance that is not positive or a feature count that
+/// differs from the point count, `RuntimeError` when fewer than 3 matches are left
+/// after a step or when they lie on a line.
 pub fn registration_fgr_based_on_feature_matching(
     source: &PointCloud,
     target: &PointCloud,
@@ -652,221 +679,153 @@ pub fn registration_fgr_based_on_feature_matching(
     target_features: &[FPFHFeature],
     option: FastGlobalRegistrationOption,
 ) -> Result<GlobalRegistrationResult> {
-    // --- 1. Feature matching: parallel nearest neighbour in feature space ---
-    // Nearest neighbour with a Lowe ratio test.
-    //
-    // Without the ratio, a target set whose histograms are all alike - which is
-    // what an un-trained or low-information FPFH set looks like - gives every
-    // source point the same nearest target, so the whole set collapses to
-    // `(i, 0)`. That is not a weak correspondence set, it is a physically
-    // impossible one, and it went straight into the graduated solver, which
-    // returned `Ok` with a transform derived from it. The sibling RANSAC entry
-    // point in this file already validates; this one did not.
-    let ratio = (option.tuple_scale.clamp(0.0, 1.0)) as f32;
+    let distance = option.maximum_correspondence_distance as f32;
+    if !(distance > 0.0 && distance.is_finite()) {
+        return Err(Error::InvalidInput(format!(
+            "FGR: the maximum correspondence distance must be positive, got {}",
+            option.maximum_correspondence_distance
+        )));
+    }
+    if source_features.len() != source.points.len() || target_features.len() != target.points.len()
+    {
+        return Err(Error::InvalidInput(format!(
+            "FGR: {} and {} features for {} and {} points",
+            source_features.len(),
+            target_features.len(),
+            source.points.len(),
+            target.points.len()
+        )));
+    }
+    let too_few = |why: &str| Err(Error::RuntimeError(format!("FGR: {why}")));
+
+    // Without the ratio test, a target whose histograms are all alike gives every
+    // source point the same nearest target.
+    let ratio = option.tuple_scale.clamp(0.0, 1.0) as f32;
     let target_nn = FpfhNn::build(target_features);
-    let correspondences: Vec<(usize, usize)> = source_features
+    let finite = |p: &Point3<f32>| p.coords.iter().all(|v| v.is_finite());
+    let matches: Vec<(usize, usize)> = source_features
         .par_iter()
         .enumerate()
-        .filter_map(|(i, sf)| {
-            let (idx, best, second) = target_nn.nearest_two(&sf.histogram)?;
-            // No second candidate, or the best is not clearly better than the
-            // runner-up: the match is ambiguous and is dropped rather than
-            // guessed. `second` is `f32::MAX` when the target has a single
-            // finite histogram, which is finite, so the test still runs.
-            if second.is_finite() && (best > ratio * second || best == second) {
-                return None;
-            }
-            Some((i, idx))
+        .filter_map(|(s, feature)| {
+            let (t, best, second) = target_nn.nearest_two(&feature.histogram)?;
+            // `second` is `f32::MAX` when the target has a single finite histogram.
+            let clear = best <= ratio * second && best != second;
+            (clear && finite(&source.points[s]) && finite(&target.points[t])).then_some((s, t))
         })
         .collect();
-
-    if correspondences.len() < 3 {
-        return Err(Error::RuntimeError(
-            "Insufficient feature correspondences for FGR: the matches are ambiguous, \
-             which usually means the FPFH features are not discriminative"
-                .to_string(),
-        ));
+    let matches = mutual_matches(matches, source_features, target_features);
+    if matches.len() < 3 {
+        return too_few(
+            "insufficient feature correspondences: the matches are ambiguous, which usually \
+             means the FPFH features are not discriminative",
+        );
     }
 
-    // Limit to top correspondences by feature distance to keep it tractable
-    let max_corr = option.maximum_tuple_count.min(correspondences.len());
-    // Re-sort by feature distance to trim
-    let mut scored: Vec<(usize, usize, f32)> = correspondences
-        .iter()
-        .map(|&(si, ti)| {
-            let dist: f32 = source_features[si]
-                .histogram
-                .iter()
-                .zip(target_features[ti].histogram.iter())
-                .map(|(a, b)| (a - b).powi(2))
-                .sum::<f32>()
-                .sqrt();
-            (si, ti, dist)
-        })
-        .collect();
-    scored.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(max_corr);
-
-    let corr_pairs: Vec<(usize, usize)> = scored.iter().map(|&(s, t, _)| (s, t)).collect();
-
-    // --- 2. Graduated optimisation ---
-    let mut transformation = Matrix4::<f32>::identity();
-    let div_factor = 1.4_f64; // mu shrink factor per outer iteration
-    let max_corr_dist = option.maximum_correspondence_distance;
-
-    // Initialise mu: start large so the surrogate is nearly convex.
-    // Use the max pairwise distance squared as the initial scale.
-    let mut mu: f64 = {
-        let mut max_sq: f64 = 0.0;
-        for &(si, ti) in &corr_pairs {
-            let sp = source.points[si];
-            let tp = target.points[ti];
-            let d = ((sp.x - tp.x).powi(2) + (sp.y - tp.y).powi(2) + (sp.z - tp.z).powi(2)) as f64;
-            if d > max_sq {
-                max_sq = d;
-            }
-        }
-        max_sq.max(1.0)
+    // Not the matches with the closest features: on dense clouds these all lie on
+    // the planes, where features are alike. The closest 1000 of 8 scans of a room
+    // with 12000 points gave poses up to 176 degrees off.
+    let used = tuple_test(source, target, &matches, option.maximum_tuple_count.max(3));
+    if used.len() < 3 {
+        return too_few("no three matches keep the distances between their points");
+    }
+    let Some(pose) = graduated_fit(source, target, &used, distance, option.iteration_number) else {
+        return too_few("the matches lie on a line");
     };
-
-    let outer_iterations = option.iteration_number;
-
-    for _outer in 0..outer_iterations {
-        // Compute residuals and line-process weights
-        let mut weighted_correspondences: Vec<(usize, usize, f32)> = Vec::new();
-
-        for &(si, ti) in &corr_pairs {
-            let sp = transformation.transform_point(&source.points[si]);
-            let tp = target.points[ti];
-            let r_sq =
-                ((sp.x - tp.x).powi(2) + (sp.y - tp.y).powi(2) + (sp.z - tp.z).powi(2)) as f64;
-
-            // Line process weight: l_ij = mu / (mu + r_ij^2)
-            let weight = (mu / (mu + r_sq)) as f32;
-
-            if weight > 1e-4 {
-                weighted_correspondences.push((si, ti, weight));
-            }
-        }
-
-        if weighted_correspondences.len() < 3 {
-            break;
-        }
-
-        // Solve weighted least squares for the rigid transform
-        if let Some(new_transform) = compute_weighted_transformation(
-            source,
-            target,
-            &weighted_correspondences,
-            &transformation,
-        ) {
-            transformation = new_transform;
-        }
-
-        // Shrink mu
-        mu /= div_factor;
-
-        // Early exit if mu is tiny
-        if mu < max_corr_dist * max_corr_dist * 1e-6 {
-            break;
-        }
-    }
-
-    // --- 3. Evaluate final result ---
-    let (fitness, rmse) =
-        evaluate_registration(source, target, &transformation, max_corr_dist as f32);
-
-    // Collect inlier correspondences
-    let inlier_correspondences: Vec<(usize, usize)> = corr_pairs
-        .iter()
-        .filter(|&&(si, ti)| {
-            let sp = transformation.transform_point(&source.points[si]);
-            let tp = target.points[ti];
-            (sp - tp).norm() < max_corr_dist as f32
-        })
-        .copied()
-        .collect();
-
+    let Hypothesis { pose, agree } =
+        Hypothesis::refined(source, target, &matches, pose.cast(), distance);
+    let (fitness, inlier_rmse) = evaluate_registration(source, target, &pose, distance);
     Ok(GlobalRegistrationResult {
-        transformation,
+        transformation: pose,
         fitness,
-        inlier_rmse: rmse,
-        correspondences: inlier_correspondences,
+        inlier_rmse,
+        correspondences: agree,
     })
 }
 
-/// Compute a rigid transform from weighted correspondences via SVD.
-///
-/// Each correspondence `(src_idx, tgt_idx, weight)` contributes to the
-/// covariance matrix with the given weight. The source points are first
-/// transformed by `current_transform` so that incremental updates work.
-fn compute_weighted_transformation(
+/// The edges of a triple of right matches differ by less than this factor
+/// between the clouds. The value of Zhou et al. and Open3D.
+const TUPLE_EDGE_RATIO: f32 = 0.95;
+/// Triples drawn for each match, as in Open3D.
+const TUPLE_TRIALS: usize = 100;
+
+/// At most `limit` matches, each from a random triple that forms nearly congruent
+/// triangles in the two clouds. In the order of `matches`.
+fn tuple_test(
     source: &PointCloud,
     target: &PointCloud,
-    correspondences: &[(usize, usize, f32)],
-    current_transform: &Matrix4<f32>,
-) -> Option<Matrix4<f32>> {
-    if correspondences.len() < 3 {
-        return None;
+    matches: &[(usize, usize)],
+    limit: usize,
+) -> Vec<(usize, usize)> {
+    let congruent = |triple: &[usize]| {
+        (0..3).all(|i| {
+            let ((s, t), (other_s, other_t)) = (matches[triple[i]], matches[triple[(i + 1) % 3]]);
+            let a = (source.points[s] - source.points[other_s]).norm();
+            let b = (target.points[t] - target.points[other_t]).norm();
+            a > TUPLE_EDGE_RATIO * b && b > TUPLE_EDGE_RATIO * a
+        })
+    };
+    let mut passed = vec![false; matches.len()];
+    let mut count = 0;
+    for trial in 0..TUPLE_TRIALS * matches.len() {
+        let triple = draw(0, trial, matches.len(), 3);
+        if !congruent(&triple) {
+            continue;
+        }
+        let new = triple.iter().filter(|&&m| !passed[m]).count();
+        if count + new > limit {
+            break;
+        }
+        count += new;
+        for m in triple {
+            passed[m] = true;
+        }
     }
-
-    let mut total_weight: f32 = 0.0;
-    let mut source_centroid = Vector3::<f32>::zeros();
-    let mut target_centroid = Vector3::<f32>::zeros();
-
-    for &(src_idx, tgt_idx, w) in correspondences {
-        let sp = current_transform
-            .transform_point(&source.points[src_idx])
-            .coords;
-        let tp = target.points[tgt_idx].coords;
-        source_centroid += sp * w;
-        target_centroid += tp * w;
-        total_weight += w;
-    }
-
-    if total_weight < 1e-6 {
-        return None;
-    }
-
-    source_centroid /= total_weight;
-    target_centroid /= total_weight;
-
-    // Weighted covariance
-    let mut covariance = nalgebra::Matrix3::<f32>::zeros();
-    for &(src_idx, tgt_idx, w) in correspondences {
-        let sp = current_transform
-            .transform_point(&source.points[src_idx])
-            .coords
-            - source_centroid;
-        let tp = target.points[tgt_idx].coords - target_centroid;
-        covariance += (tp * sp.transpose()) * w;
-    }
-
-    // SVD to find rotation
-    let svd = covariance.svd(true, true);
-    let u = svd.u?;
-    let vt = svd.v_t?;
-
-    let mut rotation = u * vt;
-    if rotation.determinant() < 0.0 {
-        let mut u_corrected = u;
-        u_corrected.set_column(2, &(u.column(2) * -1.0));
-        rotation = u_corrected * vt;
-    }
-
-    let translation = target_centroid - rotation * source_centroid;
-
-    // Build the full 4x4 transformation.
-    // Since source points were already transformed by `current_transform`, the
-    // returned matrix maps the *original* source directly to the target frame.
-    let mut delta = Matrix4::identity();
-    delta.fixed_view_mut::<3, 3>(0, 0).copy_from(&rotation);
-    delta.fixed_view_mut::<3, 1>(0, 3).copy_from(&translation);
-
-    Some(delta * current_transform)
+    let passed = matches.iter().zip(passed).filter(|(_, passed)| *passed);
+    passed.map(|(&pair, _)| pair).collect()
 }
 
-/// Options for Fast Global Registration
+/// Graduated non-convexity on the matches, step 3 of
+/// [`registration_fgr_based_on_feature_matching`]. `None` if they lie on a line.
+fn graduated_fit(
+    source: &PointCloud,
+    target: &PointCloud,
+    matches: &[(usize, usize)],
+    distance: f32,
+    iterations: usize,
+) -> Option<Matrix4<f64>> {
+    /// `mu` is divided by this in each iteration.
+    const SHRINK: f64 = 1.4;
+    let pairs = || {
+        matches
+            .iter()
+            .map(|&(s, t)| (source.points[s], target.points[t]))
+    };
+    let residuals = |pose: &Matrix4<f64>| -> Vec<f64> {
+        pairs()
+            .map(|(s, t)| (pose.transform_point(&s.cast()) - t.cast::<f64>()).norm_squared())
+            .collect()
+    };
+    let mut pose = fit_rigid(pairs().map(|(s, t)| (s, t, 1.0)))?;
+    let mut squared = residuals(&pose);
+    // Below the noise of the points nothing is gained by shrinking on.
+    let least = f64::from(distance).powi(2);
+    let mut mu = squared.iter().copied().fold(least, f64::max);
+    for _ in 0..iterations {
+        let weights = squared.iter().map(|r| (mu / (mu + r)).powi(2));
+        let Some(next) = fit_rigid(pairs().zip(weights).map(|((s, t), w)| (s, t, w))) else {
+            break;
+        };
+        let settled = mu == least && next == pose;
+        pose = next;
+        if settled {
+            break;
+        }
+        squared = residuals(&pose);
+        mu = (mu / SHRINK).max(least);
+    }
+    Some(pose)
+}
+
 /// Options for fast global registration.
 ///
 /// Every field here is read. `maximum_iterations` used to sit alongside
@@ -874,12 +833,14 @@ fn compute_weighted_transformation(
 /// whatsoever; it is gone rather than left looking like supported configuration.
 #[derive(Debug, Clone)]
 pub struct FastGlobalRegistrationOption {
-    /// Correspondences further apart than this are discarded.
+    /// Points closer than this match, in the units of the clouds. The robust
+    /// kernel is not sharpened below it.
     pub maximum_correspondence_distance: f64,
-    /// Outer iterations of the graduated optimisation, which sharpens the robust
-    /// kernel by shrinking `mu`. This is the loop bound.
+    /// The most iterations of the graduated optimisation. Fewer than about 30 may
+    /// end it before wrong matches lost their weight.
     pub iteration_number: usize,
-    /// Upper bound on how many correspondences the solver considers.
+    /// Upper bound on how many correspondences the solver considers, taken at
+    /// random from those that pass the tuple test. Fewer than 3 count as 3.
     pub maximum_tuple_count: usize,
     /// Lowe ratio threshold on the feature match: a match is kept only when the
     /// best distance is clearly better than the runner-up. Without it, a target
@@ -910,7 +871,7 @@ mod fgr_rejects_degenerate_matching {
     fn cloud(n: usize) -> PointCloud {
         PointCloud {
             points: (0..n)
-                .map(|i| nalgebra::Point3::new(i as f32, 0.0, 0.0))
+                .map(|i| nalgebra::Point3::new(i as f32, (i * i % 5) as f32, (i % 3) as f32))
                 .collect(),
             colors: None,
             normals: None,
@@ -963,7 +924,9 @@ mod fgr_rejects_degenerate_matching {
             &target_features,
             FastGlobalRegistrationOption::default(),
         );
-        assert!(r.is_ok(), "distinct features should register: {r:?}");
+        let r = r.expect("distinct features should register");
+        assert_eq!((r.fitness, r.correspondences.len()), (1.0, n));
+        assert!((r.transformation - Matrix4::identity()).norm() < 1e-5);
     }
 }
 

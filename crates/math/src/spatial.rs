@@ -143,10 +143,8 @@ pub fn pdist(x: &[Vec<f64>], metric: DistanceMetric) -> Vec<f64> {
 /// Internal KD-tree node.
 #[derive(Debug)]
 enum KDNode {
-    Leaf {
-        indices: Vec<usize>,
-        points: Vec<Vec<f64>>,
-    },
+    /// The points at these positions of `KDTree::indices`.
+    Leaf(std::ops::Range<usize>),
     Internal {
         split_dim: usize,
         split_val: f64,
@@ -157,13 +155,17 @@ enum KDNode {
 
 /// KD-tree for efficient nearest-neighbor and radius queries.
 ///
-/// Supports arbitrary dimensionality. Built using the median-split strategy
-/// with a leaf size of 16 for efficiency.
+/// Supports arbitrary dimensionality. Each node splits its points at the median
+/// of the axis along which they spread most, down to leaves of 16 points, so that
+/// flat and thin clouds are searched as quickly as others.
 #[derive(Debug)]
 pub struct KDTree {
     nodes: Vec<KDNode>,
     dimension: usize,
-    points: Vec<Vec<f64>>,
+    /// The finite points, leaf after leaf, as indices into the input.
+    indices: Vec<usize>,
+    /// Their coordinates, `dimension` for each.
+    coords: Vec<f64>,
 }
 
 const LEAF_SIZE: usize = 16;
@@ -231,74 +233,35 @@ impl KDTree {
         // median sort: the sort panicked ("does not correctly implement a total
         // order") or left the halves unordered, and queries then missed finite
         // neighbours.
-        let indices: Vec<usize> = (0..points.len())
+        let mut indices: Vec<usize> = (0..points.len())
             .filter(|&i| is_finite_point(&points[i]))
             .collect();
-        let mut tree = KDTree {
-            nodes: Vec::new(),
+        let mut nodes = Vec::new();
+        let all = 0..indices.len();
+        build_node(points, dimension, &mut indices, all, &mut nodes);
+        let coords = indices
+            .iter()
+            .flat_map(|&i| points[i].iter().copied())
+            .collect();
+        Ok(KDTree {
+            nodes,
             dimension,
-            points: points.to_vec(),
-        };
-
-        tree.build_node(&indices, 0);
-        Ok(tree)
+            indices,
+            coords,
+        })
     }
 
-    /// Recursively build a subtree and return its node index.
-    fn build_node(&mut self, indices: &[usize], depth: usize) -> usize {
-        let node_idx = self.nodes.len();
-
-        if indices.len() <= LEAF_SIZE {
-            self.nodes.push(KDNode::Leaf {
-                indices: indices.to_vec(),
-                points: indices.iter().map(|&i| self.points[i].clone()).collect(),
-            });
-            return node_idx;
-        }
-
-        let split_dim = depth % self.dimension;
-
-        // Find median along split_dim
-        let mut sorted_indices: Vec<usize> = indices.to_vec();
-        sorted_indices.sort_by(|&a, &b| {
-            self.points[a][split_dim]
-                .partial_cmp(&self.points[b][split_dim])
-                .unwrap_or(Ordering::Equal)
-        });
-
-        let mid = sorted_indices.len() / 2;
-        let split_val = self.points[sorted_indices[mid]][split_dim];
-
-        let left_indices = &sorted_indices[..mid];
-        let right_indices = &sorted_indices[mid..];
-
-        // Reserve slot for this node
-        self.nodes.push(KDNode::Internal {
-            split_dim,
-            split_val,
-            left: 0,
-            right: 0,
-        });
-
-        let left_idx = self.build_node(left_indices, depth + 1);
-        let right_idx = self.build_node(right_indices, depth + 1);
-
-        if let KDNode::Internal {
-            ref mut left,
-            ref mut right,
-            ..
-        } = self.nodes[node_idx]
-        {
-            *left = left_idx;
-            *right = right_idx;
-        }
-
-        node_idx
+    /// Index and coordinates of the points at `range` of the tree's order.
+    fn points_at(&self, range: &std::ops::Range<usize>) -> impl Iterator<Item = (usize, &[f64])> {
+        let coords = &self.coords[range.start * self.dimension..range.end * self.dimension];
+        let indices = self.indices[range.clone()].iter().copied();
+        indices.zip(coords.chunks_exact(self.dimension))
     }
 
     /// Find the `k` nearest neighbors of `point`.
     ///
-    /// Returns `(index, distance)` pairs sorted by ascending distance.
+    /// Returns `(index, distance)` pairs sorted by ascending distance, and by
+    /// index where distances are equal.
     pub fn query(&self, point: &[f64], k: usize) -> Vec<(usize, f64)> {
         assert_eq!(
             point.len(),
@@ -313,7 +276,7 @@ impl KDTree {
         self.knn_search(0, point, k, &mut heap);
 
         let mut result: Vec<(usize, f64)> = heap.into_iter().map(|h| (h.index, h.dist)).collect();
-        result.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+        result.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
         result
     }
 
@@ -324,9 +287,11 @@ impl KDTree {
         k: usize,
         heap: &mut BinaryHeap<HeapItem>,
     ) {
+        #[cfg(test)]
+        tests::VISITED.with(|count| count.set(count.get() + 1));
         match &self.nodes[node_idx] {
-            KDNode::Leaf { indices, points } => {
-                for (i, pt) in indices.iter().zip(points.iter()) {
+            KDNode::Leaf(range) => {
+                for (index, pt) in self.points_at(range) {
                     let d = euclidean_dist(point, pt);
                     // Non-finite distances are not neighbors. Inserting one
                     // makes `HeapItem::cmp` report `Equal` against every
@@ -337,12 +302,12 @@ impl KDTree {
                         continue;
                     }
                     if heap.len() < k {
-                        heap.push(HeapItem { dist: d, index: *i });
+                        heap.push(HeapItem { dist: d, index });
                     } else if let Some(top) = heap.peek()
                         && d < top.dist
                     {
                         heap.pop();
-                        heap.push(HeapItem { dist: d, index: *i });
+                        heap.push(HeapItem { dist: d, index });
                     }
                 }
             }
@@ -388,10 +353,10 @@ impl KDTree {
 
     fn ball_search(&self, node_idx: usize, point: &[f64], radius: f64, result: &mut Vec<usize>) {
         match &self.nodes[node_idx] {
-            KDNode::Leaf { indices, points } => {
-                for (i, pt) in indices.iter().zip(points.iter()) {
+            KDNode::Leaf(range) => {
+                for (index, pt) in self.points_at(range) {
                     if euclidean_dist(point, pt) <= radius {
-                        result.push(*i);
+                        result.push(index);
                     }
                 }
             }
@@ -424,11 +389,8 @@ impl KDTree {
     /// tree for neighbors within `radius`.
     pub fn query_pairs(&self, radius: f64) -> Vec<(usize, usize)> {
         let mut pairs = Vec::new();
-        for i in 0..self.points.len() {
-            if !is_finite_point(&self.points[i]) {
-                continue;
-            }
-            let neighbors = self.query_ball(&self.points[i], radius);
+        for (i, point) in self.points_at(&(0..self.indices.len())) {
+            let neighbors = self.query_ball(point, radius);
             for j in neighbors {
                 if j > i {
                     pairs.push((i, j));
@@ -439,6 +401,61 @@ impl KDTree {
         pairs.dedup();
         pairs
     }
+}
+
+/// Build the subtree of the points at `range` of `order`, bringing them into the
+/// order of the leaves, and return its node index.
+///
+/// Taking the axes in turn wasted a level on every axis along which the points do
+/// not spread: on a line two levels of three put equal coordinates on both
+/// sides, and a query had to search both.
+fn build_node(
+    points: &[Vec<f64>],
+    dimension: usize,
+    order: &mut [usize],
+    range: std::ops::Range<usize>,
+    nodes: &mut Vec<KDNode>,
+) -> usize {
+    let node_idx = nodes.len();
+    let part = &mut order[range.clone()];
+    if part.len() <= LEAF_SIZE {
+        part.sort_unstable();
+        nodes.push(KDNode::Leaf(range));
+        return node_idx;
+    }
+
+    let mut low = points[part[0]].clone();
+    let mut high = low.clone();
+    for &i in part.iter() {
+        for ((low, high), &v) in low.iter_mut().zip(&mut high).zip(&points[i]) {
+            *low = low.min(v);
+            *high = high.max(v);
+        }
+    }
+    let extent = |&axis: &usize| high[axis] - low[axis];
+    let split_dim = (0..dimension)
+        .rev() // The first axis wins a tie.
+        .max_by(|a, b| extent(a).total_cmp(&extent(b)))
+        .unwrap_or(0);
+
+    let half = part.len() / 2;
+    let (_, &mut median, _) = part.select_nth_unstable_by(half, |&a, &b| {
+        points[a][split_dim]
+            .total_cmp(&points[b][split_dim])
+            .then(a.cmp(&b))
+    });
+    // Reserve the slot: the children come after it.
+    nodes.push(KDNode::Leaf(0..0));
+    let mid = range.start + half;
+    let left = build_node(points, dimension, order, range.start..mid, nodes);
+    let right = build_node(points, dimension, order, mid..range.end, nodes);
+    nodes[node_idx] = KDNode::Internal {
+        split_dim,
+        split_val: points[median][split_dim],
+        left,
+        right,
+    };
+    node_idx
 }
 
 /// True when every coordinate is finite.
@@ -462,6 +479,54 @@ fn euclidean_dist(a: &[f64], b: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Nodes looked at by the k-NN searches of this thread.
+        pub(super) static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Mean number of nodes a search for 20 neighbours visits, over 100 of the
+    /// points, and a check of the distances against a scan of all points.
+    fn nodes_per_query(points: &[Vec<f64>]) -> f64 {
+        let tree = KDTree::new(points).unwrap();
+        let queries: Vec<_> = points.iter().step_by(points.len() / 100).collect();
+        VISITED.with(|count| count.set(0));
+        let found: Vec<_> = queries.iter().map(|q| tree.query(q, 20)).collect();
+        let visited = VISITED.with(|count| count.get()) as f64 / queries.len() as f64;
+        for (query, found) in queries.iter().zip(found) {
+            let mut all: Vec<f64> = points.iter().map(|p| euclidean_dist(query, p)).collect();
+            all.sort_by(f64::total_cmp);
+            let found: Vec<f64> = found.iter().map(|f| f.1).collect();
+            assert_eq!(found, all[..20]);
+        }
+        visited
+    }
+
+    /// Taking the axes in turn visited 400 nodes on the line and 90 on the floor.
+    #[test]
+    fn flat_and_thin_clouds_are_searched_as_quickly_as_others() {
+        // Weyl sequences: evenly spread, without a lattice along the axes.
+        let steps = [
+            0.819_172_513_396_164_4,
+            0.671_043_606_703_789,
+            0.549_700_477_901_97,
+        ];
+        let cloud = |size: [f64; 3]| -> Vec<Vec<f64>> {
+            (1..=20_000)
+                .map(|i| {
+                    (0..3)
+                        .map(|k| (i as f64 * steps[k]).fract() * size[k])
+                        .collect()
+                })
+                .collect()
+        };
+        for size in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            let line = nodes_per_query(&cloud(size));
+            assert!(line < 40.0, "{line} nodes on a line of extent {size:?}");
+        }
+        let floor = nodes_per_query(&cloud([1.0, 1.0, 0.0]));
+        assert!(floor < 60.0, "{floor} nodes on a floor");
+    }
 
     fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
         (a - b).abs() < eps

@@ -85,6 +85,33 @@ fn bounding_sphere_equals_brute_force() {
     }
 }
 
+/// One point and a small triangle opposite to it. The four points hold the
+/// sphere, but were taken for coplanar when the triangle was smaller than about
+/// 1e-4, and the result had twice the radius.
+#[test]
+fn bounding_sphere_of_a_thin_rod() {
+    for size in [1e-2f32, 1e-3, 2e-4, 1e-4, 5e-5, 1e-5, 2e-6, 1e-6] {
+        let corner = |k: f32| {
+            let (sin, cos) = (k * std::f32::consts::TAU / 3.0).sin_cos();
+            Point3::new(1.0, size * cos, size * sin)
+        };
+        let points = [Point3::origin(), corner(0.0), corner(1.0), corner(2.0)];
+        for turn in 0..4 {
+            let mut points = points.to_vec();
+            points.rotate_left(turn);
+            let (center, radius) = bounding_sphere(&PointCloud::new(points)).unwrap();
+            // The circle around the triangle lies on the sphere, and so does the
+            // origin: (1 - r)^2 + size^2 = r^2.
+            let want = 0.5 * (1.0 + f64::from(size).powi(2));
+            assert!(
+                (f64::from(radius) - want).abs() < 2e-7,
+                "triangle of {size}, first point {turn}: radius {radius}"
+            );
+            assert!((center - Point3::new(want as f32, 0.0, 0.0)).norm() < 2e-4);
+        }
+    }
+}
+
 #[test]
 fn degenerate_clouds() {
     let nan = Point3::new(f32::NAN, 0.0, 0.0);

@@ -52,7 +52,10 @@ fn cameras(distance: f32) -> Vec<Camera> {
         let right = Vector3::y().cross(&forward).normalize();
         let axes = Matrix3::from_columns(&[right, forward.cross(&right), forward]);
         let pose = cv_core::Pose::new(axes.cast(), center.cast());
-        Camera::new(Point3::origin(), UPRIGHT, 110.0, 96, 96).with_pose(&pose)
+        // The default range for a distance of 3.
+        Camera::new(Point3::origin(), UPRIGHT, 110.0, 96, 96)
+            .with_pose(&pose)
+            .with_depth_range(distance / 300.0, distance / 0.03)
     };
     corners.into_iter().map(look).collect()
 }
