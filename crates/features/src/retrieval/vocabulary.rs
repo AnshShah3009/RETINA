@@ -20,9 +20,16 @@ use rayon::prelude::*;
 ///   nearest integer.
 ///
 /// A cluster that loses all of its members keeps its previous centroid.
+///
+/// [`Vocabulary::train`] clusters all descriptors at once and compares each new
+/// one with every word. [`Vocabulary::train_tree`] makes a tree of small
+/// clusterings instead, whose cost grows with the logarithm of the number of
+/// words. Both kinds work wherever a vocabulary is asked for.
 #[derive(Debug, Clone)]
 pub struct Vocabulary {
     centroids: Vec<Vec<u8>>,
+    /// The way to the words, if they are the leaves of a tree.
+    tree: Option<Tree>,
     dim: usize,
     kind: DescriptorKind,
     df: Vec<u32>,
@@ -47,40 +54,91 @@ impl Vocabulary {
         let descs: Vec<&[u8]> = descriptors.iter().map(|d| d.as_ref()).collect();
         let n = descs.len();
         if n == 0 || k == 0 {
-            return Self {
-                centroids: Vec::new(),
-                dim: 0,
-                kind: DescriptorKind::Binary,
-                df: Vec::new(),
-                n_train: 0,
-            };
+            return Self::empty();
         }
-        let dim = descs[0].len();
-        let kind = DescriptorKind::from_len(dim);
         let mut rng = StdRng::seed_from_u64(seed);
-        let mut centroids = kmeans_plus_plus_init(kind, &descs, k, &mut rng);
+        let centroids = cluster(&descs, k, iterations, &mut rng);
+        Self::with_words(centroids, None, &descs)
+    }
 
-        for _ in 0..iterations {
-            let words = assign(kind, &centroids, &descs);
-            match kind {
-                DescriptorKind::Binary => update_medians(&mut centroids, dim, &descs, &words),
-                DescriptorKind::Float => update_means(&mut centroids, dim, &descs, &words),
-            }
+    /// Train a vocabulary of up to `branching^levels` words as a tree, after
+    /// Nistér and Stewénius (2006): the descriptors are clustered into
+    /// `branching` parts, each part again, and so on `levels` times. The words are
+    /// the leaves, numbered from left to right.
+    ///
+    /// A new descriptor walks down the tree and so is compared with about
+    /// `branching * levels` centroids instead of all words. The word it ends at
+    /// is a near one, not always the nearest. A tree pays from some thousand words
+    /// on. More branches and fewer levels give better words: 32 branches and 3
+    /// levels find about as many images again as 4000 words without a tree, and
+    /// describe an image over twenty times as fast; 10 branches and 4 levels find
+    /// fewer.
+    ///
+    /// The other arguments are those of [`Vocabulary::train`]. A part of equal
+    /// descriptors is not split, so there may be fewer words. Returns an empty
+    /// vocabulary when `descriptors` is empty, `branching < 2` or `levels == 0`.
+    ///
+    /// ```
+    /// use cv_features::retrieval::Vocabulary;
+    ///
+    /// // Four groups that share two bytes, of four descriptors each.
+    /// let descriptors: Vec<[u8; 12]> = (0..16)
+    ///     .map(|i| {
+    ///         let (group, member) = (i / 4, i % 4);
+    ///         let mut descriptor = [0; 12];
+    ///         descriptor[2 * group..2 * group + 2].fill(0xff);
+    ///         descriptor[8 + member] = 0xff;
+    ///         descriptor
+    ///     })
+    ///     .collect();
+    /// let vocabulary = Vocabulary::train_tree(&descriptors, 4, 3, 5, 0);
+    /// assert_eq!(vocabulary.k(), 16);
+    /// let (word, distance) = vocabulary.nearest_word(&descriptors[7]);
+    /// assert_eq!(distance, 0);
+    /// assert_eq!(vocabulary.word(word), Some(&descriptors[7][..]));
+    /// ```
+    pub fn train_tree<D: AsRef<[u8]>>(
+        descriptors: &[D],
+        branching: usize,
+        levels: usize,
+        iterations: usize,
+        seed: u64,
+    ) -> Self {
+        let descs: Vec<&[u8]> = descriptors.iter().map(|d| d.as_ref()).collect();
+        if descs.is_empty() || branching < 2 || levels == 0 {
+            return Self::empty();
         }
+        let (tree, words) = Tree::grow(&descs, branching, levels, iterations, seed);
+        Self::with_words(words, Some(tree), &descs)
+    }
 
-        // Document frequency: how many training descriptors fell into each word.
-        let mut df = vec![0u32; centroids.len()];
-        for w in assign(kind, &centroids, &descs) {
-            df[w as usize] += 1;
-        }
-
+    fn empty() -> Self {
         Self {
-            centroids,
-            dim,
-            kind,
-            df,
-            n_train: n as u32,
+            centroids: Vec::new(),
+            tree: None,
+            dim: 0,
+            kind: DescriptorKind::Binary,
+            df: Vec::new(),
+            n_train: 0,
         }
+    }
+
+    /// Counts how many training descriptors fell into each word. There has to be
+    /// at least one descriptor.
+    fn with_words(centroids: Vec<Vec<u8>>, tree: Option<Tree>, descs: &[&[u8]]) -> Self {
+        let dim = descs[0].len();
+        let mut vocabulary = Self {
+            df: vec![0; centroids.len()],
+            centroids,
+            tree,
+            dim,
+            kind: DescriptorKind::from_len(dim),
+            n_train: descs.len() as u32,
+        };
+        for w in vocabulary.nearest_words(descs) {
+            vocabulary.df[w as usize] += 1;
+        }
+        vocabulary
     }
 
     /// Number of words in the vocabulary.
@@ -105,16 +163,30 @@ impl Vocabulary {
     /// for a binary vocabulary and the *squared* Euclidean distance over the
     /// bytes for a float one; ties resolve to the lowest word id. An empty
     /// vocabulary yields `(0, 0)`, and a descriptor of another length is
-    /// `u32::MAX` away from every word.
+    /// `u32::MAX` away from every word. The word of a tree
+    /// ([`Vocabulary::train_tree`]) is the one the descriptor ends at.
     pub fn nearest_word(&self, descriptor: &[u8]) -> (u32, u32) {
-        nearest(self.kind, &self.centroids, descriptor)
+        match &self.tree {
+            Some(tree) => {
+                let word = tree.word(self.kind, descriptor);
+                let centroid = &self.centroids[word as usize];
+                (word, distance(self.kind, centroid, descriptor))
+            }
+            None => nearest(self.kind, &self.centroids, descriptor),
+        }
     }
 
     /// The closest word to each descriptor, as [`Vocabulary::nearest_word`]
     /// finds it, on several threads.
     pub fn nearest_words<D: AsRef<[u8]>>(&self, descriptors: &[D]) -> Vec<u32> {
         let descriptors: Vec<&[u8]> = descriptors.iter().map(|d| d.as_ref()).collect();
-        assign(self.kind, &self.centroids, &descriptors)
+        match &self.tree {
+            Some(tree) => descriptors
+                .par_iter()
+                .map(|d| tree.word(self.kind, d))
+                .collect(),
+            None => assign(self.kind, &self.centroids, &descriptors),
+        }
     }
 
     /// Inverse document frequency of `word`, derived from training statistics.
@@ -136,6 +208,138 @@ impl Vocabulary {
     pub fn word(&self, word: u32) -> Option<&[u8]> {
         self.centroids.get(word as usize).map(|c| c.as_slice())
     }
+}
+
+/// The nodes of a hierarchical vocabulary, the root first. The children of a node
+/// lie next to each other.
+#[derive(Debug, Clone)]
+struct Tree {
+    nodes: Vec<Node>,
+    /// Parallel to `nodes`. The one of the root is never looked at.
+    centroids: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Node {
+    /// First child and number of children.
+    Inner(usize, usize),
+    /// A word.
+    Leaf(u32),
+}
+
+/// A cluster: its centroid and its members.
+type Cluster<'a> = (Vec<u8>, Vec<&'a [u8]>);
+
+/// A node still to be split, with the training descriptors that reach it.
+type Part<'a> = (usize, Vec<&'a [u8]>);
+
+impl Tree {
+    /// The tree and the centroid of each word.
+    fn grow(
+        descs: &[&[u8]],
+        branching: usize,
+        levels: usize,
+        iterations: usize,
+        seed: u64,
+    ) -> (Self, Vec<Vec<u8>>) {
+        let mut tree = Self {
+            nodes: vec![Node::Leaf(0)],
+            centroids: vec![descs[0].to_vec()],
+        };
+        let mut parts: Vec<Part> = vec![(0, descs.to_vec())];
+        for _ in 0..levels {
+            // The random numbers of a node depend on nothing but its place.
+            let split: Vec<Vec<Cluster>> = parts
+                .par_iter()
+                .map(|(node, members)| {
+                    let mut rng = StdRng::seed_from_u64(seed.wrapping_add(*node as u64));
+                    split(members, branching, iterations, &mut rng)
+                })
+                .collect();
+            let mut next: Vec<Part> = Vec::new();
+            for ((node, _), children) in parts.into_iter().zip(split) {
+                if children.len() < 2 {
+                    continue;
+                }
+                tree.nodes[node] = Node::Inner(tree.nodes.len(), children.len());
+                for (centroid, members) in children {
+                    next.push((tree.nodes.len(), members));
+                    tree.nodes.push(Node::Leaf(0));
+                    tree.centroids.push(centroid);
+                }
+            }
+            parts = next;
+        }
+        let words = tree.number_the_leaves();
+        (tree, words)
+    }
+
+    /// Numbers the leaves from left to right and returns their centroids.
+    fn number_the_leaves(&mut self) -> Vec<Vec<u8>> {
+        let mut words = Vec::new();
+        let mut open = vec![0];
+        while let Some(node) = open.pop() {
+            match &mut self.nodes[node] {
+                Node::Inner(first, count) => open.extend((*first..*first + *count).rev()),
+                Node::Leaf(word) => {
+                    *word = words.len() as u32;
+                    words.push(self.centroids[node].clone());
+                }
+            }
+        }
+        words
+    }
+
+    /// The word `descriptor` ends at.
+    fn word(&self, kind: DescriptorKind, descriptor: &[u8]) -> u32 {
+        let mut node = 0;
+        loop {
+            match self.nodes[node] {
+                Node::Leaf(word) => return word,
+                Node::Inner(first, count) => {
+                    let children = &self.centroids[first..first + count];
+                    node = first + nearest(kind, children, descriptor).0 as usize;
+                }
+            }
+        }
+    }
+}
+
+/// Up to `count` clusters with their members. Clusters without members are left
+/// out.
+fn split<'a>(
+    members: &[&'a [u8]],
+    count: usize,
+    iterations: usize,
+    rng: &mut StdRng,
+) -> Vec<Cluster<'a>> {
+    if members.len() < 2 {
+        return Vec::new();
+    }
+    let centroids = cluster(members, count.min(members.len()), iterations, rng);
+    let kind = DescriptorKind::from_len(members[0].len());
+    let words = assign(kind, &centroids, members);
+    let mut clusters: Vec<_> = centroids.into_iter().map(|c| (c, Vec::new())).collect();
+    for (member, word) in members.iter().zip(words) {
+        clusters[word as usize].1.push(*member);
+    }
+    clusters.retain(|(_, members)| !members.is_empty());
+    clusters
+}
+
+/// `k` centroids of at least one descriptor: k-medians or k-means, by their kind.
+fn cluster(descs: &[&[u8]], k: usize, iterations: usize, rng: &mut StdRng) -> Vec<Vec<u8>> {
+    let dim = descs[0].len();
+    let kind = DescriptorKind::from_len(dim);
+    let mut centroids = kmeans_plus_plus_init(kind, descs, k, rng);
+    for _ in 0..iterations {
+        let words = assign(kind, &centroids, descs);
+        match kind {
+            DescriptorKind::Binary => update_medians(&mut centroids, dim, descs, &words),
+            DescriptorKind::Float => update_means(&mut centroids, dim, descs, &words),
+        }
+    }
+    centroids
 }
 
 /// Distance the vocabulary clusters under: Hamming, or squared Euclidean.
@@ -362,6 +566,76 @@ mod tests {
         let one_by_one: Vec<u32> = descs.iter().map(|d| vocab.nearest_word(d).0).collect();
         assert_eq!(vocab.nearest_words(&descs), one_by_one);
         assert_eq!(vocab.nearest_words::<Vec<u8>>(&[]), Vec::<u32>::new());
+    }
+
+    /// Groups of groups: the first level has to find the four outer ones, the
+    /// second the four in each. The tree then agrees with a search of all words.
+    #[test]
+    fn a_tree_finds_nested_clusters() {
+        let mut rng = seeded(5);
+        for dim in [32usize, 128] {
+            let mut descs = Vec::new();
+            for outer in 0..4usize {
+                for inner in 0..4usize {
+                    // Half the bytes tell the outer group and one in eight the
+                    // inner one.
+                    let mut center = vec![0u8; dim];
+                    center[outer * dim / 8..(outer + 1) * dim / 8].fill(0xff);
+                    center[dim / 2 + inner * dim / 32..][..dim / 32].fill(0xff);
+                    for _ in 0..12 {
+                        descs.push(flip_bits(&mut rng, &center, 2));
+                    }
+                }
+            }
+            let vocab = Vocabulary::train_tree(&descs, 4, 2, 10, 3);
+            assert_eq!((vocab.k(), vocab.dim()), (16, dim));
+            let words = vocab.nearest_words(&descs);
+            let mut first_of_group: Vec<u32> = words.iter().step_by(12).copied().collect();
+            for (group, first) in words.chunks(12).zip(&first_of_group) {
+                assert!(group.iter().all(|w| w == first));
+            }
+            for (d, &word) in descs.iter().zip(&words) {
+                assert_eq!(
+                    vocab.nearest_word(d),
+                    nearest(vocab.kind, &vocab.centroids, d)
+                );
+                assert_eq!(vocab.nearest_word(d).0, word);
+            }
+            // Every word stands for one group of twelve.
+            first_of_group.sort_unstable();
+            assert!(first_of_group.iter().copied().eq(0..16));
+            assert!(vocab.df.iter().all(|&n| n == 12));
+        }
+    }
+
+    #[test]
+    fn a_tree_is_the_same_on_one_thread() {
+        let mut rng = seeded(17);
+        let descs: Vec<Vec<u8>> = (0..400)
+            .map(|_| crate::retrieval::test_support::random_descriptor(&mut rng, 32))
+            .collect();
+        let train = || Vocabulary::train_tree(&descs, 5, 3, 4, 9);
+        let one = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let (a, b) = (train(), one.install(train));
+        assert!(a.k() > 100 && a.k() <= 125);
+        assert_eq!(a.centroids, b.centroids);
+        assert_eq!(a.df, b.df);
+        assert_eq!(a.df.iter().sum::<u32>(), 400);
+    }
+
+    #[test]
+    fn a_tree_of_little_is_sane() {
+        assert_eq!(Vocabulary::train_tree::<Vec<u8>>(&[], 4, 2, 5, 1).k(), 0);
+        assert_eq!(Vocabulary::train_tree(&[[1u8, 2]], 1, 2, 5, 1).k(), 0);
+        assert_eq!(Vocabulary::train_tree(&[[1u8, 2]], 4, 0, 5, 1).k(), 0);
+        // Equal descriptors are one word, whatever is asked for.
+        let vocab = Vocabulary::train_tree(&[[1u8, 2]; 9], 4, 3, 5, 1);
+        assert_eq!(vocab.k(), 1);
+        assert_eq!(vocab.nearest_word(&[1, 3]), (0, 1));
+        assert_eq!(vocab.nearest_word(&[1, 2, 3]), (0, u32::MAX));
     }
 
     #[test]

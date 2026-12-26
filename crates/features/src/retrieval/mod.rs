@@ -5,11 +5,16 @@
 //!
 //! - [`Vocabulary`]: a *vocabulary* (a set of visual words) trained with
 //!   k-medians under the Hamming distance for binary descriptors, or k-means
-//!   under the Euclidean distance for 128-byte SIFT descriptors.
+//!   under the Euclidean distance for 128-byte SIFT descriptors, all at once or
+//!   as a tree for large ones.
 //! - [`BowVector`]: sparse, TF-IDF weighted bag-of-words vectors with L1/L2
 //!   similarity scoring.
 //! - [`BowDatabase`]: an inverted-file image database that answers top-`k`
 //!   similarity queries.
+//! - [`Vlad`], [`mean_pool`], [`gem_pool`]: one vector per image, from binary,
+//!   SIFT or network descriptors.
+//! - [`GlobalIndex`]: the images whose vectors, from the above or from a network
+//!   such as NetVLAD, are the most similar, and mutual nearest images of two sets.
 //! - [`LshIndex`]: a multi-table locality-sensitive hash index for fast
 //!   approximate nearest-neighbour search over binary descriptors.
 //!
@@ -18,15 +23,43 @@
 //! routines accept any descriptor type that coerces to `&[u8]` (a `Vec<u8>`,
 //! `&[u8]`, or `[u8; N]`), e.g. 32-byte ORB descriptors, and never panic on
 //! empty input.
+//!
+//! # Which one to use
+//!
+//! Percent of queries whose most similar image shows the same place (within 0.5 m
+//! and 30 degrees), with 1000 features per image, as the mean over five pairs of
+//! TUM RGB-D recordings. The example `place_recognition` of `cv-localization`
+//! measures it.
+//!
+//! | method | ORB | SIFT |
+//! |---|---|---|
+//! | [`BowDatabase::search`], 4000 words | 89 | 83 |
+//! | [`BowDatabase::search`], 1000 words | 87 | 75 |
+//! | [`BowDatabase::search`], tree of 32 branches and 3 levels | 86 | 83 |
+//! | [`Vlad`], 64 centres | 87 | 80 |
+//! | [`Vlad`], 128 centres | 86 | 83 |
+//! | [`BowDatabase::query`], 4000 words | 86 | 42 |
+//! | [`mean_pool`] | 55 | 42 |
+//!
+//! A bag of words with a [`Vocabulary::train_tree`] describes an image over twenty
+//! times as fast as one with 4000 words in a row. [`Vlad`] needs a small training
+//! only and gives a vector of fixed length, but searching takes longer the more
+//! images there are.
 
 mod bow;
 mod database;
+mod global;
 mod lsh;
+mod vlad;
 mod vocabulary;
 
 pub use bow::BowVector;
 pub use database::BowDatabase;
+pub use global::{
+    DescriptorValue, GlobalIndex, MutualMatch, cosine_similarity, gem_pool, mean_pool,
+};
 pub use lsh::LshIndex;
+pub use vlad::Vlad;
 pub use vocabulary::Vocabulary;
 
 use cv_core::Descriptors;
