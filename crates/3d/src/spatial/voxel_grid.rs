@@ -83,26 +83,23 @@ impl VoxelGrid {
         }
     }
 
+    /// The average of the points in each voxel, ordered by voxel: the map
+    /// itself is in a different order in every run.
     pub fn downsample(&self, points: &[Point3<f32>]) -> Vec<Point3<f32>> {
-        self.grid
-            .values()
-            .filter_map(|voxel| {
-                if voxel.indices.is_empty() {
-                    None
-                } else {
-                    let mut centroid = Point3::origin();
-                    let mut used = 0usize;
-                    for &idx in &voxel.indices {
-                        if let Some(p) = points.get(idx) {
-                            centroid += p.coords;
-                            used += 1;
-                        }
+        let mut voxels: Vec<_> = self.grid.iter().collect();
+        voxels.sort_unstable_by_key(|&(key, _)| *key);
+        voxels
+            .into_iter()
+            .filter_map(|(_, voxel)| {
+                let mut centroid = Point3::origin();
+                let mut used = 0usize;
+                for &idx in &voxel.indices {
+                    if let Some(p) = points.get(idx) {
+                        centroid += p.coords;
+                        used += 1;
                     }
-                    if used == 0 {
-                        return None;
-                    }
-                    Some(centroid / used as f32)
                 }
+                (used > 0).then(|| centroid / used as f32)
             })
             .collect()
     }

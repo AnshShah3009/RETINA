@@ -3,7 +3,7 @@
 //! so the results must be identical.
 
 use cv_core::{CpuTensor, DataType, FeatureMatch, Tensor, TensorShape, storage::Storage};
-use cv_hal::context::{ComputeContext, StereoMatchMethod, StereoMatchParams};
+use cv_hal::context::{ComputeContext, StereoMatchMethod, StereoMatchParams, StereoSgmParams};
 use cv_hal::cpu::CpuBackend;
 use cv_hal::gpu::GpuContext;
 use cv_hal::tensor_ext::{TensorToCpu, TensorToGpu};
@@ -179,8 +179,9 @@ fn stereo_even_blocks_and_empty_ranges_as_on_the_cpu() {
     }
 }
 
-/// No backend has a semi-global matcher. Both used to run block matching for
-/// it, so `SgmMatcher` in cv-calib3d gave a different result with a GPU.
+/// `stereo_match` lacks the parameters of a semi-global matcher. It used to run
+/// block matching instead, so `SgmMatcher` in cv-calib3d gave a different
+/// result with a GPU.
 #[test]
 fn semi_global_matching_is_refused() {
     let image = tensor(vec![1.0; 64], 8, 8, DataType::F32);
@@ -198,4 +199,93 @@ fn semi_global_matching_is_refused() {
     let image = image.to_gpu_ctx(&ctx).unwrap();
     let gpu: cv_hal::Result<cv_hal::GpuTensor<f32>> = ctx.stereo_match(&image, &image, &params);
     assert!(matches!(gpu, Err(cv_hal::Error::NotSupported(_))));
+}
+
+const SGM: StereoSgmParams = StereoSgmParams {
+    min_disparity: 0,
+    max_disparity: 12,
+    p1: 12,
+    p2: 60,
+    uniqueness_ratio: 5,
+    max_left_right_difference: Some(1),
+};
+
+fn sgm(
+    ctx: &GpuContext,
+    left: &CpuTensor<u8>,
+    right: &CpuTensor<u8>,
+    params: &StereoSgmParams,
+) -> cv_hal::Result<Vec<f32>> {
+    let (left, right) = (left.to_gpu_ctx(ctx)?, right.to_gpu_ctx(ctx)?);
+    let map: cv_hal::GpuTensor<f32> = ctx.stereo_sgm(&left, &right, params)?;
+    Ok(map.to_cpu_ctx(ctx)?.storage.as_slice().unwrap().to_vec())
+}
+
+/// A shifted image. That the GPU agrees with the CPU matcher bit for bit is
+/// tested next to that matcher, in cv-calib3d.
+#[test]
+fn semi_global_matching_finds_a_known_shift() {
+    let Some(ctx) = gpu() else { return };
+    let (h, w) = (70usize, 101usize);
+    let texture = noise(17, h * w);
+    for shift in [0usize, 7, 12] {
+        let shifted = (0..h * w)
+            .map(|i| texture[i / w * w + (i % w + shift).min(w - 1)])
+            .collect();
+        let left = tensor(texture.clone(), h, w, DataType::U8);
+        let right = tensor(shifted, h, w, DataType::U8);
+        let map = sgm(&ctx, &left, &right, &SGM).unwrap();
+        for (i, &d) in map.iter().enumerate() {
+            let x = i % w;
+            if x < 12 {
+                assert!(d.is_nan(), "column {x}: {d}");
+            } else if (18..w - 6).contains(&x) {
+                // The match is perfect and unique, so the fraction, which the
+                // texture decides, stays below a half.
+                assert!((d - shift as f32).abs() < 0.5, "shift {shift}, {i}: {d}");
+            }
+        }
+    }
+}
+
+#[test]
+fn semi_global_matching_checks_its_input() {
+    let image = |h, w| tensor(noise(4, h * w), h, w, DataType::U8);
+    let on_cpu: cv_hal::Result<CpuTensor<f32>> =
+        CpuBackend::new()
+            .unwrap()
+            .stereo_sgm(&image(8, 30), &image(8, 30), &SGM);
+    assert!(matches!(on_cpu, Err(cv_hal::Error::NotSupported(_))));
+
+    let Some(ctx) = gpu() else { return };
+    let small = image(8, 30);
+    let mut two_planes = image(16, 30);
+    two_planes.shape = TensorShape::new(2, 8, 30);
+    for other in [image(9, 30), image(8, 31), two_planes] {
+        let result = sgm(&ctx, &small, &other, &SGM);
+        assert!(matches!(result, Err(cv_hal::Error::InvalidInput(_))));
+    }
+    for (p1, p2) in [(2, 1), (1, 4001), (u32::MAX, u32::MAX)] {
+        let result = sgm(&ctx, &small, &small, &StereoSgmParams { p1, p2, ..SGM });
+        assert!(matches!(result, Err(cv_hal::Error::InvalidInput(_))));
+    }
+    let long = StereoSgmParams {
+        min_disparity: -1012,
+        ..SGM
+    };
+    let wide = image(1, 2000);
+    let result = sgm(&ctx, &wide, &wide, &long);
+    assert!(matches!(result, Err(cv_hal::Error::NotSupported(_))));
+
+    // Nothing to match: no pixels, no disparities, no column that sees them all.
+    assert_eq!(sgm(&ctx, &image(0, 5), &image(0, 5), &SGM).unwrap(), []);
+    for (min_disparity, max_disparity) in [(3, 2), (0, 30), (-30, 0), (i32::MIN, i32::MAX)] {
+        let params = StereoSgmParams {
+            min_disparity,
+            max_disparity,
+            ..SGM
+        };
+        let map = sgm(&ctx, &small, &small, &params).unwrap();
+        assert!(map.len() == 240 && map.iter().all(|d| d.is_nan()));
+    }
 }

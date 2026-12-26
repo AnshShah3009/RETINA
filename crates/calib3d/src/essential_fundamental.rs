@@ -277,6 +277,13 @@ fn estimate_essential_8_point(pts1: &[Point2<f64>], pts2: &[Point2<f64>]) -> Res
         a[(i, 8)] = 1.0;
     }
 
+    // The products of finite coordinates can overflow.
+    if a.iter().any(|v| !v.is_finite()) {
+        return Err(cv_core::Error::InvalidInput(
+            "the correspondences are too large".to_string(),
+        ));
+    }
+
     // Via the shared helper, not `v_t.row(v_t.nrows() - 1)` directly.
     //
     // nalgebra returns a *thin* `v_t` of shape `min(m, 9)`, so with exactly 8

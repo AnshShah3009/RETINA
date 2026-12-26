@@ -639,3 +639,49 @@ fn invalid_parameters_are_reported() {
     let ok = ArucoDetector::with_parameters(ArucoDictionary::Dict4x4_50, Default::default());
     assert!(ok.detect_u8(&image).unwrap().is_empty());
 }
+
+/// Marker 7 white on black at the left, marker 9 as printed, a quarter turn
+/// counter-clockwise, at the right. The corners are those of cv2 5.1 with
+/// `detectInvertedMarker` off and on; on, the smallest candidate of each group
+/// is kept, which for marker 9 is the inside of its black border.
+#[test]
+fn inverted_markers_are_read_when_asked_for() {
+    let (width, height, side) = (340usize, 200usize, 120usize);
+    let dict = ArucoDictionary::Dict4x4_50;
+    let inverted = draw_marker(dict, 7, side).unwrap();
+    let normal = draw_marker(dict, 9, side).unwrap();
+    let (inverted, normal) = (inverted.as_slice().unwrap(), normal.as_slice().unwrap());
+    let mut canvas = vec![255u8; width * height];
+    for row in canvas.chunks_mut(width) {
+        row[..170].fill(0);
+    }
+    for y in 0..side {
+        for x in 0..side {
+            canvas[(40 + y) * width + 30 + x] = 255 - inverted[y * side + x];
+            canvas[(40 + y) * width + 180 + x] = normal[x * side + side - 1 - y];
+        }
+    }
+    let image = CpuTensor::from_vec(canvas, TensorShape::new(1, height, width)).unwrap();
+    let detect = |detect_inverted_marker| -> Vec<(usize, [(f64, f64); 4])> {
+        let params = DetectorParameters {
+            detect_inverted_marker,
+            ..Default::default()
+        };
+        let mut found: Vec<_> = ArucoDetector::with_parameters(dict, params)
+            .detect_u8_with_confidence(&image)
+            .unwrap()
+            .into_iter()
+            .map(|(m, confidence)| {
+                assert!(confidence > 0.9, "marker {}: confidence {confidence}", m.id);
+                (m.id, m.corners)
+            })
+            .collect();
+        found.sort_by_key(|m| m.0);
+        found
+    };
+    let nine = [(180.0, 159.0), (180.0, 40.0), (299.0, 40.0), (299.0, 159.0)];
+    assert_eq!(detect(false), [(9, nine)]);
+    let seven = [(29.0, 40.0), (149.0, 39.0), (150.0, 159.0), (30.0, 160.0)];
+    let nine = [(186.0, 154.0), (185.0, 46.0), (293.0, 45.0), (294.0, 153.0)];
+    assert_eq!(detect(true), [(7, seven), (9, nine)]);
+}

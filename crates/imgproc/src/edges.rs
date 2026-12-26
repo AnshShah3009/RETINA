@@ -6,6 +6,7 @@ use image::GrayImage;
 use rayon::prelude::*;
 use tracing::{info, warn};
 
+use crate::channels::{RowPadding, border_value, map_coord, round_to_u8};
 use crate::convolve::{
     BorderMode, Kernel, convolve_with_border_into_ctx, gaussian_blur_with_border_into_ctx,
     hal_border, separable_convolve_linear_into_ctx,
@@ -209,6 +210,10 @@ fn sobel_gpu(
 ///
 /// Like [`sobel_ex`], `scale` and `delta` are applied to the signed gradient
 /// before it is saturated to `u8`.
+///
+/// # Errors
+/// Returns [`crate::ImgprocError::InvalidInput`] unless `(dx, dy)` is `(1, 0)`
+/// or `(0, 1)`, the only derivatives the kernel has.
 pub fn scharr_ex(
     src: &GrayImage,
     dx: i32,
@@ -216,7 +221,7 @@ pub fn scharr_ex(
     scale: f32,
     delta: f32,
     border: BorderMode,
-) -> GrayImage {
+) -> crate::Result<GrayImage> {
     match cv_runtime::best_runner().map(|(r, _)| r) {
         Ok(runner) => scharr_ex_ctx(src, dx, dy, scale, delta, border, &runner),
         Err(_) => {
@@ -234,6 +239,10 @@ pub fn scharr_ex(
     }
 }
 
+/// [`scharr_ex`] on an explicit runner.
+///
+/// # Errors
+/// See [`scharr_ex`].
 pub fn scharr_ex_ctx(
     src: &GrayImage,
     dx: i32,
@@ -242,23 +251,21 @@ pub fn scharr_ex_ctx(
     delta: f32,
     border: BorderMode,
     group: &RuntimeRunner,
-) -> GrayImage {
-    let mut out = GrayImage::new(src.width(), src.height());
+) -> crate::Result<GrayImage> {
     let (deriv, smooth) = scharr_kernels_1d();
-    let kx = if dx > 0 {
-        deriv.as_slice()
-    } else {
-        smooth.as_slice()
+    let (kx, ky) = match (dx, dy) {
+        (1, 0) => (deriv, smooth),
+        (0, 1) => (smooth, deriv),
+        _ => {
+            return Err(crate::ImgprocError::InvalidInput(format!(
+                "scharr_ex: invalid derivative order dx = {dx}, dy = {dy}; \
+                 one of them must be 1 and the other 0"
+            )));
+        }
     };
-    let ky = if dy > 0 {
-        deriv.as_slice()
-    } else {
-        smooth.as_slice()
-    };
-
-    // Use separable convolution for performance (Scharr is separable: [-1,0,1] x [3,10,3])
-    separable_convolve_linear_into_ctx(src, &mut out, kx, ky, scale, delta, border, group);
-    out
+    let mut out = GrayImage::new(src.width(), src.height());
+    separable_convolve_linear_into_ctx(src, &mut out, &kx, &ky, scale, delta, border, group);
+    Ok(out)
 }
 
 pub fn sobel_with_border(src: &GrayImage, border: BorderMode) -> (GrayImage, GrayImage) {
@@ -277,6 +284,10 @@ pub fn sobel_with_border(src: &GrayImage, border: BorderMode) -> (GrayImage, Gra
 /// 3x3 Sobel `(dx, dy)` pair with OpenCV's default border,
 /// [`BorderMode::Reflect101`] (it used to be `Replicate`). Use
 /// [`sobel_with_border`] for any other border.
+///
+/// The images hold `u8`, so negative derivatives, the edges from bright to
+/// dark, are 0. Use [`sobel_i16`] for signed ones and [`gradient_magnitude`]
+/// for the strength of all edges.
 pub fn sobel(src: &GrayImage) -> (GrayImage, GrayImage) {
     sobel_with_border(src, BorderMode::Reflect101)
 }
@@ -289,8 +300,8 @@ pub fn scharr_with_border(src: &GrayImage, border: BorderMode) -> (GrayImage, Gr
             .map(|reg| cv_runtime::RuntimeRunner::Sync(reg.default_cpu().id()))
             .unwrap_or_else(|| cv_runtime::RuntimeRunner::Sync(cv_hal::DeviceId(0)))
     });
-    let gx = scharr_ex_ctx(src, 1, 0, 1.0, 0.0, border, &runner);
-    let gy = scharr_ex_ctx(src, 0, 1, 1.0, 0.0, border, &runner);
+    let gx = scharr_ex_ctx(src, 1, 0, 1.0, 0.0, border, &runner).expect("a first derivative");
+    let gy = scharr_ex_ctx(src, 0, 1, 1.0, 0.0, border, &runner).expect("a first derivative");
     (gx, gy)
 }
 
@@ -301,6 +312,90 @@ pub fn scharr(src: &GrayImage) -> (GrayImage, GrayImage) {
     scharr_with_border(src, BorderMode::Reflect101)
 }
 
+/// Signed 3x3 Sobel derivatives, `cv2.Sobel(src, CV_16S, 1, 0)` and
+/// `cv2.Sobel(src, CV_16S, 0, 1)`, row by row; from -1020 to 1020.
+///
+/// ```
+/// use cv_imgproc::{BorderMode, sobel_i16};
+/// use image::{GrayImage, Luma};
+///
+/// // A step from bright to dark.
+/// let img = GrayImage::from_fn(4, 3, |x, _| Luma([if x < 2 { 50 } else { 0 }]));
+/// let (gx, gy) = sobel_i16(&img, BorderMode::Reflect101);
+/// assert_eq!(gx[..4], [0, -200, -200, 0]);
+/// assert!(gy.iter().all(|&v| v == 0));
+/// ```
+pub fn sobel_i16(src: &GrayImage, border: BorderMode) -> (Vec<i16>, Vec<i16>) {
+    let (width, height) = (src.width() as usize, src.height() as usize);
+    let mut gx = vec![0i16; width * height];
+    let mut gy = vec![0i16; width * height];
+    if width == 0 || height == 0 {
+        return (gx, gy);
+    }
+    let padding = RowPadding::new(width, 1, 1, 1, border);
+    let stride = padding.row_len();
+    let mut padded = vec![0i16; stride * height];
+    padded
+        .par_chunks_mut(stride)
+        .zip(src.par_chunks(width))
+        .for_each(|(out, row)| {
+            padding.pad(row, out, |row, out| {
+                for (out, &v) in out.iter_mut().zip(row) {
+                    *out = i16::from(v);
+                }
+            });
+        });
+    let outside = vec![i16::from(border_value(border)); stride];
+    let row = |y: isize| match map_coord(y, height, border) {
+        Some(y) => &padded[y * stride..][..stride],
+        None => &outside,
+    };
+    gx.par_chunks_mut(width)
+        .zip(gy.par_chunks_mut(width))
+        .enumerate()
+        .for_each(|(y, (gx, gy))| {
+            let y = y as isize;
+            let above = row(y - 1).windows(3);
+            let below = row(y + 1).windows(3);
+            let rows = above.zip(row(y).windows(3)).zip(below);
+            for ((gx, gy), ((a, b), c)) in gx.iter_mut().zip(gy).zip(rows) {
+                *gx = a[2] - a[0] + 2 * (b[2] - b[0]) + c[2] - c[0];
+                *gy = c[0] - a[0] + 2 * (c[1] - a[1]) + c[2] - a[2];
+            }
+        });
+    (gx, gy)
+}
+
+/// Length of the 3x3 Sobel gradient of `src`, rounded and saturated to `u8`:
+/// `cv2.magnitude` of the two derivatives. Edges count alike whether they go
+/// from dark to bright or back.
+///
+/// ```
+/// use cv_imgproc::{BorderMode, gradient_magnitude};
+/// use image::{GrayImage, Luma};
+///
+/// let img = GrayImage::from_fn(4, 3, |x, _| Luma([if x < 2 { 50 } else { 0 }]));
+/// let strength = gradient_magnitude(&img, BorderMode::Reflect101);
+/// assert_eq!(strength.as_raw()[..4], [0, 200, 200, 0]);
+/// ```
+pub fn gradient_magnitude(src: &GrayImage, border: BorderMode) -> GrayImage {
+    let (gx, gy) = sobel_i16(src, border);
+    let mut out = GrayImage::new(src.width(), src.height());
+    out.par_iter_mut()
+        .zip(gx.par_iter().zip(&gy))
+        .with_min_len(4096)
+        .for_each(|(out, (&gx, &gy))| {
+            let (gx, gy) = (f32::from(gx), f32::from(gy));
+            *out = round_to_u8((gx * gx + gy * gy).sqrt());
+        });
+    out
+}
+
+/// `sqrt(gx^2 + gy^2)` of two images.
+#[deprecated(
+    note = "the `u8` derivatives of `sobel` have lost every edge from bright to dark; \
+            use `gradient_magnitude` on the source image"
+)]
 pub fn sobel_magnitude(gx: &GrayImage, gy: &GrayImage) -> GrayImage {
     let runner = cv_runtime::default_runner().unwrap_or_else(|_| {
         // Fallback: use CPU registry if available
@@ -309,9 +404,12 @@ pub fn sobel_magnitude(gx: &GrayImage, gy: &GrayImage) -> GrayImage {
             .map(|reg| cv_runtime::RuntimeRunner::Sync(reg.default_cpu().id()))
             .unwrap_or_else(|| cv_runtime::RuntimeRunner::Sync(cv_hal::DeviceId(0)))
     });
+    #[allow(deprecated)]
     sobel_magnitude_ctx(gx, gy, &runner)
 }
 
+/// [`sobel_magnitude`] on an explicit runner.
+#[deprecated(note = "see `sobel_magnitude`; use `gradient_magnitude` on the source image")]
 pub fn sobel_magnitude_ctx(gx: &GrayImage, gy: &GrayImage, group: &RuntimeRunner) -> GrayImage {
     group.run(|| {
         let width = gx.width();
@@ -569,36 +667,6 @@ mod tests {
         let (_gx, gy) = sobel(&img);
         // Y-gradient should be high at horizontal edges
         assert!(gy.get_pixel(8, 8)[0] > 100);
-    }
-
-    #[test]
-    fn sobel_magnitude_dimensions() {
-        let mut img = GrayImage::new(32, 32);
-        for y in 0..32 {
-            for x in 0..32 {
-                img.put_pixel(x, y, Luma([((x + y) % 256) as u8]));
-            }
-        }
-        let (gx, gy) = sobel(&img);
-        let mag = sobel_magnitude(&gx, &gy);
-
-        assert_eq!(mag.width(), 32);
-        assert_eq!(mag.height(), 32);
-    }
-
-    #[test]
-    fn sobel_magnitude_positive_values() {
-        let mut img = GrayImage::new(16, 16);
-        for y in 0..16 {
-            for x in 0..16 {
-                img.put_pixel(x, y, Luma([100]));
-            }
-        }
-        let (gx, gy) = sobel(&img);
-        let mag = sobel_magnitude(&gx, &gy);
-
-        // Constant image should have near-zero magnitude
-        assert!(mag.as_raw().iter().all(|&v| v < 10));
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! measurements, and camera projection factors.
 
 use crate::factor_graph::{Factor, Key, NoiseModel, Values, Variable};
-use nalgebra::{DVector, Vector2, Vector3};
+use crate::pose_graph::{inverse_right_jacobian, skew};
+use nalgebra::{DMatrix, DVector, Isometry3, Matrix2x3, Matrix3, RowVector3, Vector2, Vector3};
 
 // ── PriorFactor ──────────────────────────────────────────────────────────────
 
@@ -39,6 +40,45 @@ impl Factor for PriorFactor {
     fn noise_model(&self) -> &NoiseModel {
         &self.noise
     }
+
+    fn jacobians(&self, values: &Values) -> Option<Vec<DMatrix<f64>>> {
+        let n = self.dim();
+        match (&self.prior, values.get(&self.key)?) {
+            (Variable::Pose3(prior), Variable::Pose3(pose)) => {
+                let d = prior.inverse() * pose;
+                Some(vec![relative_pose_jacobian(&d)])
+            }
+            (prior, var) if same_vector_space(prior, var) => Some(vec![DMatrix::identity(n, n)]),
+            // The heading of the residual is wrapped, which does not change its slope.
+            (Variable::Pose2(_), Variable::Pose2(_)) => Some(vec![DMatrix::identity(n, n)]),
+            _ => None,
+        }
+    }
+}
+
+/// Whether both are plain vectors of the same kind and length.
+fn same_vector_space(a: &Variable, b: &Variable) -> bool {
+    match (a, b) {
+        (Variable::Vector(a), Variable::Vector(b)) => a.len() == b.len(),
+        (Variable::Point2(_), Variable::Point2(_))
+        | (Variable::Point3(_), Variable::Point3(_))
+        | (Variable::Scalar(_), Variable::Scalar(_)) => true,
+        _ => false,
+    }
+}
+
+/// Derivative of the translation and rotation vector of `d` when `d` is followed by a
+/// small motion.
+fn relative_pose_jacobian(d: &Isometry3<f64>) -> DMatrix<f64> {
+    let mut out = DMatrix::zeros(6, 6);
+    out.fixed_view_mut::<3, 3>(0, 0).copy_from(&matrix(d));
+    let jr = inverse_right_jacobian(&d.rotation.scaled_axis());
+    out.fixed_view_mut::<3, 3>(3, 3).copy_from(&jr);
+    out
+}
+
+fn matrix(pose: &Isometry3<f64>) -> Matrix3<f64> {
+    pose.rotation.to_rotation_matrix().into_inner()
 }
 
 // ── BetweenFactor ────────────────────────────────────────────────────────────
@@ -115,17 +155,54 @@ impl Factor for BetweenFactor {
     fn noise_model(&self) -> &NoiseModel {
         &self.noise
     }
+
+    fn jacobians(&self, values: &Values) -> Option<Vec<DMatrix<f64>>> {
+        let v1 = values.get(&self.keys[0])?;
+        let v2 = values.get(&self.keys[1])?;
+        match (&self.measured, v1, v2) {
+            (Variable::Pose3(meas), Variable::Pose3(p1), Variable::Pose3(p2)) => {
+                let predicted = p1.inverse() * p2;
+                let d = meas.inverse() * predicted;
+                let to = relative_pose_jacobian(&d);
+                // Moving the first pose moves the second one the other way, seen from it.
+                let m = matrix(meas).transpose();
+                let q = skew(&predicted.translation.vector);
+                let turn = to.fixed_view::<3, 3>(3, 3) * matrix(&predicted).transpose();
+                let mut from = DMatrix::zeros(6, 6);
+                from.fixed_view_mut::<3, 3>(0, 0).copy_from(&-m);
+                from.fixed_view_mut::<3, 3>(0, 3).copy_from(&(m * q));
+                from.fixed_view_mut::<3, 3>(3, 3).copy_from(&-turn);
+                Some(vec![from, to])
+            }
+            (Variable::Pose2(_), Variable::Pose2(p1), Variable::Pose2(p2)) => {
+                let (s, c) = p1.z.sin_cos();
+                let (dx, dy) = (p2.x - p1.x, p2.y - p1.y);
+                let (x, y) = (c * dx + s * dy, c * dy - s * dx);
+                let from = [-c, -s, y, s, -c, -x, 0.0, 0.0, -1.0];
+                let to = [c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0];
+                Some(vec![
+                    DMatrix::from_row_slice(3, 3, &from),
+                    DMatrix::from_row_slice(3, 3, &to),
+                ])
+            }
+            (measured, v1, v2)
+                if same_vector_space(measured, v1) && same_vector_space(measured, v2) =>
+            {
+                let to = DMatrix::identity(self.dim(), self.dim());
+                Some(vec![-&to, to])
+            }
+            _ => None,
+        }
+    }
 }
 
-/// Wrap angle to [-pi, pi].
-fn angle_wrap(mut a: f64) -> f64 {
-    while a > std::f64::consts::PI {
-        a -= 2.0 * std::f64::consts::PI;
+/// Wrap angle to [-pi, pi]. NaN for an angle that is not finite.
+fn angle_wrap(a: f64) -> f64 {
+    const TURN: f64 = 2.0 * std::f64::consts::PI;
+    if a.abs() <= std::f64::consts::PI {
+        return a;
     }
-    while a < -std::f64::consts::PI {
-        a += 2.0 * std::f64::consts::PI;
-    }
-    a
+    a - TURN * (a / TURN).round()
 }
 
 // ── RangeFactor ──────────────────────────────────────────────────────────────
@@ -181,6 +258,37 @@ impl Factor for RangeFactor {
     fn noise_model(&self) -> &NoiseModel {
         &self.noise
     }
+
+    fn jacobians(&self, values: &Values) -> Option<Vec<DMatrix<f64>>> {
+        let v1 = values.get(&self.keys[0])?;
+        let v2 = values.get(&self.keys[1])?;
+        let supported = |v: &Variable| !matches!(v, Variable::Scalar(_) | Variable::Vector(_));
+        if !supported(v1) || !supported(v2) {
+            return None;
+        }
+        let difference = position_of(v2) - position_of(v1);
+        // The distance of two equal positions has no derivative; zero is the mean of all.
+        let direction = difference.try_normalize(0.0).unwrap_or_default();
+        Some(vec![along(v1, &-direction), along(v2, &direction)])
+    }
+}
+
+/// Derivative of the position of a variable in `direction`, by the variable.
+fn along(var: &Variable, direction: &Vector3<f64>) -> DMatrix<f64> {
+    let mut out = DMatrix::zeros(1, var.dim());
+    let d = match var {
+        Variable::Pose3(iso) => iso.inverse_transform_vector(direction),
+        _ => *direction,
+    };
+    let coordinates = var.dim().min(if matches!(var, Variable::Pose2(_)) {
+        2
+    } else {
+        3
+    });
+    for i in 0..coordinates {
+        out[(0, i)] = d[i];
+    }
+    out
 }
 
 // ── BearingFactor ────────────────────────────────────────────────────────────
@@ -235,6 +343,38 @@ impl Factor for BearingFactor {
     fn noise_model(&self) -> &NoiseModel {
         &self.noise
     }
+
+    fn jacobians(&self, values: &Values) -> Option<Vec<DMatrix<f64>>> {
+        let pose = values.at_pose3(&self.keys[0])?;
+        let q = pose.inverse_transform_point(values.at_point3(&self.keys[1])?);
+        let xy = q.x.hypot(q.y);
+        // Straight above the pose the azimuth has no derivative.
+        if xy == 0.0 {
+            return None;
+        }
+        let r2 = xy * xy + q.z * q.z;
+        let by_local = Matrix2x3::from_rows(&[
+            RowVector3::new(-q.y, q.x, 0.0) / (xy * xy),
+            RowVector3::new(-q.x * q.z / xy, -q.y * q.z / xy, xy) / r2,
+        ]);
+        Some(seen_from_pose(&by_local, pose, &q.coords))
+    }
+}
+
+/// Derivatives by a pose and a point of a function of the point `q` in the frame of the
+/// pose, from the derivative by `q`.
+fn seen_from_pose(
+    by_local: &Matrix2x3<f64>,
+    pose: &Isometry3<f64>,
+    q: &Vector3<f64>,
+) -> Vec<DMatrix<f64>> {
+    let mut by_pose = DMatrix::zeros(2, 6);
+    by_pose.fixed_view_mut::<2, 3>(0, 0).copy_from(&-by_local);
+    let turn = by_local * skew(q);
+    by_pose.fixed_view_mut::<2, 3>(0, 3).copy_from(&turn);
+    let mut by_point = DMatrix::zeros(2, 3);
+    by_point.copy_from(&(by_local * matrix(pose).transpose()));
+    vec![by_pose, by_point]
 }
 
 // ── ProjectionFactor ─────────────────────────────────────────────────────────
@@ -304,7 +444,7 @@ impl Factor for ProjectionFactor {
         // Its projection is the principal point, and a measurement there
         // became a zero residual. Tiny positive z stays guarded: dividing by
         // it is not a usable projection either.
-        if !cam_pt.z.is_finite() || cam_pt.z <= 0.0 || cam_pt.z.abs() < 1e-10 {
+        if !is_visible(cam_pt.z) {
             return DVector::from_vec(vec![1e6, 1e6]);
         }
 
@@ -317,6 +457,25 @@ impl Factor for ProjectionFactor {
     fn noise_model(&self) -> &NoiseModel {
         &self.noise
     }
+
+    fn jacobians(&self, values: &Values) -> Option<Vec<DMatrix<f64>>> {
+        let pose = values.at_pose3(&self.keys[0])?;
+        let q = pose.inverse_transform_point(values.at_point3(&self.keys[1])?);
+        let by_local = if is_visible(q.z) {
+            Matrix2x3::from_rows(&[
+                RowVector3::new(self.fx, 0.0, -self.fx * q.x / q.z) / q.z,
+                RowVector3::new(0.0, self.fy, -self.fy * q.y / q.z) / q.z,
+            ])
+        } else {
+            Matrix2x3::zeros()
+        };
+        Some(seen_from_pose(&by_local, pose, &q.coords))
+    }
+}
+
+/// Whether a depth is in front of the camera and can be divided by.
+fn is_visible(z: f64) -> bool {
+    z.is_finite() && z >= 1e-10
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

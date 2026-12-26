@@ -119,10 +119,25 @@ fn rectangle_morphology_is_byte_identical_to_per_tap_loop() {
                     dense(&img, kernel, border, false).as_raw(),
                     "erode {w}x{h} {border:?} kernel {kernel:?}"
                 );
-                // Iterations chain the same single step.
-                erode_with_border_into(&img, &mut out, kernel, 2, border);
-                let twice = dense(&dense(&img, kernel, border, false), kernel, border, false);
-                assert_eq!(out.as_raw(), twice.as_raw());
+                // Iterations chain the same single step, also where a larger
+                // rectangle replaces them.
+                for is_max in [true, false] {
+                    let mut chained = img.clone();
+                    for iterations in 0..=5 {
+                        if is_max {
+                            dilate_with_border_into(&img, &mut out, kernel, iterations, border);
+                        } else {
+                            erode_with_border_into(&img, &mut out, kernel, iterations, border);
+                        }
+                        assert_eq!(
+                            out, chained,
+                            "{iterations} times, max {is_max}, {w}x{h} {border:?} {kernel:?}"
+                        );
+                        if iterations < 5 {
+                            chained = dense(&chained, kernel, border, is_max);
+                        }
+                    }
+                }
             }
         }
     }
@@ -162,6 +177,18 @@ fn rectangle_morphology_timing() {
             t_old / t_new
         );
     }
+}
+
+#[test]
+fn endless_iterations_end() {
+    let img = noise(31, 17, 4);
+    let mut out = GrayImage::new(31, 17);
+    let kernel = create_morph_kernel(MorphShape::Rectangle, 3, 3);
+    dilate_with_border_into(&img, &mut out, &kernel, u32::MAX, BorderMode::Replicate);
+    let largest = img.iter().max().unwrap();
+    assert!(out.iter().all(|v| v == largest));
+    erode_with_border_into(&img, &mut out, &kernel, u32::MAX, BorderMode::Constant(0));
+    assert!(out.iter().all(|&v| v == 0));
 }
 
 /// Taps far outside the image read the border, or the image repeated.

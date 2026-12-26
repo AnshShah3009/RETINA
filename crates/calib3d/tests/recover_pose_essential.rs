@@ -183,6 +183,42 @@ fn cheirality_selects_the_baseline_sign_from_the_points() {
     );
 }
 
+/// An essential matrix has no scale. `cv2.recoverPose` returns the same pose for
+/// all of these. The longest baselines used to be refused, as were the matrices
+/// of `cv2.findEssentialMat(..., cv2.USAC_DEFAULT)` with singular values of 40.
+#[test]
+fn the_scale_of_the_matrix_does_not_matter() {
+    let k = intrinsics();
+    let mut rng = Rng(0x5eed_1234_abcd_0007);
+    let (r, t) = (rng.rotation(), rng.unit3());
+    let e = essential_from_extrinsics(&Pose::new(r, t));
+    let (p1, p2) = correspondences(&mut rng, &r, t, 20);
+    for size in [1e-200, 1e-6, 0.05, 0.5, 1.0, 3.0, 40.0, 1e6, 1e200] {
+        for scale in [size, -size] {
+            let pose = recover_pose_from_essential(&(e * scale), &p1, &p2, &k)
+                .unwrap_or_else(|err| panic!("scale {scale:e}: {err}"));
+            let turned = pose.rotation_matrix() - r;
+            assert!(turned.norm() < 1e-9, "scale {scale:e}: {turned}");
+            assert!((pose.translation - t).norm() < 1e-9, "scale {scale:e}");
+        }
+    }
+}
+
+#[test]
+fn a_matrix_that_is_zero_or_not_finite_is_refused() {
+    let k = intrinsics();
+    let mut rng = Rng(0x5eed_1234_abcd_0008);
+    let (r, t) = (rng.rotation(), rng.unit3());
+    let e = essential_from_extrinsics(&Pose::new(r, t));
+    let (p1, p2) = correspondences(&mut rng, &r, t, 20);
+    let mut unknown = e;
+    unknown[(1, 1)] = f64::NAN;
+    for wrong in [Matrix3::zeros(), unknown, e * f64::INFINITY] {
+        let result = recover_pose_from_essential(&wrong, &p1, &p2, &k);
+        assert!(matches!(result, Err(cv_core::Error::InvalidInput(_))));
+    }
+}
+
 /// CONTROL. The measurement must be sound: projecting with the ground-truth pose
 /// lands exactly on the observed pixels, which is what makes the residual the
 /// solver minimises meaningful at all.

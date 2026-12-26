@@ -3,7 +3,26 @@
 //! Source of the formats below: the **EuRoC MAV Dataset** (ETH Zurich Autonomous
 //! Systems Lab), <https://projects.asl.ethz.ch/datasets/doku.php?id=kmavvisualinertialdatasets>.
 //! Each downloaded sequence contains a `mav0/` folder with sensor streams. This
-//! module reads the three text artefacts applications depend on.
+//! module reads its text files. The export of the **TUM-VI** dataset,
+//! <https://cvg.cit.tum.de/data/datasets/visual-inertial-dataset>, has the same
+//! layout: [`read_image_index`] and [`read_imu`] read its cameras and IMU,
+//! [`read_trajectory`] its motion capture in `mocap0`, and
+//! [`kalibr`](super::kalibr) its calibration.
+//!
+//! ## `read_imu` — `imu0/data.csv`
+//!
+//! A `#`-prefixed header, then the time in nanoseconds, the angular velocity in
+//! rad/s and the acceleration in m/s^2 (gravity included), all along the axes of
+//! the IMU:
+//!
+//! ```text
+//! #timestamp [ns],w_RS_S_x [rad s^-1],...,a_RS_S_z [m s^-2]
+//! 1403636579758555392,-0.099,0.147,0.028,8.18,-0.38,-2.51
+//! ```
+//!
+//! ## `read_camera_sensor` and `read_imu_sensor` — `sensor.yaml`
+//!
+//! Pose on the body, intrinsics, distortion and noise of a sensor.
 //!
 //! ## `read_csv` — generic `<sensor>/data.csv`
 //!
@@ -39,11 +58,15 @@
 //! 1403636579763555584,1403636579763555584.png
 //! ```
 
-use crate::datasets::{parse_f64, parse_i64, unit_quaternion_from_wxyz};
+use crate::datasets::{data_lines, parse_array, parse_f64, parse_i64, unit_quaternion_from_wxyz};
 use cv_core::{Error, Pose, Result};
 use nalgebra::Vector3;
 use std::fs;
 use std::path::Path;
+
+mod sensor;
+pub(super) use sensor::pose_from_matrix;
+pub use sensor::{CameraSensor, ImuSensor, read_camera_sensor, read_imu_sensor};
 
 /// One ground-truth state sample from
 /// `state_groundtruth_estimate0/data.csv`.
@@ -69,6 +92,26 @@ pub struct ImageEntry {
     pub timestamp_ns: i64,
     /// Image file name relative to the stream's `data/` folder.
     pub filename: String,
+}
+
+/// One sample of `imu0/data.csv`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImuSample {
+    /// Time in nanoseconds.
+    pub timestamp_ns: i64,
+    /// Angular velocity in rad/s, along the axes of the IMU.
+    pub angular_velocity: Vector3<f64>,
+    /// Acceleration in m/s^2, along the axes of the IMU, gravity included.
+    pub acceleration: Vector3<f64>,
+}
+
+/// A pose with its time.
+#[derive(Debug, Clone, Copy)]
+pub struct TimedPose {
+    /// Time in nanoseconds.
+    pub timestamp_ns: i64,
+    /// Pose of the tracked body in the world frame.
+    pub pose: Pose,
 }
 
 /// Read a EuRoC comma-separated `data.csv` file as a numeric table.
@@ -188,6 +231,63 @@ pub fn read_groundtruth<P: AsRef<Path>>(path: P) -> Result<Vec<GroundTruthState>
     }
 
     Ok(states)
+}
+
+/// Read the IMU samples of `imu0/data.csv`, of EuRoC or TUM-VI.
+///
+/// # Errors
+/// If a row does not have exactly 7 numbers.
+///
+/// # Example
+/// ```
+/// use cv_io::datasets::euroc::read_imu;
+///
+/// # fn main() -> cv_core::Result<()> {
+/// let path = std::env::temp_dir().join(format!("imu_doc_{}.csv", std::process::id()));
+/// std::fs::write(&path, "#timestamp [ns],...\n1403636579758555392,-0.1,0.1,0.02,8.1,-0.4,-2.5\n")?;
+/// let samples = read_imu(&path)?;
+/// assert_eq!(samples[0].timestamp_ns, 1403636579758555392);
+/// assert_eq!(samples[0].acceleration.x, 8.1);
+/// # std::fs::remove_file(&path).ok();
+/// # Ok(())
+/// # }
+/// ```
+pub fn read_imu<P: AsRef<Path>>(path: P) -> Result<Vec<ImuSample>> {
+    let path = path.as_ref();
+    let text = fs::read_to_string(path)?;
+    data_lines(&text, path)
+        .map(|(ctx, line)| {
+            let (time, values) = line.split_once(',').unwrap_or((line, ""));
+            let [wx, wy, wz, ax, ay, az] = parse_array(values.split(','), &ctx)?;
+            Ok(ImuSample {
+                timestamp_ns: parse_i64(time, &ctx)?,
+                angular_velocity: Vector3::new(wx, wy, wz),
+                acceleration: Vector3::new(ax, ay, az),
+            })
+        })
+        .collect()
+}
+
+/// Read a trajectory whose rows begin with
+/// `t[ns], p_x, p_y, p_z, q_w, q_x, q_y, q_z`.
+///
+/// These are `mocap0/data.csv` of TUM-VI and `vicon0/data.csv` of EuRoC, which
+/// have nothing more, and the ground truth of EuRoC, whose velocities and biases
+/// are skipped; use [`read_groundtruth`] for those.
+pub fn read_trajectory<P: AsRef<Path>>(path: P) -> Result<Vec<TimedPose>> {
+    let path = path.as_ref();
+    let text = fs::read_to_string(path)?;
+    data_lines(&text, path)
+        .map(|(ctx, line)| {
+            let (time, values) = line.split_once(',').unwrap_or((line, ""));
+            let [x, y, z, qw, qx, qy, qz] = parse_array(values.split(',').take(7), &ctx)?;
+            let rotation = unit_quaternion_from_wxyz(qw, qx, qy, qz, &ctx)?;
+            Ok(TimedPose {
+                timestamp_ns: parse_i64(time, &ctx)?,
+                pose: Pose::from_quat_translation(rotation, Vector3::new(x, y, z)),
+            })
+        })
+        .collect()
 }
 
 /// Read a EuRoC camera image index (`cam0/data.csv`).
