@@ -494,19 +494,34 @@ impl ProjectedGaussian {
     /// opacity across the splat's whole tile - measured 0.8 at pixel offsets of
     /// (0,0), (10,10), (100,100) and (1000,1000) alike. A splat with no defined
     /// footprint painted the entire tile instead of vanishing.
+    ///
+    /// A needle thinner than about 1/300 of its length is inverted as one of that
+    /// width. Its true width is lost in the rounding of the covariance, which
+    /// left the inverse with a negative eigenvalue at a third of all angles:
+    /// `mahalanobis` was then negative away from the needle, and the splat
+    /// painted the whole image.
     pub fn inv_cov_2d(&self) -> Option<Matrix3<f32>> {
-        let cov_2d = Matrix3::new(
-            self.covariance[(0, 0)],
-            self.covariance[(0, 1)],
-            0.0,
-            self.covariance[(1, 0)],
-            self.covariance[(1, 1)],
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-        );
-        cov_2d.try_inverse()
+        /// Smallest variance kept, as a fraction of the sum of both.
+        const MIN_VARIANCE: f64 = 1e-5;
+        let entry = |i, j| f64::from(self.covariance[(i, j)]);
+        let (a, b, d) = (entry(0, 0), entry(0, 1), entry(1, 1));
+        if !(a > 0.0 && d > 0.0) {
+            return None;
+        }
+        let trace = a + d;
+        let smallest = (a * d - b * b) / trace;
+        let least = MIN_VARIANCE * trace;
+        // More than rounding below zero: not a covariance.
+        if smallest < -least {
+            return None;
+        }
+        let widened = (least - smallest).max(0.0);
+        let (a, d) = (a + widened, d + widened);
+        let det = a * d - b * b;
+        (det > 0.0 && det.is_finite()).then(|| {
+            let [p, q, r] = [d / det, -b / det, a / det].map(|v| v as f32);
+            Matrix3::new(p, q, 0.0, q, r, 0.0, 0.0, 0.0, 1.0)
+        })
     }
 }
 

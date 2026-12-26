@@ -99,7 +99,10 @@ pub struct Camera {
     pub cy: f32,
     pub width: u32,
     pub height: u32,
+    /// Splats whose centre is nearer than this along the optical axis are not
+    /// drawn, and meshes are cut there. 0.01 by default.
     pub near: f32,
+    /// Meshes are not drawn from here on. Splats are, at any distance.
     pub far: f32,
 }
 
@@ -429,7 +432,9 @@ impl GaussianRasterizer {
         let conics: Vec<Option<[f32; 3]>> = projected
             .iter()
             .map(|pg| {
-                if !pg.is_valid() {
+                // Close to the camera plane the footprint grows with 1 / depth^2,
+                // so a splat beside the camera would cover the whole image.
+                if !pg.is_valid() || pg.depth < self.camera.near {
                     return None;
                 }
                 // A singular covariance means the splat has no defined footprint,
@@ -716,17 +721,17 @@ impl DifferentiableRasterizer {
     }
 
     /// Mean squared error over the pixels whose target is not masked out. A
-    /// target pixel with all three channels negative is masked.
-    #[allow(clippy::needless_range_loop)]
+    /// target pixel with all three channels negative is masked, and so is one that
+    /// `target` is too short to hold, as in [`backward`](Self::backward).
     pub fn compute_loss(&self, rendered: &RasterizationResult, target: &[Vector3<f32>]) -> f32 {
         let mut loss = 0.0;
         let mut count = 0;
 
-        for i in 0..rendered.color.len() {
-            if is_masked(&target[i]) {
+        for (color, target) in rendered.color.iter().zip(target) {
+            if is_masked(target) {
                 continue;
             }
-            let diff = rendered.color[i] - target[i];
+            let diff = color - target;
             loss += diff.dot(&diff);
             count += 1;
         }
