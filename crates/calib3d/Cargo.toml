@@ -11,6 +11,7 @@ description = "Camera calibration and 3D reconstruction for Rust Computer Vision
 
 [dependencies]
 cv-core = { workspace = true }
+cv-math = { workspace = true }
 cv-imgproc = { workspace = true }
 cv-runtime = { workspace = true }
 cv-hal = { workspace = true }

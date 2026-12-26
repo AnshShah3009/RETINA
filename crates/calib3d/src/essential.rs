@@ -1,4 +1,4 @@
-use nalgebra::{DMatrix, Matrix3};
+use nalgebra::{DMatrix, Matrix3, Schur};
 
 /// Essential Matrix solver using Nistér's 5-point Algorithm.
 pub struct EssentialSolver;
@@ -619,9 +619,23 @@ impl EssentialSolver {
             for i in 0..10 {
                 comp[(i, 9)] = -c[i] / c[10];
             }
-            let eigs = cv_math::linalg::eigenvalues(&comp).map_err(|e| {
-                cv_core::Error::AlgorithmError(format!("roots of the 5-point polynomial: {e}"))
-            })?;
+            // The eigenvalue iteration does not return either.
+            if comp.iter().any(|v| !v.is_finite()) {
+                return Err(cv_core::Error::AlgorithmError(
+                    "the 5-point polynomial is not finite".into(),
+                ));
+            }
+            // Nor does it for some finite matrices with a repeated eigenvalue, so
+            // the steps are limited; `cv_math` has an iteration that gets on.
+            let eigs = match Schur::try_new(comp.clone(), f64::EPSILON, 300) {
+                Some(schur) => {
+                    let eigs = schur.complex_eigenvalues();
+                    eigs.iter().map(|ev| (ev.re, ev.im)).collect()
+                }
+                None => {
+                    cv_math::linalg::eigenvalues(&comp).map_err(cv_core::Error::AlgorithmError)?
+                }
+            };
             for (re, im) in eigs {
                 if im.abs() <= 1e-10 {
                     roots.push(re);
