@@ -5,6 +5,7 @@
 
 use crate::Result;
 use crate::calibration_solver::{self, Camera, Fixed, Views};
+use crate::new_camera::require_camera;
 use cv_core::{
     CameraIntrinsics, Distortion, ExtendedDistortion, FisheyeDistortion, LensModel, Pose,
 };
@@ -31,11 +32,14 @@ pub struct CameraCalibrationOptions {
     pub fix_aspect_ratio: Option<f64>,
     /// Enforce principal point to these pixel coordinates.
     pub fix_principal_point: Option<(f64, f64)>,
-    /// Use provided intrinsics as initial guess (requires external initialization)
-    pub use_intrinsic_guess: bool,
+    /// Start from this camera instead of estimating one, `CALIB_USE_INTRINSIC_GUESS`.
+    /// What the options below fix keeps the value it has here. A stereo calibration
+    /// starts both cameras from it.
+    pub initial: Option<(CameraIntrinsics, Distortion)>,
     /// Fix tangential distortion coefficients (p1, p2) to zero
     pub zero_tangent_dist: bool,
-    /// Fix focal length (fx, fy) during optimization
+    /// Fix focal length (fx, fy) during optimization: at that of `initial`, or else at a
+    /// closed-form estimate, which ignores the lens and is rough
     pub fix_focal_length: bool,
     /// Fix radial distortion coefficient k1
     pub fix_k1: bool,
@@ -93,52 +97,75 @@ pub fn calibrate_camera_planar(
 
 /// Calibrate camera using planar homographies with options
 ///
-/// This performs closed-form calibration using homography decomposition.
 /// The method requires at least 3 views of a planar pattern with 4 or more
 /// correspondences per view. Object points must have z=0 (planar).
+///
+/// Without [`CameraCalibrationOptions::initial`] the refinement runs from two
+/// closed-form estimates of the camera, and the result with the lower
+/// reprojection error is returned.
 pub fn calibrate_camera_planar_with_options(
     object_points: &[Vec<Point3<f64>>],
     image_points: &[Vec<Point2<f64>>],
     image_size: (u32, u32),
     options: CameraCalibrationOptions,
 ) -> Result<CameraCalibrationResult> {
-    let mut result = closed_form_calibration(object_points, image_points, image_size, options)?;
+    let starts = initial_calibrations(object_points, image_points, image_size, &options)?;
+    calibrate_from(starts, object_points, image_points, options)
+}
 
-    // Iteratively refine the closed-form solution. This estimates distortion
-    // coefficients (which the closed-form solver leaves at zero) and respects
-    // the fix_* flags in `options`. The refined result is only adopted when it
-    // does not degrade the reprojection error.
-    if let Ok(refined) = refine_camera_calibration_iterative_with_options(
-        &result,
-        object_points,
-        image_points,
-        MAX_ITERATIONS,
-        options,
-    ) && is_valid_camera_calibration(&refined)
-        && refined.rms_reprojection_error <= result.rms_reprojection_error + 1e-9
-    {
-        result = refined;
-    }
-    Ok(result)
+/// The best of the starts and of what they lead to. This estimates the
+/// distortion, which the closed-form solver leaves at zero.
+fn calibrate_from(
+    starts: Vec<CameraCalibrationResult>,
+    object_points: &[Vec<Point3<f64>>],
+    image_points: &[Vec<Point2<f64>>],
+    options: CameraCalibrationOptions,
+) -> Result<CameraCalibrationResult> {
+    let refined: Vec<_> = starts
+        .par_iter()
+        .map(|start| {
+            refine_camera_calibration_iterative_with_options(
+                start,
+                object_points,
+                image_points,
+                MAX_ITERATIONS,
+                options,
+            )
+        })
+        .collect();
+    best_calibration(refined.into_iter().flatten().chain(starts)).ok_or_else(|| {
+        cv_core::Error::AlgorithmError(
+            "calibrate_camera_planar produced non-finite or degenerate calibration".to_string(),
+        )
+    })
+}
+
+/// The valid calibration with the lowest reprojection error, the first of
+/// equal ones.
+fn best_calibration<L>(
+    results: impl IntoIterator<Item = CameraCalibrationResult<L>>,
+) -> Option<CameraCalibrationResult<L>> {
+    results
+        .into_iter()
+        .filter(is_valid_camera_calibration)
+        .min_by(|a, b| {
+            a.rms_reprojection_error
+                .total_cmp(&b.rms_reprojection_error)
+        })
 }
 
 /// Bound on the refinement, which stops by itself when it has converged.
 pub(crate) const MAX_ITERATIONS: usize = 300;
 
-/// The start of [`calibrate_camera_planar_with_options`], without distortion.
-fn closed_form_calibration(
+fn require_planar_views(
     object_points: &[Vec<Point3<f64>>],
     image_points: &[Vec<Point2<f64>>],
-    image_size: (u32, u32),
-    options: CameraCalibrationOptions,
-) -> Result<CameraCalibrationResult> {
+) -> Result<()> {
     if object_points.len() != image_points.len() || object_points.len() < 3 {
         return Err(cv_core::Error::AlgorithmError(
             "calibrate_camera_planar needs >=3 views with matching point sets".to_string(),
         ));
     }
-
-    let mut homographies = Vec::with_capacity(object_points.len());
     for (obj, img) in object_points.iter().zip(image_points.iter()) {
         if obj.len() != img.len() || obj.len() < 4 {
             return Err(cv_core::Error::AlgorithmError(
@@ -150,23 +177,95 @@ fn closed_form_calibration(
                 "calibrate_camera_planar expects planar object points (z=0)".to_string(),
             ));
         }
-        let obj2d: Vec<Point2<f64>> = obj.iter().map(|p| Point2::new(p.x, p.y)).collect();
-        homographies.push(estimate_homography_dlt(&obj2d, img)?);
     }
+    Ok(())
+}
+
+/// The cameras from which [`calibrate_camera_planar_with_options`] starts:
+/// the given one, or closed-form estimates without distortion.
+fn initial_calibrations(
+    object_points: &[Vec<Point3<f64>>],
+    image_points: &[Vec<Point2<f64>>],
+    image_size: (u32, u32),
+    options: &CameraCalibrationOptions,
+) -> Result<Vec<CameraCalibrationResult>> {
+    require_planar_views(object_points, image_points)?;
+    if let Some((camera, mut lens)) = options.initial {
+        let (fx, fy, cx, cy) = (camera.fx, camera.fy, camera.cx, camera.cy);
+        let k = Matrix3::new(fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0);
+        let intrinsics = constrained_camera(&k, image_size, options)?;
+        require_camera(&intrinsics)?;
+        if options.zero_tangent_dist {
+            (lens.p1, lens.p2) = (0.0, 0.0);
+        }
+        let extrinsics = board_poses(object_points, image_points, &intrinsics, &lens)?;
+        return Ok(vec![CameraCalibrationResult {
+            rms_reprojection_error: compute_rms_reprojection(
+                &intrinsics,
+                &extrinsics,
+                &lens,
+                object_points,
+                image_points,
+            )?,
+            intrinsics,
+            extrinsics,
+            distortion: lens,
+        }]);
+    }
+
+    let homographies = object_points
+        .iter()
+        .zip(image_points)
+        .map(|(obj, img)| {
+            let plane: Vec<Point2<f64>> = obj.iter().map(|p| Point2::new(p.x, p.y)).collect();
+            estimate_homography_dlt(&plane, img)
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     // Zhang's closed form needs the absolute conic `B` it solves for to be
     // definite. With few or nearly fronto-parallel views it often is not, and
-    // then `sqrt(lambda / B11)` is NaN and the whole calibration was refused
-    // as "non-finite or degenerate" - on data `cv2.calibrateCamera` calibrates
-    // without complaint, because OpenCV never uses Zhang's form: it fixes the
-    // principal point at the image centre, solves the two focal lengths from
-    // the vanishing points (`initIntrinsicParams2D`) and lets the bundle
-    // adjustment free the rest. Do the same whenever Zhang's answer is not a
-    // camera.
-    let k = match intrinsics_from_planar_homographies(&homographies) {
-        Ok(k) if is_plausible_camera_matrix(&k) => k,
-        _ => opencv_initial_intrinsics(&homographies, image_size)?,
-    };
+    // then `sqrt(lambda / B11)` is NaN. With few views through a strong lens
+    // it can also put the principal point far outside the image, from where
+    // the refinement ends in a wrong minimum. OpenCV never uses Zhang's form:
+    // it fixes the principal point at the image centre, solves the two focal
+    // lengths from the vanishing points (`initIntrinsicParams2D`) and lets the
+    // bundle adjustment free the rest. Neither start always leads to the
+    // better minimum, so both are tried.
+    let zhang = intrinsics_from_planar_homographies(&homographies).and_then(|k| {
+        if is_plausible_camera_matrix(&k) {
+            Ok(k)
+        } else {
+            Err(cv_core::Error::AlgorithmError(
+                "the closed form of Zhang gives no camera".to_string(),
+            ))
+        }
+    });
+    let mut starts = Vec::with_capacity(2);
+    let mut failure = None;
+    for k in [zhang, opencv_initial_intrinsics(&homographies, image_size)] {
+        let start = k
+            .and_then(|k| constrained_camera(&k, image_size, options))
+            .and_then(|intrinsics| {
+                closed_form_poses(intrinsics, &homographies, object_points, image_points)
+            });
+        match start {
+            Ok(start) => starts.push(start),
+            Err(e) => failure = Some(e),
+        }
+    }
+    match failure {
+        Some(e) if starts.is_empty() => Err(e),
+        _ => Ok(starts),
+    }
+}
+
+/// The camera closest to `k` that has the aspect ratio and the principal point
+/// that `options` fix.
+fn constrained_camera(
+    k: &Matrix3<f64>,
+    image_size: (u32, u32),
+    options: &CameraCalibrationOptions,
+) -> Result<CameraIntrinsics> {
     let mut fx = k[(0, 0)];
     let mut fy = k[(1, 1)];
     let mut cx = k[(0, 2)];
@@ -190,42 +289,49 @@ fn closed_form_calibration(
         cx = fixed_cx;
         cy = fixed_cy;
     }
+    Ok(CameraIntrinsics::new(
+        fx,
+        fy,
+        cx,
+        cy,
+        image_size.0,
+        image_size.1,
+    ))
+}
 
-    // fix_focal_length: freeze fx and fy at their current values during
-    // optimization. At this point we simply skip any mutation -- the values
-    // produced by the closed-form solver (or constrained by fix_aspect_ratio)
-    // are kept as-is. The flag is primarily consumed in the iterative
-    // refinement loop below to prevent focal-length updates.
-
-    let intrinsics = CameraIntrinsics::new(fx, fy, cx, cy, image_size.0, image_size.1);
+/// A calibration without distortion, with the poses that the homographies give.
+fn closed_form_poses(
+    intrinsics: CameraIntrinsics,
+    homographies: &[Matrix3<f64>],
+    object_points: &[Vec<Point3<f64>>],
+    image_points: &[Vec<Point2<f64>>],
+) -> Result<CameraCalibrationResult> {
     // A calibration that converged to a zero focal length would otherwise hand
     // back the identity here, leaving every pixel un-normalised - so the
     // extrinsic solve below ran in normalised coordinates while reporting a
     // plausible reprojection error.
     let k_inv = intrinsics.try_inverse_matrix().ok_or_else(|| {
         cv_core::Error::AlgorithmError(format!(
-            "calibration produced singular intrinsics (fx={fx}, fy={fy})"
+            "calibration produced singular intrinsics (fx={}, fy={})",
+            intrinsics.fx, intrinsics.fy
         ))
     })?;
-    let mut extrinsics = Vec::with_capacity(homographies.len());
-    for h in &homographies {
-        extrinsics.push(extrinsics_from_homography(&k_inv, h)?);
-    }
-
-    let rms = compute_rms_reprojection(
-        &intrinsics,
-        &extrinsics,
-        &Distortion::none(),
-        object_points,
-        image_points,
-    )?;
+    let extrinsics = homographies
+        .iter()
+        .map(|h| extrinsics_from_homography(&k_inv, h))
+        .collect::<Result<Vec<_>>>()?;
     let distortion = Distortion::none();
-
     let result = CameraCalibrationResult {
+        rms_reprojection_error: compute_rms_reprojection(
+            &intrinsics,
+            &extrinsics,
+            &distortion,
+            object_points,
+            image_points,
+        )?,
         intrinsics,
         extrinsics,
         distortion,
-        rms_reprojection_error: rms,
     };
     if !is_valid_camera_calibration(&result) {
         return Err(cv_core::Error::AlgorithmError(
@@ -254,7 +360,7 @@ pub struct ExtendedCalibrationOptions {
 ///
 /// Needs at least three views of at least four points each, with `z = 0`. It
 /// starts both without distortion and from the five-coefficient calibration,
-/// and returns the better result. The extra coefficients
+/// and returns the better result. The extra coefficients start at zero and
 /// take part of each other's effect, so many different sets fit a few views
 /// equally well: compare reprojection errors rather than coefficients.
 ///
@@ -296,35 +402,25 @@ pub fn calibrate_camera_extended(
 
     // The rational model has several minima, and neither start always leads to
     // the best one.
-    let refine = |start: CameraCalibrationResult| {
-        let start = CameraCalibrationResult {
-            intrinsics: start.intrinsics,
-            extrinsics: start.extrinsics,
-            distortion: ExtendedDistortion::from(start.distortion),
-            rms_reprojection_error: start.rms_reprojection_error,
-        };
-        refine_calibration(&start, object_points, image_points, &fixed, MAX_ITERATIONS)
-    };
-    let direct = refine(closed_form_calibration(
-        object_points,
-        image_points,
-        image_size,
-        options.base,
-    )?);
-    let staged =
-        calibrate_camera_planar_with_options(object_points, image_points, image_size, options.base)
-            .and_then(refine);
-    let mut results: Vec<_> = [direct, staged].into_iter().collect::<Result<_>>()?;
-    results.retain(is_valid_camera_calibration);
-    results
-        .into_iter()
-        .min_by(|a, b| {
-            a.rms_reprojection_error
-                .total_cmp(&b.rms_reprojection_error)
+    let mut starts = initial_calibrations(object_points, image_points, image_size, &options.base)?;
+    let staged = calibrate_from(starts.clone(), object_points, image_points, options.base)?;
+    starts.truncate(1);
+    starts.push(staged);
+    let results = starts
+        .into_par_iter()
+        .map(|start| {
+            let start = CameraCalibrationResult {
+                intrinsics: start.intrinsics,
+                extrinsics: start.extrinsics,
+                distortion: ExtendedDistortion::from(start.distortion),
+                rms_reprojection_error: start.rms_reprojection_error,
+            };
+            refine_calibration(&start, object_points, image_points, &fixed, MAX_ITERATIONS)
         })
-        .ok_or_else(|| {
-            cv_core::Error::AlgorithmError("calibrate_camera_extended found no camera".into())
-        })
+        .collect::<Result<Vec<_>>>()?;
+    best_calibration(results).ok_or_else(|| {
+        cv_core::Error::AlgorithmError("calibrate_camera_extended found no camera".into())
+    })
 }
 
 /// Options of [`calibrate_camera_fisheye`].
@@ -673,6 +769,7 @@ pub fn refine_camera_calibration_iterative(
 /// Iteratively refines intrinsics, extrinsics, and distortion coefficients with a
 /// joint Levenberg-Marquardt bundle adjustment. The `fix_*` flags in `options`
 /// freeze the corresponding parameters so they are never modified during optimization.
+/// It starts from the argument `initial`; the option of that name is not used.
 pub fn refine_camera_calibration_iterative_with_options(
     initial: &CameraCalibrationResult,
     object_points: &[Vec<Point3<f64>>],
