@@ -106,7 +106,12 @@ pub struct Camera {
     pub cy: f32,
     pub width: u32,
     pub height: u32,
+    /// Splats whose centre is nearer than this along the optical axis are not
+    /// drawn, and meshes are cut there. 0.01 by default. This is a length in the
+    /// unit of the scene: set it with [`with_depth_range`](Self::with_depth_range)
+    /// if the whole scene is not much larger.
     pub near: f32,
+    /// Meshes are not drawn from here on. Splats are, at any distance.
     pub far: f32,
 }
 
@@ -206,6 +211,26 @@ impl Camera {
     pub fn with_pose(mut self, pose: &cv_core::Pose) -> Self {
         let world_to_camera = pose.inverse().matrix().cast::<f32>();
         self.view_matrix = world_to_camera.fixed_view::<3, 4>(0, 0).into_owned();
+        self
+    }
+
+    /// The same camera with other values for [`near`](Self::near) and
+    /// [`far`](Self::far), which the projection matrix follows.
+    ///
+    /// ```
+    /// use cv_rendering::gaussian_splatting::Camera;
+    /// use nalgebra::{Point3, Vector4};
+    ///
+    /// // A scene in kilometres, seen from 2 m to 500 m.
+    /// let upright = Vector4::new(0.0, 0.0, 0.0, 1.0);
+    /// let camera = Camera::new(Point3::origin(), upright, 60.0, 64, 48)
+    ///     .with_depth_range(0.002, 0.5);
+    /// assert_eq!((camera.near, camera.far), (0.002, 0.5));
+    /// ```
+    pub fn with_depth_range(mut self, near: f32, far: f32) -> Self {
+        (self.near, self.far) = (near, far);
+        let depth = Self::perspective_matrix(1.0, 1.0, near, far);
+        self.projection_matrix.set_row(2, &depth.row(2));
         self
     }
 
@@ -482,7 +507,9 @@ impl GaussianRasterizer {
         let conics: Vec<Option<[f32; 3]>> = projected
             .par_iter()
             .map(|pg| {
-                if !pg.is_valid() {
+                // Close to the camera plane the footprint grows with 1 / depth^2,
+                // so a splat beside the camera would cover the whole image.
+                if !pg.is_valid() || pg.depth < self.camera.near {
                     return None;
                 }
                 // A singular covariance means the splat has no defined footprint,
@@ -827,17 +854,17 @@ impl DifferentiableRasterizer {
     }
 
     /// Mean squared error over the pixels whose target is not masked out. A
-    /// target pixel with all three channels negative is masked.
-    #[allow(clippy::needless_range_loop)]
+    /// target pixel with all three channels negative is masked, and so is one that
+    /// `target` is too short to hold, as in [`backward`](Self::backward).
     pub fn compute_loss(&self, rendered: &RasterizationResult, target: &[Vector3<f32>]) -> f32 {
         let mut loss = 0.0;
         let mut count = 0;
 
-        for i in 0..rendered.color.len() {
-            if is_masked(&target[i]) {
+        for (color, target) in rendered.color.iter().zip(target) {
+            if is_masked(target) {
                 continue;
             }
-            let diff = rendered.color[i] - target[i];
+            let diff = color - target;
             loss += diff.dot(&diff);
             count += 1;
         }

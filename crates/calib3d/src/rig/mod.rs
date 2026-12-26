@@ -51,6 +51,23 @@ pub struct MountedCamera<L = Distortion> {
 }
 
 impl<L> MountedCamera<L> {
+    /// A camera on its own: the frame of the rig is that of the camera.
+    ///
+    /// ```
+    /// use cv_calib3d::MountedCamera;
+    /// use cv_core::{CameraIntrinsics, Distortion};
+    ///
+    /// let k = CameraIntrinsics::new(500.0, 500.0, 320.0, 240.0, 640, 480);
+    /// assert_eq!(MountedCamera::single(k, Distortion::none()).center().norm(), 0.0);
+    /// ```
+    pub fn single(intrinsics: CameraIntrinsics, lens: L) -> Self {
+        Self {
+            intrinsics,
+            lens,
+            cam_from_rig: Pose::identity(),
+        }
+    }
+
     /// Where the camera is, in the frame of the rig.
     pub fn center(&self) -> Vector3<f64> {
         self.cam_from_rig.inverse().translation

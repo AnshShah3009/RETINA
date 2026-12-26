@@ -9,8 +9,7 @@ use std::sync::Arc;
 /// How the vertex buffer colours are chosen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ColorMode {
-    /// Use the cloud's own colours, falling back to the height ramp for points
-    /// that have none.
+    /// Use the cloud's own colours, or a neutral grey if it has none.
     PerPoint,
     /// Ignore any colours and use the blue-white-red height ramp throughout.
     Height,
@@ -98,6 +97,10 @@ pub struct NativeViewer {
     camera_pitch: f32,
     /// Distance from the target to the eye. Scroll changes it.
     camera_dist: f32,
+    /// The distance the scene was last framed at. The wheel moves the camera
+    /// between fixed fractions of it, so that a coin and a city both can be
+    /// explored.
+    framed_dist: f32,
     /// Point of interest. Fixed at the origin rather than fitted per cloud, so
     /// the camera does not jump every time a cloud is added.
     target: [f32; 3],
@@ -132,6 +135,7 @@ impl NativeViewer {
             camera_yaw: 45.0,
             camera_pitch: 25.0,
             camera_dist: 2.5,
+            framed_dist: 2.5,
             target: [0.45, 0.45, 0.45],
             drag_applied: egui::Vec2::ZERO,
         }
@@ -173,7 +177,7 @@ impl NativeViewer {
             self.clouds.push((pc, usize::MAX));
             return;
         };
-        match renderer.upload(&pc) {
+        match renderer.upload(&recolored(&pc, self.color_mode)) {
             Ok(slot) => {
                 self.last_error = None;
                 self.clouds.push((pc, slot));
@@ -213,9 +217,7 @@ impl NativeViewer {
             if *slot == usize::MAX {
                 continue;
             }
-            let mut recolored = (**pc).clone();
-            recolored.colors = Some(colors_for(&recolored, mode));
-            if let Err(e) = renderer.update(*slot, &recolored) {
+            if let Err(e) = renderer.update(*slot, &recolored(pc, mode)) {
                 errors.push(format!("slot {slot}: {e}"));
             }
         }
@@ -226,18 +228,7 @@ impl NativeViewer {
         };
     }
 
-    /// A row-major look-at matrix, built without `nalgebra`.
-    ///
-    /// `nalgebra` is already a dependency of this crate, but it stores matrices
-    /// in column-major order and the shader here indexes `view[row][col]`
-    /// (see `point_cloud.wgsl`). Transposing nalgebra's result into row-major
-    /// order at every call site is the kind of mistake that shows up as an
-    /// invisible, mirrored or sheared cloud, so the layout is written out here
-    /// once instead: element `(row, col)` of `m` is `m[row][col]`.
-    ///
-    /// Right-handed, and the camera looks down its own -z, which is the
-    /// convention the shader assumes when it takes depth as `-eye.z`.
-    /// Vertical field of view, as the tangent of the half-angle.
+    /// Field of view of the shorter side, as the tangent of the half-angle.
     ///
     /// 0.5 frames the demo cube at roughly 0.72 of the half-viewport at the
     /// default orbit distance, leaving margin on every side. Chosen by measuring
@@ -245,6 +236,14 @@ impl NativeViewer {
     /// a scale of 1.0 the same cube overflows the frame at the default distance.
     const FOV_SCALE: f32 = 0.5;
 
+    /// A row-major look-at matrix, built without `nalgebra`.
+    ///
+    /// Element `(row, col)` of the result `m` is `m[row][col]`, and a point maps
+    /// to `eye[i] = sum_j m[i][j] * p[j]`. `projection::clip_from_world` turns it
+    /// into the columns the shader needs.
+    ///
+    /// Right-handed, and the camera looks down its own -z. The depth in front of
+    /// the camera is `eye[3]`.
     fn look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> [[f32; 4]; 4] {
         // Forward runs from the eye toward the target; `s` (right) is
         // `forward x up`, not `up x forward`. The two differ in sign, and the
@@ -275,10 +274,9 @@ impl NativeViewer {
         // `FOV_SCALE` radians spans the viewport. Row 2 keeps z pointing
         // *backwards* so a point in front of the camera has negative z.
         //
-        // The last row is the perspective term. In this row-vector convention the
-        // shader computes `eye = world @ m` element-wise, so `eye.w` is the dot
-        // of the world position with row 3 - and it must equal the *depth*, or
-        // nothing scales with distance.
+        // The last row is the perspective term: `eye.w` is the dot of the world
+        // position with row 3, and it must equal the *depth*, or nothing scales
+        // with distance.
         //
         // It used to be `[0, 0, 0, 1]`, which makes `eye.w` exactly 1 for every
         // point: an affine view with no perspective divide. The result was that
@@ -331,7 +329,14 @@ impl NativeViewer {
             // 30 px arriving as three 10 px frames gave 18.75 (1 + 2 + 3 = 6
             // increments of 10 px is 2x one of 30 px) - a slow drag spins the
             // camera and a fast one does not.
-            let drag_now = ctx.input(|i| i.pointer.total_drag_delta());
+            //
+            // Only a drag that began on the canvas counts: one on the slider
+            // above it would turn the camera as well.
+            let drag_now = ctx.input(|i| {
+                let from = i.pointer.press_origin()?;
+                response.rect.contains(from).then_some(())?;
+                i.pointer.total_drag_delta()
+            });
             let delta = match drag_now {
                 Some(total) => {
                     let step = total - self.drag_applied;
@@ -344,10 +349,11 @@ impl NativeViewer {
                 }
             };
             if delta.x != 0.0 {
-                // Scaled by distance so a drag moves the scene by about the same
-                // number of pixels whether the camera is near or far.
-                self.camera_yaw =
-                    (self.camera_yaw + delta.x * 0.5 * self.camera_dist / 4.0).rem_euclid(360.0);
+                // Scaled by the zoom so a drag moves the scene by about the same
+                // number of pixels whether the camera is near or far. The zoom
+                // and not the distance, whose unit is that of the cloud.
+                let zoom = self.camera_dist / self.framed_dist;
+                self.camera_yaw = (self.camera_yaw + delta.x * 0.3125 * zoom).rem_euclid(360.0);
                 moved = true;
             }
             if delta.y != 0.0 {
@@ -383,7 +389,8 @@ impl NativeViewer {
             // Up pulls back, down pushes in. The clamp stops the eye crossing
             // through the target, which would otherwise put the cloud behind the
             // camera at a negative depth.
-            self.camera_dist = (self.camera_dist * (1.0 - scroll * 0.002)).clamp(0.02, 500.0);
+            self.camera_dist = (self.camera_dist * (1.0 - scroll * 0.002))
+                .clamp(self.framed_dist * 0.008, self.framed_dist * 200.0);
             moved = true;
         }
         moved
@@ -497,11 +504,19 @@ impl NativeViewer {
             (lo[1] + hi[1]) * 0.5,
             (lo[2] + hi[2]) * 0.5,
         ];
-        // The largest half-extent, times a margin. `FOV_SCALE` is the tangent of
-        // the half-angle, so the distance that fits a half-extent `r` is
-        // `r / FOV_SCALE` - the margin then leaves room for the frame.
-        let radius = ((hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2])) * 0.5;
-        self.camera_dist = (radius / Self::FOV_SCALE * 1.35).max(0.05);
+        // The sphere around the bounds fits from every direction, which the
+        // largest half-extent does not: the corners of a cube reach further.
+        // The edge of the view, at the angle `a` with `tan a = FOV_SCALE`,
+        // touches a sphere of radius `r` at the distance `r / sin a`. The rest is
+        // a margin for the sprites.
+        let radius = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).hypot(hi[2] - lo[2]) * 0.5;
+        // A single position has no size and is viewed from any distance.
+        self.camera_dist = if radius > 0.0 {
+            radius * (1.0 / Self::FOV_SCALE).hypot(1.0) * 1.05
+        } else {
+            1.0
+        };
+        self.framed_dist = self.camera_dist;
     }
 
     pub fn demo_cloud() -> PointCloud {
@@ -788,6 +803,13 @@ impl eframe::App for NativeViewer {
     }
 }
 
+/// `pc` with the colours of `mode`, ready to upload.
+fn recolored(pc: &PointCloud, mode: ColorMode) -> PointCloud {
+    let mut pc = pc.clone();
+    pc.colors = Some(colors_for(&pc, mode));
+    pc
+}
+
 /// The colour of every point under `mode`, as a `colors` array ready to upload.
 ///
 /// Built here rather than sampled in the shader because `upload`/`update` turn
@@ -800,8 +822,8 @@ fn colors_for(pc: &PointCloud, mode: ColorMode) -> Vec<nalgebra::Point3<f32>> {
     {
         return existing.clone();
     }
-    // Falls through to the ramp rather than erroring: a cloud whose colour
-    // array is short should still draw.
+    // Falls through to the colours of the mode rather than erroring: a cloud
+    // whose colour array is short should still draw.
     let (min, max) = z_range(pc);
     pc.points
         .iter()
@@ -880,6 +902,11 @@ pub fn run_native_viewer() -> Result<(), eframe::Error> {
         Box::new(move |cc| {
             let mut viewer = NativeViewer::new(cc);
 
+            let add_demo = |viewer: &mut NativeViewer| {
+                // The demo cube has no colours of its own.
+                viewer.color_mode = ColorMode::Height;
+                viewer.add_point_cloud(NativeViewer::demo_cloud());
+            };
             match image_path {
                 Some(ref path) => match NativeViewer::from_image(path, 1.6) {
                     Ok(pc) => {
@@ -893,10 +920,10 @@ pub fn run_native_viewer() -> Result<(), eframe::Error> {
                     }
                     Err(e) => {
                         eprintln!("viewer: {e}");
-                        viewer.add_point_cloud(NativeViewer::demo_cloud());
+                        add_demo(&mut viewer);
                     }
                 },
-                None => viewer.add_point_cloud(NativeViewer::demo_cloud()),
+                None => add_demo(&mut viewer),
             }
 
             Ok(Box::new(viewer))
@@ -904,6 +931,7 @@ pub fn run_native_viewer() -> Result<(), eframe::Error> {
     )
 }
 
+mod projection;
 mod render;
 pub use render::PointCloudRenderer;
 
@@ -1145,8 +1173,7 @@ mod tests {
 
         // The camera the viewer actually uses, not an identity matrix. An identity
         // view hides a transposed multiply completely, because M and M-transpose are
-        // the same when M is the identity - which is exactly why the shader's
-        // matrix bug survived until this test existed.
+        // the same when M is the identity.
         let mut viewer = headless_viewer();
         if std::env::var("PC_IMAGE").is_ok() {
             // Look at the image square-on. The image lies in the **xy** plane,
@@ -1158,11 +1185,12 @@ mod tests {
             viewer.camera_yaw = 45.0;
             viewer.camera_pitch = 25.0;
         }
-        let camera = viewer.view_matrix();
+        let camera =
+            projection::clip_from_world(&viewer.view_matrix(), [width as f32, height as f32]);
 
         let mut uniform = [0.0f32; 20];
-        for r in 0..4 {
-            uniform[r * 4..r * 4 + 4].copy_from_slice(&camera[r]);
+        for (column, values) in camera.iter().enumerate() {
+            uniform[column * 4..column * 4 + 4].copy_from_slice(values);
         }
         // The real canvas size, not (1, 1). Passing NDC half-extents here is
         // what made the sprite radius 192 px instead of 4; a test that hardcoded
@@ -1683,6 +1711,7 @@ mod tests {
             camera_yaw: 0.0,
             camera_pitch: 0.0,
             camera_dist: 2.5,
+            framed_dist: 2.5,
             target: [0.0, 0.0, 0.0],
             drag_applied: egui::Vec2::ZERO,
         }
@@ -1908,8 +1937,15 @@ mod tests {
         assert!(viewer.camera_dist >= 0.02);
     }
 
-    /// Orbit with a press followed by `frames` moves of `dx_per_frame` pixels.
+    /// A viewer after [`drag`].
     fn viewer_after_drag(dx_per_frame: f32, frames: usize) -> NativeViewer {
+        let mut viewer = headless_viewer();
+        drag(&mut viewer, dx_per_frame, frames);
+        viewer
+    }
+
+    /// Orbit with a press followed by `frames` moves of `dx_per_frame` pixels.
+    fn drag(viewer: &mut NativeViewer, dx_per_frame: f32, frames: usize) {
         let ctx = egui::Context::default();
         let canvas = canvas_rect(&ctx);
         let screen = Some(egui::Rect::from_min_size(
@@ -1917,7 +1953,6 @@ mod tests {
             egui::vec2(800.0, 800.0),
         ));
         let from = canvas.center();
-        let mut viewer = headless_viewer();
 
         let press = egui::RawInput {
             screen_rect: screen,
@@ -1959,7 +1994,6 @@ mod tests {
                 });
             });
         }
-        viewer
     }
 
     /// The orbit follows how far the pointer travelled, not the frame rate.
@@ -1985,7 +2019,7 @@ mod tests {
         viewer.camera_dist = 2.5;
         assert!(
             (one_frame - 9.375).abs() < 1e-3,
-            "30 px of drag at distance 2.5 is 30 * 0.5 * 2.5 / 4 = 9.375 degrees, \
+            "30 px of drag at the framed distance are 30 * 0.3125 = 9.375 degrees, \
              got {one_frame}"
         );
     }
@@ -2064,10 +2098,13 @@ mod tests {
         viewer.clouds.push((Arc::new(cube), usize::MAX));
         viewer.frame_bounds();
         assert_eq!(viewer.target, [1.0, 1.5, -1.0]);
-        // Half-extents 1.0, 1.5, 0.0 -> the largest is 1.5, framed at 1.35x.
+        // The sphere around the half-extents 1.0, 1.5, 0.0 has a radius of
+        // sqrt(3.25). A cone of half-angle atan(0.5) touches it at sqrt(5) radii,
+        // and 5% are left as a margin.
+        let want = (3.25f32 * 5.0).sqrt() * 1.05;
         assert!(
-            (viewer.camera_dist - 1.5 / 0.5 * 1.35).abs() < 1e-5,
-            "camera_dist should frame the 1.5 half-extent, got {}",
+            (viewer.camera_dist - want).abs() < 1e-5,
+            "camera_dist should be {want}, got {}",
             viewer.camera_dist
         );
     }
@@ -2125,61 +2162,247 @@ mod tests {
             }
         }
     }
-    /// The projection must be isotropic in **pixels**, not in NDC.
+
+    /// Where the shader puts a point: `(x, y)` in pixels from the centre of the
+    /// canvas, `y` upwards, and the depth `w`. WGSL multiplies columns.
+    fn on_canvas(view: &[[f32; 4]; 4], canvas: [f32; 2], p: [f32; 3]) -> [f32; 3] {
+        let m = projection::clip_from_world(view, canvas);
+        let clip: [f32; 4] =
+            std::array::from_fn(|i| m[0][i] * p[0] + m[1][i] * p[1] + m[2][i] * p[2] + m[3][i]);
+        [
+            clip[0] / clip[3] * canvas[0] / 2.0,
+            clip[1] / clip[3] * canvas[1] / 2.0,
+            clip[3],
+        ]
+    }
+
+    /// Equal lengths cover equal numbers of pixels along x and y.
     ///
-    /// `#[ignore]`d deliberately: this documents a real, measured gap that cannot be
-    /// closed without a rendering change, and asserting it would fail CI. Left
-    /// ignored rather than deleted so the property is not lost, and rather than
-    /// "fixed" blind.
-    ///
-    /// Both camera axes are scaled by the same `1 / FOV_SCALE` in `look_at`, and the
-    /// shader computes `clip = (eye.x + offset_x, eye.y + offset_y, z, eye.w)` with
-    /// **no aspect term**. NDC spans -1..1 across each axis independently, so equal
-    /// camera-space extents land on `W/2` and `H/2` pixels respectively - i.e. a
-    /// sphere of points renders as an ellipse whose axis ratio is the window's.
-    ///
-    /// The sprite path does it correctly: the offsets use `half_width` and
-    /// `half_height` separately, so a marker disc stays circular. Discs circular
-    /// while their layout is stretched is the inconsistency that shows only one of
-    /// the two can be right.
-    ///
-    /// Not fixed here because the correction belongs to the *pair* - either the
-    /// viewport must be threaded into `look_at`, or the shader must scale x by
-    /// `height / width` - and neither can be verified without driving the GUI, which
-    /// CI cannot do. The shader's viewport uniform has already been misread once: an
-    /// earlier attempt divided by it believing it held pixel dimensions when it
-    /// carried the NDC half-extent `(1, 1)`. Guessing a second time would be the
-    /// same mistake with the same absence of evidence.
+    /// Both axes used to carry the same scale into clip space, which spans the
+    /// canvas whatever its shape: on the 1000x420 canvas a sphere was 2.4 times
+    /// wider than high.
     #[test]
-    #[ignore = "documents an aspect-ratio gap; the fix needs a rendering change that cannot be verified in CI"]
     fn the_projection_is_isotropic_in_pixels_across_a_non_square_viewport() {
-        // Camera 10 units along +z looking at the origin, so `forward` is -z.
-        let m = NativeViewer::look_at([0.0, 0.0, 10.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let view = NativeViewer::look_at([0.0, 0.0, 5.0], [0.0; 3], [0.0, 1.0, 0.0]);
+        for canvas in [[640.0f32, 480.0], [1000.0, 420.0], [300.0, 420.0]] {
+            // The half-angle 0.5 of the shorter side shows 2.5 units at depth 5.
+            let want = 0.5 / 2.5 * canvas[0].min(canvas[1]) / 2.0;
+            let [x, y, w] = on_canvas(&view, canvas, [0.5, 0.0, 0.0]);
+            assert!(
+                (x - want).abs() < 1e-3 && y.abs() < 1e-3,
+                "{canvas:?}: {x}, {y}"
+            );
+            assert!((w - 5.0).abs() < 1e-5);
+            let [x, y, _] = on_canvas(&view, canvas, [0.0, 0.5, 0.0]);
+            assert!(
+                x.abs() < 1e-3 && (y - want).abs() < 1e-3,
+                "{canvas:?}: {x}, {y}"
+            );
+        }
+    }
 
-        // Row-vector convention: `eye = world @ m`, then divide by `eye.w`.
-        let project = |p: [f32; 4]| -> [f32; 2] {
-            let mut eye = [0.0f32; 4];
-            for r in 0..4 {
-                eye[r] = (0..4).map(|c| m[c][r] * p[c]).sum();
-            }
-            [eye[0] / eye[3], eye[1] / eye[3]]
-        };
+    /// The matrix the shader gets is that of a pinhole camera at the orbit.
+    ///
+    /// The shader used to multiply by the transposed matrix, which agrees with
+    /// the right one for points on the target's plane before an axis-aligned
+    /// camera and for no others: most of the demo scene was not drawn.
+    #[test]
+    fn an_orbited_camera_is_a_pinhole_camera() {
+        let mut viewer = headless_viewer();
+        viewer.target = [0.45, 0.45, 0.45];
+        viewer.camera_yaw = 45.0;
+        viewer.camera_pitch = 25.0;
+        let view = viewer.view_matrix();
+        let canvas = [320.0, 240.0];
 
-        // The same camera-space offset along x and along y, at the same depth.
-        let ndc_x = project([1.0, 0.0, 0.0, 1.0])[0];
-        let ndc_y = project([0.0, 1.0, 0.0, 1.0])[1];
-
-        // Into pixels for a 2:1 viewport.
-        let (w, h) = (800.0f32, 400.0f32);
-        let px_x = ndc_x * w / 2.0;
-        let px_y = ndc_y * h / 2.0;
-
+        let [x, y, w] = on_canvas(&view, canvas, viewer.target);
         assert!(
-            (px_x - px_y).abs() < 1e-3,
-            "equal camera-space extents must cover equal pixel extents; got {px_x:.3} px \
-             along x and {px_y:.3} px along y for an {w:.0}x{h:.0} viewport, a ratio of \
-             {:.3} - the aspect ratio. The projection carries no aspect term.",
-            px_x / px_y
+            x.abs() < 1e-3 && y.abs() < 1e-3,
+            "the target is at {x}, {y}"
         );
+        assert!((w - 2.5).abs() < 1e-5, "the target is at depth {w}");
+
+        // The camera axes for yaw a and pitch b, written out: it looks along
+        // -(cos b cos a, sin b, cos b sin a), and up is y.
+        let (a, b) = (45f32.to_radians(), 25f32.to_radians());
+        let right = [a.sin(), 0.0, -a.cos()];
+        let up = [-b.sin() * a.cos(), b.cos(), -b.sin() * a.sin()];
+        let forward = [-b.cos() * a.cos(), -b.sin(), -b.cos() * a.sin()];
+        for offset in [
+            [0.45, 0.0, 0.0],
+            [0.0, 0.45, 0.0],
+            [0.0, 0.0, 0.45],
+            [-0.3, 0.2, 0.4],
+        ] {
+            let p = std::array::from_fn(|i| viewer.target[i] + offset[i]);
+            let depth = 2.5 + dot3(offset, forward);
+            // 120 px are half the shorter side, seen under the tangent 0.5.
+            let want = [right, up].map(|axis| dot3(offset, axis) / depth / 0.5 * 120.0);
+            let [x, y, w] = on_canvas(&view, canvas, p);
+            assert!(
+                (w - depth).abs() < 1e-5,
+                "{offset:?}: depth {w}, not {depth}"
+            );
+            let error = (x - want[0]).hypot(y - want[1]);
+            assert!(error < 1e-2, "{offset:?}: ({x}, {y}), not {want:?}");
+        }
+    }
+
+    /// Every cloud is framed the same way, whatever its size, and the wheel then
+    /// moves the camera in proportion. A cloud under 4 cm used to be framed at
+    /// 5 cm, and the first wheel step on a large one jumped to distance 500.
+    #[test]
+    fn framing_and_dolly_scale_with_the_cloud() {
+        for size in [1e-3f32, 1.0, 1e4] {
+            let mut viewer = headless_viewer();
+            let mut cloud = PointCloud::default();
+            for corner in 0..8 {
+                let [x, y, z] = std::array::from_fn(|i| (corner >> i & 1) as f32 * size);
+                cloud.points.push(nalgebra::Point3::new(x, y, z));
+            }
+            viewer.clouds.push((Arc::new(cloud), usize::MAX));
+            viewer.frame_bounds();
+            let framed = viewer.camera_dist;
+            // The sphere around the cube has a radius of sqrt(3) / 2 sides.
+            let want = (0.75f32 * 5.0).sqrt() * 1.05 * size;
+            assert!((framed / want - 1.0).abs() < 1e-5, "{size}: {framed}");
+
+            // A drag turns a coin and a city by the same angle: 30 px used to be
+            // 0.005 degrees for the one and 140 turns for the other.
+            drag(&mut viewer, 10.0, 3);
+            let yaw = viewer.camera_yaw;
+            assert!((yaw - 9.375).abs() < 1e-3, "{size}: 30 px gave {yaw}");
+
+            scroll(&mut viewer, 50.0);
+            let ratio = viewer.camera_dist / framed;
+            assert!((ratio - 0.9).abs() < 1e-5, "{size}: one notch gave {ratio}");
+        }
+    }
+
+    /// A framed cloud is inside the canvas from every direction. The corners of
+    /// a cube used to reach 1.63 times the half canvas at the default angles.
+    #[test]
+    fn a_framed_cloud_is_inside_the_canvas_from_everywhere() {
+        for extent in [[1.0f32, 1.0, 1.0], [1.6, 1.2, 0.0], [0.0, 0.0, 3.0]] {
+            let corners: Vec<[f32; 3]> = (0..8)
+                .map(|corner| std::array::from_fn(|i| (corner >> i & 1) as f32 * extent[i]))
+                .collect();
+            let mut viewer = headless_viewer();
+            let cloud = PointCloud::new(corners.iter().map(|&c| c.into()).collect());
+            viewer.clouds.push((Arc::new(cloud), usize::MAX));
+            viewer.frame_bounds();
+
+            let canvas = [1000.0, 420.0];
+            let mut largest = 0f32;
+            for (yaw, pitch) in (0..360)
+                .step_by(15)
+                .flat_map(|yaw| [-89, -60, -25, 0, 25, 60, 89].map(|pitch| (yaw, pitch)))
+            {
+                viewer.camera_yaw = yaw as f32;
+                viewer.camera_pitch = pitch as f32;
+                let view = viewer.view_matrix();
+                for &corner in &corners {
+                    let [x, y, _] = on_canvas(&view, canvas, corner);
+                    largest = largest.max(x.abs().max(y.abs()));
+                }
+            }
+            // Half the shorter side is 210 px, and it is well used.
+            assert!((140.0..210.0).contains(&largest), "{extent:?}: {largest}");
+        }
+    }
+
+    /// Turn the wheel by `points` over the canvas.
+    fn scroll(viewer: &mut NativeViewer, points: f32) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 800.0),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(canvas_rect(&ctx).center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, points),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        run_frame(&ctx, input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let (_, response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 420.0),
+                    egui::Sense::click_and_drag(),
+                );
+                viewer.handle_camera(&response, ui.ctx());
+            });
+        });
+    }
+
+    /// A drag that begins above the canvas, on the point size slider, belongs to
+    /// the slider: it must not turn the camera.
+    #[test]
+    fn a_drag_from_outside_the_canvas_does_not_orbit() {
+        let ctx = egui::Context::default();
+        let mut viewer = headless_viewer();
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(800.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            run_frame(&ctx, input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.allocate_space(egui::vec2(400.0, 100.0));
+                    let (_, response) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 420.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    viewer.handle_camera(&response, ui.ctx());
+                });
+            });
+        };
+        let from = egui::pos2(200.0, 50.0);
+        frame(vec![
+            egui::Event::PointerMoved(from),
+            egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]);
+        frame(vec![egui::Event::PointerMoved(
+            from + egui::vec2(60.0, 200.0),
+        )]);
+        assert_eq!((viewer.camera_yaw, viewer.camera_pitch), (0.0, 0.0));
+    }
+
+    /// A cloud is uploaded in the colours of the mode the button shows, also
+    /// when it is added after the mode was chosen.
+    #[test]
+    fn an_added_cloud_gets_the_colours_of_the_mode() {
+        let mut cloud = PointCloud::default();
+        cloud.points.push(nalgebra::Point3::new(0.0, 0.0, 0.0));
+        cloud.points.push(nalgebra::Point3::new(0.0, 0.0, 1.0));
+        let colors = |pc: &PointCloud, mode| -> Vec<[f32; 3]> {
+            let colors = recolored(pc, mode).colors.expect("colours");
+            colors.iter().map(|c| [c.x, c.y, c.z]).collect()
+        };
+        // Blue at the bottom, red at the top.
+        let ramp = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]];
+        assert_eq!(colors(&cloud, ColorMode::Height), ramp);
+        assert_eq!(colors(&cloud, ColorMode::PerPoint), [[0.72, 0.74, 0.78]; 2]);
+
+        let own = nalgebra::Point3::new(0.1, 0.2, 0.3);
+        cloud.colors = Some(vec![own; 2]);
+        assert_eq!(colors(&cloud, ColorMode::PerPoint), [[0.1, 0.2, 0.3]; 2]);
+        assert_eq!(colors(&cloud, ColorMode::Flat), [[0.55, 0.55, 0.58]; 2]);
     }
 }

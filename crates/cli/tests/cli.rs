@@ -170,7 +170,8 @@ fn model_reports_known_registration_rate_and_points() {
             "1 PINHOLE 640 480 500.0 500.0 320.0 240.0\n",
         ),
     );
-    // Three images: 1 and 3 are registered (2 observations each), 2 is not.
+    // Three images: 1 sees both points and 3 sees one, 2 is not registered. The
+    // second feature of image 3 has no 3D point, so it is not an observation.
     let images = dir.write(
         "images.txt",
         concat!(
@@ -213,9 +214,9 @@ fn model_reports_known_registration_rate_and_points() {
         (value_after(&stdout, "registration rate") - 2.0 / 3.0).abs() < 1e-6,
         "{stdout}"
     );
-    assert_eq!(value_after(&stdout, "total observations"), 4.0, "{stdout}");
+    assert_eq!(value_after(&stdout, "total observations"), 3.0, "{stdout}");
     assert!(
-        (value_after(&stdout, "mean observations per registered image") - 2.0).abs() < 1e-9,
+        (value_after(&stdout, "mean observations per registered image") - 1.5).abs() < 1e-9,
         "{stdout}"
     );
     assert_eq!(value_after(&stdout, "points3D"), 2.0, "{stdout}");
@@ -227,6 +228,57 @@ fn model_reports_known_registration_rate_and_points() {
         (value_after(&stdout, "mean reprojection error") - 0.875).abs() < 1e-9,
         "{stdout}"
     );
+}
+
+/// COLMAP counts a feature as an observation only if it has a 3D point, so the
+/// observations equal the points times their mean track length. Most features
+/// of a real model have none, and an image with only such features is not
+/// registered.
+#[test]
+fn model_counts_only_features_with_a_point() {
+    let dir = TempDir::new("model_untriangulated");
+    let images = dir.write(
+        "images.txt",
+        concat!(
+            "1 1 0 0 0 0 0 0 1 a.jpg\n",
+            "1 1 1 2 2 -1 3 3 -1 4 4 -1\n",
+            "2 1 0 0 0 0 0 0 1 b.jpg\n",
+            "1 1 1 2 2 -1\n",
+            "3 1 0 0 0 0 0 0 1 c.jpg\n",
+            "1 1 -1 2 2 -1\n",
+        ),
+    );
+    let points = dir.write("points3D.txt", "1 0 0 5 255 255 255 0.5 1 0 2 0\n");
+    let output = run(&[
+        "model",
+        "--images",
+        path_str(&images),
+        "--points3d",
+        path_str(&points),
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
+    let stdout = stdout_of(&output);
+    let value = |name| value_after(&stdout, name);
+    assert_eq!(value("registered images"), 2.0, "{stdout}");
+    assert_eq!(value("total observations"), 2.0, "{stdout}");
+    assert_eq!(value("mean observations per registered image"), 1.0);
+    assert_eq!(value("points3D") * value("mean track length"), 2.0);
+}
+
+/// Every bad argument is an error message; one that is not Unicode panicked.
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_unicode_is_an_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let output = Command::new(env!("CARGO_BIN_EXE_cv-bench"))
+        .args(["model", "--images"])
+        .arg(std::ffi::OsStr::from_bytes(b"im\xffages.txt"))
+        .output()
+        .expect("run cv-bench");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("not valid Unicode"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
 #[test]

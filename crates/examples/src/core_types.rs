@@ -25,7 +25,7 @@ fn main() {
 }
 
 fn frame_conventions() {
-    // Default: OpenCV (RH, +Z backward, +Y down)
+    // Default: OpenCV (RH, +Z forward, +Y down)
     let opencv = FrameConvention::opencv();
     println!("  OpenCV: {:?}", opencv.camera_convention);
     println!("    Handedness: {:?}", opencv.handedness);

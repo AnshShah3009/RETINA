@@ -1,0 +1,13 @@
+# scene, points; fast global registration, the least of 7 seeds: degrees, metres
+full 3000 1.084 0.0277
+partial 3000 2.338 0.0426
+noise 3000 0.728 0.0259
+outliers 3000 1.197 0.0625
+flat 3000 0.370 0.0149
+turned 3000 0.810 0.0797
+full 12000 0.243 0.0176
+partial 12000 4.625 0.1241
+noise 12000 0.405 0.0158
+outliers 12000 0.903 0.0235
+flat 12000 0.540 0.0424
+turned 12000 3.516 0.1501
