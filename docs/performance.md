@@ -8,9 +8,19 @@ Reproduce with the commands in each section.
 
 ## ORB and the localization pipeline
 
-> The ORB timings and match counts in this file predate December 2026, when ORB
-> began to describe each keypoint on its own pyramid level, as OpenCV does. They
-> have not been measured again.
+ORB now, on 4 threads of a Ryzen AI 9 HX 370, with detection, orientation and
+descriptors (`cargo bench -p cv-features --bench features_cpu`, a synthetic scene):
+
+| image | keypoints | time |
+| --- | ---: | ---: |
+| 640x480 | 1000 | 3.6 ms |
+| 1920x1080 | 2000 | 18.0 ms |
+
+`fast_detect` alone takes 0.14 ms on one 640x480 image.
+
+> The tables below, and the match counts elsewhere in this file, are the history from
+> before December 2026. Since then ORB describes each keypoint on its own pyramid level,
+> as OpenCV does.
 
 Before any optimisation, per frame on a 640x480 TUM image with 1000 keypoints:
 
@@ -35,7 +45,7 @@ After the change, `fast_detect` alone is **0.79 ms/frame** for a single level.
 Measured rather than assumed:
 
 ```
-CPU fast_detect :    0.79 ms/frame
+CPU fast_detect :    0.79 ms/frame   (0.14 ms since December 2026)
   upload alone   :    0.08 ms/frame   (irreducible: u8 image to the device)
 ```
 
