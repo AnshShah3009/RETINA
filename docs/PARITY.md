@@ -830,5 +830,13 @@ Values that agree are held by the `*_opencv*` tests of each crate. These do not:
 * **`find_transform_ecc`** honours the sample mask and keeps the pyramid in f32.
 * **`get_optimal_new_camera_matrix`** undistorts until it converges, where OpenCV stops
   after five steps.
+* **`Farneback`** pulls the flow of weakly textured places towards the estimate so far.
+  OpenCV pulls it towards zero, and compares content that left the frame with a flat
+  image. On frames of an office (TUM `freiburg1_room`, 400x300) that were shifted,
+  turned and zoomed by up to 10 pixels, with and without noise, the mean error is
+  0.15 px against 1.02 px, and within 20 pixels of the border 0.53 px against 2.24 px.
+* **`LucasKanade`** counts the pixels of a window that lie in both images. For a
+  motion of (12, -6), 7.3 % of the points at the border are lost or wrong, against
+  20 % in OpenCV.
 * **Colour video** is RGB, and H.264 with an odd size is an error, where OpenCV
   cuts the last row or column.

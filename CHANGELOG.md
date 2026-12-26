@@ -20,6 +20,10 @@ through the entries marked **Breaking** before an update.
 
 ### Added
 
+- `cv_native.video` in Python: `track_points` (Lucas-Kanade), `dense_flow` (Farnebäck),
+  `align_images`, `BackgroundSubtractor`, `ObjectTracker` (KCF, MOSSE), `KalmanFilter`
+  and `VideoWriter`. `VideoCapture` reads colour with `color=True`, knows its `size`,
+  `frame_rate`, `frame_count`, `position` and `timestamp`, and can `seek`.
 - Semi-global stereo matching (`SgmMatcher`) now runs on the GPU when the runner is a
   GPU and the image is large enough. The disparities have the same bits as on the CPU.
   On an RTX 5070 Ti Laptop, matching 1920x1080 with 128 disparities took 56 ms including
@@ -375,6 +379,12 @@ through the entries marked **Breaking** before an update.
 
 ### Changed
 
+- **Breaking:** `poly_n` of `cv_video::Farneback` is how far the neighbourhood of a
+  polynomial reaches in every direction, as in OpenCV and in the GPU version; it was
+  the side of that neighbourhood. `poly_sigma` must be at least 0.2. Levels with a side
+  below 32 pixels are left out.
+- `cv_video::KcfTracker` and `MosseTracker` report a lost object far more reliably, and
+  no longer let the box leave the frame.
 - **Breaking:** cv_imgproc::scharr_ex and scharr_ex_ctx return Result<GrayImage> instead
   of GrayImage; orders other than (1, 0) and (0, 1) are InvalidInput.
 - **Breaking:** create_morph_kernel returns other cells for Ellipse (OpenCV's outline,
@@ -876,6 +886,12 @@ through the entries marked **Breaking** before an update.
 
 ### Fixed
 
+- `cv_video::LucasKanade` lost large motions within 40 pixels of the border and every
+  point at the border itself.
+- `cv_video::KcfTracker` did not follow its object: the box stayed up to 88 pixels behind.
+- `cv_video::MosseTracker` gave up on objects that it saw well.
+- `cv_video::Farneback` was 1.4 pixels off within 20 pixels of the border on frames that
+  had moved; now it is 0.5 pixels off, and OpenCV 2.2.
 - Nearest-neighbour `resize` picks the same source pixel as OpenCV at ties (for
   example 14 to 2 pixels).
 - `create_morph_kernel` and Python's `structuring_element` return the same cells
@@ -1532,6 +1548,11 @@ through the entries marked **Breaking** before an update.
 
 ### Performance
 
+- `cv_video::Farneback` takes 45 ms for 640x480 on four threads instead of 6 seconds;
+  OpenCV takes 63 ms.
+- `cv_video::LucasKanade` takes 6.5 ms for 4,800 points on 640x480 on four threads
+  instead of 66 ms, and 0.6 ms for 200 points; OpenCV takes 6.2 and 0.7 ms.
+- The KCF and MOSSE trackers use a fast Fourier transform for boxes of any size.
 - `box_blur` (Python `imgproc.blur` with a square kernel) no longer gets slower
   with the size of the box on the CPU and returns the exact rounded mean. A 255x255 box
   on a 1920x1080 image took 31 s and now takes a few milliseconds.

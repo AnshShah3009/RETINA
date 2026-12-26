@@ -1858,6 +1858,10 @@ result, and each fix was reviewed by a second agent.
 | FactorGraph.optimize with 'lm' returned the start as the solution when a measurement or estimate was NaN. | Audit with nanfg.py | Values are checked where they enter, also for Isam2, minimize_nelder_mead and solve_cg. |
 | Arrays that are not C-contiguous were read one element at a time with the GIL held. | Audit with strided.py | NumPy makes the ordered copy, and Rust copies one block. |
 | Each item of a loop over KeyPoints built an index array as long as the list. | Audit with speed.py | Plain integers are looked up directly; all other indices still go through NumPy. |
+| `LucasKanade` skipped every pyramid level that its window did not fit into, so within 40 pixels of the border large motions were lost without notice, and points at the border always. | Comparison with cv2 while binding it to Python: 59 % of the points 10 to 40 pixels from the border were lost or wrong for the motion (12, -6), cv2 8.5 % | The pixels that lie in both images count. 6.0 % near the border; at the border 7.3 %, cv2 20 % |
+| The kernel of `KcfTracker` lacked the division by the number of pixels, so every response was 0, the peak ratio infinite and the box stood still. | A drawn object that moves: up to 88 pixels off | The distance is per pixel, patches are normalised, and a flat response means that the object is lost |
+| `MosseTracker` measured its peak against a neighbourhood that contained the peak, so a perfect match reached 5.6 where 5 meant lost. | Printing the ratio on the same drawn sequence | The surroundings of the peak are left out; the limit is 9 |
+| `Farneback` compared content that left the frame with zeros, which bent the flow within 20 pixels of the border by 1.4 pixels on average. | Comparison with cv2 on moved frames of an office | Such pixels do not count: 0.53 pixels, cv2 2.24 |
 | `ComputeContext::resize_with` on the CPU ignored the interpolation asked for | review of the open gaps | `NotSupported` for modes it does not have |
 
 ## A crash after the last line of a program
