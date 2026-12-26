@@ -17,21 +17,19 @@
 //! `&ComputeDevice` and early-returns to its CPU ICP implementation for
 //! `ComputeDevice::Cpu`. Both assume a CPU runner yields `ComputeDevice::Cpu`.
 //!
-//! It does not. The runtime registers its CPU device in `DeviceRegistry` under
-//! the id of a `CpuBackend` it constructs itself, while `try_device()` resolves
-//! that id through `cv_hal::compute::get_device_by_id`, which only knows the
-//! *HAL's* lazily-initialised `CPU_CONTEXT` - a different `CpuBackend`
-//! instance, with a different id from the same counter. So every CPU runner
+//! It used not to. Each `CpuBackend` had an id of its own, so
+//! `cv_hal::compute::get_device_by_id`, which knows only HAL's own instance, did
+//! not find the one that the runtime had registered. Every CPU runner
 //! (`best_runner()` / `default_runner()` on a CPU-only machine, and the CPU
-//! fallback arm of `best_gpu_with_wait` on any machine) reports
+//! fallback arm of `best_gpu_with_wait` on any machine) reported
 //!
 //! ```text
 //! Err(RuntimeError("Could not find compute device DeviceId(0):
 //!     Device error: Device DeviceId(0) not found in global contexts"))
 //! ```
 //!
-//! The CPU path is therefore unreachable: an algorithm that asks a CPU runner
-//! for its device gets an error instead of the CPU kernel it should run.
+//! The CPU path was unreachable: an algorithm that asked a CPU runner for its
+//! device got an error instead of the CPU kernel it should run.
 
 use cv_hal::BackendType;
 use cv_hal::compute::ComputeDevice;

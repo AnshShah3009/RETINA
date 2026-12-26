@@ -249,10 +249,8 @@ impl ResourceGroup {
 
     /// Try to resolve the HAL compute device for this group.
     ///
-    /// Resolved through this group's [`DeviceRuntime`] rather than a bare
-    /// `cv_hal::compute::get_device_by_id`, because a CPU device's id belongs to
-    /// the `CpuBackend` the runtime registry owns, not to HAL's separate global
-    /// one - see [`DeviceRuntime::compute_device`].
+    /// Resolved through this group's [`DeviceRuntime`], which answers for a CPU
+    /// with its own `CpuBackend` - see [`DeviceRuntime::compute_device`].
     pub fn try_device(&self) -> Result<cv_hal::compute::ComputeDevice<'static>> {
         self.device_runtime()?.compute_device()
     }
