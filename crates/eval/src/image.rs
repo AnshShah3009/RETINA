@@ -266,7 +266,8 @@ pub fn ms_ssim<T: Copy + Into<f64>>(
                     Moments::new(&pa, &pb, size, options.border).mean_terms(options);
                 let last = scale + 1 == SCALE_WEIGHTS.len();
                 let term = if last { full } else { structure };
-                product *= term.max(0.0).powf(*weight);
+                // Not `max(0.0)`, which would turn NaN into the score 0.
+                product *= if term < 0.0 { 0.0 } else { term.powf(*weight) };
                 if !last {
                     pa = halve(&pa, size);
                     pb = halve(&pb, size);
@@ -341,7 +342,7 @@ fn halve(image: &[f64], [height, width]: [usize; 2]) -> Vec<f64> {
     let mut out = Vec::with_capacity((height / 2) * (width / 2));
     for rows in image.chunks_exact(2 * width).take(height / 2) {
         let (top, bottom) = rows.split_at(width);
-        for (t, b) in top.chunks_exact(2).zip(bottom.chunks_exact(2)) {
+        for (t, b) in top.as_chunks::<2>().0.iter().zip(bottom.as_chunks::<2>().0) {
             out.push((t[0] + t[1] + b[0] + b[1]) / 4.0);
         }
     }

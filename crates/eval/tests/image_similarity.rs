@@ -123,3 +123,15 @@ fn sizes_and_ranges_are_checked() {
         1e-12,
     );
 }
+
+/// A broken image must not pass for one that is merely different.
+#[test]
+fn nan_samples_give_nan() {
+    let good = vec![0.5f64; 200 * 180];
+    let mut bad = good.clone();
+    bad[7000] = f64::NAN;
+    let (shape, options) = ([180, 200, 1], SsimOptions::new(1.0));
+    assert!(psnr(&bad, &good, 1.0).unwrap().is_nan());
+    assert!(ssim(&bad, &good, shape, &options).unwrap().is_nan());
+    assert!(ms_ssim(&bad, &good, shape, &options).unwrap().is_nan());
+}
