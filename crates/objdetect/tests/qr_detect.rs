@@ -228,6 +228,42 @@ fn corners_of_sharp_codes_are_exact() {
     }
 }
 
+/// Dirt or a reflection on the dark centre of the alignment pattern leaves
+/// nothing that the light ring stands out from. The rest of the pattern still
+/// says where the far corner is, to a tenth of a module.
+#[test]
+fn a_light_alignment_centre_does_not_move_the_corners() {
+    const MODULE: usize = 6;
+    for version in [2, 5, 10] {
+        let symbol = encoder(version).encode(b"reflection").unwrap();
+        let drawn = symbol.draw(MODULE, 4).unwrap();
+        let size = drawn.shape.width;
+        // The last alignment pattern has its centre 7 modules before the edge.
+        let spot = (4 + symbol.side() - 7) * MODULE;
+        for centre in [215.0, 225.0, 235.0, 245.0, 255.0] {
+            let mut canvas = Canvas::new(size, size);
+            for (pixel, &v) in canvas.pixels.iter_mut().zip(drawn.as_slice().unwrap()) {
+                *pixel = if v == 0 { 25.0 } else { 235.0 };
+            }
+            for row in canvas.pixels.chunks_mut(size).skip(spot).take(MODULE) {
+                row[spot..spot + MODULE].fill(centre);
+            }
+            let found = QrDetector::new()
+                .detect_and_decode(&canvas.image(3.0))
+                .unwrap();
+            assert_eq!(found.len(), 1, "version {version}, centre {centre}");
+            let low = (4 * MODULE) as f64 - 0.5;
+            let high = low + (symbol.side() * MODULE) as f64;
+            let truth = [(low, low), (high, low), (high, high), (low, high)];
+            let error = corner_error(&found[0].corners, &truth);
+            assert!(
+                error < 0.1 * MODULE as f64,
+                "version {version}, centre {centre}: {error}"
+            );
+        }
+    }
+}
+
 /// Codes tilted by 70 degrees.
 #[test]
 fn reads_steep_views() {

@@ -483,15 +483,18 @@ impl Grid {
         // search above ends anywhere in there. The middle of that range is
         // where the light ring stands out from the dark centre. Both stay in
         // the pattern for a shift of one module, so its surroundings do not
-        // move the result.
-        let ring = |u: f64, v: f64| {
-            let p = at(u, v);
-            mean(p, &light) - f64::from(gray.at(p))
-        };
+        // move the result. Dirt or a reflection may hide the centre; the score
+        // of the whole pattern has to do then.
+        let ring = |p: Point| mean(p, &light) - f64::from(gray.at(p));
         let (_, mut u, mut v) = best;
+        let seen = ring(at(u, v)) > 0.5 * contrast;
+        let height = |u: f64, v: f64| {
+            let p = at(u, v);
+            if seen { ring(p) } else { score(p) }
+        };
         for _ in 0..2 {
-            u += middle(|d| ring(u + d, v));
-            v += middle(|d| ring(u, v + d));
+            u += middle(|d| height(u + d, v));
+            v += middle(|d| height(u, v + d));
         }
         Some(at(u, v))
     }
@@ -622,7 +625,7 @@ fn extremes(values: &[f32], n: usize, pick: fn(f32, f32) -> f32) -> Vec<f32> {
 }
 
 /// The middle of the range around 0 in which `height` is more than half of its
-/// value at 0, looking up to 1 away in both directions.
+/// value at 0, which must be positive, looking up to 1 away in both directions.
 fn middle(height: impl Fn(f64) -> f64) -> f64 {
     const STEP: f64 = 0.1;
     let half = height(0.0) / 2.0;
