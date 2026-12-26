@@ -326,6 +326,7 @@ mod tests {
         let frame = end_of_stream(Ok(GrayImage::from_pixel(1, 1, Luma([7]))));
         assert_eq!(frame.unwrap().unwrap().into_raw(), vec![7]);
 
+        let end_of_stream = end_of_stream::<GrayImage>;
         for end in ["End of stream", "End of sequence"] {
             let read = end_of_stream(Err(VideoError::CaptureFailed(end.into())));
             assert_eq!(read, Ok(None));
