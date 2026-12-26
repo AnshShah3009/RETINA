@@ -149,7 +149,7 @@ A caller finds these in the documentation, but no other crate uses them, so prob
 
 | Where | What is wrong | Severity |
 |---|---|---|
-| `spatial_gpu::build_kdtree` in the same file | It builds no tree. Its queries compare all points. | Low |
+| `spatial_gpu::build_kdtree` in `crates/hal/src/gpu_kernels/mod.rs` | It builds no tree. Its queries compare all points. | Low |
 | `simplify_mesh` and `compute_distance_field` in the same file | They run on the CPU although they are in GPU modules (documented). | Low |
 | `GpuSparseMatrix` in `crates/hal/src/gpu_sparse.rs` | Only its own tests use it. | Low |
 | `KernelFuser` in `crates/runtime/src/pipeline/fusion.rs` | `Pipeline` never calls it, so pipelines are not fused. A custom pattern returns an error. | Low |
