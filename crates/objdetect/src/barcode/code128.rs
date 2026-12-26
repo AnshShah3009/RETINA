@@ -96,19 +96,24 @@ pub(super) fn values_of(text: &str, gs1: bool) -> Result<Vec<u8>> {
     }
     let bytes = text.as_bytes();
     // cost[i][s]: characters needed for the rest from `i` on in set `s`, and
-    // the set in which the next step is made.
+    // the set of the next step and whether only this step is made in it.
     let sets = [Set::A, Set::B, Set::C];
-    let mut cost = vec![[(0usize, 0usize); 3]; bytes.len() + 1];
+    let mut cost = vec![[(0usize, (0usize, false)); 3]; bytes.len() + 1];
     for i in (0..bytes.len()).rev() {
-        let stay = sets.map(|set| match step(set, &bytes[i..], gs1) {
-            Some((used, _)) => 1 + cost[i + used][set as usize].0,
-            None => usize::MAX / 2,
-        });
-        for (s, cost) in cost[i].iter_mut().enumerate() {
-            *cost = (0..3)
-                .map(|t| (stay[t] + usize::from(t != s), t))
-                .min_by_key(|&(c, t)| (c, t != s, t != 1))
-                .unwrap_or_default();
+        let used = sets.map(|set| step(set, &bytes[i..], gs1).map(|(used, _)| used));
+        for s in 0..3 {
+            // Sets A and B borrow single characters from each other.
+            let borrowed = (s < 2).then(|| (1 - s, true));
+            cost[i][s] = (0..3)
+                .map(|t| (t, false))
+                .chain(borrowed)
+                .filter_map(|(t, once)| {
+                    let after = if once { s } else { t };
+                    let rest = cost[i + used[t]?][after].0;
+                    Some((1 + usize::from(t != s) + rest, (t, once)))
+                })
+                .min_by_key(|&(c, (t, once))| (c, once, t != s, t != 1))
+                .unwrap_or((usize::MAX / 4, (s, false)));
         }
     }
 
@@ -121,12 +126,14 @@ pub(super) fn values_of(text: &str, gs1: bool) -> Result<Vec<u8>> {
     }
     let mut i = 0;
     while i < bytes.len() {
-        let next = cost[i][set].1;
-        if next != set {
+        let (next, once) = cost[i][set].1;
+        if once {
+            values.push(SHIFT);
+        } else if next != set {
             values.push([TO_A, TO_B, TO_C][next]);
             set = next;
         }
-        let Some((used, value)) = step(sets[set], &bytes[i..], gs1) else {
+        let Some((used, value)) = step(sets[next], &bytes[i..], gs1) else {
             break;
         };
         values.push(value);
@@ -179,6 +186,11 @@ mod tests {
         );
         // Two digits between letters are not.
         assert_eq!(values_of("a12b", false).unwrap().len(), 6);
+        // One control character between small letters is borrowed from set A.
+        assert_eq!(
+            values_of("a\tb", false).unwrap()[..5],
+            [104, 65, 98, 73, 66]
+        );
         assert_eq!(values_of("01123456", true).unwrap()[..2], [105, 102]);
         assert!(values_of("", false).is_err());
         assert!(values_of("é", false).is_err());
