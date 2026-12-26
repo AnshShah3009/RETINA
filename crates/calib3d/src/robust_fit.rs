@@ -83,6 +83,8 @@ pub(crate) trait Problem {
     type Model: Clone;
     /// Size of a minimal sample.
     const SAMPLE: usize;
+    /// Fewer inliers than this are no result.
+    const MIN_INLIERS: usize = Self::SAMPLE;
 
     fn len(&self) -> usize;
 
@@ -91,6 +93,12 @@ pub(crate) trait Problem {
 
     /// The least-squares model of `inliers`, near `start`.
     fn refit(&self, inliers: &[usize], start: &Self::Model) -> Option<Self::Model>;
+
+    /// The least-squares model at another minimum of the error, if that is
+    /// lower than the one of `model`. Refits of `model` cannot get there.
+    fn better_minimum(&self, _inliers: &[usize], _model: &Self::Model) -> Option<Self::Model> {
+        None
+    }
 
     /// Squared errors of at most [`BLOCK`] points. `NaN` counts as an outlier.
     fn squared_errors(
@@ -284,6 +292,43 @@ impl<P: Problem> Search<'_, P> {
             }
         }
     }
+
+    /// The least-squares model of its own inliers, near `model`, and these. The
+    /// scores of MAGSAC and LMedS have their minimum elsewhere. A refit that
+    /// loses inliers is not taken.
+    fn least_squares(&self, mut model: P::Model, band: f64) -> (P::Model, Vec<usize>) {
+        let mut inliers = self.inliers(&model, band);
+        for _ in 0..10 {
+            let Some(refit) = self.problem.refit(&inliers, &model) else {
+                break;
+            };
+            let found = self.inliers(&refit, band);
+            if found.len() < inliers.len() {
+                break;
+            }
+            model = refit;
+            if found == inliers {
+                break;
+            }
+            inliers = found;
+        }
+        (model, inliers)
+    }
+
+    /// The sum of the squared errors, each at most `band`.
+    fn limited_squares(&self, model: &P::Model, band: f64) -> f64 {
+        let n = self.problem.len();
+        let mut block = [0.0; BLOCK];
+        let mut sum = 0.0;
+        for start in (0..n).step_by(BLOCK) {
+            let end = n.min(start + BLOCK);
+            let errors = &mut block[..end - start];
+            self.problem.squared_errors(model, start..end, errors);
+            // `min` returns the other operand for a NaN.
+            sum += errors.iter().map(|e| e.min(band)).sum::<f64>();
+        }
+        sum
+    }
 }
 
 /// Samples needed to draw one free of outliers with the given confidence.
@@ -397,27 +442,16 @@ pub(crate) fn search<P: Problem>(
         ));
     };
     search.optimize(&mut best, LocalOptimMethod::InnerLo, 0);
-    // The scores of MAGSAC and LMedS have their minimum elsewhere. End with the
-    // least-squares model of the inliers for them too, unless it loses some.
-    let (mut model, mut score) = best;
-    let band = search.band(score);
-    let mut inliers = search.inliers(&model, band);
-    for _ in 0..10 {
-        let Some(refit) = problem.refit(&inliers, &model) else {
-            break;
-        };
-        let found = search.inliers(&refit, band);
-        if found.len() < inliers.len() {
-            break;
+    let band = search.band(best.1);
+    let (mut model, mut inliers) = search.least_squares(best.0, band);
+    if let Some(other) = problem.better_minimum(&inliers, &model) {
+        let (other, others) = search.least_squares(other, band);
+        if search.limited_squares(&other, band) < search.limited_squares(&model, band) {
+            (model, inliers) = (other, others);
         }
-        score = search.cost(&refit, f64::INFINITY);
-        model = refit;
-        if found == inliers {
-            break;
-        }
-        inliers = found;
     }
-    if inliers.len() < P::SAMPLE {
+    let score = search.cost(&model, f64::INFINITY);
+    if inliers.len() < P::MIN_INLIERS {
         return Err(Error::AlgorithmError("no model has enough inliers".into()));
     }
     let mut mask = vec![false; n];

@@ -3,7 +3,7 @@
 
 use crate::Result;
 use crate::essential::EssentialSolver;
-use crate::pnp::{PnpSolver, solve_pnp_refine_lens};
+use crate::pnp::{MAX_STEPS, PnpSolver, better_tilt, solve_pnp_refine_lens};
 use crate::robust_fit::{Problem, UsacOptions, search};
 use crate::two_view::{Pair, motion_from_essential};
 use crate::usac::UsacResult;
@@ -671,9 +671,17 @@ struct PoseProblem<'a, L> {
     model: PinholeModel<L>,
 }
 
+impl<L> PoseProblem<'_, L> {
+    fn select(&self, points: &[usize]) -> (Vec<Point3<f64>>, Vec<Point2<f64>>) {
+        let pair = |&i: &usize| (self.object[i], self.image[i]);
+        points.iter().map(pair).unzip()
+    }
+}
+
 impl<L: LensModel> Problem for PoseProblem<'_, L> {
     type Model = Pose;
     const SAMPLE: usize = 3;
+    const MIN_INLIERS: usize = 4;
 
     fn len(&self) -> usize {
         self.object.len()
@@ -688,10 +696,15 @@ impl<L: LensModel> Problem for PoseProblem<'_, L> {
     }
 
     fn refit(&self, inliers: &[usize], start: &Self::Model) -> Option<Self::Model> {
-        let object: Vec<_> = inliers.iter().map(|&i| self.object[i]).collect();
-        let image: Vec<_> = inliers.iter().map(|&i| self.image[i]).collect();
+        let (object, image) = self.select(inliers);
         let (k, lens) = (&self.model.intrinsics, &self.model.distortion);
-        solve_pnp_refine_lens(start, &object, &image, k, lens, 10).ok()
+        solve_pnp_refine_lens(start, &object, &image, k, lens, MAX_STEPS).ok()
+    }
+
+    fn better_minimum(&self, inliers: &[usize], model: &Self::Model) -> Option<Self::Model> {
+        let (object, image) = self.select(inliers);
+        let (k, lens) = (&self.model.intrinsics, &self.model.distortion);
+        better_tilt(model, &object, &image, k, lens)
     }
 
     fn squared_errors(

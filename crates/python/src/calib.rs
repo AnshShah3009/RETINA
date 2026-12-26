@@ -788,7 +788,8 @@ fn read_scene(
 ///
 /// Returns:
 ///     (4, 4) float64, from the frame of the points to that of the camera: the matrix of the
-///     `rvec` and `tvec` of OpenCV. It minimises the distances in the image.
+///     `rvec` and `tvec` of OpenCV. It minimises the distances in the image. Points on a line
+///     are refused, as every turn about the line gives the same image.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -868,7 +869,7 @@ fn fit_to_py<'py, const R: usize>(
 ///
 /// Returns:
 ///     (pose, inliers): see `solve_pnp`; and which points agree with it, (N,) bool. The same
-///     input gives the same result.
+///     input gives the same result. It is an error if no pose agrees with four points.
 ///
 /// Example:
 ///     >>> import numpy as np
