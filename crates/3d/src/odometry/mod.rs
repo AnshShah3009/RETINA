@@ -293,16 +293,10 @@ fn compute_point_to_plane_ctx(
                         let target_point = transformation.transform_point(&source_point);
 
                         // Project to target image
-                        let tu = (target_point.x * intrinsics.fx / target_point.z + intrinsics.cx)
-                            as i32;
-                        let tv = (target_point.y * intrinsics.fy / target_point.z + intrinsics.cy)
-                            as i32;
-
-                        if tu < 0 || tu >= width as i32 || tv < 0 || tv >= height as i32 {
+                        let Some(tidx) = nearest_pixel(&target_point, intrinsics, width, height)
+                        else {
                             continue;
-                        }
-
-                        let tidx = (tv as usize) * width + (tu as usize);
+                        };
                         let target_vertex = target_vertices[tidx];
                         let target_normal = target_normals[tidx];
 
@@ -411,13 +405,9 @@ fn compute_fitness_rmse(
                     let y = (v as f32 - intrinsics.cy) * depth / intrinsics.fy;
                     let tp = transformation.transform_point(&Point3::new(x, y, depth));
 
-                    let tu = (tp.x * intrinsics.fx / tp.z + intrinsics.cx) as i32;
-                    let tv = (tp.y * intrinsics.fy / tp.z + intrinsics.cy) as i32;
-
-                    if tu < 0 || tu >= width as i32 || tv < 0 || tv >= height as i32 {
+                    let Some(tidx) = nearest_pixel(&tp, intrinsics, width, height) else {
                         continue;
-                    }
-                    let tidx = tv as usize * width + tu as usize;
+                    };
                     if target_vertices[tidx].z <= 0.0 || target_normals[tidx].norm_squared() < 1e-6
                     {
                         continue;
@@ -486,9 +476,31 @@ pub(crate) fn exponential_map_se3(delta: &Vector6<f32>) -> Matrix4<f32> {
     transform
 }
 
+/// Index of the pixel that a point in the camera frame falls on, if it is in
+/// front of the camera and in the image.
+///
+/// Pixel `u` is backprojected through its integer coordinate, so the pixel is
+/// the rounded projection. Cutting the fraction off instead sent a point that
+/// has not moved to its left or upper neighbour whenever rounding left it at
+/// `u - 1e-6`, and all others half a pixel that way on average.
+fn nearest_pixel(
+    p: &Point3<f32>,
+    intrinsics: &crate::tsdf::CameraIntrinsics,
+    width: usize,
+    height: usize,
+) -> Option<usize> {
+    if p.z.is_nan() || p.z <= 0.0 {
+        return None;
+    }
+    let u = (p.x * intrinsics.fx / p.z + intrinsics.cx).round();
+    let v = (p.y * intrinsics.fy / p.z + intrinsics.cy).round();
+    let inside = u >= 0.0 && v >= 0.0 && u < width as f32 && v < height as f32;
+    inside.then(|| v as usize * width + u as usize)
+}
+
 /// Luminance of an RGB triple, the photometric signal direct alignment uses.
 fn luminance(c: &Vector3<u8>) -> f32 {
-    0.299 * c.x as f32 + 0.589 * c.y as f32 + 0.114 * c.z as f32
+    0.299 * c.x as f32 + 0.587 * c.y as f32 + 0.114 * c.z as f32
 }
 
 /// Bilinear sample of a single-channel image at floating coordinates;
@@ -798,10 +810,7 @@ fn compute_hybrid(
                 let mut contributed = false;
 
                 // Geometric row: point-to-plane against the target maps.
-                let tu = (tp.x * intrinsics.fx / tp.z + intrinsics.cx) as i32;
-                let tv = (tp.y * intrinsics.fy / tp.z + intrinsics.cy) as i32;
-                if tu >= 0 && tu < width as i32 && tv >= 0 && tv < height as i32 {
-                    let tidx = (tv as usize) * width + (tu as usize);
+                if let Some(tidx) = nearest_pixel(&tp, intrinsics, width, height) {
                     let (tvert, tnorm) = (target_vertices[tidx], target_normals[tidx]);
                     if tvert.z > 0.0 && tnorm.norm_squared() > 1e-6 {
                         let residual = (tp - tvert).dot(&tnorm);
@@ -1081,11 +1090,7 @@ fn evaluate_odometry_ctx(
                     let point = Point3::new(x, y, z);
 
                     let transformed = transformation.transform_point(&point);
-                    let tu = (transformed.x * intrinsics.fx / transformed.z + intrinsics.cx) as i32;
-                    let tv = (transformed.y * intrinsics.fy / transformed.z + intrinsics.cy) as i32;
-
-                    if tu >= 0 && tu < width as i32 && tv >= 0 && tv < height as i32 {
-                        let tidx = (tv as usize) * width + (tu as usize);
+                    if let Some(tidx) = nearest_pixel(&transformed, intrinsics, width, height) {
                         let Some(&target_z) = target_depth.get(tidx) else {
                             continue;
                         };
@@ -1138,6 +1143,12 @@ mod tests {
         let input: Vec<f32> = (0..16).map(|i| i as f32).collect();
         let out = downsample_depth(&input, 4, 4, 0.5);
         assert_eq!(out, vec![0.0, 2.0, 8.0, 10.0]);
+    }
+
+    /// The weights of BT.601 add up to 1; green was 0.589 instead of 0.587.
+    #[test]
+    fn white_has_full_luminance() {
+        assert!((luminance(&Vector3::repeat(255)) - 255.0).abs() < 1e-3);
     }
 
     #[test]
