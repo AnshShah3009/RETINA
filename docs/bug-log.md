@@ -1894,6 +1894,17 @@ before every handler: 0 of 84. The tests are not retried, since a retry would al
 hide a crash of our own: read the dump (`coredumpctl info <pid>`) before blaming the
 driver.
 
+## The first run on macOS
+
+Of 4,640 tests on a GitHub runner with an Apple GPU, 4,637 passed at the first run. No test
+of a GPU kernel failed.
+
+| Defect | Found by | Fix |
+| --- | --- | --- |
+| 8-bit RGB to Oklab gave other bytes on macOS for a few of the 2^24 colours: `f32::powf` of macOS is one unit in the last place off for byte 180 of the sRGB table | checksum over every colour | the tables take the power in `f64` and round it |
+| The tests of the stitcher took the angle of a rotation from `Rotation3::angle`, which is NaN when a trace rounds above 3: for half of all pairs of equal rotations | a failed comparison with NaN | the angle comes from a quaternion, as everywhere in the libraries |
+| A test expected an error for a processor core that does not exist, but macOS takes a core as a hint only | the test | a test of its own for macOS |
+
 ## Counted
 
 On 27 December 2026.

@@ -1360,25 +1360,32 @@ fn luv_to_rgb_u8() -> impl Fn([u8; 3]) -> [u8; 3] {
 }
 
 /// Linear light of an sRGB value, in `f32` like `color_oklab.cpp`; the Lab
-/// tables are made in `f64`.
+/// tables are made in `f64`. `power` is `f32::powf` or [`exact_power`].
 #[inline(always)]
-fn srgb_to_linear_f32(c: f32) -> f32 {
+fn srgb_to_linear_f32(c: f32, power: impl Fn(f32, f32) -> f32) -> f32 {
     if c <= 0.04045 {
         c * (1.0 / 12.92)
     } else {
-        ((c + 0.055) * (1.0 / 1.055)).powf(2.4)
+        power((c + 0.055) * (1.0 / 1.055), 2.4)
     }
 }
 
 /// sRGB value of linear light. Less than none is black.
 #[inline(always)]
-fn linear_to_srgb_f32(c: f32) -> f32 {
+fn linear_to_srgb_f32(c: f32, power: impl Fn(f32, f32) -> f32) -> f32 {
     let c = if c < 0.0 { 0.0 } else { c };
     if c <= 0.0031308 {
         c * 12.92
     } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
+        1.055 * power(c, 1.0 / 2.4) - 0.055
     }
+}
+
+/// `f32::powf` rounded to the nearest, for tables that must be the same on
+/// every system: macOS's own is one unit in the last place off for some values,
+/// which changed the Oklab bytes of a few colours.
+fn exact_power(base: f32, exponent: f32) -> f32 {
+    f64::from(base).powf(f64::from(exponent)) as f32
 }
 
 /// Oklab of linear sRGB, <https://bottosson.github.io/posts/oklab/>.
@@ -1466,18 +1473,18 @@ fn each_lane<S: Simd>(simd: S, v: f32x8<S>, f: impl Fn(f32) -> f32) -> f32x8<S> 
 kernels! {
     RgbToOklab() = |simd, [r, g, b]| {
         linear_to_oklab([
-            each_lane(simd, r, srgb_to_linear_f32),
-            each_lane(simd, g, srgb_to_linear_f32),
-            each_lane(simd, b, srgb_to_linear_f32),
+            each_lane(simd, r, #[inline(always)] |v| srgb_to_linear_f32(v, f32::powf)),
+            each_lane(simd, g, #[inline(always)] |v| srgb_to_linear_f32(v, f32::powf)),
+            each_lane(simd, b, #[inline(always)] |v| srgb_to_linear_f32(v, f32::powf)),
         ])
     };
 
     OklabToRgb() = |simd, lab| {
         let [r, g, b] = oklab_to_linear(lab);
         [
-            each_lane(simd, r, linear_to_srgb_f32),
-            each_lane(simd, g, linear_to_srgb_f32),
-            each_lane(simd, b, linear_to_srgb_f32),
+            each_lane(simd, r, #[inline(always)] |v| linear_to_srgb_f32(v, f32::powf)),
+            each_lane(simd, g, #[inline(always)] |v| linear_to_srgb_f32(v, f32::powf)),
+            each_lane(simd, b, #[inline(always)] |v| linear_to_srgb_f32(v, f32::powf)),
         ]
     };
 
@@ -1516,7 +1523,7 @@ struct Oklab {
 }
 
 static OKLAB: LazyLock<Oklab> = LazyLock::new(|| {
-    let byte = |c: f32| (linear_to_srgb_f32(c) * 255.0).round_ties_even() as u8;
+    let byte = |c: f32| (linear_to_srgb_f32(c, exact_power) * 255.0).round_ties_even() as u8;
     let limits: [f32; 257] = std::array::from_fn(|k| {
         if k > 255 {
             return f32::INFINITY;
@@ -1534,7 +1541,7 @@ static OKLAB: LazyLock<Oklab> = LazyLock::new(|| {
         f32::from_bits(low)
     });
     Oklab {
-        linear: std::array::from_fn(|i| srgb_to_linear_f32(i as f32 * (1.0 / 255.0))),
+        linear: std::array::from_fn(|i| srgb_to_linear_f32(i as f32 * (1.0 / 255.0), exact_power)),
         limits,
         first: (0..=ENCODE_STEPS)
             .map(|i| byte(i as f32 / ENCODE_STEPS as f32))
@@ -1543,7 +1550,7 @@ static OKLAB: LazyLock<Oklab> = LazyLock::new(|| {
 });
 
 impl Oklab {
-    /// The rounded sRGB byte of linear light, as `powf` would give it. The
+    /// The rounded sRGB byte of linear light, as [`exact_power`] gives it. The
     /// curve is nowhere steeper than 12.92, so a step holds at most one limit.
     #[inline(always)]
     fn encode(&self, light: f32) -> f32 {

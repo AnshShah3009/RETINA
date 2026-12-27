@@ -109,7 +109,7 @@ const CASES: [Case; 4] = [
 /// Angle between two rotations. The vectors themselves jump at half a turn,
 /// which is where every upright marker is.
 fn rotation_difference(a: nalgebra::Vector3<f64>, b: nalgebra::Vector3<f64>) -> f64 {
-    nalgebra::Rotation3::new(a).angle_to(&nalgebra::Rotation3::new(b))
+    nalgebra::UnitQuaternion::new(a).angle_to(&nalgebra::UnitQuaternion::new(b))
 }
 
 fn marker(corners: [(f64, f64); 4]) -> DetectedMarker {

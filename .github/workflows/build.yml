@@ -110,7 +110,8 @@ jobs:
     # examples. Formatting, clippy, warnings and doctests are checked on Linux.
     name: CI (macOS)
     runs-on: macos-latest
-    timeout-minutes: 45
+    # The first run on an empty cache needed 38 minutes for the first two steps.
+    timeout-minutes: 90
 
     steps:
     - name: Checkout code
@@ -131,6 +132,8 @@ jobs:
       uses: Swatinem/rust-cache@v2
       with:
         key: macos-v2
+        # The build is most of the time, and a failed test does not spoil it.
+        cache-on-failure: true
 
     - name: Install cargo-nextest
       uses: taiki-e/install-action@nextest
@@ -142,15 +145,19 @@ jobs:
     - name: Run tests (Metal GPU)
       run: cargo nextest run --workspace --no-fail-fast
 
+    # The steps below also run after a failed one: one run then shows every failure.
     - name: Test MLX context
+      if: ${{ !cancelled() }}
       # `mlx` only changes crates/hal/src/mlx.rs, so cv-hal's tests cover it.
       run: cargo test -p cv-hal --features mlx
 
     - name: Test CubeCL kernels (Metal)
+      if: ${{ !cancelled() }}
       # The only CI runner with a GPU, so the only place the CubeCL kernels
       # (feature `cubecl`) run in CI.
       run: cargo test -p cv-hal --features cubecl --test cubecl_kernels_test
 
     - name: Test f16/bf16 GPU kernels (Metal)
+      if: ${{ !cancelled() }}
       # Behind `half-precision`, which no other step tests, and GPU-only.
       run: cargo test -p cv-hal --features half-precision --test gpu_half_kernels --test gpu_threshold_f16

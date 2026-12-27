@@ -254,7 +254,7 @@ Dropping it drops the `wgpu::Buffer`; wgpu frees the memory once the submissions
 ## Thread Model
 
 Each `ResourceGroup` owns a `rayon`-based thread pool (`Executor`). Supports:
-- Core affinity pinning (a core that does not exist is an error)
+- Core affinity pinning (a core that does not exist is an error; macOS takes it as a hint only)
 - Jobs that panic: the panic is logged and the pool goes on
 - Dynamic resizing (if `allow_dynamic_scaling`)
 - Work stealing (if `allow_work_stealing`)

@@ -103,6 +103,8 @@ fn errors(panorama: &Panorama, views: &[View]) -> (f64, f64) {
             let got = a.rotation.transpose() * b.rotation;
             let want = truth.transpose() * views[b.image].rotation();
             let off = Rotation3::from_matrix_unchecked(got.transpose() * want);
+            // `Rotation3::angle` is NaN for a trace that rounds above 3.
+            let off = nalgebra::UnitQuaternion::from_rotation_matrix(&off);
             turn = turn.max(off.angle().to_degrees());
         }
     }
