@@ -46,7 +46,7 @@
 use crate::block_cholesky::{BlockCholesky, BlockSymmetric, dense_cholesky_solve};
 use crate::damping::Damping;
 use crate::robust_kernel::RobustKernel;
-use cv_core::{CameraIntrinsics, Error, Pose, Result};
+use cv_core::{CameraIntrinsics, Distortion, Error, Pose, Result};
 use nalgebra::{
     DMatrix, DVector, Matrix3, Matrix4, Matrix4x3, Matrix6, Matrix6x3, Matrix6x4, Point2, Point3,
     RowVector3, RowVector4, RowVector6, UnitQuaternion, Vector3, Vector4, Vector6,
@@ -83,7 +83,7 @@ pub struct BundleCamera {
 pub struct BundleObservation {
     pub camera: usize,
     pub point: usize,
-    /// Pixel, already free of lens distortion.
+    /// Pixel, free of all lens distortion except [`BundleProblem::radial`].
     pub pixel: Point2<f64>,
     /// Column of the same point in the right image of a rectified stereo pair,
     /// whose baseline is [`BundleProblem::baseline`]. A depth `z` measured some
@@ -103,6 +103,9 @@ pub enum IntrinsicsRefinement {
     Focal,
     /// `fx`, `fy`, `cx` and `cy`.
     FocalAndPrincipalPoint,
+    /// `fx` and `fy` with their ratio kept, and [`BundleProblem::radial`]: for a
+    /// camera that was never calibrated. The pixels then keep their distortion.
+    FocalAndRadial,
 }
 
 /// How the reduced camera system is factored.
@@ -183,6 +186,9 @@ pub struct BundleProblem {
     pub points: Vec<Point3<f64>>,
     pub observations: Vec<BundleObservation>,
     pub intrinsics: Vec<CameraIntrinsics>,
+    /// `k1` and `k2` of [`cv_core::Distortion`] for each of the `intrinsics`.
+    /// Those past the end of the list have no distortion.
+    pub radial: Vec<[f64; 2]>,
     /// Distance between the cameras of a stereo pair, in world units.
     pub baseline: f64,
 }
@@ -211,10 +217,28 @@ struct Obs {
     weight: f64,
 }
 
+/// A pinhole camera with radial distortion.
+#[derive(Clone, Copy)]
+struct Lens {
+    k: CameraIntrinsics,
+    radial: [f64; 2],
+}
+
+impl Lens {
+    fn is_distorted(&self) -> bool {
+        self.radial != [0.0; 2]
+    }
+
+    /// By how much a point at a squared distance `r2` from the axis is farther out.
+    fn stretch(&self, r2: f64) -> f64 {
+        1.0 + r2 * (self.radial[0] + r2 * self.radial[1])
+    }
+}
+
 /// Weighted residual, `None` when the point is not in front of the camera.
 #[inline]
 fn residual(
-    k: &CameraIntrinsics,
+    lens: &Lens,
     rotation: &Matrix3<f64>,
     translation: &Vector3<f64>,
     baseline: f64,
@@ -227,8 +251,15 @@ fn residual(
         return None;
     }
     let iz = 1.0 / c.z;
-    let u = k.fx * c.x * iz + k.cx;
-    let v = k.fy * c.y * iz + k.cy;
+    let k = &lens.k;
+    let mut u = k.fx * c.x * iz;
+    let mut v = k.fy * c.y * iz;
+    if lens.is_distorted() {
+        let stretch = lens.stretch((c.x * c.x + c.y * c.y) * iz * iz);
+        u *= stretch;
+        v *= stretch;
+    }
+    let (u, v) = (u + k.cx, v + k.cy);
     let right = if o.right_x.is_nan() {
         0.0
     } else {
@@ -242,24 +273,27 @@ fn residual(
 }
 
 /// Residual and derivatives. The camera moves by `R <- exp(w) R, t <- t + v`
-/// with parameters `(w, v)`, the intrinsics are `(fx, fy, cx, cy)`.
+/// with parameters `(w, v)`, the intrinsics are `(fx, fy, cx, cy)`, or with
+/// `by_radial` `(fx, k1, k2)` and a zero, where `fy` follows `fx`.
 #[inline]
 fn linearise(
-    k: &CameraIntrinsics,
+    lens: &Lens,
+    by_radial: bool,
     rotation: &Matrix3<f64>,
     translation: &Vector3<f64>,
     baseline: f64,
     x: &Vector3<f64>,
     o: &Obs,
 ) -> Option<Linearised> {
-    let residual = residual(k, rotation, translation, baseline, x, o)?;
+    let residual = residual(lens, rotation, translation, baseline, x, o)?;
+    let k = &lens.k;
     let rx = rotation * x;
     let c = rx + translation;
     let iz = 1.0 / c.z;
     let (a, b, w) = (c.x * iz, c.y * iz, o.weight);
     let stereo = !o.right_x.is_nan();
     // Gradient of each row with respect to the point in the camera frame.
-    let grad = [
+    let mut grad = [
         Vector3::new(w * k.fx * iz, 0.0, -w * k.fx * a * iz),
         Vector3::new(0.0, w * k.fy * iz, -w * k.fy * b * iz),
         Vector3::new(w * k.fx * iz, 0.0, -w * k.fx * (a - baseline * iz) * iz),
@@ -276,6 +310,31 @@ fn linearise(
         ],
         point: [Row3::zeros(); 3],
     };
+    if by_radial || lens.is_distorted() {
+        // Without a third row: a rectified pair has no distortion.
+        let r2 = a * a + b * b;
+        let stretch = lens.stretch(r2);
+        // The derivative of `stretch` by a and by b is this times a or b.
+        let slope = 2.0 * lens.radial[0] + 4.0 * lens.radial[1] * r2;
+        for (row, (f, own, by_a, by_b)) in [
+            (k.fx, a, stretch + slope * a * a, slope * a * b),
+            (k.fy, b, slope * a * b, stretch + slope * b * b),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let scale = w * f * iz;
+            grad[row] = Vector3::new(by_a, by_b, -(by_a * a + by_b * b)) * scale;
+            out.intrinsics[row] = if by_radial {
+                let out = w * f * own;
+                Row4::new(out * stretch / k.fx, out * r2, out * r2 * r2, 0.0)
+            } else {
+                let mut linear = out.intrinsics[row];
+                linear[row] *= stretch;
+                linear
+            };
+        }
+    }
     for i in 0..rows {
         let g = &grad[i];
         // g' (-[Rx]) = (Rx x g)'
@@ -301,6 +360,7 @@ struct Layout {
     free: Vec<usize>,
     group: Vec<usize>,
     refine: [bool; 4],
+    by_radial: bool,
     ignored: usize,
 }
 
@@ -328,7 +388,7 @@ struct State {
     rotation: Vec<Matrix3<f64>>,
     pose: Vec<Pose>,
     points: Vec<Vector3<f64>>,
-    intrinsics: Vec<CameraIntrinsics>,
+    lenses: Vec<Lens>,
 }
 
 struct Step {
@@ -345,6 +405,7 @@ impl BundleProblem {
             points: Vec::new(),
             observations: Vec::new(),
             intrinsics: vec![intrinsics],
+            radial: Vec::new(),
             baseline: 0.0,
         }
     }
@@ -392,7 +453,9 @@ impl BundleProblem {
                 let Some(k) = self.intrinsics.get(c.intrinsics) else {
                     return f64::INFINITY;
                 };
-                cv_core::project_point(x, k, Some(&c.pose), None)
+                let radial = self.radial.get(c.intrinsics).copied().unwrap_or_default();
+                let lens = Distortion::new(radial[0], radial[1], 0.0, 0.0, 0.0);
+                cv_core::project_point(x, k, Some(&c.pose), Some(&lens))
                     .map_or(f64::INFINITY, |p| (p - o.pixel).norm())
             })
             .collect()
@@ -408,6 +471,14 @@ impl BundleProblem {
             if !(ok && k.fx > 0.0 && k.fy > 0.0) {
                 return fail(format!("intrinsics {i} are {k:?}"));
             }
+        }
+        if let Some(i) = (self.radial.iter()).position(|r| !r.iter().all(|v| v.is_finite())) {
+            return fail(format!("distortion {i} is {:?}", self.radial[i]));
+        }
+        let distorted = options.refine_intrinsics == IntrinsicsRefinement::FocalAndRadial
+            || self.radial.iter().any(|r| *r != [0.0; 2]);
+        if distorted && self.observations.iter().any(|o| o.right_x.is_some()) {
+            return fail("a rectified stereo pair cannot have a distortion".into());
         }
         for (i, c) in self.cameras.iter().enumerate() {
             if c.intrinsics >= self.intrinsics.len() {
@@ -454,7 +525,12 @@ impl BundleProblem {
                 .collect(),
             pose: self.cameras.iter().map(|c| c.pose).collect(),
             points: self.points.iter().map(|p| p.coords).collect(),
-            intrinsics: self.intrinsics.clone(),
+            lenses: (self.intrinsics.iter().enumerate())
+                .map(|(i, &k)| Lens {
+                    k,
+                    radial: self.radial.get(i).copied().unwrap_or_default(),
+                })
+                .collect(),
         }
     }
 
@@ -523,7 +599,9 @@ impl BundleProblem {
                 IntrinsicsRefinement::None => [false; 4],
                 IntrinsicsRefinement::Focal => [true, true, false, false],
                 IntrinsicsRefinement::FocalAndPrincipalPoint => [true; 4],
+                IntrinsicsRefinement::FocalAndRadial => [true, true, true, false],
             },
+            by_radial: options.refine_intrinsics == IntrinsicsRefinement::FocalAndRadial,
             ignored,
         }
     }
@@ -620,7 +698,10 @@ impl BundleProblem {
         for (p, x) in self.points.iter_mut().zip(state.points) {
             *p = Point3::from(x);
         }
-        self.intrinsics = state.intrinsics;
+        self.intrinsics = state.lenses.iter().map(|lens| lens.k).collect();
+        if layout.by_radial {
+            self.radial = state.lenses.iter().map(|lens| lens.radial).collect();
+        }
         Ok(report)
     }
 }
@@ -641,9 +722,8 @@ impl Context<'_> {
         let mut sum = 0.0;
         for o in &self.layout.obs[self.point_obs(p)] {
             let c = o.camera as usize;
-            let k = &s.intrinsics[self.layout.group[c]];
             let r = residual(
-                k,
+                &s.lenses[self.layout.group[c]],
                 &s.rotation[c],
                 &s.pose[c].translation,
                 self.baseline,
@@ -682,11 +762,19 @@ impl Context<'_> {
             pose.translation += Vector3::new(d[3], d[4], d[5]);
             out.rotation[c] = pose.rotation_matrix();
         }
-        for (d, k) in step.intrinsics.iter().zip(&mut out.intrinsics) {
-            k.fx += d[0];
-            k.fy += d[1];
-            k.cx += d[2];
-            k.cy += d[3];
+        for (d, lens) in step.intrinsics.iter().zip(&mut out.lenses) {
+            let k = &mut lens.k;
+            if self.layout.by_radial {
+                k.fy *= (k.fx + d[0]) / k.fx;
+                k.fx += d[0];
+                lens.radial[0] += d[1];
+                lens.radial[1] += d[2];
+            } else {
+                k.fx += d[0];
+                k.fy += d[1];
+                k.cx += d[2];
+                k.cy += d[3];
+            }
             if !(k.fx > 0.0 && k.fy > 0.0) {
                 return None;
             }
@@ -732,7 +820,9 @@ impl Context<'_> {
             + if step.intrinsics.is_empty() {
                 0.0
             } else {
-                s.intrinsics.iter().map(|k| k.fx * k.fx + k.fy * k.fy).sum()
+                (s.lenses.iter())
+                    .map(|Lens { k, .. }| k.fx * k.fx + k.fy * k.fy)
+                    .sum()
             };
         (norm.sqrt(), size.sqrt())
     }
@@ -743,7 +833,8 @@ impl Context<'_> {
             let o = &layout.obs[i];
             let c = o.camera as usize;
             let l = linearise(
-                &s.intrinsics[layout.group[c]],
+                &s.lenses[layout.group[c]],
+                layout.by_radial,
                 &s.rotation[c],
                 &s.pose[c].translation,
                 self.baseline,
@@ -830,7 +921,7 @@ impl Context<'_> {
                 (u, g, border, corner, g_k)
             })
             .collect();
-        let groups = if refine { s.intrinsics.len() } else { 0 };
+        let groups = if refine { s.lenses.len() } else { 0 };
         let mut corner = vec![Matrix4::zeros(); groups];
         let mut g_intrinsics = vec![Vector4::zeros(); groups];
         if refine {
@@ -1194,58 +1285,75 @@ mod tests {
     fn analytic_jacobian_matches_finite_differences() {
         let k = CameraIntrinsics::new(510.0, 490.0, 318.0, 243.0, 640, 480);
         let baseline = 0.12;
-        for (axis, t, x) in [
-            ([0.0, 0.0, 0.0], [0.1, -0.2, 0.3], [0.4, -0.3, 4.0]),
-            ([0.4, -0.9, 0.3], [-0.5, 0.2, 1.0], [1.4, 0.7, 5.0]),
-            ([0.0, 3.0, 0.1], [0.3, 0.1, 9.0], [0.2, -1.0, 3.0]),
+        for (radial, by_radial) in [
+            ([0.0; 2], false),
+            ([-0.2, 0.05], false),
+            ([-0.2, 0.05], true),
+            ([0.0; 2], true),
         ] {
-            let q = UnitQuaternion::from_scaled_axis(Vector3::from(axis));
-            let t = Vector3::from(t);
-            let x = Vector3::from(x);
-            for right_x in [f64::NAN, 300.0] {
-                let o = Obs {
-                    camera: 0,
-                    pixel: Point2::new(300.0, 200.0),
-                    right_x,
-                    weight: 0.7,
-                };
-                let rotation = q.to_rotation_matrix().into_inner();
-                let l = linearise(&k, &rotation, &t, baseline, &x, &o).unwrap();
-                assert_eq!(l.rows, if right_x.is_nan() { 2 } else { 3 });
-                // Parameters 0..6 camera, 6..10 intrinsics, 10..13 point.
-                let eval = |i: usize, h: f64| {
-                    let mut d = [0.0; 13];
-                    d[i] = h;
-                    let r = UnitQuaternion::from_scaled_axis(Vector3::new(d[0], d[1], d[2])) * q;
-                    let mut k = k;
-                    k.fx += d[6];
-                    k.fy += d[7];
-                    k.cx += d[8];
-                    k.cy += d[9];
-                    residual(
-                        &k,
-                        &r.to_rotation_matrix().into_inner(),
-                        &(t + Vector3::new(d[3], d[4], d[5])),
-                        baseline,
-                        &(x + Vector3::new(d[10], d[11], d[12])),
-                        &o,
-                    )
-                    .unwrap()
-                };
-                for i in 0..13 {
-                    let h = 1e-6;
-                    let (plus, minus) = (eval(i, h), eval(i, -h));
-                    for row in 0..l.rows {
-                        let fd = (plus[row] - minus[row]) / (2.0 * h);
-                        let analytic = match i {
-                            0..6 => l.camera[row][i],
-                            6..10 => l.intrinsics[row][i - 6],
-                            _ => l.point[row][i - 10],
-                        };
-                        assert!(
-                            (fd - analytic).abs() < 1e-6 * (1.0 + fd.abs()),
-                            "row {row} parameter {i}: {analytic} against {fd}"
-                        );
+            let lens = Lens { k, radial };
+            for (axis, t, x) in [
+                ([0.0, 0.0, 0.0], [0.1, -0.2, 0.3], [0.4, -0.3, 4.0]),
+                ([0.4, -0.9, 0.3], [-0.5, 0.2, 1.0], [1.4, 0.7, 5.0]),
+                ([0.0, 3.0, 0.1], [0.3, 0.1, 9.0], [0.2, -1.0, 3.0]),
+            ] {
+                let q = UnitQuaternion::from_scaled_axis(Vector3::from(axis));
+                let t = Vector3::from(t);
+                let x = Vector3::from(x);
+                let stereo = !by_radial && !lens.is_distorted();
+                for right_x in [f64::NAN, 300.0].into_iter().take(1 + usize::from(stereo)) {
+                    let o = Obs {
+                        camera: 0,
+                        pixel: Point2::new(300.0, 200.0),
+                        right_x,
+                        weight: 0.7,
+                    };
+                    let rotation = q.to_rotation_matrix().into_inner();
+                    let l = linearise(&lens, by_radial, &rotation, &t, baseline, &x, &o).unwrap();
+                    assert_eq!(l.rows, if right_x.is_nan() { 2 } else { 3 });
+                    // Parameters 0..6 camera, 6..10 intrinsics, 10..13 point.
+                    let eval = |i: usize, h: f64| {
+                        let mut d = [0.0; 13];
+                        d[i] = h;
+                        let r =
+                            UnitQuaternion::from_scaled_axis(Vector3::new(d[0], d[1], d[2])) * q;
+                        let mut lens = lens;
+                        if by_radial {
+                            lens.k.fy *= 1.0 + d[6] / lens.k.fx;
+                            lens.k.fx += d[6];
+                            lens.radial[0] += d[7];
+                            lens.radial[1] += d[8];
+                        } else {
+                            lens.k.fx += d[6];
+                            lens.k.fy += d[7];
+                            lens.k.cx += d[8];
+                            lens.k.cy += d[9];
+                        }
+                        residual(
+                            &lens,
+                            &r.to_rotation_matrix().into_inner(),
+                            &(t + Vector3::new(d[3], d[4], d[5])),
+                            baseline,
+                            &(x + Vector3::new(d[10], d[11], d[12])),
+                            &o,
+                        )
+                        .unwrap()
+                    };
+                    for i in 0..13 {
+                        let h = 1e-6;
+                        let (plus, minus) = (eval(i, h), eval(i, -h));
+                        for row in 0..l.rows {
+                            let fd = (plus[row] - minus[row]) / (2.0 * h);
+                            let analytic = match i {
+                                0..6 => l.camera[row][i],
+                                6..10 => l.intrinsics[row][i - 6],
+                                _ => l.point[row][i - 10],
+                            };
+                            assert!(
+                                (fd - analytic).abs() < 1e-6 * (1.0 + fd.abs()),
+                                "row {row} parameter {i}: {analytic} against {fd}"
+                            );
+                        }
                     }
                 }
             }

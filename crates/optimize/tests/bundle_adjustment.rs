@@ -3,7 +3,7 @@
 //! `fixtures/bundle_small.txt` (written by `fixtures/bundle_problem.py`), and
 //! on degenerate input.
 
-use cv_core::{CameraIntrinsics, Pose, RobustLoss};
+use cv_core::{CameraIntrinsics, Distortion, Pose, RobustLoss};
 use cv_optimize::bundle_adjustment::*;
 use cv_optimize::robust_kernel::RobustKernel;
 use nalgebra::{Point2, Point3, UnitQuaternion, Vector3};
@@ -316,4 +316,87 @@ fn time_a_generated_problem() {
             times[3], times[0]
         );
     }
+}
+
+/// Two unlike lenses look at the same scene, and each is refined from a guess
+/// that is 25 % off and knows no distortion.
+#[test]
+fn focal_lengths_and_radial_distortion_of_two_cameras() {
+    let truth = [
+        (
+            CameraIntrinsics::new(520.0, 546.0, 320.0, 240.0, 640, 480),
+            [-0.21, 0.06],
+        ),
+        (
+            CameraIntrinsics::new(900.0, 900.0, 500.0, 375.0, 1000, 750),
+            [0.08, -0.03],
+        ),
+    ];
+    let mut p = BundleProblem::new(truth[0].0);
+    p.intrinsics.push(truth[1].0);
+    let points: Vec<Point3<f64>> = (0..240)
+        .map(|i| {
+            let i = f64::from(i);
+            let (x, y) = ((0.37 * i).sin(), (0.61 * i + 1.0).cos());
+            Point3::new(2.2 * x, 1.6 * y, 4.0 + 1.5 * (0.23 * i).sin())
+        })
+        .collect();
+    for x in &points {
+        p.add_point(*x);
+    }
+    for i in 0..10 {
+        let at = f64::from(i) - 4.5;
+        let q = UnitQuaternion::from_euler_angles(0.03 * at, -0.08 * at, 0.2 * (at * 1.7).sin());
+        let pose = Pose::from_quat_translation(q, Vector3::new(0.35 * at, 0.1 * at.cos(), 0.0));
+        let camera = p.add_camera(pose, i < 2);
+        p.cameras[camera].intrinsics = (i % 2) as usize;
+        let (k, [k1, k2]) = truth[(i % 2) as usize];
+        for (j, x) in points.iter().enumerate() {
+            let c = pose.transform_point(x);
+            let (a, b) = Distortion::new(k1, k2, 0.0, 0.0, 0.0).apply(c.x / c.z, c.y / c.z);
+            p.add_observation(camera, j, Point2::new(k.fx * a + k.cx, k.fy * b + k.cy));
+        }
+    }
+    for k in &mut p.intrinsics {
+        k.fx *= 1.25;
+        k.fy *= 1.25;
+    }
+    let options = BundleOptions {
+        max_iterations: 100,
+        refine_intrinsics: IntrinsicsRefinement::FocalAndRadial,
+        cost_tolerance: 1e-14,
+        ..Default::default()
+    };
+    let report = p.solve(&options).unwrap();
+    assert!(report.final_cost < 1e-12, "{report:?}");
+    for (i, (k, radial)) in truth.iter().enumerate() {
+        let got = &p.intrinsics[i];
+        assert!((got.fx - k.fx).abs() < 1e-4, "{i}: {got:?}");
+        assert!((got.fy - k.fy).abs() < 1e-4, "{i}: {got:?}");
+        assert_eq!((got.cx, got.cy), (k.cx, k.cy));
+        for (got, want) in p.radial[i].iter().zip(radial) {
+            assert!((got - want).abs() < 1e-6, "{i}: {:?}", p.radial[i]);
+        }
+    }
+    assert!(p.reprojection_errors().iter().all(|e| *e < 1e-5));
+
+    // A lens that is known takes part as it is.
+    let mut fixed = p.clone();
+    fixed.cameras[5].pose.translation.x += 0.01;
+    fixed
+        .solve(&BundleOptions {
+            cost_tolerance: 1e-14,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(fixed.radial, p.radial);
+    assert!((fixed.cameras[5].pose.translation - p.cameras[5].pose.translation).norm() < 1e-7);
+
+    // A rectified pair has no distortion left.
+    fixed.baseline = 0.1;
+    fixed.observations[0].right_x = Some(100.0);
+    assert!(fixed.solve(&BundleOptions::default()).is_err());
+    let mut wrong = p;
+    wrong.radial[1][0] = f64::NAN;
+    assert!(wrong.solve(&BundleOptions::default()).is_err());
 }
