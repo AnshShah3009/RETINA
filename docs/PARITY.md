@@ -4,6 +4,32 @@ Status: partial. See the sections below.
 
 ---
 
+## 16-bit and float images (cv-imgproc vs OpenCV 5.1)
+
+Every function that takes `u16` and `f32` was compared with cv2 5.1.0 on noise and on smooth
+images of 1 and 3 channels, with sides from 1 to 161 pixels and all borders. Morphology, the
+median, `threshold`, `pyr_down`, `pyr_up`, Sobel, Scharr and the Laplacian of `u16` images are
+equal. Blurs, linear filters, resizes and bilinear or cubic warps differ by 1 unit at most, and
+by about a millionth of the range for `f32`. Where the difference is larger, exact arithmetic
+in `f64` shows which side is off:
+
+| Case | Error of cv2 | Error of RETINA |
+|---|---:|---:|
+| `GaussianBlur`, `u16`, 31 taps | 1.5 units | 0.51 units |
+| `INTER_AREA`, `u16`, 6001 to 4999 columns | 43 units | 0.5 units |
+| `INTER_AREA`, `f32` in 0 to 1, the same size | 6.5e-4 | 3e-8 |
+| `INTER_LANCZOS4` in `remap`, `f32` in -100 to 100 | 5.3 | 6e-5 |
+| `INTER_CUBIC` in `remap` beyond the first reflection of a small image | the whole range | 2e-4 |
+
+OpenCV rounds the position to 1/32 of a pixel for Lanczos and keeps the weights of an area in
+`f32`. The fifth case shows only with `BORDER_REFLECT` and `BORDER_REFLECT_101`, where a
+position lies further outside than the image is wide.
+
+`warpAffine` with `INTER_NEAREST` picks the other neighbour for up to 1 % of the pixels, those
+that lie half-way between two.
+
+---
+
 ## Filters (cv-imgproc vs OpenCV 4.13) — VERIFIED, two defects found and fixed
 
 **Environment:** OpenCV 4.13.0, numpy 2.4.6, Linux, Rust with SIMD.

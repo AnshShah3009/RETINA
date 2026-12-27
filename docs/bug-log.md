@@ -1868,6 +1868,7 @@ result, and each fix was reviewed by a second agent.
 | `MosseTracker` measured its peak against a neighbourhood that contained the peak, so a perfect match reached 5.6 where 5 meant lost. | Printing the ratio on the same drawn sequence | The surroundings of the peak are left out; the limit is 9 |
 | `Farneback` compared content that left the frame with zeros, which bent the flow within 20 pixels of the border by 1.4 pixels on average. | Comparison with cv2 on moved frames of an office | Such pixels do not count: 0.53 pixels, cv2 2.24 |
 | `ComputeContext::resize_with` on the CPU ignored the interpolation asked for | review of the open gaps | `NotSupported` for modes it does not have |
+| Resizes computed the position of a pixel in `f32`, on the CPU, in `cv-hal` and in `resize_f32.wgsl`. | Comparison of 16-bit images of 6001 columns with cv2: up to 49 units off | The position is a quotient of integers |
 
 ## A crash after the last line of a program
 
@@ -1900,6 +1901,6 @@ On 27 December 2026.
 | | |
 | --- | ---: |
 | Defects in the tables above | about 500 |
-| Rust tests, on an NVIDIA GPU | 4,655 (from 1,267) |
-| Python tests | 884 |
+| Rust tests, on an NVIDIA GPU | 4,661 (from 1,267) |
+| Python tests | 894 |
 | Duplicate implementations removed | 12 |

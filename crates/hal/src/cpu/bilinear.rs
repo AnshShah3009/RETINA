@@ -24,58 +24,32 @@ pub(crate) struct Tap<T> {
 /// Half-pixel taps for resampling an axis of `src` samples to `dst`.
 ///
 /// OpenCV `resize` semantics: output index `x` samples
-/// `(x + 0.5) * src / dst - 0.5`. Positions below 0 clamp to the edge; the
-/// upper-bound index clamp is in integer space so rounding cannot index out of
-/// bounds. Empty when `dst == 0`; callers must not ask for taps when
-/// `src == 0` and `dst > 0` (there is nothing to sample).
+/// `(x + 0.5) * src / dst - 0.5`. Positions below 0 clamp to the edge. Empty when
+/// `dst == 0`; callers must not ask for taps when `src == 0` and `dst > 0` (there
+/// is nothing to sample).
 ///
-/// The position is computed in `T` when `T` is at least as wide as f32, and
-/// in f32 for the 16-bit types, whose own arithmetic cannot hold it:
-/// `(x + 0.5) * src` overflows f16 above 65504 (so a 512-wide source resized
-/// to 256 sampled its last column from output 128 on), and bf16 cannot count
-/// past 256. Only the weight `d` is then rounded to `T`; `1 - d` is computed
-/// in `T`, as the interpolation is.
+/// The position is a quotient of integers, exact at any size: an f32 one is off
+/// by up to 1/2000 of a pixel in column 6000, and f16 cannot even hold it. Only
+/// the weight `d` is rounded to `T`; `1 - d` is computed in `T`, as the
+/// interpolation is.
 pub(crate) fn bilinear_taps<T: Float>(src: usize, dst: usize) -> Vec<Tap<T>> {
-    let tap = |(i0, i1, d): (usize, usize, T)| Tap {
-        i0,
-        i1,
-        w0: T::ONE - d,
-        w1: d,
-    };
-    if std::mem::size_of::<T>() < std::mem::size_of::<f32>() {
-        positions::<f32>(src, dst)
-            .into_iter()
-            .map(|(i0, i1, d)| tap((i0, i1, T::from_f32(d))))
-            .collect()
-    } else {
-        positions::<T>(src, dst).into_iter().map(tap).collect()
-    }
-}
-
-/// `(i0, i1, d)` per output index, computed in `C`.
-fn positions<C: Float>(src: usize, dst: usize) -> Vec<(usize, usize, C)> {
-    let src_f = C::from_f32(src as f32);
-    let dst_f = C::from_f32(dst.max(1) as f32);
     let last = src.saturating_sub(1);
     (0..dst)
         .map(|x| {
-            let v = (C::from_f32(x as f32) + C::from_f32(0.5)) * src_f / dst_f - C::from_f32(0.5);
-            let f = if v < C::ZERO { C::ZERO } else { v };
-            let i0 = (f.to_f32() as usize).min(last);
+            let numerator = ((2 * x + 1) * src).saturating_sub(dst);
+            let i0 = (numerator / (2 * dst)).min(last);
             let i1 = (i0 + 1).min(last);
             let d = if i0 == i1 {
-                C::ZERO
+                T::ZERO
             } else {
-                let d = f - C::from_f32(i0 as f32);
-                if d < C::ZERO {
-                    C::ZERO
-                } else if d > C::ONE {
-                    C::ONE
-                } else {
-                    d
-                }
+                T::from_f64((numerator % (2 * dst)) as f64 / (2 * dst) as f64)
             };
-            (i0, i1, d)
+            Tap {
+                i0,
+                i1,
+                w0: T::ONE - d,
+                w1: d,
+            }
         })
         .collect()
 }

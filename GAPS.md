@@ -20,7 +20,7 @@ How to read the tables:
 ## What matters most
 
 1. Structure from motion needs one known, fixed camera and images in order, and it gives no dense model.
-2. Most image filters take 8-bit images only.
+2. Colour conversion, the bilateral filter, template matching and histograms take 8-bit images only.
 3. The Python package has no plotting, evaluation or splat training.
 4. Several functions that take a GPU context, or sit in a module named `gpu`, do the work on the CPU.
 5. Webcams work only on Linux, only with a build feature, and only in the YUYV format.
@@ -48,7 +48,7 @@ How to read the tables:
 
 | Where | What is missing or different | How you notice | Severity |
 |---|---|---|---|
-| `crates/imgproc` | Most public filters, warps and resizes take 8-bit images only, in Python too. The median filter also takes 16 bits. OpenCV takes 16-bit and float images for most of them. | Medical, thermal, depth and HDR images must be reduced to 8 bits first. | High |
+| `crates/imgproc` | Filters, morphology, warps, resizes, pyramids and `threshold` take 8-bit, 16-bit and float images. Colour conversion, the bilateral filter, template matching, Otsu's and the adaptive threshold, histograms, CLAHE and Canny take 8 bits only. OpenCV takes 16-bit or float images for all but the adaptive threshold. | Thermal, depth and HDR images must be reduced to 8 bits for these. | Medium |
 | `crates/imgproc` | Not found: border padding, lookup tables, weighted sums, flips and right-angle rotations, colour range masks, histogram comparison and back projection, a public integral image. | You write these by hand or with the `image` crate. | Medium |
 | `crates/imgproc` | Not found: shape matching (the Hu moments exist), convexity defects, minimum enclosing circle, polar warps, Gabor filters, generalised Hough transform, guided filter. | The function is missing. | Low |
 | `crates/imgproc/src/grab_cut.rs` | The `Eval` mode learns the colour models again from the mask (documented). OpenCV keeps the models between calls. | A second call can differ from OpenCV. | Low |

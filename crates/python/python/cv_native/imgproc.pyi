@@ -1,4 +1,4 @@
-from typing import Literal, TypeAlias
+from typing import Literal, TypeAlias, TypeVar
 
 import numpy as np
 from numpy.typing import NDArray
@@ -33,6 +33,7 @@ __all__ = [
     "laplacian",
     "local_threshold",
     "match_template",
+    "median_blur",
     "min_area_rect",
     "moments",
     "morphology_ex",
@@ -53,6 +54,8 @@ __all__ = [
 ]
 
 _U8: TypeAlias = NDArray[np.uint8]
+# A constrained type variable: the result has the dtype of the image.
+_Deep = TypeVar("_Deep", np.uint8, np.uint16, np.float32)
 _I32: TypeAlias = NDArray[np.int32]
 _F32: TypeAlias = NDArray[np.float32]
 _F64: TypeAlias = NDArray[np.float64]
@@ -65,100 +68,101 @@ _RotatedRect: TypeAlias = tuple[tuple[float, float], tuple[float, float], float]
 # Filters
 
 def blur(
-    image: _U8,
+    image: NDArray[_Deep],
     ksize: tuple[int, int],
     border: _Border = "reflect101",
-    border_value: int = 0,
-) -> _U8: ...
+    border_value: float = 0.0,
+) -> NDArray[_Deep]: ...
 def gaussian_blur(
-    image: _U8,
+    image: NDArray[_Deep],
     ksize: tuple[int, int],
     sigma_x: float = 0.0,
     sigma_y: float = 0.0,
     border: _Border = "reflect101",
-    border_value: int = 0,
-) -> _U8: ...
+    border_value: float = 0.0,
+) -> NDArray[_Deep]: ...
+def median_blur(image: NDArray[_Deep], ksize: int) -> NDArray[_Deep]: ...
 def bilateral_filter(image: _U8, d: int, sigma_color: float, sigma_space: float) -> _U8: ...
 def filter2d(
-    image: _U8, kernel: _F32, border: _Border = "reflect101", border_value: int = 0
-) -> _U8: ...
+    image: NDArray[_Deep], kernel: _F32, border: _Border = "reflect101", border_value: float = 0.0
+) -> NDArray[_Deep]: ...
 def sep_filter2d(
-    image: _U8,
+    image: NDArray[_Deep],
     kernel_x: _F32,
     kernel_y: _F32,
     border: _Border = "reflect101",
-    border_value: int = 0,
-) -> _U8: ...
+    border_value: float = 0.0,
+) -> NDArray[_Deep]: ...
 def sobel(
-    image: _U8,
+    image: NDArray[_Deep],
     dx: int,
     dy: int,
     ksize: int = 3,
     scale: float = 1.0,
     delta: float = 0.0,
     border: _Border = "reflect101",
-    border_value: int = 0,
-) -> _U8: ...
+    border_value: float = 0.0,
+) -> NDArray[_Deep]: ...
 def scharr(
-    image: _U8,
+    image: NDArray[_Deep],
     dx: int,
     dy: int,
     scale: float = 1.0,
     delta: float = 0.0,
     border: _Border = "reflect101",
-    border_value: int = 0,
-) -> _U8: ...
-def laplacian(image: _U8, border: _Border = "reflect101", border_value: int = 0) -> _U8: ...
+    border_value: float = 0.0,
+) -> NDArray[_Deep]: ...
+def laplacian(image: NDArray[_Deep], border: _Border = "reflect101", border_value: float = 0.0) -> NDArray[_Deep]: ...
 def canny(image: _U8, low: float, high: float, l2_gradient: bool = False) -> _U8: ...
 def structuring_element(
     shape: Literal["rect", "ellipse", "cross"], ksize: tuple[int, int]
 ) -> _U8: ...
-def erode(image: _U8, kernel: _U8 | None = None, iterations: int = 1) -> _U8: ...
-def dilate(image: _U8, kernel: _U8 | None = None, iterations: int = 1) -> _U8: ...
+def erode(image: NDArray[_Deep], kernel: _U8 | None = None, iterations: int = 1) -> NDArray[_Deep]: ...
+def dilate(image: NDArray[_Deep], kernel: _U8 | None = None, iterations: int = 1) -> NDArray[_Deep]: ...
 def morphology_ex(
-    image: _U8,
+    image: NDArray[_Deep],
     op: Literal["open", "close", "gradient", "tophat", "blackhat"],
     kernel: _U8 | None = None,
     iterations: int = 1,
-) -> _U8: ...
+) -> NDArray[_Deep]: ...
 def skeletonize(image: _U8) -> _U8: ...
 
 # Geometric transforms
 
-def resize(image: _U8, size: tuple[int, int], interpolation: _Interpolation = "linear") -> _U8: ...
+def resize(image: NDArray[_Deep], size: tuple[int, int], interpolation: _Interpolation = "linear") -> NDArray[_Deep]: ...
 def warp_affine(
-    image: _U8,
+    image: NDArray[_Deep],
     matrix: _F64,
     size: tuple[int, int],
     interpolation: _Interpolation = "linear",
     border: _Border = "constant",
-    border_value: int = 0,
-) -> _U8: ...
+    border_value: float = 0.0,
+) -> NDArray[_Deep]: ...
 def warp_perspective(
-    image: _U8,
+    image: NDArray[_Deep],
     matrix: _F64,
     size: tuple[int, int],
     interpolation: _Interpolation = "linear",
     border: _Border = "constant",
-    border_value: int = 0,
-) -> _U8: ...
+    border_value: float = 0.0,
+) -> NDArray[_Deep]: ...
 def remap(
-    image: _U8,
+    image: NDArray[_Deep],
     map_x: _F32,
     map_y: _F32,
     interpolation: _Interpolation = "linear",
     border: _Border = "constant",
-    border_value: int = 0,
-) -> _U8: ...
+    border_value: float = 0.0,
+) -> NDArray[_Deep]: ...
 def rotation_matrix_2d(center: tuple[float, float], angle: float, scale: float = 1.0) -> _F64: ...
-def pyr_down(image: _U8) -> _U8: ...
-def pyr_up(image: _U8) -> _U8: ...
+def pyr_down(image: NDArray[_Deep]) -> NDArray[_Deep]: ...
+def pyr_up(image: NDArray[_Deep]) -> NDArray[_Deep]: ...
 
 # Thresholds, histograms, color and template matching
 
 def threshold(
-    image: _U8, thresh: int, max_value: int = 255, kind: _Threshold = "binary"
-) -> _U8: ...
+    image: NDArray[_Deep], thresh: float, max_value: float = 255.0, kind: _Threshold = "binary"
+) -> NDArray[_Deep]: ...
 def threshold_otsu(
     image: _U8, max_value: int = 255, kind: _Threshold = "binary"
 ) -> tuple[int, _U8]: ...

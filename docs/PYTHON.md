@@ -54,7 +54,8 @@ A class exists only for something with state, such as a point cloud or a tracker
 
 **Images** are `(H, W)` or `(H, W, C)`, and the result has the dtype and the number of
 dimensions of the input. Sizes such as `ksize` and `dsize` are `(width, height)`, as in
-OpenCV. Three-channel images are RGB: OpenCV loads BGR.
+OpenCV. Three-channel images are RGB: OpenCV loads BGR. Filters, morphology, warps, resizes
+and `threshold` take uint8, uint16 and float32; the other functions of `imgproc` take uint8.
 
 **Points** are `(N, 3)` float32, or `(N, 2)` in the plane. Pixels that a computation needs
 exactly, such as keypoints and corners, are `(N, 2)` float64; `calib` takes either type. Matrices and poses are

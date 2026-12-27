@@ -1,4 +1,4 @@
-//! `u8` images sampled between their pixels: the inner loop of the warps.
+//! Images sampled between their pixels: the inner loop of the warps.
 //!
 //! An output row is computed [`LANES`] pixels at a time: their source
 //! coordinates, the pixels around those (without border checks when all of
@@ -9,11 +9,11 @@
 //! `inline(always)`: a closure over vectors, or passing one to a function such
 //! as `array::map`, costs a call per vector operation.
 
-use crate::channels::{Image8, border_value, map_coord};
-use crate::kernels::lanczos_kernel;
-use crate::{BorderMode, Interpolation};
+use crate::channels::{Image, border_value, map_coord};
+use crate::sample::Rows;
+use crate::{BorderMode, Interpolation, Sample};
 use fearless_simd::{Level, Simd, dispatch, f32x8, i32x8, prelude::*, u32x8};
-use image::{Luma, Pixel};
+use image::Pixel;
 use rayon::prelude::*;
 
 /// Pixels computed together.
@@ -24,9 +24,9 @@ const FAR: f32 = 1e9;
 
 /// How [`sample_image`] reads its source.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Sampling {
+pub(crate) struct Sampling<T> {
     pub(crate) interpolation: Interpolation,
-    pub(crate) border: BorderMode,
+    pub(crate) border: BorderMode<T>,
 }
 
 /// Where each output pixel lies in the source.
@@ -38,32 +38,31 @@ pub(crate) trait Coordinates: Copy + Sync {
 
 /// An image of `C` channels to read `N x N` pixels at a time.
 #[derive(Clone, Copy)]
-struct Source<'a, const N: usize, const C: usize> {
+struct Source<'a, T, const N: usize, const C: usize> {
     /// The pixels from row `j` on.
-    rows: [&'a [u8]; N],
+    rows: [&'a [T]; N],
     width: usize,
     height: usize,
     /// Columns and rows where `N` pixels fit before the end.
     ends: [f32; 2],
-    border: BorderMode,
+    border: BorderMode<T>,
 }
 
-impl<'a, const N: usize, const C: usize> Source<'a, N, C> {
-    /// The image has `C` channels.
-    fn new<P: Pixel<Subpixel = u8>>(image: &'a Image8<P>, border: BorderMode) -> Self {
-        let (width, height) = (image.width() as usize, image.height() as usize);
+impl<'a, T: Copy + Default, const N: usize, const C: usize> Source<'a, T, N, C> {
+    /// `samples` are the pixels of a `width x height` image of `C` channels.
+    fn new(samples: &'a [T], (width, height): (u32, u32), border: BorderMode<T>) -> Self {
+        let (width, height) = (width as usize, height as usize);
         // An `f32` holds the coordinates of such an image, an `i32` its
         // indices. Larger ones are read as if all pixels were at a border.
-        let indexable = width.max(height) <= 1 << 24 && image.as_raw().len() <= i32::MAX as usize;
+        let indexable = width.max(height) <= 1 << 24 && samples.len() <= i32::MAX as usize;
         let ends = if indexable {
             [width, height].map(|len| (len + 1).saturating_sub(N) as f32)
         } else {
             [0.0; 2]
         };
-        let bytes = image.as_raw();
         let stride = width * C;
         Source {
-            rows: std::array::from_fn(|j| bytes.get(j * stride..).unwrap_or_default()),
+            rows: std::array::from_fn(|j| samples.get(j * stride..).unwrap_or_default()),
             width,
             height,
             ends,
@@ -72,7 +71,7 @@ impl<'a, const N: usize, const C: usize> Source<'a, N, C> {
     }
 
     /// The pixel at column `x`, row `y`, which may lie outside.
-    fn pixel(&self, x: isize, y: isize) -> [u8; C] {
+    fn pixel(&self, x: isize, y: isize) -> [T; C] {
         let column = map_coord(x, self.width, self.border);
         let row = map_coord(y, self.height, self.border);
         match (column, row) {
@@ -81,7 +80,7 @@ impl<'a, const N: usize, const C: usize> Source<'a, N, C> {
         }
     }
 
-    /// Index of the first byte of each pixel `(x, y)`, if the `N x N` pixels
+    /// Index of the first sample of each pixel `(x, y)`, if the `N x N` pixels
     /// from there all lie inside. The coordinates are integers, or NaN.
     #[inline(always)]
     fn inside<S: Simd>(&self, x: f32x8<S>, y: f32x8<S>) -> Option<[u32; LANES]> {
@@ -115,65 +114,136 @@ fn limit<S: Simd>(simd: S, v: f32x8<S>) -> f32x8<S> {
     above.select(v, f32x8::splat(simd, -FAR)).min(FAR)
 }
 
-/// The `N x N` pixels around each lane, `N` even and at most `ROWS`, of at
-/// most 4 channels. The bytes of row `j` fill the words `[j][0]`, `[j][1]`...
-/// Two rows of two bytes share a word.
-struct Windows([[[u32; LANES]; ROWS]; ROWS]);
+/// The `N x N` pixels around each lane, `N` even and at most `ROWS`, of at most 4
+/// channels.
+pub trait Windows<T> {
+    fn new() -> Self;
+
+    /// Set the windows, given the pixels of each lane and row.
+    fn set<'a, S: Simd, const N: usize, const C: usize>(
+        &mut self,
+        simd: S,
+        row: impl Fn(usize, usize) -> &'a [[T; C]; N],
+    ) where
+        T: 'a;
+
+    /// Channel `c` of the pixel in row `j`, column `i` of each window.
+    fn get<S: Simd, const N: usize, const C: usize>(&self, simd: S, at: [usize; 3]) -> f32x8<S>;
+}
 
 const ROWS: usize = 8;
 
-impl Windows {
-    /// Set the windows, given `N * C` bytes per lane and row.
+/// Set the windows whose pixels all lie inside.
+#[inline(always)]
+fn fill<S: Simd, T: Rows, const N: usize, const C: usize>(
+    simd: S,
+    windows: &mut T::Windows,
+    source: &Source<T, N, C>,
+    first: [u32; LANES],
+) {
+    windows.set::<S, N, C>(
+        simd,
+        #[inline(always)]
+        |lane, j| pixels(&source.rows[j][first[lane] as usize..]),
+    );
+}
+
+/// The first `N` pixels.
+#[inline(always)]
+fn pixels<T, const N: usize, const C: usize>(samples: &[T]) -> &[[T; C]; N] {
+    let pixels = samples.as_chunks().0;
+    pixels.first_chunk().expect("the window lies inside")
+}
+
+#[inline(never)]
+fn fill_at_border<S: Simd, T: Rows + Default, const N: usize, const C: usize>(
+    simd: S,
+    windows: &mut T::Windows,
+    source: &Source<T, N, C>,
+    x: [i32; LANES],
+    y: [i32; LANES],
+) {
+    let pixel = |lane: usize, j: usize, i: usize| {
+        source.pixel(x[lane] as isize + i as isize, y[lane] as isize + j as isize)
+    };
+    let pixels: [[[[T; C]; N]; N]; LANES] = std::array::from_fn(|lane| {
+        std::array::from_fn(|j| std::array::from_fn(|i| pixel(lane, j, i)))
+    });
+    windows.set::<S, N, C>(simd, |lane, j| &pixels[lane][j]);
+}
+
+/// The windows of integers, packed: those of row `j` fill the words `[j][0]`,
+/// `[j][1]`... Two rows of two bytes share a word.
+///
+/// Each vector of words is put together in a register. A processor waits when it
+/// loads a vector from memory that was just written word by word.
+pub struct WordWindows([[[u32; LANES]; 2 * ROWS]; ROWS]);
+
+/// Store the words `word(lane)`.
+#[inline(always)]
+fn store_words<S: Simd>(simd: S, out: &mut [u32; LANES], word: impl Fn(usize) -> u32) {
+    // `array::from_fn` would stay a call per vector here.
+    let mut words = [0; LANES];
+    for (lane, out) in words.iter_mut().enumerate() {
+        *out = word(lane);
+    }
+    u32x8::load_array(simd, words).store_array(out);
+}
+
+impl Windows<u8> for WordWindows {
     #[inline(always)]
-    fn set<'a, const N: usize, const C: usize>(&mut self, row: impl Fn(usize, usize) -> &'a [u8]) {
-        let half = |row: &[u8], at: usize| u32::from(u16::from_le_bytes([row[at], row[at + 1]]));
+    fn new() -> Self {
+        WordWindows([[[0; LANES]; 2 * ROWS]; ROWS])
+    }
+
+    #[inline(always)]
+    fn set<'a, S: Simd, const N: usize, const C: usize>(
+        &mut self,
+        simd: S,
+        row: impl Fn(usize, usize) -> &'a [[u8; C]; N],
+    ) {
+        #[inline(always)]
+        fn half<const C: usize>(row: &[[u8; C]], at: usize) -> u32 {
+            let row = row.as_flattened();
+            u32::from(u16::from_le_bytes([row[at], row[at + 1]]))
+        }
         if N * C == 2 {
-            for (lane, out) in self.0[0][0].iter_mut().enumerate() {
-                *out = half(row(lane, 0), 0) | half(row(lane, 1), 0) << 16;
-            }
+            store_words(
+                simd,
+                &mut self.0[0][0],
+                #[inline(always)]
+                |lane| half(row(lane, 0), 0) | half(row(lane, 1), 0) << 16,
+            );
             return;
         }
         for (j, words) in self.0[..N].iter_mut().enumerate() {
-            for lane in 0..LANES {
-                let row = row(lane, j);
-                for (out, &word) in words.iter_mut().zip(row.as_chunks::<4>().0) {
-                    out[lane] = u32::from_le_bytes(word);
-                }
-                if N * C % 4 == 2 {
-                    words[N * C / 4][lane] = half(row, N * C - 2);
-                }
+            for (k, words) in words[..N * C / 4].iter_mut().enumerate() {
+                store_words(
+                    simd,
+                    words,
+                    #[inline(always)]
+                    |lane| {
+                        let row = row(lane, j).as_flattened();
+                        u32::from_le_bytes([
+                            row[4 * k],
+                            row[4 * k + 1],
+                            row[4 * k + 2],
+                            row[4 * k + 3],
+                        ])
+                    },
+                );
+            }
+            if N * C % 4 == 2 {
+                store_words(
+                    simd,
+                    &mut words[N * C / 4],
+                    #[inline(always)]
+                    |lane| half(row(lane, j), N * C - 2),
+                );
             }
         }
     }
 
-    #[inline(always)]
-    fn fill<const N: usize, const C: usize>(&mut self, source: &Source<N, C>, first: [u32; LANES]) {
-        self.set::<N, C>(
-            #[inline(always)]
-            |lane, j| {
-                let first = first[lane] as usize;
-                &source.rows[j][first..first + N * C]
-            },
-        );
-    }
-
-    #[inline(never)]
-    fn fill_at_border<const N: usize, const C: usize>(
-        &mut self,
-        source: &Source<N, C>,
-        x: [i32; LANES],
-        y: [i32; LANES],
-    ) {
-        let pixel = |lane: usize, j: usize, i: usize| {
-            source.pixel(x[lane] as isize + i as isize, y[lane] as isize + j as isize)
-        };
-        let windows: [[[[u8; C]; N]; N]; LANES] = std::array::from_fn(|lane| {
-            std::array::from_fn(|j| std::array::from_fn(|i| pixel(lane, j, i)))
-        });
-        self.set::<N, C>(|lane, j| windows[lane][j].as_flattened());
-    }
-
-    /// Channel `c` of the pixel in row `j`, column `i` of each window.
     #[inline(always)]
     fn get<S: Simd, const N: usize, const C: usize>(
         &self,
@@ -189,15 +259,96 @@ impl Windows {
     }
 }
 
+impl Windows<u16> for WordWindows {
+    #[inline(always)]
+    fn new() -> Self {
+        WordWindows([[[0; LANES]; 2 * ROWS]; ROWS])
+    }
+
+    #[inline(always)]
+    fn set<'a, S: Simd, const N: usize, const C: usize>(
+        &mut self,
+        simd: S,
+        row: impl Fn(usize, usize) -> &'a [[u16; C]; N],
+    ) {
+        for (j, words) in self.0[..N].iter_mut().enumerate() {
+            for (k, words) in words[..N * C / 2].iter_mut().enumerate() {
+                store_words(
+                    simd,
+                    words,
+                    #[inline(always)]
+                    |lane| {
+                        let row = row(lane, j).as_flattened();
+                        u32::from(row[2 * k]) | u32::from(row[2 * k + 1]) << 16
+                    },
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn get<S: Simd, const N: usize, const C: usize>(
+        &self,
+        simd: S,
+        [j, i, c]: [usize; 3],
+    ) -> f32x8<S> {
+        let half = i * C + c;
+        let word = u32x8::load_array_ref(simd, &self.0[j][half / 2]);
+        ((word >> (half % 2 * 16) as u32) & 0xffff).to_float()
+    }
+}
+
+/// The windows of `f32`: sample `k` of row `j` in `[j][k]`.
+pub struct FloatWindows([[[f32; LANES]; 4 * ROWS]; ROWS]);
+
+impl Windows<f32> for FloatWindows {
+    #[inline(always)]
+    fn new() -> Self {
+        FloatWindows([[[0.0; LANES]; 4 * ROWS]; ROWS])
+    }
+
+    #[inline(always)]
+    fn set<'a, S: Simd, const N: usize, const C: usize>(
+        &mut self,
+        simd: S,
+        row: impl Fn(usize, usize) -> &'a [[f32; C]; N],
+    ) {
+        for (j, samples) in self.0[..N].iter_mut().enumerate() {
+            let pairs = samples[..N * C].as_chunks_mut::<2>().0;
+            for (k, [even, odd]) in pairs.iter_mut().enumerate() {
+                // Two neighbours are one load: 8 loads for 16 samples.
+                let mut halves = [[[0.0; 2]; LANES / 2]; 2];
+                for (lane, pair) in halves.as_flattened_mut().iter_mut().enumerate() {
+                    let row = row(lane, j).as_flattened();
+                    *pair = [row[2 * k], row[2 * k + 1]];
+                }
+                let low = f32x8::from_slice(simd, halves[0].as_flattened());
+                let high = f32x8::from_slice(simd, halves[1].as_flattened());
+                low.unzip_low(high).store_array(even);
+                low.unzip_high(high).store_array(odd);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn get<S: Simd, const N: usize, const C: usize>(
+        &self,
+        simd: S,
+        [j, i, c]: [usize; 3],
+    ) -> f32x8<S> {
+        f32x8::load_array_ref(simd, &self.0[j][i * C + c])
+    }
+}
+
 /// An interpolation between `N x N` pixels, `N` even.
 trait Kernel<const N: usize> {
     type Weights<S: Simd>: Copy;
     /// What an axis needs, given the fractions of its coordinates.
     fn weights<S: Simd>(simd: S, fraction: f32x8<S>) -> Self::Weights<S>;
     /// Channel `c` of `C`.
-    fn mix<S: Simd, const C: usize>(
+    fn mix<S: Simd, T, W: Windows<T>, const C: usize>(
         simd: S,
-        windows: &Windows,
+        windows: &W,
         c: usize,
         wx: Self::Weights<S>,
         wy: Self::Weights<S>,
@@ -216,9 +367,9 @@ impl Kernel<2> for Linear {
     }
 
     #[inline(always)]
-    fn mix<S: Simd, const C: usize>(
+    fn mix<S: Simd, T, W: Windows<T>, const C: usize>(
         simd: S,
-        windows: &Windows,
+        windows: &W,
         c: usize,
         fx: f32x8<S>,
         fy: f32x8<S>,
@@ -235,9 +386,9 @@ impl Kernel<2> for Linear {
 
 /// Weighted sum of channel `c` of `N x N` pixels.
 #[inline(always)]
-fn weighted<S: Simd, const N: usize, const C: usize>(
+fn weighted<S: Simd, T, W: Windows<T>, const N: usize, const C: usize>(
     simd: S,
-    windows: &Windows,
+    windows: &W,
     c: usize,
     wx: [f32x8<S>; N],
     wy: [f32x8<S>; N],
@@ -283,14 +434,14 @@ impl Kernel<4> for Cubic {
     }
 
     #[inline(always)]
-    fn mix<S: Simd, const C: usize>(
+    fn mix<S: Simd, T, W: Windows<T>, const C: usize>(
         simd: S,
-        windows: &Windows,
+        windows: &W,
         c: usize,
         wx: [f32x8<S>; 4],
         wy: [f32x8<S>; 4],
     ) -> f32x8<S> {
-        weighted::<S, 4, C>(simd, windows, c, wx, wy)
+        weighted::<S, T, W, 4, C>(simd, windows, c, wx, wy)
     }
 }
 
@@ -302,64 +453,77 @@ impl Kernel<8> for Lanczos {
 
     /// 8 taps per axis: floor(c) - 3 ..= floor(c) + 4 (the `INTER_LANCZOS4`
     /// window), normalized to unit sum.
+    ///
+    /// The weight at the distance `d = k - 3 - t` is `sin(pi d) sin(pi d / 4) / d^2`
+    /// up to a factor. `sin(pi d)` is `sin(pi t)` for every tap but for its sign,
+    /// and `sin(pi d / 4)` follows from the sine and cosine of `pi t / 4`.
     #[inline(always)]
-    fn weights<S: Simd>(simd: S, fraction: f32x8<S>) -> [f32x8<S>; 8] {
-        let mut lanes = [[0.0; LANES]; 8];
-        for (lane, t) in fraction.to_array().into_iter().enumerate() {
-            let mut w: [f32; 8] = std::array::from_fn(|k| lanczos_kernel(k as f32 - 3.0 - t));
-            let sum = w.iter().sum::<f32>();
-            if sum != 0.0 {
-                for w in &mut w {
-                    *w /= sum;
-                }
-            }
-            for (lanes, w) in lanes.iter_mut().zip(w) {
-                lanes[lane] = w;
-            }
+    fn weights<S: Simd>(simd: S, t: f32x8<S>) -> [f32x8<S>; 8] {
+        use std::f32::consts::{FRAC_1_SQRT_2 as H, FRAC_PI_4};
+        // (-1)^k times the sine and the cosine of (k - 3) pi / 4.
+        const SIN: [f32; 8] = [-H, 1.0, -H, 0.0, H, -1.0, H, 0.0];
+        const COS: [f32; 8] = [-H, 0.0, H, -1.0, H, 0.0, -H, 1.0];
+        let zero = f32x8::splat(simd, 0.0);
+        // Both series are exact to an `f32` up to pi / 4.
+        let a = t * FRAC_PI_4;
+        let q = a * a;
+        let sin = a
+            * (1.0
+                + q * (-1.0 / 6.0
+                    + q * (1.0 / 120.0 + q * (-1.0 / 5040.0 + q * (1.0 / 362_880.0)))));
+        let cos = 1.0 + q * (-0.5 + q * (1.0 / 24.0 + q * (-1.0 / 720.0 + q * (1.0 / 40320.0))));
+        let mut weights = [zero; 8];
+        let mut sum = zero;
+        for (k, weight) in weights.iter_mut().enumerate() {
+            let d = t + (3.0 - k as f32);
+            *weight = (cos * SIN[k] - sin * COS[k]) / (d * d);
+            sum += *weight;
         }
-        let mut weights = [f32x8::splat(simd, 0.0); 8];
-        for (weights, lanes) in weights.iter_mut().zip(&lanes) {
-            *weights = f32x8::load_array_ref(simd, lanes);
+        // At a pixel the weights are 0/0. So close to it, they are 0 or 1.
+        let at_pixel = t.simd_lt(1e-6);
+        for (k, weight) in weights.iter_mut().enumerate() {
+            let there = f32x8::splat(simd, if k == 3 { 1.0 } else { 0.0 });
+            *weight = at_pixel.select(there, *weight / sum);
         }
         weights
     }
 
     #[inline(always)]
-    fn mix<S: Simd, const C: usize>(
+    fn mix<S: Simd, T, W: Windows<T>, const C: usize>(
         simd: S,
-        windows: &Windows,
+        windows: &W,
         c: usize,
         wx: [f32x8<S>; 8],
         wy: [f32x8<S>; 8],
     ) -> f32x8<S> {
-        weighted::<S, 8, C>(simd, windows, c, wx, wy)
+        weighted::<S, T, W, 8, C>(simd, windows, c, wx, wy)
     }
 }
 
 /// Computes output pixels from their source coordinates.
-trait Sampler<const C: usize>: Copy + Sync {
+trait Sampler<T: Rows, const C: usize>: Copy + Sync {
     fn sample<S: Simd>(
         &self,
         simd: S,
-        windows: &mut Windows,
+        windows: &mut T::Windows,
         x: f32x8<S>,
         y: f32x8<S>,
-        out: &mut [[u8; C]; LANES],
+        out: &mut [[T; C]; LANES],
     );
 }
 
 #[derive(Clone, Copy)]
-struct Nearest<'a, const C: usize>(Source<'a, 1, C>);
+struct Nearest<'a, T, const C: usize>(Source<'a, T, 1, C>);
 
-impl<const C: usize> Sampler<C> for Nearest<'_, C> {
+impl<T: Sample, const C: usize> Sampler<T, C> for Nearest<'_, T, C> {
     #[inline(always)]
     fn sample<S: Simd>(
         &self,
         simd: S,
-        _: &mut Windows,
+        _: &mut T::Windows,
         x: f32x8<S>,
         y: f32x8<S>,
-        out: &mut [[u8; C]; LANES],
+        out: &mut [[T; C]; LANES],
     ) {
         let source = &self.0;
         // Halves to even, as `v_round` in OpenCV 5.1's warp_kernels.simd.hpp.
@@ -385,19 +549,19 @@ impl<const C: usize> Sampler<C> for Nearest<'_, C> {
 }
 
 #[derive(Clone, Copy)]
-struct Interpolated<'a, K, const N: usize, const C: usize>(Source<'a, N, C>, K);
+struct Interpolated<'a, T, K, const N: usize, const C: usize>(Source<'a, T, N, C>, K);
 
-impl<K: Kernel<N> + Copy + Sync, const N: usize, const C: usize> Sampler<C>
-    for Interpolated<'_, K, N, C>
+impl<T: Sample, K: Kernel<N> + Copy + Sync, const N: usize, const C: usize> Sampler<T, C>
+    for Interpolated<'_, T, K, N, C>
 {
     #[inline(always)]
     fn sample<S: Simd>(
         &self,
         simd: S,
-        windows: &mut Windows,
+        windows: &mut T::Windows,
         x: f32x8<S>,
         y: f32x8<S>,
-        out: &mut [[u8; C]; LANES],
+        out: &mut [[T; C]; LANES],
     ) {
         let source = &self.0;
         // Pixels before the coordinate, on each axis.
@@ -406,7 +570,7 @@ impl<K: Kernel<N> + Copy + Sync, const N: usize, const C: usize> Sampler<C>
         let mut fractions = [x - left, y - top];
         let first = source.inside(left - before as f32, top - before as f32);
         if let Some(first) = first {
-            windows.fill::<N, C>(source, first);
+            fill(simd, windows, source, first);
         } else {
             let (x, y) = (limit(simd, x), limit(simd, y));
             let (left, top) = (x.floor(), y.floor());
@@ -417,128 +581,58 @@ impl<K: Kernel<N> + Copy + Sync, const N: usize, const C: usize> Sampler<C>
                 *out = [[border_value(source.border); C]; LANES];
                 return;
             }
-            windows.fill_at_border::<N, C>(source, left.to_array(), top.to_array());
+            fill_at_border(simd, windows, source, left.to_array(), top.to_array());
         }
         let wx = K::weights(simd, fractions[0]);
         let wy = K::weights(simd, fractions[1]);
 
-        let mut words = u32x8::splat(simd, 0);
-        for c in 0..C {
-            let channel = K::mix::<S, C>(simd, windows, c, wx, wy);
-            // Halves to even and saturated, as OpenCV stores a float.
-            let channel = channel.max(0.0).min(255.0).round_ties_even();
-            words |= channel.to_int::<u32x8<S>>() << (8 * c) as u32;
+        let mut channels = [f32x8::splat(simd, 0.0); C];
+        for (c, channel) in channels.iter_mut().enumerate() {
+            *channel = K::mix::<S, T, T::Windows, C>(simd, windows, c, wx, wy);
         }
-        if C == 1 {
-            let halves = words.narrow(words);
-            let bytes = halves.narrow(halves);
-            out.as_flattened_mut()
-                .copy_from_slice(&bytes.as_slice()[..LANES]);
-        } else {
-            for (out, word) in out.iter_mut().zip(words.to_array()) {
-                out.copy_from_slice(&word.to_le_bytes()[..C]);
-            }
-        }
+        T::store(simd, channels, out);
     }
 }
 
 /// The `width x height` image whose pixel `(x, y)` is `src` at the source
 /// coordinates of `(x, y)`. No size is zero.
-pub(crate) fn sample_image<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub(crate) fn sample_image<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     width: u32,
     height: u32,
-    sampling: Sampling,
+    sampling: Sampling<P::Subpixel>,
     coordinates: impl Coordinates,
-) -> Image8<P> {
+) -> Image<P> {
     sample_image_at(Level::new(), src, width, height, sampling, coordinates)
 }
 
-fn sample_image_at<P: Pixel<Subpixel = u8>>(
+fn sample_image_at<P: Pixel<Subpixel: Sample>>(
     level: Level,
-    src: &Image8<P>,
+    src: &Image<P>,
     width: u32,
     height: u32,
-    sampling: Sampling,
+    sampling: Sampling<P::Subpixel>,
     coordinates: impl Coordinates,
-) -> Image8<P> {
-    fn fill<const C: usize, P: Pixel<Subpixel = u8>>(
-        level: Level,
-        src: &Image8<P>,
-        dst: &mut Image8<P>,
-        sampling: Sampling,
-        coordinates: impl Coordinates,
-    ) {
-        let border = sampling.border;
-        match sampling.interpolation {
-            Interpolation::Nearest => {
-                fill_with(
-                    level,
-                    dst,
-                    coordinates,
-                    Nearest(Source::<1, C>::new(src, border)),
-                );
-            }
-            // Area averaging is a resize of a rectangle, not a sample at one
-            // coordinate. A warp asks for a point, so this is bilinear.
-            Interpolation::Linear | Interpolation::Area => {
-                fill_with(
-                    level,
-                    dst,
-                    coordinates,
-                    Interpolated(Source::<2, C>::new(src, border), Linear),
-                );
-            }
-            Interpolation::Cubic => {
-                fill_with(
-                    level,
-                    dst,
-                    coordinates,
-                    Interpolated(Source::<4, C>::new(src, border), Cubic),
-                );
-            }
-            Interpolation::Lanczos => {
-                fill_with(
-                    level,
-                    dst,
-                    coordinates,
-                    Interpolated(Source::<8, C>::new(src, border), Lanczos),
-                );
-            }
-        }
-    }
-
-    fn fill_with<const C: usize, P: Pixel<Subpixel = u8>>(
-        level: Level,
-        dst: &mut Image8<P>,
-        coordinates: impl Coordinates,
-        sampler: impl Sampler<C>,
-    ) {
-        let row_len = dst.width() as usize * C;
-        dst.as_mut()
-            .par_chunks_mut(row_len)
-            .enumerate()
-            .for_each(|(y, row)| {
-                let row = row.as_chunks_mut().0;
-                dispatch!(level, simd => fill_row(simd, row, y, coordinates, sampler));
-            });
-    }
-
-    let mut dst = Image8::new(width, height);
+) -> Image<P> {
+    let mut dst = Image::<P>::new(width, height);
+    let (samples, size) = (src.as_raw(), src.dimensions());
+    let row_len = width as usize * usize::from(P::CHANNEL_COUNT);
+    let (raw, at) = (&mut dst, coordinates);
     match P::CHANNEL_COUNT {
-        1 => fill::<1, P>(level, src, &mut dst, sampling, coordinates),
-        2 => fill::<2, P>(level, src, &mut dst, sampling, coordinates),
-        3 => fill::<3, P>(level, src, &mut dst, sampling, coordinates),
-        4 => fill::<4, P>(level, src, &mut dst, sampling, coordinates),
+        1 => sample_rows::<_, 1>(level, samples, size, raw, row_len, sampling, at),
+        2 => sample_rows::<_, 2>(level, samples, size, raw, row_len, sampling, at),
+        3 => sample_rows::<_, 3>(level, samples, size, raw, row_len, sampling, at),
+        4 => sample_rows::<_, 4>(level, samples, size, raw, row_len, sampling, at),
         // No type of the `image` crate has more: such pixels are sampled one
         // channel at a time.
         n => {
-            for c in 0..usize::from(n) {
-                let plane = src.iter().skip(c).step_by(n.into()).copied().collect();
-                let plane = Image8::<Luma<u8>>::from_raw(src.width(), src.height(), plane)
-                    .expect("one byte per pixel");
-                let plane = sample_image_at(level, &plane, width, height, sampling, coordinates);
-                for (out, &v) in dst.iter_mut().skip(c).step_by(n.into()).zip(plane.iter()) {
+            let n = usize::from(n);
+            let mut out = vec![P::Subpixel::default(); width as usize * height as usize];
+            for c in 0..n {
+                let plane: Vec<_> = src.iter().skip(c).step_by(n).copied().collect();
+                let row_len = width as usize;
+                sample_rows::<_, 1>(level, &plane, size, &mut out, row_len, sampling, at);
+                for (out, &v) in raw.iter_mut().skip(c).step_by(n).zip(&out) {
                     *out = v;
                 }
             }
@@ -547,21 +641,69 @@ fn sample_image_at<P: Pixel<Subpixel = u8>>(
     dst
 }
 
+/// [`sample_image`] of `C` channels, with rows of `row_len` samples.
+fn sample_rows<T: Sample, const C: usize>(
+    level: Level,
+    src: &[T],
+    size: (u32, u32),
+    dst: &mut [T],
+    row_len: usize,
+    sampling: Sampling<T>,
+    coordinates: impl Coordinates,
+) {
+    fn fill_with<T: Sample, const C: usize>(
+        level: Level,
+        dst: &mut [T],
+        row_len: usize,
+        coordinates: impl Coordinates,
+        sampler: impl Sampler<T, C>,
+    ) {
+        dst.par_chunks_mut(row_len)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let row = row.as_chunks_mut().0;
+                dispatch!(level, simd => fill_row(simd, row, y, coordinates, sampler));
+            });
+    }
+
+    let border = sampling.border;
+    match sampling.interpolation {
+        Interpolation::Nearest => {
+            let sampler = Nearest(Source::<_, 1, C>::new(src, size, border));
+            fill_with(level, dst, row_len, coordinates, sampler);
+        }
+        // Area averaging is a resize of a rectangle, not a sample at one
+        // coordinate. A warp asks for a point, so this is bilinear.
+        Interpolation::Linear | Interpolation::Area => {
+            let sampler = Interpolated(Source::<_, 2, C>::new(src, size, border), Linear);
+            fill_with(level, dst, row_len, coordinates, sampler);
+        }
+        Interpolation::Cubic => {
+            let sampler = Interpolated(Source::<_, 4, C>::new(src, size, border), Cubic);
+            fill_with(level, dst, row_len, coordinates, sampler);
+        }
+        Interpolation::Lanczos => {
+            let sampler = Interpolated(Source::<_, 8, C>::new(src, size, border), Lanczos);
+            fill_with(level, dst, row_len, coordinates, sampler);
+        }
+    }
+}
+
 #[inline(always)]
-fn fill_row<S: Simd, const C: usize>(
+fn fill_row<S: Simd, T: Sample, const C: usize>(
     simd: S,
-    row: &mut [[u8; C]],
+    row: &mut [[T; C]],
     y: usize,
     coordinates: impl Coordinates,
-    sampler: impl Sampler<C>,
+    sampler: impl Sampler<T, C>,
 ) {
-    let mut windows = Windows([[[0; LANES]; ROWS]; ROWS]);
+    let mut windows = T::Windows::new();
     for (i, out) in row.chunks_mut(LANES).enumerate() {
         let [x, y] = coordinates.lanes(simd, i * LANES, y);
         if let Some(out) = out.as_mut_array() {
             sampler.sample(simd, &mut windows, x, y, out);
         } else {
-            let mut pixels = [[0; C]; LANES];
+            let mut pixels = [[T::default(); C]; LANES];
             sampler.sample(simd, &mut windows, x, y, &mut pixels);
             out.copy_from_slice(&pixels[..out.len()]);
         }
@@ -571,17 +713,16 @@ fn fill_row<S: Simd, const C: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::round_to_u8;
-    use crate::kernels::cubic_kernel;
-    use image::{LumaA, Rgb, Rgba};
+    use crate::kernels::{cubic_kernel, lanczos_kernel};
+    use image::{Luma, LumaA, Rgb, Rgba};
 
     /// One pixel, computed on its own.
-    fn reference<const C: usize>(
-        source: &Source<1, C>,
-        sampling: Sampling,
+    fn reference<T: Sample, const C: usize>(
+        source: &Source<T, 1, C>,
+        sampling: Sampling<T>,
         x: f32,
         y: f32,
-    ) -> [u8; C] {
+    ) -> [T; C] {
         let limit = |v: f32| if v.is_nan() { -FAR } else { v.clamp(-FAR, FAR) };
         let (x, y) = (limit(x), limit(y));
         let (left, top) = (x.floor(), y.floor());
@@ -589,7 +730,7 @@ mod tests {
         let pixel = |i: isize, j: isize| {
             source
                 .pixel(left as isize + i, top as isize + j)
-                .map(f32::from)
+                .map(Into::<f32>::into)
         };
         let weighted = |wx: &[f32], wy: &[f32]| {
             let first = 1 - wx.len() as isize / 2;
@@ -629,7 +770,7 @@ mod tests {
                 weighted(&weights(fx), &weights(fy))
             }
         };
-        value.map(round_to_u8)
+        value.map(T::round)
     }
 
     #[derive(Clone, Copy)]
@@ -653,9 +794,17 @@ mod tests {
         .map(|s| s >> 8)
     }
 
-    fn check<P: Pixel<Subpixel = u8>, const C: usize>(width: u32, height: u32) {
-        let bytes = noise().take((width * height) as usize * C);
-        let src = Image8::<P>::from_raw(width, height, bytes.map(|v| v as u8).collect()).unwrap();
+    fn check<P: Pixel<Subpixel: Sample>, const C: usize>(
+        width: u32,
+        height: u32,
+        value: impl Fn(u32) -> P::Subpixel,
+    ) {
+        let samples = noise().take((width * height) as usize * C);
+        let src = Image::<P>::from_raw(width, height, samples.map(&value).collect()).unwrap();
+        let largest = src
+            .iter()
+            .map(|&v| Into::<f32>::into(v).abs())
+            .fold(0.0, f32::max);
         // Rows of 8 near each other, as in a warp, then points anywhere, on
         // pixels and half-way between them too.
         let (columns, rows) = (43, 40);
@@ -687,8 +836,8 @@ mod tests {
         let points = Points(&points, columns);
 
         for border in [
-            BorderMode::Constant(0),
-            BorderMode::Constant(77),
+            BorderMode::Constant(P::Subpixel::default()),
+            BorderMode::Constant(value(77)),
             BorderMode::Replicate,
             BorderMode::Reflect,
             BorderMode::Reflect101,
@@ -704,15 +853,29 @@ mod tests {
                     interpolation,
                     border,
                 };
-                let source = Source::<1, C>::new(&src, border);
+                let source = Source::<_, 1, C>::new(src.as_raw(), src.dimensions(), border);
                 let want = points.0.iter();
                 let want = want.map(|&[x, y]| reference(&source, sampling, x, y));
-                let want: Vec<[u8; C]> = want.collect();
+                let want: Vec<[P::Subpixel; C]> = want.collect();
                 for level in [Level::new(), Level::baseline()] {
                     let size = (columns as u32, rows as u32);
                     let got = sample_image_at(level, &src, size.0, size.1, sampling, points);
                     let got = got.as_raw().as_chunks::<C>().0;
-                    let bad = (0..want.len()).find(|&i| got[i] != want[i]);
+                    // Floats differ in the last bits where all pixels are the
+                    // border's constant, which is not interpolated. Lanczos
+                    // weights are not computed as here.
+                    let float = P::Subpixel::round(0.5).into() == 0.5;
+                    let near = |a: P::Subpixel, b: P::Subpixel| {
+                        let (a, b): (f32, f32) = (a.into(), b.into());
+                        let slack = match (float, interpolation) {
+                            (true, _) => 3e-6 * largest,
+                            (false, Interpolation::Lanczos) => 1.0,
+                            (false, _) => 0.0,
+                        };
+                        (a - b).abs() <= slack
+                    };
+                    let bad =
+                        (0..want.len()).find(|&i| !(0..C).all(|c| near(got[i][c], want[i][c])));
                     let bad = bad.map(|i| (points.0[i], got[i], want[i]));
                     assert_eq!(bad, None, "{width}x{height} {sampling:?} {level:?}");
                 }
@@ -723,10 +886,14 @@ mod tests {
     #[test]
     fn rows_equal_single_pixels() {
         for (width, height) in [(37, 29), (1, 1), (3, 5), (64, 2)] {
-            check::<Luma<u8>, 1>(width, height);
-            check::<LumaA<u8>, 2>(width, height);
-            check::<Rgb<u8>, 3>(width, height);
-            check::<Rgba<u8>, 4>(width, height);
+            check::<Luma<u8>, 1>(width, height, |v| v as u8);
+            check::<LumaA<u8>, 2>(width, height, |v| v as u8);
+            check::<Rgb<u8>, 3>(width, height, |v| v as u8);
+            check::<Rgba<u8>, 4>(width, height, |v| v as u8);
+            check::<Luma<u16>, 1>(width, height, |v| v as u16);
+            check::<Rgb<u16>, 3>(width, height, |v| v as u16);
+            check::<Luma<f32>, 1>(width, height, |v| v as f32 - 9e6);
+            check::<Rgba<f32>, 4>(width, height, |v| v as f32 * 1e-9);
         }
     }
 
@@ -797,6 +964,6 @@ mod tests {
 
     #[test]
     fn any_number_of_channels() {
-        check::<Five, 5>(37, 29);
+        check::<Five, 5>(37, 29, |v| v as u8);
     }
 }

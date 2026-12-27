@@ -1,6 +1,7 @@
-use crate::channels::{Image8, RowPadding, border_value, from_planes, map_coord, to_planes};
+use crate::Sample;
+use crate::channels::{Image, RowPadding, border_value, from_planes, map_coord, to_planes};
 use crate::convolve::BorderMode;
-use crate::rows::extremum;
+use crate::sample::Rows;
 use cv_core::{TensorShape, storage::Storage};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::context::MorphologyType as HalMorphType;
@@ -65,11 +66,11 @@ type Rectangle = (i32, i32, i32, i32);
 /// Offsets add up as long as the steps outside the image read what a single
 /// step of the same length reads. That is so where the border repeats the
 /// edge or a constant, but not where it is a mirror.
-fn repeated_rectangle(
+fn repeated_rectangle<S>(
     (x0, x1, y0, y1): Rectangle,
     iterations: u32,
     (width, height): (u32, u32),
-    border: BorderMode,
+    border: BorderMode<S>,
 ) -> Option<Rectangle> {
     if !matches!(border, BorderMode::Constant(_) | BorderMode::Replicate) {
         return None;
@@ -91,11 +92,11 @@ fn repeated_rectangle(
 /// bytes to [`morph_taps`] (min/max are exact and the border maps are
 /// per-axis; see `cv_hal::cpu::morph_rect`). `output` has the size of `src`,
 /// which is not empty.
-fn morph_rectangle<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
-    output: &mut Image8<P>,
+fn morph_rectangle<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    output: &mut Image<P>,
     (x0, x1, y0, y1): Rectangle,
-    border: BorderMode,
+    border: BorderMode<P::Subpixel>,
     is_max: bool,
 ) {
     let width = src.width() as usize;
@@ -106,7 +107,7 @@ fn morph_rectangle<P: Pixel<Subpixel = u8>>(
         // A row of taps, then a column of taps.
         let row: Vec<_> = (x0..=x1).map(|x| (x, 0)).collect();
         let column: Vec<_> = (y0..=y1).map(|y| (0, y)).collect();
-        let mut rows = Image8::new(src.width(), src.height());
+        let mut rows = Image::new(src.width(), src.height());
         morph_taps(src, &mut rows, &row, border, is_max);
         morph_taps(&rows, output, &column, border, is_max);
         return;
@@ -120,22 +121,26 @@ fn morph_rectangle<P: Pixel<Subpixel = u8>>(
     let fill = match border {
         BorderMode::Constant(v) => v,
         // Every other mode maps each coordinate into a non-empty image.
-        _ if is_max => 0,
-        _ => 255,
+        _ if is_max => P::Subpixel::LEAST,
+        _ => P::Subpixel::GREATEST,
     };
-    let plane = |src: &[u8], out: &mut [u8]| {
-        cv_hal::cpu::morph_rect::rect_extremum(
-            src, width, height, out, kw, kh, &columns, &rows, fill, is_max,
-        );
+    let plane = |src: &[P::Subpixel], out: &mut [P::Subpixel]| {
+        use cv_hal::cpu::morph_rect::rect_extremum_by;
+        let (kernel, maps) = ((kw, kh), (&columns[..], &rows[..]));
+        if is_max {
+            rect_extremum_by(src, (width, height), out, kernel, maps, fill, Rows::larger);
+        } else {
+            rect_extremum_by(src, (width, height), out, kernel, maps, fill, Rows::smaller);
+        }
     };
     let channels = usize::from(P::CHANNEL_COUNT);
     if channels == 1 {
         plane(src.as_raw(), output.as_mut());
         return;
     }
-    let mut result = vec![0u8; width * height];
+    let mut result = vec![P::Subpixel::default(); width * height];
     for c in 0..channels {
-        let input: Vec<u8> = src.iter().skip(c).step_by(channels).copied().collect();
+        let input: Vec<P::Subpixel> = src.iter().skip(c).step_by(channels).copied().collect();
         plane(&input, &mut result);
         for (out, &v) in output.iter_mut().skip(c).step_by(channels).zip(&result) {
             *out = v;
@@ -145,11 +150,11 @@ fn morph_rectangle<P: Pixel<Subpixel = u8>>(
 
 /// The extremum over the taps of any `kernel`. `output` has the size of `src`,
 /// which is not empty.
-fn morph_taps<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
-    output: &mut Image8<P>,
+fn morph_taps<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    output: &mut Image<P>,
     kernel: &[(i32, i32)],
-    border: BorderMode,
+    border: BorderMode<P::Subpixel>,
     is_max: bool,
 ) {
     let channels = usize::from(P::CHANNEL_COUNT);
@@ -165,8 +170,8 @@ fn morph_taps<P: Pixel<Subpixel = u8>>(
     let after = columns.iter().fold(0, |a, &kx| a.max(kx)) as usize;
     let padding = RowPadding::new(width, channels, before, after, border);
     let stride = padding.row_len();
-    let pad = |row: &[u8], out: &mut [u8]| {
-        padding.pad(row, out, |row, out| out.copy_from_slice(row));
+    let pad = |row: &[P::Subpixel], out: &mut [P::Subpixel]| {
+        padding.pad::<P::Subpixel>(row, out, |row, out| out.copy_from_slice(row));
     };
     let outside = vec![border_value(border); stride];
 
@@ -177,7 +182,7 @@ fn morph_taps<P: Pixel<Subpixel = u8>>(
     let rows = if before + after == 0 || line {
         src
     } else {
-        padded.resize(stride * height, 0);
+        padded.resize(stride * height, P::Subpixel::default());
         padded
             .par_chunks_mut(stride)
             .zip(src.par_chunks(row_len))
@@ -190,9 +195,9 @@ fn morph_taps<P: Pixel<Subpixel = u8>>(
         .par_chunks_mut(row_len)
         .enumerate()
         .for_each_init(
-            || vec![0u8; stride],
+            || vec![P::Subpixel::default(); stride],
             |padded, (y, out)| {
-                let taps: Vec<&[u8]> = if line {
+                let taps: Vec<&[P::Subpixel]> = if line {
                     pad(&src[y * row_len..][..row_len], padded);
                     let tap = |&kx| &padded[first(kx)..][..row_len];
                     columns.iter().map(tap).collect()
@@ -207,14 +212,14 @@ fn morph_taps<P: Pixel<Subpixel = u8>>(
                     };
                     kernel.iter().zip(&columns).map(tap).collect()
                 };
-                extremum(out, &taps, is_max);
+                Rows::extremum(out, &taps, is_max);
             },
         );
 }
 
 /// An offset of at most twice the `len` pixels of an axis that reads the same
 /// pixels as `offset` from each of them.
-fn bounded_offset(offset: isize, len: isize, border: BorderMode) -> isize {
+fn bounded_offset<S>(offset: isize, len: isize, border: BorderMode<S>) -> isize {
     match border {
         BorderMode::Constant(_) | BorderMode::Replicate => offset.clamp(-len, len),
         BorderMode::Wrap => offset % len,
@@ -224,12 +229,12 @@ fn bounded_offset(offset: isize, len: isize, border: BorderMode) -> isize {
 }
 
 /// Dilate (`is_max`) or erode `iterations` times.
-fn morph_into<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
-    dst: &mut Image8<P>,
+fn morph_into<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    dst: &mut Image<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
-    border: BorderMode,
+    border: BorderMode<P::Subpixel>,
     is_max: bool,
 ) {
     if iterations == 0 {
@@ -241,13 +246,13 @@ fn morph_into<P: Pixel<Subpixel = u8>>(
         return;
     }
     if dst.dimensions() != src.dimensions() {
-        *dst = Image8::new(src.width(), src.height());
+        *dst = Image::new(src.width(), src.height());
     }
     if src.width() == 0 || src.height() == 0 {
         return;
     }
     let rectangle = cv_hal::cpu::morph_rect::as_rectangle(kernel);
-    let once = |src: &Image8<P>, dst: &mut Image8<P>| match rectangle {
+    let once = |src: &Image<P>, dst: &mut Image<P>| match rectangle {
         Some(rectangle) => morph_rectangle(src, dst, rectangle, border, is_max),
         None => morph_taps(src, dst, kernel, border, is_max),
     };
@@ -259,7 +264,7 @@ fn morph_into<P: Pixel<Subpixel = u8>>(
     }
     once(src, dst);
     if iterations > 1 {
-        let mut previous = Image8::new(src.width(), src.height());
+        let mut previous = Image::new(src.width(), src.height());
         for _ in 1..iterations {
             std::mem::swap(&mut previous, dst);
             once(&previous, dst);
@@ -267,12 +272,12 @@ fn morph_into<P: Pixel<Subpixel = u8>>(
     }
 }
 
-pub fn dilate_with_border<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn dilate_with_border<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
-    border: BorderMode,
-) -> Image8<P> {
+    border: BorderMode<P::Subpixel>,
+) -> Image<P> {
     if let Ok(s) = scheduler()
         && let Ok(group) = s.get_default_group()
     {
@@ -286,37 +291,38 @@ pub fn dilate_with_border<P: Pixel<Subpixel = u8>>(
         );
     }
     // Fallback to basic parallel CPU if scheduler fails
-    let mut out = Image8::new(src.width(), src.height());
+    let mut out = Image::new(src.width(), src.height());
     dilate_with_border_into(src, &mut out, kernel, iterations, border);
     out
 }
 
-pub fn erode_with_border<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn erode_with_border<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
-    border: BorderMode,
-) -> Image8<P> {
+    border: BorderMode<P::Subpixel>,
+) -> Image<P> {
     if let Ok(s) = scheduler()
         && let Ok(group) = s.get_default_group()
     {
         return morphology_ctx(src, HalMorphType::Erode, kernel, iterations, border, &group);
     }
     // Fallback
-    let mut out = Image8::new(src.width(), src.height());
+    let mut out = Image::new(src.width(), src.height());
     erode_with_border_into(src, &mut out, kernel, iterations, border);
     out
 }
 
-pub fn morphology_ctx<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn morphology_ctx<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     typ: HalMorphType,
     kernel: &[(i32, i32)],
     iterations: u32,
-    border: BorderMode,
+    border: BorderMode<P::Subpixel>,
     group: &ResourceGroup,
-) -> Image8<P> {
-    // The shader replicates the edge; the CPU handles every other border.
+) -> Image<P> {
+    // The shader replicates the edge of 8-bit images; the CPU handles every other
+    // border and type.
     if border == BorderMode::Replicate
         && let Ok(ComputeDevice::Gpu(gpu)) = group.device()
         && let Ok(result) = morphology_gpu(gpu, src, typ, kernel, iterations)
@@ -328,17 +334,17 @@ pub fn morphology_ctx<P: Pixel<Subpixel = u8>>(
     // catch-all arm below used to swallow them and return `GrayImage::new`,
     // i.e. an all-black image where `cv-hal`'s CPU backend returned the real
     // result (see `tests/morphology_open_close_parity.rs`).
-    let mut out = Image8::new(src.width(), src.height());
+    let mut out = Image::new(src.width(), src.height());
     match typ {
         HalMorphType::Dilate => dilate_with_border_into(src, &mut out, kernel, iterations, border),
         HalMorphType::Erode => erode_with_border_into(src, &mut out, kernel, iterations, border),
         HalMorphType::Open => {
-            let mut mid = Image8::new(src.width(), src.height());
+            let mut mid = Image::new(src.width(), src.height());
             erode_with_border_into(src, &mut mid, kernel, iterations, border);
             dilate_with_border_into(&mid, &mut out, kernel, iterations, border);
         }
         HalMorphType::Close => {
-            let mut mid = Image8::new(src.width(), src.height());
+            let mut mid = Image::new(src.width(), src.height());
             dilate_with_border_into(src, &mut mid, kernel, iterations, border);
             erode_with_border_into(&mid, &mut out, kernel, iterations, border);
         }
@@ -346,16 +352,18 @@ pub fn morphology_ctx<P: Pixel<Subpixel = u8>>(
     out
 }
 
-fn morphology_gpu<P: Pixel<Subpixel = u8>>(
+fn morphology_gpu<P: Pixel<Subpixel: Sample>>(
     gpu: &cv_hal::gpu::GpuContext,
-    src: &Image8<P>,
+    src: &Image<P>,
     typ: HalMorphType,
     kernel: &[(i32, i32)],
     iterations: u32,
-) -> cv_hal::Result<Image8<P>> {
+) -> cv_hal::Result<Image<P>> {
     use cv_hal::context::ComputeContext;
 
-    let input_gpu = to_planes::<P, u8>(src)?.to_gpu_ctx(gpu)?;
+    let bytes = Rows::bytes(src.as_raw())
+        .ok_or_else(|| cv_hal::Error::NotSupported("morphology of 8-bit images only".into()))?;
+    let input_gpu = to_planes::<_, u8>(bytes, src.dimensions())?.to_gpu_ctx(gpu)?;
 
     // Convert (i32, i32) kernel to Tensor<u8> mask
     let (min_kx, max_kx, min_ky, max_ky) = kernel
@@ -384,32 +392,33 @@ fn morphology_gpu<P: Pixel<Subpixel = u8>>(
         output_cpu.storage.as_slice().unwrap(),
         src.width(),
         src.height(),
-        |v| v,
+        |v: u8| Rows::round(f32::from(v)),
     )
 }
 
-pub fn dilate_with_border_into<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
-    dst: &mut Image8<P>,
+pub fn dilate_with_border_into<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    dst: &mut Image<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
-    border: BorderMode,
+    border: BorderMode<P::Subpixel>,
 ) {
     morph_into(src, dst, kernel, iterations, border, true);
 }
 
-pub fn erode_with_border_into<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
-    dst: &mut Image8<P>,
+pub fn erode_with_border_into<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    dst: &mut Image<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
-    border: BorderMode,
+    border: BorderMode<P::Subpixel>,
 ) {
     morph_into(src, dst, kernel, iterations, border, false);
 }
 
 /// The largest value under `kernel`, `iterations` times over, replicating the
-/// image edge. Any `u8` pixel type works; each channel is dilated on its own.
+/// image edge. Any pixel type of a [`Sample`] works; each channel is dilated on
+/// its own. NaN counts as missing: it stays only where nothing else is near.
 ///
 /// ```
 /// use cv_imgproc::{MorphShape, create_morph_kernel, dilate};
@@ -422,51 +431,51 @@ pub fn erode_with_border_into<P: Pixel<Subpixel = u8>>(
 /// assert_eq!(dilated.get_pixel(4, 3), &Rgb([200, 0, 50]));
 /// assert_eq!(dilated.get_pixel(4, 4), &Rgb([0, 0, 0]));
 /// ```
-pub fn dilate<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn dilate<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
-) -> Image8<P> {
+) -> Image<P> {
     dilate_with_border(src, kernel, iterations, BorderMode::Replicate)
 }
 
-pub fn erode<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn erode<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
-) -> Image8<P> {
+) -> Image<P> {
     erode_with_border(src, kernel, iterations, BorderMode::Replicate)
 }
 
-pub fn opening<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn opening<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
-) -> Image8<P> {
+) -> Image<P> {
     let eroded = erode(src, kernel, iterations);
     dilate(&eroded, kernel, iterations)
 }
 
-pub fn closing<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn closing<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     kernel: &[(i32, i32)],
     iterations: u32,
-) -> Image8<P> {
+) -> Image<P> {
     let dilated = dilate(src, kernel, iterations);
     erode(&dilated, kernel, iterations)
 }
 
-pub fn morphological_gradient<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn morphological_gradient<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     kernel_size: u32,
-) -> Image8<P> {
+) -> Image<P> {
     let kernel = create_morph_kernel(MorphShape::Ellipse, kernel_size, kernel_size);
     let dilated = dilate(src, &kernel, 1);
     let eroded = erode(src, &kernel, 1);
 
     let mut output = dilated;
     for (d, &e) in output.iter_mut().zip(eroded.iter()) {
-        *d = d.saturating_sub(e);
+        *d = d.minus(e);
     }
     output
 }

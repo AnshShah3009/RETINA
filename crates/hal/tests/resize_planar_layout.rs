@@ -120,7 +120,8 @@ fn cpu_resize_keeps_constant_planes_constant() {
         let input = constant_planes(&[0.0, 100.0, 200.0], h, w);
         let out = cpu.resize(&input, (nw, nh)).unwrap();
         assert_eq!(out.shape, TensorShape::new(3, nh, nw));
-        assert_constant_planes(&out, &[0.0, 100.0, 200.0], 0.0, "CPU");
+        // One rounding of an f32 at 200.
+        assert_constant_planes(&out, &[0.0, 100.0, 200.0], 1.6e-5, "CPU");
     }
 }
 
@@ -277,6 +278,25 @@ fn gpu_bilinear_resize_matches_cpu_per_plane() {
         let gr = gpu_resize(g, &input, nw, nh, Interpolation::Linear);
         let d = max_diff(c.as_slice().unwrap(), gr.as_slice().unwrap());
         assert!(d < 1e-5, "{w}x{h} -> {nw}x{nh}: CPU and GPU differ by {d}");
+    }
+}
+
+/// The position on a long axis was computed in `f32`, whose last bit is a
+/// visible part of a pixel there. In integers its products pass `u32`.
+#[test]
+fn gpu_bilinear_resize_matches_cpu_on_long_axes() {
+    let Some(g) = gpu() else { return };
+    for ((h, w), (nw, nh)) in [
+        ((2, 6001), (7003, 3)),
+        ((6001, 2), (3, 4999)),
+        ((1, 70_000), (65_537, 1)),
+    ] {
+        let steps = (0..h * w).map(|i| (i * 7919 % 256) as f32).collect();
+        let input = tensor(steps, 1, h, w);
+        let want = cpu().resize(&input, (nw, nh)).unwrap();
+        let got = gpu_resize(g, &input, nw, nh, Interpolation::Linear);
+        let worst = max_diff(got.as_slice().unwrap(), want.as_slice().unwrap());
+        assert!(worst < 1e-4, "{w}x{h} -> {nw}x{nh}: off by {worst}");
     }
 }
 

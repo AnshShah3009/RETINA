@@ -1,7 +1,8 @@
-use crate::channels::{Image8, border_value, from_planes, round_to_u8, to_planes};
+use crate::channels::{Image, border_value, from_planes, to_planes};
 use crate::convolve::hal_border;
+use crate::sample::Rows;
 use crate::sampling::{Coordinates, LANES, Sampling, sample_image};
-use crate::{BorderMode, Interpolation};
+use crate::{BorderMode, Interpolation, Sample};
 use cv_core::{CpuTensor, Tensor, TensorShape, storage::Storage};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::tensor_ext::{TensorToCpu, TensorToGpu};
@@ -90,14 +91,14 @@ fn lanes_from(values: &[f32]) -> [f32; LANES] {
     })
 }
 
-pub fn warp_perspective_ex<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn warp_perspective_ex<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     matrix: &Matrix3<f32>,
     width: u32,
     height: u32,
     interpolation: Interpolation,
-    border: BorderMode,
-) -> Image8<P> {
+    border: BorderMode<P::Subpixel>,
+) -> Image<P> {
     let runner = cv_runtime::best_runner()
         .map(|(r, _)| r)
         .unwrap_or_else(|_| {
@@ -113,19 +114,19 @@ pub fn warp_perspective_ex<P: Pixel<Subpixel = u8>>(
 /// Output for a warp/remap whose source or destination is empty: an empty
 /// image for an empty destination, otherwise the destination filled with the
 /// border constant (every sample falls outside an empty source).
-fn degenerate_warp_output<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+fn degenerate_warp_output<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     width: u32,
     height: u32,
-    border: BorderMode,
-) -> Option<Image8<P>> {
+    border: BorderMode<P::Subpixel>,
+) -> Option<Image<P>> {
     if width == 0 || height == 0 {
-        return Some(Image8::new(width, height));
+        return Some(Image::new(width, height));
     }
     if src.width() == 0 || src.height() == 0 {
         let fill = border_value(border);
         let area = width as usize * height as usize * usize::from(P::CHANNEL_COUNT);
-        return Image8::from_raw(width, height, vec![fill; area]);
+        return Image::from_raw(width, height, vec![fill; area]);
     }
     None
 }
@@ -137,15 +138,15 @@ fn degenerate_warp_output<P: Pixel<Subpixel = u8>>(
 /// then filled with the constant of the border, as in `cv2.warpPerspective`,
 /// and with the source pixel `(0, 0)` under any other border, where the
 /// result of OpenCV is arbitrary.
-pub fn warp_perspective_ex_ctx<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn warp_perspective_ex_ctx<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     matrix: &Matrix3<f32>,
     width: u32,
     height: u32,
     interpolation: Interpolation,
-    border: BorderMode,
+    border: BorderMode<P::Subpixel>,
     group: &RuntimeRunner,
-) -> Image8<P> {
+) -> Image<P> {
     let inverse = invert(matrix).unwrap_or_else(|| match border {
         BorderMode::Constant(_) => constant_map(-100.0),
         _ => constant_map(0.0),
@@ -175,15 +176,15 @@ fn constant_map(c: f32) -> Matrix3<f32> {
 
 /// Both warps take an OpenCV-style forward (source to destination) matrix;
 /// the samplers need its `inverse`.
-fn warp_by_inverse<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+fn warp_by_inverse<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     inverse: &Matrix3<f32>,
     (width, height): (u32, u32),
     interpolation: Interpolation,
-    border: BorderMode,
+    border: BorderMode<P::Subpixel>,
     typ: cv_hal::context::WarpType,
     group: &RuntimeRunner,
-) -> Image8<P> {
+) -> Image<P> {
     if let Some(out) = degenerate_warp_output(src, width, height, border) {
         return out;
     }
@@ -191,7 +192,7 @@ fn warp_by_inverse<P: Pixel<Subpixel = u8>>(
     // Check for GPU acceleration
     if let Ok(ComputeDevice::Gpu(gpu)) = group.device()
         && interpolation == Interpolation::Linear
-        && border == BorderMode::Constant(0)
+        && border == BorderMode::Constant(P::Subpixel::default())
         && let Ok(result) = warp_gpu(gpu, src, inverse, width, height, typ)
     {
         return result;
@@ -204,17 +205,17 @@ fn warp_by_inverse<P: Pixel<Subpixel = u8>>(
     sample_image(src, width, height, sampling, Projection::new(*inverse))
 }
 
-fn warp_gpu<P: Pixel<Subpixel = u8>>(
+fn warp_gpu<P: Pixel<Subpixel: Sample>>(
     gpu: &cv_hal::gpu::GpuContext,
-    src: &Image8<P>,
+    src: &Image<P>,
     matrix: &Matrix3<f32>,
     width: u32,
     height: u32,
     typ: cv_hal::context::WarpType,
-) -> cv_hal::Result<Image8<P>> {
+) -> cv_hal::Result<Image<P>> {
     use cv_hal::context::ComputeContext;
 
-    let input_gpu = to_planes::<P, f32>(src)?.to_gpu_ctx(gpu)?;
+    let input_gpu = to_planes::<_, f32>(src.as_raw(), src.dimensions())?.to_gpu_ctx(gpu)?;
 
     // Matrix to 3x3 array
     let mut mat_data = [[0.0f32; 3]; 3];
@@ -236,29 +237,29 @@ fn warp_gpu<P: Pixel<Subpixel = u8>>(
         res_cpu.storage.as_slice().unwrap(),
         width,
         height,
-        round_to_u8,
+        P::Subpixel::round,
     )
 }
 
-pub fn warp_perspective<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn warp_perspective<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     matrix: &Matrix3<f32>,
     width: u32,
     height: u32,
-) -> Image8<P> {
+) -> Image<P> {
     warp_perspective_ex(
         src,
         matrix,
         width,
         height,
         Interpolation::Linear,
-        BorderMode::Constant(0),
+        BorderMode::Constant(P::Subpixel::default()),
     )
 }
 
 /// `cv2.warpAffine` with its defaults: `matrix_2x3` maps source to destination
-/// pixels, bilinear sampling, black outside the source. Any `u8` pixel type of
-/// 1 to 4 channels works. [`warp_affine_ex`] takes the interpolation and the
+/// pixels, bilinear sampling, black outside the source. Any pixel type of
+/// a [`Sample`](crate::Sample) works. [`warp_affine_ex`] takes the interpolation and the
 /// border.
 ///
 /// ```
@@ -270,12 +271,12 @@ pub fn warp_perspective<P: Pixel<Subpixel = u8>>(
 /// let moved = warp_affine(&img, [[1.0, 0.0, 4.0], [0.0, 1.0, 1.0]], 8, 8);
 /// assert_eq!(moved.get_pixel(6, 4), &Rgb([10, 20, 30]));
 /// ```
-pub fn warp_affine<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn warp_affine<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     matrix_2x3: [[f32; 3]; 2],
     width: u32,
     height: u32,
-) -> Image8<P> {
+) -> Image<P> {
     let runner = cv_runtime::best_runner()
         .map(|(r, _)| r)
         .unwrap_or_else(|_| {
@@ -288,32 +289,32 @@ pub fn warp_affine<P: Pixel<Subpixel = u8>>(
     warp_affine_ctx(src, matrix_2x3, width, height, &runner)
 }
 
-pub fn warp_affine_ctx<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn warp_affine_ctx<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     matrix_2x3: [[f32; 3]; 2],
     width: u32,
     height: u32,
     group: &RuntimeRunner,
-) -> Image8<P> {
+) -> Image<P> {
     warp_affine_ex_ctx(
         src,
         matrix_2x3,
         width,
         height,
         Interpolation::Linear,
-        BorderMode::Constant(0),
+        BorderMode::Constant(P::Subpixel::default()),
         group,
     )
 }
 
-pub fn warp_affine_ex<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn warp_affine_ex<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     matrix_2x3: [[f32; 3]; 2],
     width: u32,
     height: u32,
     interpolation: Interpolation,
-    border: BorderMode,
-) -> Image8<P> {
+    border: BorderMode<P::Subpixel>,
+) -> Image<P> {
     let runner = cv_runtime::best_runner()
         .map(|(r, _)| r)
         .unwrap_or_else(|_| {
@@ -338,15 +339,15 @@ pub fn warp_affine_ex<P: Pixel<Subpixel = u8>>(
 ///
 /// With a matrix that cannot be inverted, every output pixel is the source
 /// pixel `(0, 0)`, as in `cv2.warpAffine`.
-pub fn warp_affine_ex_ctx<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn warp_affine_ex_ctx<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     matrix_2x3: [[f32; 3]; 2],
     width: u32,
     height: u32,
     interpolation: Interpolation,
-    border: BorderMode,
+    border: BorderMode<P::Subpixel>,
     group: &RuntimeRunner,
-) -> Image8<P> {
+) -> Image<P> {
     let matrix = Matrix3::new(
         matrix_2x3[0][0],
         matrix_2x3[0][1],
@@ -372,15 +373,15 @@ pub fn warp_affine_ex_ctx<P: Pixel<Subpixel = u8>>(
     )
 }
 
-pub fn remap_ex<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn remap_ex<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     map_x: &[f32],
     map_y: &[f32],
     width: u32,
     height: u32,
     interpolation: Interpolation,
-    border: BorderMode,
-) -> Image8<P> {
+    border: BorderMode<P::Subpixel>,
+) -> Image<P> {
     let runner = cv_runtime::best_runner()
         .map(|(r, _)| r)
         .unwrap_or_else(|_| {
@@ -401,16 +402,16 @@ pub fn remap_ex<P: Pixel<Subpixel = u8>>(
     )
 }
 
-pub fn remap_ex_ctx<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn remap_ex_ctx<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     map_x: &[f32],
     map_y: &[f32],
     width: u32,
     height: u32,
     interpolation: Interpolation,
-    border: BorderMode,
+    border: BorderMode<P::Subpixel>,
     group: &cv_runtime::orchestrator::RuntimeRunner,
-) -> Image8<P> {
+) -> Image<P> {
     // The loops below index `map_x[..width*height]`; validate up front exactly
     // like `remap` does instead of panicking on a short map mid-iteration.
     assert_eq!(
@@ -438,15 +439,15 @@ pub fn remap_ex_ctx<P: Pixel<Subpixel = u8>>(
 }
 
 /// The maps hold `width * height` coordinates and no size is zero.
-fn remap_cpu<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+fn remap_cpu<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     map_x: &[f32],
     map_y: &[f32],
     width: u32,
     height: u32,
     interpolation: Interpolation,
-    border: BorderMode,
-) -> Image8<P> {
+    border: BorderMode<P::Subpixel>,
+) -> Image<P> {
     let sampling = Sampling {
         interpolation,
         border,
@@ -459,16 +460,16 @@ fn remap_cpu<P: Pixel<Subpixel = u8>>(
     sample_image(src, width, height, sampling, maps)
 }
 
-fn remap_gpu<P: Pixel<Subpixel = u8>>(
+fn remap_gpu<P: Pixel<Subpixel: Sample>>(
     gpu: &cv_hal::gpu::GpuContext,
-    src: &Image8<P>,
+    src: &Image<P>,
     map_x: &[f32],
     map_y: &[f32],
     width: u32,
     height: u32,
     interpolation: Interpolation,
-    border: BorderMode,
-) -> cv_hal::Result<Image8<P>> {
+    border: BorderMode<P::Subpixel>,
+) -> cv_hal::Result<Image<P>> {
     use cv_hal::context::ComputeContext;
     use cv_hal::storage::GpuStorage;
     use cv_hal::tensor_ext::{TensorToCpu, TensorToGpu};
@@ -496,7 +497,7 @@ fn remap_gpu<P: Pixel<Subpixel = u8>>(
     };
 
     // The GPU kernel takes one plane at a time.
-    let planes = to_planes::<P, f32>(src)?;
+    let planes = to_planes::<_, f32>(src.as_raw(), src.dimensions())?;
     let (_, h, w) = planes.shape.chw();
     let mut result = Vec::with_capacity(map_x.len() * usize::from(P::CHANNEL_COUNT));
     for plane in planes.storage.as_slice().unwrap().chunks_exact(h * w) {
@@ -518,18 +519,18 @@ fn remap_gpu<P: Pixel<Subpixel = u8>>(
                 .ok_or_else(|| cv_hal::Error::MemoryError("Failed to get CPU slice".into()))?,
         );
     }
-    from_planes(&result, width, height, round_to_u8)
+    from_planes(&result, width, height, P::Subpixel::round)
 }
 
-pub fn remap<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn remap<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     map_x: &[f32],
     map_y: &[f32],
     width: u32,
     height: u32,
     interpolation: Interpolation,
-    border: BorderMode,
-) -> Image8<P> {
+    border: BorderMode<P::Subpixel>,
+) -> Image<P> {
     assert_eq!(
         map_x.len(),
         width as usize * height as usize,
@@ -547,11 +548,11 @@ pub fn remap<P: Pixel<Subpixel = u8>>(
     remap_cpu(src, map_x, map_y, width, height, interpolation, border)
 }
 
-pub fn remap_identity<P: Pixel<Subpixel = u8>>(
-    src: &Image8<P>,
+pub fn remap_identity<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     interpolation: Interpolation,
-    border: BorderMode,
-) -> Image8<P> {
+    border: BorderMode<P::Subpixel>,
+) -> Image<P> {
     let pixels = || (0..src.height()).flat_map(|y| (0..src.width()).map(move |x| (x, y)));
     let map_x: Vec<f32> = pixels().map(|(x, _)| x as f32).collect();
     let map_y: Vec<f32> = pixels().map(|(_, y)| y as f32).collect();

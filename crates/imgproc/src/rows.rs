@@ -3,6 +3,7 @@
 //!
 //! Vectors must be inlined into `dispatch!`; see `sampling.rs`.
 
+use crate::sample::Rows;
 use fearless_simd::{Level, dispatch, f32x8, prelude::*, u8x32, u16x16, u32x8};
 use std::ops::{AddAssign, Mul, SubAssign};
 
@@ -85,6 +86,32 @@ pub(crate) fn extremum(out: &mut [u8], rows: &[&[u8]], is_max: bool) {
     });
 }
 
+/// `out[i]` is the largest of `rows[..][i]`, or the smallest, for any type.
+pub(crate) fn extremum_of<T: Rows>(out: &mut [T], rows: &[&[T]], is_max: bool) {
+    let Some((first, rows)) = rows.split_first() else {
+        return out.fill(if is_max { T::LEAST } else { T::GREATEST });
+    };
+    // A block stays in the first-level cache while the rows are combined.
+    const BLOCK: usize = 2048;
+    for (i, out) in out.chunks_mut(BLOCK).enumerate() {
+        out.copy_from_slice(&first[i * BLOCK..][..out.len()]);
+        for row in rows {
+            let row = &row[i * BLOCK..][..out.len()];
+            dispatch!(Level::new(), _simd => {
+                if is_max {
+                    for (out, &v) in out.iter_mut().zip(row) {
+                        *out = out.larger(v);
+                    }
+                } else {
+                    for (out, &v) in out.iter_mut().zip(row) {
+                        *out = out.smaller(v);
+                    }
+                }
+            });
+        }
+    }
+}
+
 /// Samples the box filter computes together: the lengths of its rows are
 /// multiples of it.
 pub(crate) const BOX_LANES: usize = 32;
@@ -162,27 +189,31 @@ impl Divisor {
 /// [`WindowSum`].
 pub(crate) const MAX_U32_WEIGHT: u64 = 1 << 24;
 
-/// Integer sums over the pixels a filter or a resize averages, and their
+/// Sums over the samples `V` that a filter or a resize averages, and their
 /// division by the total weight.
-pub(crate) trait WindowSum:
-    Copy + Default + Send + Sync + From<u32> + AddAssign + SubAssign + Mul<Output = Self>
+pub trait WindowSum<V>:
+    Copy + Default + Send + Sync + From<u32> + From<V> + AddAssign + SubAssign + Mul<Output = Self>
 {
     /// `out[i] = sums[i] / weight`, rounded to the nearest; ties go up, or to
-    /// even. The sums are at most `255 * weight`.
-    fn divide(sums: &[Self], weight: u64, ties_even: bool, out: &mut [u8]);
+    /// even. The sums are at most `weight` times the largest sample. Floats are
+    /// not rounded.
+    fn divide(sums: &[Self], weight: u64, ties_even: bool, out: &mut [V]);
 
     /// `sums[i] += row[i] * weight`.
-    fn accumulate(sums: &mut [Self], row: &[u8], weight: u32) {
-        let weight = Self::from(weight);
+    fn accumulate(sums: &mut [Self], row: &[V], weight: u32)
+    where
+        V: Copy,
+    {
+        let weight = <Self as From<u32>>::from(weight);
         dispatch!(Level::new(), _simd => {
             for (sum, &v) in sums.iter_mut().zip(row) {
-                *sum += Self::from(u32::from(v)) * weight;
+                *sum += <Self as From<V>>::from(v) * weight;
             }
         });
     }
 }
 
-impl WindowSum for u64 {
+impl WindowSum<u8> for u64 {
     fn divide(sums: &[u64], weight: u64, ties_even: bool, out: &mut [u8]) {
         for (out, &sum) in out.iter_mut().zip(sums) {
             *out = divide_one(sum, weight, ties_even);
@@ -190,7 +221,35 @@ impl WindowSum for u64 {
     }
 }
 
-impl WindowSum for u32 {
+impl WindowSum<u16> for f64 {
+    /// The sums are integers below 2^52. A quotient of such numbers that is not
+    /// an integer is not rounded to one.
+    fn divide(sums: &[f64], weight: u64, ties_even: bool, out: &mut [u16]) {
+        let (n, half) = (weight as f64, (weight / 2) as f64);
+        let ties_even = ties_even && weight.is_multiple_of(2);
+        dispatch!(Level::new(), _simd => {
+            for (out, &sum) in out.iter_mut().zip(sums) {
+                let quotient = ((sum + half) / n).floor();
+                let tie = ties_even & (quotient * n == sum + half);
+                let quotient = quotient as i32;
+                *out = (quotient - (i32::from(tie) & quotient & 1)) as u16;
+            }
+        });
+    }
+}
+
+impl WindowSum<f32> for f64 {
+    fn divide(sums: &[f64], weight: u64, _: bool, out: &mut [f32]) {
+        let n = weight as f64;
+        dispatch!(Level::new(), _simd => {
+            for (out, &sum) in out.iter_mut().zip(sums) {
+                *out = (sum / n) as f32;
+            }
+        });
+    }
+}
+
+impl WindowSum<u8> for u32 {
     fn divide(sums: &[u32], weight: u64, ties_even: bool, out: &mut [u8]) {
         debug_assert!(weight <= MAX_U32_WEIGHT);
         let n = weight as u32;
