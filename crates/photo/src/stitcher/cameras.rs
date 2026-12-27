@@ -261,7 +261,7 @@ pub(super) fn leveling(rotations: &[Matrix3<f64>]) -> Matrix3<f64> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use nalgebra::Rotation3;
+    use nalgebra::{Rotation3, UnitQuaternion};
 
     pub fn turn(yaw: f64, pitch: f64, roll: f64) -> Matrix3<f64> {
         // y points down, so a positive pitch looks up.
@@ -308,8 +308,11 @@ pub(super) mod tests {
         links
     }
 
+    /// Through a quaternion: `Rotation3::angle` is NaN for a trace that rounds
+    /// above 3, as that of two equal rotations often does.
     pub fn angle(a: &Matrix3<f64>, b: &Matrix3<f64>) -> f64 {
-        Rotation3::from_matrix_unchecked(a.transpose() * b).angle()
+        let turn = Rotation3::from_matrix_unchecked(a.transpose() * b);
+        UnitQuaternion::from_rotation_matrix(&turn).angle()
     }
 
     #[test]

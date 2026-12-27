@@ -56,7 +56,7 @@ fn verify_approx_normals_accuracy() {
 
         // PCA error (handle potential flips as PCA is sign-ambiguous)
         let dot_pca = gt.dot(&n_pca).abs();
-        total_error_pca += dot_pca.acos();
+        total_error_pca += dot_pca.min(1.0).acos();
 
         // Integral error
         if n_integral == Vector3::z() {
@@ -66,7 +66,7 @@ fn verify_approx_normals_accuracy() {
             if dot_integral < 0.0 {
                 flipped_integral += 1;
             }
-            total_error_integral += dot_integral.abs().acos();
+            total_error_integral += dot_integral.abs().min(1.0).acos();
         }
     }
 

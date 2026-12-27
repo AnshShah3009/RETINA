@@ -70,7 +70,8 @@ pub struct ExecutorConfig {
     pub name: String,
     pub work_stealing: bool,
     /// The core for each thread, by thread index. Threads past the end of the
-    /// list are not pinned. A core that does not exist is an error.
+    /// list are not pinned. A core that does not exist is an error, except on
+    /// macOS, which takes a core as a mere hint, or not at all.
     pub core_affinity: Option<Vec<usize>>,
 }
 
@@ -525,7 +526,22 @@ mod tests {
         assert_eq!(executor.install(|| 7), 7);
     }
 
+    /// macOS cannot pin a thread, so any core will do there.
     #[test]
+    #[cfg(target_os = "macos")]
+    fn test_cores_are_only_a_hint() {
+        let config = ExecutorConfig {
+            num_threads: 1,
+            core_affinity: Some(vec![100_000]),
+            ..Default::default()
+        };
+        let executor = Executor::with_config(cv_hal::DeviceId(0), config).unwrap();
+        executor.set_core_affinity(vec![0]).unwrap();
+        assert_eq!(executor.install(|| 7), 7);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
     fn test_a_core_that_does_not_exist_is_an_error() {
         // 1024 is one past the largest id that Linux's `cpu_set_t` can hold.
         for core in [1023, 1024, 100_000] {

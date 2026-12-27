@@ -942,6 +942,8 @@ through the entries marked **Breaking** before an update.
 
 ### Fixed
 
+- `rgb_to_model` with `ColorModel::Oklab` gives 8-bit images the same bytes on macOS as
+  on Linux and in OpenCV. The `powf` of macOS rounds one entry of its table the other way.
 - Bilinear, cubic and Lanczos resizes, also of tensors on the CPU and the GPU, compute the
   position of a pixel from integers. In `f32` it was off by up to 1/2000 of a pixel at
   column 6000, which is 30 units of a 16-bit image.
