@@ -7,12 +7,17 @@ mod shape;
 mod transform;
 
 use cv_imgproc::{BorderMode, Interpolation};
+use image::Primitive;
 use pyo3::prelude::*;
 
-use crate::helpers::choice;
+use crate::helpers::{choice, sample};
 
 /// Parse the `border` and `border_value` arguments that filters and warps share.
-fn border_mode(border: &str, value: u8) -> PyResult<BorderMode> {
+fn border_mode<T: Primitive + std::fmt::Debug>(
+    border: &str,
+    value: f64,
+) -> PyResult<BorderMode<T>> {
+    let value = sample("border_value", value)?;
     choice(
         "border",
         border,

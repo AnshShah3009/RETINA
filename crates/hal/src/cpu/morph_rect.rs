@@ -22,41 +22,30 @@ use rayon::prelude::*;
 /// slice passes to van Herk / Gil-Werman.
 const VAN_HERK_MIN_WIDTH: usize = 16;
 
-#[inline(always)]
-fn ext(a: u8, b: u8, is_max: bool) -> u8 {
-    if is_max { a.max(b) } else { a.min(b) }
-}
-
 /// `acc[i] = ext(acc[i], src[i])` over equal-length slices.
 #[inline]
-fn ext_into(acc: &mut [u8], src: &[u8], is_max: bool) {
-    if is_max {
-        for (a, &s) in acc.iter_mut().zip(src) {
-            *a = (*a).max(s);
-        }
-    } else {
-        for (a, &s) in acc.iter_mut().zip(src) {
-            *a = (*a).min(s);
-        }
+fn ext_into<T: Copy>(acc: &mut [T], src: &[T], ext: impl Fn(T, T) -> T) {
+    for (a, &s) in acc.iter_mut().zip(src) {
+        *a = ext(*a, s);
     }
 }
 
 /// Sliding-window extremum of width `k` over `buf`: `out[x] = ext(buf[x..x + k])`
 /// for `x in 0..out.len()`, `buf.len() == out.len() + k - 1`.
-fn sliding_ext(
-    buf: &[u8],
+fn sliding_ext<T: Copy>(
+    buf: &[T],
     k: usize,
-    out: &mut [u8],
-    is_max: bool,
-    g: &mut Vec<u8>,
-    h: &mut Vec<u8>,
+    out: &mut [T],
+    ext: impl Fn(T, T) -> T + Copy,
+    g: &mut Vec<T>,
+    h: &mut Vec<T>,
 ) {
     let w = out.len();
     debug_assert_eq!(buf.len(), w + k - 1);
     if k < VAN_HERK_MIN_WIDTH {
         out.copy_from_slice(&buf[..w]);
         for s in 1..k {
-            ext_into(out, &buf[s..s + w], is_max);
+            ext_into(out, &buf[s..s + w], ext);
         }
         return;
     }
@@ -64,25 +53,21 @@ fn sliding_ext(
     // a window of width k straddles at most one block boundary, so
     // ext(buf[x..x + k]) = ext(h[x], g[x + k - 1]).
     let n = buf.len();
-    g.clear();
-    g.resize(n, 0);
-    h.clear();
-    h.resize(n, 0);
+    for scratch in [&mut *g, &mut *h] {
+        scratch.clear();
+        scratch.extend_from_slice(buf);
+    }
     for start in (0..n).step_by(k) {
         let end = (start + k).min(n);
-        let mut acc = buf[start];
-        for j in start..end {
-            acc = ext(acc, buf[j], is_max);
-            g[j] = acc;
+        for j in start + 1..end {
+            g[j] = ext(g[j - 1], g[j]);
         }
-        let mut acc = buf[end - 1];
-        for j in (start..end).rev() {
-            acc = ext(acc, buf[j], is_max);
-            h[j] = acc;
+        for j in (start..end - 1).rev() {
+            h[j] = ext(h[j + 1], h[j]);
         }
     }
     for x in 0..w {
-        out[x] = ext(h[x], g[x + k - 1], is_max);
+        out[x] = ext(h[x], g[x + k - 1]);
     }
 }
 
@@ -109,6 +94,25 @@ pub fn rect_extremum(
     fill: u8,
     is_max: bool,
 ) {
+    let maps = (col_map, row_map);
+    if is_max {
+        rect_extremum_by(src, (w, h), dst, (kw, kh), maps, fill, u8::max);
+    } else {
+        rect_extremum_by(src, (w, h), dst, (kw, kh), maps, fill, u8::min);
+    }
+}
+
+/// [`rect_extremum`] of any type, where `ext` gives the larger or the smaller of
+/// two values.
+pub fn rect_extremum_by<T: Copy + Send + Sync>(
+    src: &[T],
+    (w, h): (usize, usize),
+    dst: &mut [T],
+    (kw, kh): (usize, usize),
+    (col_map, row_map): (&[Option<usize>], &[Option<usize>]),
+    fill: T,
+    ext: impl Fn(T, T) -> T + Copy + Sync,
+) {
     assert_eq!(src.len(), w * h);
     assert_eq!(dst.len(), w * h);
     assert!(kw >= 1 && kh >= 1);
@@ -119,12 +123,12 @@ pub fn rect_extremum(
     }
 
     // Horizontal pass over every source row.
-    let mut hpass = vec![0u8; w * h];
+    let mut hpass = vec![fill; w * h];
     hpass
         .par_chunks_mut(w)
         .zip(src.par_chunks(w))
         .for_each_init(
-            || (vec![0u8; w + kw - 1], Vec::new(), Vec::new()),
+            || (vec![fill; w + kw - 1], Vec::new(), Vec::new()),
             |(buf, g, hh), (out_row, row)| {
                 for (b, m) in buf.iter_mut().zip(col_map) {
                     *b = match m {
@@ -132,7 +136,7 @@ pub fn rect_extremum(
                         None => fill,
                     };
                 }
-                sliding_ext(buf, kw, out_row, is_max, g, hh);
+                sliding_ext(buf, kw, out_row, ext, g, hh);
             },
         );
 
@@ -150,7 +154,7 @@ pub fn rect_extremum(
                         out_row.copy_from_slice(s);
                         first = false;
                     } else {
-                        ext_into(out_row, s, is_max);
+                        ext_into(out_row, s, ext);
                     }
                 }
                 None => any_fill = true,
@@ -160,7 +164,7 @@ pub fn rect_extremum(
             out_row.fill(fill);
         } else if any_fill {
             for v in out_row.iter_mut() {
-                *v = ext(*v, fill, is_max);
+                *v = ext(*v, fill);
             }
         }
     });
@@ -222,7 +226,7 @@ mod tests {
                         } else {
                             src[sy as usize * w + sx as usize]
                         };
-                        v = ext(v, p, is_max);
+                        v = if is_max { v.max(p) } else { v.min(p) };
                     }
                 }
                 out[y as usize * w + x as usize] = v;

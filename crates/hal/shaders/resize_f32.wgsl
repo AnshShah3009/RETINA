@@ -19,6 +19,27 @@ struct Params {
 @group(0) @binding(1) var<storage, read_write> output_data: array<f32>;
 @group(0) @binding(2) var<uniform> params: Params;
 
+// The lower source index and the fraction above it of `(x + 0.5) * src / dst - 0.5`,
+// at least 0. An f32 position is off by 1/2000 of a pixel in column 6000, so the
+// fraction is a quotient of integers. The f32 one gives the index, at most one off.
+// The remainder then fits an i32, although the products wrap on long axes.
+fn half_pixel(x: u32, src: u32, dst: u32) -> vec2<f32> {
+    var left = i32(floor((f32(x) + 0.5) * f32(src) / f32(dst) - 0.5));
+    let whole = 2 * i32(dst);
+    var rest = bitcast<i32>((2u * x + 1u) * src - dst - bitcast<u32>(left) * bitcast<u32>(whole));
+    if (rest < 0) {
+        left -= 1;
+        rest += whole;
+    } else if (rest >= whole) {
+        left += 1;
+        rest -= whole;
+    }
+    if (left < 0) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    return vec2<f32>(f32(left), f32(rest) / f32(whole));
+}
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let x_dst = global_id.x;
@@ -33,24 +54,17 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
-    let src_width_f = f32(params.src_w);
-    let src_height_f = f32(params.src_h);
-    // Half-pixel mapping divides by the destination size, which is never zero
-    // for a dispatched work item, so no degenerate-size guard is needed.
-    let dst_width_f = max(f32(params.dst_w), 1.0);
-    let dst_height_f = max(f32(params.dst_h), 1.0);
+    // `dst_w` and `dst_h` are not 0 here: a work item lies below them.
+    let sx = half_pixel(x_dst, params.src_w, params.dst_w);
+    let sy = half_pixel(y_dst, params.src_h, params.dst_h);
 
-    // Lower-bound in float; upper-bound index clamp in integer space.
-    let src_x_f = max((f32(x_dst) + 0.5) * src_width_f / dst_width_f - 0.5, 0.0);
-    let src_y_f = max((f32(y_dst) + 0.5) * src_height_f / dst_height_f - 0.5, 0.0);
-
-    let x0 = min(params.src_w - 1u, u32(floor(src_x_f)));
-    let y0 = min(params.src_h - 1u, u32(floor(src_y_f)));
+    let x0 = min(params.src_w - 1u, u32(sx.x));
+    let y0 = min(params.src_h - 1u, u32(sy.x));
     let x1 = min(params.src_w - 1u, x0 + 1u);
     let y1 = min(params.src_h - 1u, y0 + 1u);
 
-    let dx = select(0.0, clamp(src_x_f - f32(x0), 0.0, 1.0), x0 != x1);
-    let dy = select(0.0, clamp(src_y_f - f32(y0), 0.0, 1.0), y0 != y1);
+    let dx = select(0.0, sx.y, x0 != x1);
+    let dy = select(0.0, sy.y, y0 != y1);
 
     let src_plane = ch * params.src_h * params.src_w;
     let p00 = input_data[src_plane + y0 * params.src_w + x0];

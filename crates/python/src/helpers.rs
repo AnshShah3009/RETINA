@@ -26,7 +26,7 @@ use std::sync::{Mutex, PoisonError};
 
 use cv_core::tensor::{CpuTensor, TensorShape};
 use cv_core::{ExtendedDistortion, FisheyeDistortion, Pose};
-use image::{GrayImage, RgbImage};
+use image::{GrayImage, ImageBuffer, Luma, Pixel, Primitive, RgbImage};
 use nalgebra::{Matrix4, Point, Point3, RealField, SMatrix, Vector3};
 use numpy::ndarray::{Array1, Array2, ArrayD, IxDyn};
 use numpy::{
@@ -558,20 +558,30 @@ pub fn image_size(name: &str, shape: &[usize]) -> PyResult<(u32, u32)> {
     }
 }
 
-/// A single-channel uint8 image, `(H, W)` or `(H, W, 1)`.
+/// An image of pixels `P`: `(H, W)` or `(H, W, 1)` for one channel, else `(H, W, C)`.
 ///
-/// It remembers which of the two it was, so [`Gray::write`] gives the result the
-/// same number of dimensions.
-pub struct Gray {
-    pub image: GrayImage,
+/// It remembers whether it had an axis for the channels, so [`Picture::write`]
+/// gives the result the same number of dimensions.
+pub struct Picture<P: Pixel> {
+    pub image: ImageBuffer<P, Vec<P::Subpixel>>,
     channel_axis: bool,
 }
 
-impl Gray {
+/// A single-channel uint8 image, `(H, W)` or `(H, W, 1)`.
+pub type Gray = Picture<Luma<u8>>;
+
+impl<P> Picture<P>
+where
+    P: Pixel<Subpixel: Element + Copy + Send + Sync> + Send + Sync,
+{
     pub fn read(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let input = read::<u8>(name, obj, "(H, W) or (H, W, 1)")?;
+        let shape = match P::CHANNEL_COUNT {
+            1 => "(H, W) or (H, W, 1)".to_owned(),
+            n => format!("(H, W, {n})"),
+        };
+        let input = read::<P::Subpixel>(name, obj, &shape)?;
         let (h, w) = image_size(name, &input.shape)?;
-        let image = GrayImage::from_raw(w, h, input.data)
+        let image = ImageBuffer::from_raw(w, h, input.data)
             .ok_or_else(|| value_error(name, "the buffer does not match its shape"))?;
         Ok(Self {
             image,
@@ -601,15 +611,12 @@ impl Gray {
     pub fn write<'py>(
         &self,
         py: Python<'py>,
-        out: GrayImage,
-    ) -> PyResult<Bound<'py, PyArrayDyn<u8>>> {
+        out: ImageBuffer<P, Vec<P::Subpixel>>,
+    ) -> PyResult<Bound<'py, PyArrayDyn<P::Subpixel>>> {
         let (h, w) = (out.height() as usize, out.width() as usize);
-        let shape: &[usize] = if self.channel_axis {
-            &[h, w, 1]
-        } else {
-            &[h, w]
-        };
-        array_nd(py, out.into_raw(), shape)
+        let shape = [h, w, usize::from(P::CHANNEL_COUNT)];
+        let axes = if self.channel_axis { 3 } else { 2 };
+        array_nd(py, out.into_raw(), &shape[..axes])
     }
 
     /// Run an image-to-image function on this image: the whole binding of a
@@ -618,11 +625,99 @@ impl Gray {
         self,
         py: Python<'py>,
         what: &str,
-        f: impl FnOnce(&GrayImage) -> Result<GrayImage> + Send,
-    ) -> PyResult<Bound<'py, PyArrayDyn<u8>>> {
+        f: impl FnOnce(&ImageBuffer<P, Vec<P::Subpixel>>) -> Result<ImageBuffer<P, Vec<P::Subpixel>>>
+        + Send,
+    ) -> PyResult<Bound<'py, PyArrayDyn<P::Subpixel>>> {
         let out = run(py, what, || f(&self.image))?;
         self.write(py, out)
     }
+}
+
+/// What an array of an image holds, for functions that take many kinds.
+pub struct PixelKind {
+    /// Bytes per sample: 1 for uint8, 2 for uint16, 4 for float32.
+    pub sample_bytes: usize,
+    pub rgb: bool,
+}
+
+impl PixelKind {
+    pub fn of(name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Self> {
+        const WANT: &str =
+            "dtype uint8, uint16 or float32 and shape (H, W), (H, W, 1) or (H, W, 3)";
+        let Ok(array) = obj.cast::<PyUntypedArray>() else {
+            return Err(PyTypeError::new_err(format!(
+                "{name}: expected a numpy.ndarray of {WANT}, got {}",
+                obj.get_type().name()?
+            )));
+        };
+        let sample_bytes = if has_dtype::<u8>(obj) {
+            1
+        } else if has_dtype::<u16>(obj) {
+            2
+        } else if has_dtype::<f32>(obj) {
+            4
+        } else {
+            return Err(PyTypeError::new_err(format!(
+                "{name}: expected {WANT}, got dtype {} and shape {}",
+                array.dtype(),
+                show_shape(array.shape())
+            )));
+        };
+        let rgb = match array.shape() {
+            [_, _] | [_, _, 1] => false,
+            [_, _, 3] => true,
+            shape => {
+                return Err(value_error(
+                    name,
+                    format!(
+                        "expected shape (H, W), (H, W, 1) or (H, W, 3), got {}",
+                        show_shape(shape)
+                    ),
+                ));
+            }
+        };
+        Ok(PixelKind { sample_bytes, rgb })
+    }
+}
+
+/// `value` as a sample of an image, for arguments such as a border or a threshold.
+pub fn sample<T: Primitive + std::fmt::Debug>(name: &str, value: f64) -> PyResult<T> {
+    let whole = <T as num_traits::NumCast>::from(0.5) == Some(T::zero());
+    match <T as num_traits::NumCast>::from(value) {
+        Some(sample) if !whole || value.fract() == 0.0 => Ok(sample),
+        _ => Err(value_error(
+            name,
+            format!(
+                "expected a whole number from {:?} to {:?} like the pixels, got {value}",
+                T::DEFAULT_MIN_VALUE,
+                T::DEFAULT_MAX_VALUE
+            ),
+        )),
+    }
+}
+
+/// Run `$body`, which gives a `PyResult` of an array, with `$P` as the pixel type
+/// of the image `$obj`. It looks like a closure so that rustfmt formats it.
+#[macro_export]
+macro_rules! with_pixel {
+    ($name:expr, $obj:expr, |$P:ident| $body:expr) => {{
+        let kind = $crate::helpers::PixelKind::of($name, $obj)?;
+        macro_rules! with {
+            ($pixel:ty) => {{
+                type $P = $pixel;
+                let result: ::pyo3::PyResult<_> = $body;
+                result.map(::pyo3::Bound::into_any)
+            }};
+        }
+        match (kind.sample_bytes, kind.rgb) {
+            (1, false) => with!(::image::Luma<u8>),
+            (1, true) => with!(::image::Rgb<u8>),
+            (2, false) => with!(::image::Luma<u16>),
+            (2, true) => with!(::image::Rgb<u16>),
+            (_, false) => with!(::image::Luma<f32>),
+            (_, true) => with!(::image::Rgb<f32>),
+        }
+    }};
 }
 
 /// A gray image as a fresh `(H, W)` array.

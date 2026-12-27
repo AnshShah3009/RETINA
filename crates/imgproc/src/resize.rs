@@ -1,13 +1,14 @@
 use cv_hal::compute::ComputeDevice;
 use cv_runtime::orchestrator::ResourceGroup;
 use fearless_simd::{Level, dispatch, f32x8, prelude::*};
-use image::{GrayImage, Pixel, RgbImage};
+use image::{Pixel, RgbImage};
 use rayon::prelude::*;
 
-use crate::BorderMode;
-use crate::channels::{Image8, RowPadding};
+use crate::channels::{Image, RowPadding, from_planes, to_planes};
 use crate::kernels::{cubic_kernel, lanczos_kernel};
-use crate::rows::{MAX_U32_WEIGHT, WindowSum, round_half_up_to_bytes, to_f32, weighted_sum};
+use crate::rows::{MAX_U32_WEIGHT, WindowSum, weighted_sum};
+use crate::sample::Rows;
+use crate::{BorderMode, Sample};
 
 /// Resampling filter.
 ///
@@ -31,7 +32,7 @@ pub enum Interpolation {
     Area,
 }
 
-/// Resize `src` to `width x height`.
+/// Resize `src` to `width x height`. Any pixel type of a [`Sample`] works.
 ///
 /// An empty `src` (zero width or height) with a non-empty target returns a
 /// black image of the target size. `cv::resize` raises there
@@ -39,7 +40,21 @@ pub enum Interpolation {
 /// `InvalidInput`; this image-in, image-out API (like `warp_affine` and
 /// `resize_rgb`) has no error to return, so the black image is its
 /// documented answer. An empty target returns an empty image.
-pub fn resize(src: &GrayImage, width: u32, height: u32, interpolation: Interpolation) -> GrayImage {
+///
+/// ```
+/// use cv_imgproc::{Interpolation, resize};
+/// use image::{ImageBuffer, Luma};
+///
+/// let depth = ImageBuffer::from_raw(2, 1, vec![1000u16, 3000]).unwrap();
+/// let depth: ImageBuffer<Luma<u16>, _> = resize(&depth, 4, 1, Interpolation::Linear);
+/// assert_eq!(depth.into_raw(), [1000, 1500, 2500, 3000]);
+/// ```
+pub fn resize<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    width: u32,
+    height: u32,
+    interpolation: Interpolation,
+) -> Image<P> {
     // Attempt to get a default group, fallback to CPU only if scheduler fails (unlikely in initialized app)
     // For now, we can create a temporary CPU-only group or panic if init failed.
     // Better: use scheduler if available.
@@ -49,86 +64,132 @@ pub fn resize(src: &GrayImage, width: u32, height: u32, interpolation: Interpola
         return resize_ctx(src, width, height, interpolation, &group);
     }
     // Fallback: minimal CPU run
-    resize_cpu::<_, 1>(src, width, height, interpolation)
-}
-
-/// Resize an image of `C` channels on the CPU. An empty source gives a black
-/// image.
-fn resize_cpu<P: Pixel<Subpixel = u8>, const C: usize>(
-    src: &Image8<P>,
-    width: u32,
-    height: u32,
-    interpolation: Interpolation,
-) -> Image8<P> {
-    let mut dst = Image8::new(width, height);
-    if width == 0 || height == 0 || src.width() == 0 || src.height() == 0 {
-        return dst;
-    }
-    match interpolation {
-        Interpolation::Nearest => resize_nearest::<P, C>(src, &mut dst),
-        Interpolation::Linear => resample::<P, 2, C>(src, &mut dst, linear_taps),
-        Interpolation::Cubic => resample::<P, 4, C>(src, &mut dst, cubic_taps),
-        Interpolation::Lanczos => resample::<P, 8, C>(src, &mut dst, lanczos_taps),
-        Interpolation::Area => resize_area::<P, C>(src, &mut dst),
-    }
+    let mut dst = Image::<P>::new(width, height);
+    resize_cpu(src, &mut dst, interpolation);
     dst
 }
 
-pub fn resize_ctx(
-    src: &GrayImage,
+/// Resize to the size of `dst`, which is black, on the CPU. An empty source
+/// leaves it black.
+fn resize_cpu<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    dst: &mut Image<P>,
+    interpolation: Interpolation,
+) {
+    let sizes = Sizes {
+        src: src.dimensions(),
+        dst: dst.dimensions(),
+    };
+    let channels = usize::from(P::CHANNEL_COUNT);
+    resize_channels(src.as_raw(), dst, channels, sizes, interpolation);
+}
+
+fn resize_channels<S: Sample>(
+    src: &[S],
+    dst: &mut [S],
+    channels: usize,
+    sizes: Sizes,
+    interpolation: Interpolation,
+) {
+    let (src_area, area) = (
+        sizes.src.0 as usize * sizes.src.1 as usize,
+        sizes.dst.0 as usize * sizes.dst.1 as usize,
+    );
+    if src_area == 0 || area == 0 {
+        return;
+    }
+    match channels {
+        1 => resize_samples::<_, 1>(src, dst, sizes, interpolation),
+        2 => resize_samples::<_, 2>(src, dst, sizes, interpolation),
+        3 => resize_samples::<_, 3>(src, dst, sizes, interpolation),
+        4 => resize_samples::<_, 4>(src, dst, sizes, interpolation),
+        // No type of the `image` crate has more: one channel at a time.
+        n => {
+            let mut resized = vec![S::default(); area];
+            for c in 0..n {
+                let plane: Vec<_> = src.iter().skip(c).step_by(n).copied().collect();
+                resize_samples::<_, 1>(&plane, &mut resized, sizes, interpolation);
+                for (out, &v) in dst.iter_mut().skip(c).step_by(n).zip(&resized) {
+                    *out = v;
+                }
+            }
+        }
+    }
+}
+
+/// The `(width, height)` of a source and of the image it becomes.
+#[derive(Clone, Copy)]
+struct Sizes {
+    src: (u32, u32),
+    dst: (u32, u32),
+}
+
+fn resize_samples<S: Sample, const C: usize>(
+    src: &[S],
+    dst: &mut [S],
+    sizes: Sizes,
+    interpolation: Interpolation,
+) {
+    match interpolation {
+        Interpolation::Nearest => resize_nearest::<S, C>(src, dst, sizes),
+        Interpolation::Linear => resample::<S, 2, C>(src, dst, sizes, linear_taps),
+        Interpolation::Cubic => resample::<S, 4, C>(src, dst, sizes, cubic_taps),
+        Interpolation::Lanczos => resample::<S, 8, C>(src, dst, sizes, lanczos_taps),
+        Interpolation::Area => resize_area::<S, C>(src, dst, sizes),
+    }
+}
+
+pub fn resize_ctx<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     width: u32,
     height: u32,
     interpolation: Interpolation,
     group: &ResourceGroup,
-) -> GrayImage {
-    if width == 0 || height == 0 {
-        return GrayImage::new(width, height);
-    }
-    if src.width() == 0 || src.height() == 0 {
-        return GrayImage::new(width, height);
+) -> Image<P> {
+    if width == 0 || height == 0 || src.width() == 0 || src.height() == 0 {
+        return Image::<P>::new(width, height);
     }
 
-    // The GPU has bilinear resizing only.
+    // The GPU has bilinear resizing of one channel only.
     if interpolation == Interpolation::Linear
+        && P::CHANNEL_COUNT == 1
         && let Ok(ComputeDevice::Gpu(gpu)) = group.device()
         && let Ok(result) = resize_gpu(gpu, src, width, height)
     {
         return result;
     }
 
-    group.run(|| resize_cpu::<_, 1>(src, width, height, interpolation))
+    let mut dst = Image::<P>::new(width, height);
+    let sizes = Sizes {
+        src: src.dimensions(),
+        dst: (width, height),
+    };
+    let channels = usize::from(P::CHANNEL_COUNT);
+    let (samples, out): (&[P::Subpixel], &mut [P::Subpixel]) = (src, &mut dst);
+    group.run(|| resize_channels(samples, out, channels, sizes, interpolation));
+    dst
 }
 
-fn resize_gpu(
+fn resize_gpu<P: Pixel<Subpixel: Sample>>(
     gpu: &cv_hal::gpu::GpuContext,
-    src: &GrayImage,
+    src: &Image<P>,
     width: u32,
     height: u32,
-) -> cv_hal::Result<GrayImage> {
+) -> cv_hal::Result<Image<P>> {
     use cv_core::{Tensor, storage::Storage};
     use cv_hal::context::ComputeContext;
     use cv_hal::tensor_ext::{TensorToCpu, TensorToGpu};
 
-    let src_f32: Vec<f32> = src.as_raw().iter().map(|&p| p as f32).collect();
-    let input_tensor = cv_core::CpuTensor::from_vec(
-        src_f32,
-        cv_core::TensorShape::new(1, src.height() as usize, src.width() as usize),
-    )
-    .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?;
-    let input_gpu = input_tensor.to_gpu_ctx(gpu)?;
+    let input_gpu = to_planes::<_, f32>(src.as_raw(), src.dimensions())?.to_gpu_ctx(gpu)?;
 
     let output_gpu = gpu.resize(&input_gpu, (width as usize, height as usize))?;
     let output_cpu: Tensor<f32, cv_core::CpuStorage<f32>> = output_gpu.to_cpu_ctx(gpu)?;
 
-    let data: Vec<u8> = output_cpu
+    let planes = output_cpu
         .storage
         .as_slice()
-        .ok_or_else(|| cv_hal::Error::MemoryError("Download failed".into()))?
-        .iter()
-        .map(|&v| v.round_ties_even().clamp(0.0, 255.0) as u8)
-        .collect();
-    GrayImage::from_raw(width, height, data)
-        .ok_or_else(|| cv_hal::Error::MemoryError("Failed to create image from tensor".into()))
+        .ok_or_else(|| cv_hal::Error::MemoryError("Download failed".into()))?;
+    from_planes(planes, width, height, P::Subpixel::round)
 }
 
 /// The part of each source pixel, along one axis, that the output pixels
@@ -188,20 +249,20 @@ impl Coverage {
 ///
 /// The overlaps are integers, so the means are exact and an exact half goes
 /// up as in OpenCV: `[0, 255]` to 3 pixels has 127.5 in the middle, which is
-/// 128.
-fn resize_area<P: Pixel<Subpixel = u8>, const C: usize>(src: &Image8<P>, dst: &mut Image8<P>) {
-    let columns = Coverage::new(src.width(), dst.width());
-    let rows = Coverage::new(src.height(), dst.height());
+/// 128. Means of `f32` are not rounded.
+fn resize_area<S: Sample, const C: usize>(src: &[S], dst: &mut [S], sizes: Sizes) {
+    let columns = Coverage::new(sizes.src.0, sizes.dst.0);
+    let rows = Coverage::new(sizes.src.1, sizes.dst.1);
     if u64::from(columns.total) * u64::from(rows.total) <= MAX_U32_WEIGHT {
-        average_area::<u32, C>(src, dst, &columns, &rows);
+        average_area::<S, S::NarrowSum, C>(src, dst, &columns, &rows);
     } else {
-        average_area::<u64, C>(src, dst, &columns, &rows);
+        average_area::<S, S::WideSum, C>(src, dst, &columns, &rows);
     }
 }
 
-fn average_area<T: WindowSum, const C: usize>(
-    src: &[u8],
-    dst: &mut [u8],
+fn average_area<S: Sample, T: WindowSum<S>, const C: usize>(
+    src: &[S],
+    dst: &mut [S],
     columns: &Coverage,
     rows: &Coverage,
 ) {
@@ -219,15 +280,15 @@ fn average_area<T: WindowSum, const C: usize>(
             let sums = sums.as_chunks::<C>().0;
             let pixels = areas.as_chunks_mut::<C>().0;
             match columns.total as usize {
-                2 if columns.whole => sum_groups::<T, 2, C>(sums, pixels),
-                3 if columns.whole => sum_groups::<T, 3, C>(sums, pixels),
-                4 if columns.whole => sum_groups::<T, 4, C>(sums, pixels),
+                2 if columns.whole => sum_groups::<S, T, 2, C>(sums, pixels),
+                3 if columns.whole => sum_groups::<S, T, 3, C>(sums, pixels),
+                4 if columns.whole => sum_groups::<S, T, 4, C>(sums, pixels),
                 _ => {
                     for (x, area) in pixels.iter_mut().enumerate() {
                         let (first, weights) = columns.of(x);
                         *area = [T::default(); C];
                         for (pixel, &weight) in sums[first..].iter().zip(weights) {
-                            let weight = T::from(weight);
+                            let weight = <T as From<u32>>::from(weight);
                             for (area, &sum) in area.iter_mut().zip(pixel) {
                                 *area += sum * weight;
                             }
@@ -241,7 +302,7 @@ fn average_area<T: WindowSum, const C: usize>(
 }
 
 /// Each of `areas` is the sum of the next `N` of `pixels`.
-fn sum_groups<T: WindowSum, const N: usize, const C: usize>(
+fn sum_groups<S, T: WindowSum<S>, const N: usize, const C: usize>(
     pixels: &[[T; C]],
     areas: &mut [[T; C]],
 ) {
@@ -270,11 +331,10 @@ fn nearest_indices(src: u32, dst: u32) -> impl Iterator<Item = usize> {
     (0..dst).map(move |x| ((f64::from(x) * scale) as u32).min(src - 1) as usize)
 }
 
-fn resize_nearest<P: Pixel<Subpixel = u8>, const C: usize>(src: &Image8<P>, dst: &mut Image8<P>) {
-    let columns: Vec<usize> = nearest_indices(src.width(), dst.width()).collect();
-    let rows: Vec<usize> = nearest_indices(src.height(), dst.height()).collect();
-    let src_row = src.width() as usize * C;
-    let src: &[u8] = src;
+fn resize_nearest<S: Sample, const C: usize>(src: &[S], dst: &mut [S], sizes: Sizes) {
+    let columns: Vec<usize> = nearest_indices(sizes.src.0, sizes.dst.0).collect();
+    let rows: Vec<usize> = nearest_indices(sizes.src.1, sizes.dst.1).collect();
+    let src_row = sizes.src.0 as usize * C;
     dst.par_chunks_mut(columns.len() * C)
         .zip(rows)
         .for_each(|(out, y)| {
@@ -291,7 +351,9 @@ pub fn resize_rgb(
     height: u32,
     interpolation: Interpolation,
 ) -> RgbImage {
-    resize_cpu::<_, 3>(src, width, height, interpolation)
+    let mut dst = RgbImage::new(width, height);
+    resize_cpu(src, &mut dst, interpolation);
+    dst
 }
 
 /// The source index of the first of `N` neighbouring taps, and their weights.
@@ -299,42 +361,44 @@ pub fn resize_rgb(
 type Taps<const N: usize> = (isize, [f32; N]);
 
 /// Half-pixel source coordinate, `(x + 0.5) * src / dst - 0.5`, the mapping of
-/// OpenCV's interpolating modes.
-fn half_pixel(x: u32, src: u32, dst: u32) -> f32 {
-    (x as f32 + 0.5) * src as f32 / dst as f32 - 0.5
+/// OpenCV's interpolating modes, as a whole number and the fraction above it.
+///
+/// The division is one of integers: an `f32` position in column 6000 is off by up
+/// to 1/2000 of a pixel, which is 30 units of a 16-bit image.
+fn half_pixel(x: u32, src: u32, dst: u32) -> (isize, f32) {
+    let (x, src, dst) = (i64::from(x), i64::from(src), i64::from(dst));
+    let numerator = (2 * x + 1) * src - dst;
+    let fraction = numerator.rem_euclid(2 * dst) as f32 / (2 * dst) as f32;
+    (numerator.div_euclid(2 * dst) as isize, fraction)
 }
 
-/// The taps and the arithmetic are those of cv-hal's bilinear resize.
 fn linear_taps(x: u32, src: u32, dst: u32) -> Taps<2> {
-    let f = half_pixel(x, src, dst).max(0.0);
-    let first = f as u32;
-    if first >= src - 1 {
-        return (src as isize - 1, [1.0, 0.0]);
+    let (first, d) = half_pixel(x, src, dst);
+    if first < 0 {
+        return (0, [1.0, 0.0]);
     }
-    let d = f - first as f32;
-    (first as isize, [1.0 - d, d])
+    (first, [1.0 - d, d])
 }
 
 fn cubic_taps(x: u32, src: u32, dst: u32) -> Taps<4> {
-    let f = half_pixel(x, src, dst);
-    (f.floor() as isize - 1, cubic_weights(f))
+    let (first, t) = half_pixel(x, src, dst);
+    (first - 1, cubic_weights(t))
 }
 
 fn lanczos_taps(x: u32, src: u32, dst: u32) -> Taps<8> {
-    let f = half_pixel(x, src, dst);
-    (f.floor() as isize - 3, lanczos_weights(f))
+    let (first, t) = half_pixel(x, src, dst);
+    (first - 3, lanczos_weights(t))
 }
 
-/// Cubic weights for the taps `floor(f) - 1 ..= floor(f) + 2` (sums to 1).
-fn cubic_weights(f: f32) -> [f32; 4] {
-    let t = f - f.floor();
+/// Cubic weights for the taps from 1 before to 2 after, given the fraction (sums
+/// to 1).
+fn cubic_weights(t: f32) -> [f32; 4] {
     [t + 1.0, t, 1.0 - t, 2.0 - t].map(cubic_kernel)
 }
 
-/// Lanczos-4 weights for the taps `floor(f) - 3 ..= floor(f) + 4`
+/// Lanczos-4 weights for the taps from 3 before to 4 after, given the fraction
 /// (OpenCV's `INTER_LANCZOS4` window), normalized so that they sum to 1.
-fn lanczos_weights(f: f32) -> [f32; 8] {
-    let t = f - f.floor();
+fn lanczos_weights(t: f32) -> [f32; 8] {
     let weights: [f32; 8] = std::array::from_fn(|i| lanczos_kernel(i as f32 - 3.0 - t));
     let sum: f32 = weights.iter().sum();
     if sum != 0.0 {
@@ -346,17 +410,16 @@ fn lanczos_weights(f: f32) -> [f32; 8] {
 
 /// Separable resampling with `N` taps per axis: source rows are resampled to
 /// the output width when an output row first needs them, and output rows are
-/// weighted sums of those, rounded half up.
-fn resample<P: Pixel<Subpixel = u8>, const N: usize, const C: usize>(
-    src: &Image8<P>,
-    dst: &mut Image8<P>,
+/// weighted sums of those, rounded as OpenCV does for the type.
+fn resample<S: Sample, const N: usize, const C: usize>(
+    src: &[S],
+    dst: &mut [S],
+    sizes: Sizes,
     taps: fn(u32, u32, u32) -> Taps<N>,
 ) {
-    let (src_w, src_h) = src.dimensions();
-    let (dst_w, dst_h) = dst.dimensions();
+    let ((src_w, src_h), (dst_w, dst_h)) = (sizes.src, sizes.dst);
     let src_row = src_w as usize * C;
     let row_len = dst_w as usize * C;
-    let src: &[u8] = src;
     let padding = RowPadding::new(src_w as usize, C, N, N, BorderMode::Replicate);
     // `N` taps from here still end inside the padded row, whatever the
     // rounding of the coordinates.
@@ -388,14 +451,14 @@ fn resample<P: Pixel<Subpixel = u8>, const N: usize, const C: usize>(
                 });
                 for row in rows {
                     if cached[row % N].replace(row) != Some(row) {
-                        padding.pad(&src[row * src_row..][..src_row], &mut padded, to_f32);
+                        padding.pad(&src[row * src_row..][..src_row], &mut padded, Rows::to_f32);
                         let out = &mut cache[row % N * cached_len..][..cached_len];
                         resample_row::<N, C>(&padded, &columns, out);
                     }
                 }
                 let rows = rows.map(|row| &cache[row % N * cached_len..][..row_len]);
                 weighted_sum(&mut sums, &rows, &weights);
-                round_half_up_to_bytes(&sums, out);
+                S::from_resized(&sums, out);
             }
         });
 }
@@ -442,141 +505,14 @@ fn resample_row<const N: usize, const C: usize>(
     });
 }
 
-/// OpenCV `borderInterpolate(p, len, BORDER_REFLECT_101)`.
-fn reflect101(p: isize, len: usize) -> usize {
-    if len == 1 {
-        return 0;
-    }
-    let n = len as isize;
-    let mut p = p;
-    while p < 0 || p >= n {
-        if p < 0 {
-            p = -p;
-        } else {
-            p = 2 * n - 2 - p;
-        }
-    }
-    p as usize
-}
-
-/// Gaussian pyramid down-step, `cv2.pyrDown(src)`.
-///
-/// Output is `((w + 1) / 2, (h + 1) / 2)`. Each output pixel `(x, y)` is the
-/// 5x5 `[1 4 6 4 1]^T [1 4 6 4 1] / 256` filter at source `(2x, 2y)`,
-/// BORDER_REFLECT_101, integer arithmetic rounded half up as in OpenCV.
-pub fn pyr_down(src: &GrayImage) -> GrayImage {
-    use rayon::prelude::*;
-    let (sw, sh) = (src.width() as usize, src.height() as usize);
-    let (dw, dh) = (sw.div_ceil(2), sh.div_ceil(2));
-    if dw == 0 || dh == 0 {
-        return GrayImage::new(dw as u32, dh as u32);
-    }
-    const K: [u32; 5] = [1, 4, 6, 4, 1];
-    let data = src.as_raw();
-    // Column taps for every output x, reflected once.
-    let xtab: Vec<[usize; 5]> = (0..dw)
-        .map(|x| std::array::from_fn(|k| reflect101(2 * x as isize + k as isize - 2, sw)))
-        .collect();
-    // Horizontal pass on the source rows (only every row is needed once).
-    let mut rows = vec![0u32; sh * dw];
-    rows.par_chunks_mut(dw).enumerate().for_each(|(y, out)| {
-        let r = &data[y * sw..(y + 1) * sw];
-        for (x, o) in out.iter_mut().enumerate() {
-            *o = xtab[x].iter().zip(K).map(|(&i, k)| r[i] as u32 * k).sum();
-        }
-    });
-    let mut dst = GrayImage::new(dw as u32, dh as u32);
-    dst.as_mut()
-        .par_chunks_mut(dw)
-        .enumerate()
-        .for_each(|(y, out)| {
-            let ys: [usize; 5] =
-                std::array::from_fn(|k| reflect101(2 * y as isize + k as isize - 2, sh));
-            for (x, o) in out.iter_mut().enumerate() {
-                let s: u32 = ys.iter().zip(K).map(|(&yy, k)| rows[yy * dw + x] * k).sum();
-                *o = ((s + 128) >> 8) as u8;
-            }
-        });
-    dst
-}
-
-/// Gaussian pyramid up-step, `cv2.pyrUp(src)`.
-///
-/// Output is `(2w, 2h)`: zero-insertion upsampling filtered with
-/// `[1 4 6 4 1] / 16` per axis (scaled by 4), i.e. even outputs
-/// `(s[i-1] + 6 s[i] + s[i+1]) / 8` and odd outputs `(s[i] + s[i+1]) / 2`
-/// per axis, rounded half up. As in OpenCV, the missing neighbour is
-/// reflected at the start (`s[-1] = s[1]`) and repeated at the end
-/// (`s[n] = s[n-1]`).
-pub fn pyr_up(src: &GrayImage) -> GrayImage {
-    use rayon::prelude::*;
-    let (sw, sh) = (src.width() as usize, src.height() as usize);
-    let (dw, dh) = (sw * 2, sh * 2);
-    if dw == 0 || dh == 0 {
-        return GrayImage::new(dw as u32, dh as u32);
-    }
-    // Source index of neighbour i - 1 / i + 1, OpenCV style:
-    // borderInterpolate(2i, 2n, REFLECT_101) / 2.
-    let nb = |i: isize, n: usize| reflect101(2 * i, 2 * n) / 2;
-    let data = src.as_raw();
-    // Horizontal pass: each source row -> 2w values (x8).
-    let mut rows = vec![0u32; sh * dw];
-    rows.par_chunks_mut(dw).enumerate().for_each(|(y, out)| {
-        let r = &data[y * sw..(y + 1) * sw];
-        for x in 0..sw {
-            let l = r[nb(x as isize - 1, sw)] as u32;
-            let c = r[x] as u32;
-            let rr = r[nb(x as isize + 1, sw)] as u32;
-            out[2 * x] = l + 6 * c + rr;
-            out[2 * x + 1] = (c + rr) * 4;
-        }
-    });
-    let mut dst = GrayImage::new(dw as u32, dh as u32);
-    dst.as_mut()
-        .par_chunks_mut(dw)
-        .enumerate()
-        .for_each(|(dy, out)| {
-            let y = dy / 2;
-            let up = nb(y as isize - 1, sh);
-            let dn = nb(y as isize + 1, sh);
-            for (x, o) in out.iter_mut().enumerate() {
-                let c = rows[y * dw + x];
-                let d = rows[dn * dw + x];
-                let s = if dy % 2 == 0 {
-                    rows[up * dw + x] + 6 * c + d
-                } else {
-                    (c + d) * 4
-                };
-                *o = ((s + 32) >> 6) as u8;
-            }
-        });
-    dst
-}
-
-/// Gaussian pyramid: `levels` images, each `pyr_down` of the previous,
-/// stopping early once a level is 1 pixel wide or tall.
-pub fn build_pyramid(src: &GrayImage, levels: u32) -> Vec<GrayImage> {
-    let mut pyramid = vec![src.clone()];
-
-    for _ in 1..levels {
-        let prev = pyramid.last().unwrap();
-        if prev.width() < 2 || prev.height() < 2 {
-            break;
-        }
-        pyramid.push(pyr_down(prev));
-    }
-
-    pyramid
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{Luma, Rgb};
+    use image::{GrayImage, Luma, Rgb};
 
     #[test]
     fn kernels_are_normalized_and_interpolating() {
-        for f in [0.0f32, 0.25, 0.5, 0.75, 1.5, 2.25] {
+        for f in [0.0f32, 0.25, 0.5, 0.75, 0.999] {
             let c = cubic_weights(f);
             assert_eq!(c.len(), 4);
             assert!((c.iter().sum::<f32>() - 1.0).abs() < 1e-5, "cubic @ {f}");
@@ -586,12 +522,12 @@ mod tests {
             assert!((l.iter().sum::<f32>() - 1.0).abs() < 1e-5, "lanczos @ {f}");
         }
 
-        // At integer coordinates both kernels collapse onto the sample.
-        for (i, &w) in cubic_weights(3.0).iter().enumerate() {
+        // At a sample both kernels collapse onto the sample.
+        for (i, &w) in cubic_weights(0.0).iter().enumerate() {
             let expected = if i == 1 { 1.0 } else { 0.0 };
             assert!((w - expected).abs() < 1e-5);
         }
-        for (i, &w) in lanczos_weights(3.0).iter().enumerate() {
+        for (i, &w) in lanczos_weights(0.0).iter().enumerate() {
             let expected = if i == 3 { 1.0 } else { 0.0 };
             assert!((w - expected).abs() < 1e-5);
         }

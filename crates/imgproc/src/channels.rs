@@ -1,39 +1,44 @@
-//! What the filters and warps need to treat `u8` images of any channel count
-//! alike: interleaved on the CPU, planar tensors on the GPU.
+//! What the filters and warps need to treat images of any channel count alike:
+//! interleaved on the CPU, planar tensors on the GPU.
 
-use crate::BorderMode;
+use crate::{BorderMode, Sample};
 use cv_core::{CpuTensor, TensorShape};
 use image::{ImageBuffer, Pixel};
 
-/// An 8-bit image with interleaved channels.
-pub(crate) type Image8<P> = ImageBuffer<P, Vec<u8>>;
+/// An image with interleaved channels.
+pub(crate) type Image<P> = ImageBuffer<P, Vec<<P as Pixel>::Subpixel>>;
 
-/// The image as `C x H x W` planes, the layout of the GPU operations.
-pub(crate) fn to_planes<P, T>(image: &Image8<P>) -> cv_hal::Result<CpuTensor<T>>
+/// The interleaved `samples` of a `width x height` image as `C x H x W` planes,
+/// the layout of the GPU operations.
+pub(crate) fn to_planes<S, T>(
+    samples: &[S],
+    (width, height): (u32, u32),
+) -> cv_hal::Result<CpuTensor<T>>
 where
-    P: Pixel<Subpixel = u8>,
-    T: From<u8> + Copy + std::fmt::Debug + 'static,
+    S: Copy + Into<T>,
+    T: Copy + std::fmt::Debug + 'static,
 {
-    let channels = usize::from(P::CHANNEL_COUNT);
-    let mut data = Vec::with_capacity(image.as_raw().len());
+    let area = width as usize * height as usize;
+    let channels = samples.len() / area.max(1);
+    let mut data = Vec::with_capacity(samples.len());
     for c in 0..channels {
-        let plane = image.as_raw().iter().skip(c).step_by(channels);
-        data.extend(plane.map(|&v| T::from(v)));
+        let plane = samples.iter().skip(c).step_by(channels);
+        data.extend(plane.map(|&v| v.into()));
     }
     CpuTensor::from_vec(
         data,
-        TensorShape::new(channels, image.height() as usize, image.width() as usize),
+        TensorShape::new(channels, height as usize, width as usize),
     )
     .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))
 }
 
-/// Interleave `C x H x W` planes, converting each value with `to_u8`.
-pub(crate) fn from_planes<P: Pixel<Subpixel = u8>, T: Copy>(
+/// Interleave `C x H x W` planes, converting each value with `convert`.
+pub(crate) fn from_planes<P: Pixel<Subpixel: Sample>, T: Copy>(
     planes: &[T],
     width: u32,
     height: u32,
-    to_u8: impl Fn(T) -> u8,
-) -> cv_hal::Result<Image8<P>> {
+    convert: impl Fn(T) -> P::Subpixel,
+) -> cv_hal::Result<Image<P>> {
     let channels = usize::from(P::CHANNEL_COUNT);
     let area = width as usize * height as usize;
     if planes.len() != area * channels {
@@ -41,10 +46,10 @@ pub(crate) fn from_planes<P: Pixel<Subpixel = u8>, T: Copy>(
             "Failed to create image from tensor".into(),
         ));
     }
-    let mut out = Image8::new(width, height);
+    let mut out = Image::<P>::new(width, height);
     for (c, plane) in planes.chunks_exact(area.max(1)).enumerate() {
         for (out, &v) in out.iter_mut().skip(c).step_by(channels).zip(plane) {
-            *out = to_u8(v);
+            *out = convert(v);
         }
     }
     Ok(out)
@@ -62,7 +67,7 @@ pub(crate) fn round_to_u8(v: f32) -> u8 {
 /// Source index of the coordinate `coord` on an axis of `len` pixels, `None`
 /// where a constant border supplies the value.
 #[inline]
-pub(crate) fn map_coord(coord: isize, len: usize, mode: BorderMode) -> Option<usize> {
+pub(crate) fn map_coord<T>(coord: isize, len: usize, mode: BorderMode<T>) -> Option<usize> {
     let n = len as isize;
     if 0 <= coord && coord < n {
         return Some(coord as usize);
@@ -94,30 +99,30 @@ pub(crate) fn map_coord(coord: isize, len: usize, mode: BorderMode) -> Option<us
 }
 
 /// Value of the pixels [`map_coord`] has no index for.
-pub(crate) fn border_value(border: BorderMode) -> u8 {
+pub(crate) fn border_value<T: Default>(border: BorderMode<T>) -> T {
     match border {
         BorderMode::Constant(v) => v,
-        _ => 0,
+        _ => T::default(),
     }
 }
 
 /// One padded row: `before` pixels, the pixels of a row, and more pixels. An
 /// axis map gives the columns, `None` standing for a constant border.
-pub(crate) struct RowPadding {
+pub(crate) struct RowPadding<S> {
     columns: Vec<Option<usize>>,
     before: usize,
     width: usize,
     channels: usize,
-    border: BorderMode,
+    border: BorderMode<S>,
 }
 
-impl RowPadding {
+impl<S: Copy + Default> RowPadding<S> {
     pub(crate) fn new(
         width: usize,
         channels: usize,
         before: usize,
         after: usize,
-        border: BorderMode,
+        border: BorderMode<S>,
     ) -> Self {
         RowPadding {
             columns: (0..before + width + after)
@@ -136,12 +141,10 @@ impl RowPadding {
     }
 
     /// Fill `out`, of [`Self::row_len`] samples. `convert` copies the row.
-    pub(crate) fn pad<T: From<u8>>(
-        &self,
-        row: &[u8],
-        out: &mut [T],
-        convert: impl Fn(&[u8], &mut [T]),
-    ) {
+    pub(crate) fn pad<T>(&self, row: &[S], out: &mut [T], convert: impl Fn(&[S], &mut [T]))
+    where
+        S: Into<T>,
+    {
         let (before, rest) = out.split_at_mut(self.before * self.channels);
         let (inside, after) = rest.split_at_mut(self.width * self.channels);
         convert(row, inside);
@@ -149,13 +152,17 @@ impl RowPadding {
         self.pad_ends(row, after, &self.columns[self.before + self.width..]);
     }
 
-    fn pad_ends<T: From<u8>>(&self, row: &[u8], out: &mut [T], columns: &[Option<usize>]) {
+    fn pad_ends<T>(&self, row: &[S], out: &mut [T], columns: &[Option<usize>])
+    where
+        S: Into<T>,
+    {
         for (out, column) in out.chunks_exact_mut(self.channels).zip(columns) {
             for (c, out) in out.iter_mut().enumerate() {
-                *out = T::from(match column {
+                *out = match column {
                     Some(x) => row[x * self.channels + c],
                     None => border_value(self.border),
-                });
+                }
+                .into();
             }
         }
     }

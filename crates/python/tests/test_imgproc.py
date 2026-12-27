@@ -53,6 +53,85 @@ def off_by(got, want, most=0, share=1.0):
     assert np.mean(difference > 0) <= share
 
 
+# 16-bit, float and colour images
+
+DEEP = {
+    "uint16": np.uint16(GRAY) * 256 + GRAY[::-1],
+    "float32": np.float32(GRAY) / 4 - 30 + np.float32(GRAY[::-1]) / 1024,
+    "uint8 colour": RGB,
+    "uint16 colour": np.uint16(RGB) * 256 + RGB[::-1],
+    "float32 colour": np.float32(RGB) / 4 - 30,
+}
+
+
+@pytest.mark.parametrize("kind", DEEP)
+def test_deep_and_colour_images_match_opencv(cv2, kind):
+    image = DEEP[kind]
+    limit = 20.5 if image.dtype == np.float32 else 100 * np.iinfo(image.dtype).max // 255
+    # A float result may differ by a millionth of the range, an integer by its rounding.
+    near = {"most": 1e-4 if image.dtype == np.float32 else 1}
+    # OpenCV's Gaussian of integers has rounded weights; ours is the closer one.
+    blurred = {"most": 1e-4 if image.dtype == np.float32 else 2}
+    kernel = np.float32([[0.1, -0.3, 0.2], [0.5, 0.4, -0.7], [1.1, 0.2, -0.4]])
+    cross = imgproc.structuring_element("cross", (5, 3))
+
+    off_by(imgproc.blur(image, (5, 3)), cv2.blur(image, (5, 3)), **near)
+    want = cv2.GaussianBlur(image, (7, 7), 1.5)
+    off_by(imgproc.gaussian_blur(image, (7, 7), 1.5), want, **blurred)
+    if image.dtype != np.uint8:
+        want = cv2.GaussianBlur(image, (0, 0), 1.5, sigmaY=0.7)
+        off_by(imgproc.gaussian_blur(image, (0, 0), 1.5, 0.7), want, **blurred)
+    off_by(imgproc.filter2d(image, kernel), cv2.filter2D(image, -1, kernel), **near)
+    want = cv2.sepFilter2D(image, -1, kernel[0], kernel[1])
+    off_by(imgproc.sep_filter2d(image, kernel[0], kernel[1]), want, **near)
+    want = cv2.Sobel(image, -1, 0, 1, ksize=5, scale=0.1)
+    off_by(imgproc.sobel(image, 0, 1, 5, 0.1), want, **near)
+    off_by(imgproc.scharr(image, 1, 0, 0.1), cv2.Scharr(image, -1, 1, 0, scale=0.1), **near)
+    off_by(imgproc.laplacian(image), cv2.Laplacian(image, -1), **near)
+    off_by(imgproc.median_blur(image, 5), cv2.medianBlur(image, 5))
+    off_by(imgproc.erode(image, cross), cv2.erode(image, cross))
+    off_by(imgproc.dilate(image, cross), cv2.dilate(image, cross))
+    want = cv2.morphologyEx(image, cv2.MORPH_GRADIENT, cross)
+    off_by(imgproc.morphology_ex(image, "gradient", cross), want)
+    off_by(imgproc.pyr_down(image), cv2.pyrDown(image), **near)
+    off_by(imgproc.pyr_up(image), cv2.pyrUp(image), **near)
+    want = cv2.threshold(image, limit, 2 * limit, cv2.THRESH_BINARY)[1]
+    off_by(imgproc.threshold(image, limit, 2 * limit), want)
+
+    matrix = np.float64([[0.75, 0.25, 3.5], [-0.125, 1.25, 2.25]])
+    for name in ("nearest", "linear", "cubic"):
+        flag = INTERPOLATIONS[name]
+        want = cv2.resize(image, (90, 120), interpolation=flag)
+        # OpenCV rounds positions to float32, which shows where neighbours differ much.
+        shift = {"most": 1e-3 if image.dtype == np.float32 else 1}
+        off_by(imgproc.resize(image, (90, 120), name), want, **shift)
+        shift = {"most": 0.01 if image.dtype == np.float32 else 1 if limit < 256 else 30}
+        if name != "nearest":  # it takes the other pixel at a half
+            want = cv2.warpAffine(
+                image, matrix, (100, 90), flags=flag, borderValue=(float(limit),) * 4
+            )
+            got = imgproc.warp_affine(image, matrix, (100, 90), name, border_value=limit)
+            off_by(got, want, **shift)
+
+
+def test_values_must_fit_the_image():
+    for value in (-1, 0.5, 256, np.nan):
+        with pytest.raises(ValueError, match="^border_value: expected a whole number from 0"):
+            imgproc.blur(GRAY, (3, 3), "constant", value)
+    with pytest.raises(ValueError, match="^thresh: expected a whole number from 0 to 65535"):
+        imgproc.threshold(DEEP["uint16"], 65536)
+    got = imgproc.blur(np.zeros((1, 1), np.float32), (3, 3), "constant", -0.5)
+    assert got[0, 0] == pytest.approx(-0.5 * 8 / 9)
+
+
+def test_median_blur_arguments():
+    for size in (0, 4):
+        with pytest.raises(ValueError):
+            imgproc.median_blur(GRAY, size)
+    with pytest.raises(TypeError, match="^image: .* got dtype int16"):
+        imgproc.median_blur(np.int16(GRAY), 3)
+
+
 # Filters
 
 
@@ -461,6 +540,7 @@ IMAGE_CALLS = {
     "laplacian": lambda f, i: f(i),
     "local_threshold": lambda f, i: f(i),
     "match_template": lambda f, i: f(i, GRAY[:9, :9]),
+    "median_blur": lambda f, i: f(i, 5),
     "morphology_ex": lambda f, i: f(i, "close"),
     "pyr_down": lambda f, i: f(i),
     "pyr_up": lambda f, i: f(i),
@@ -542,7 +622,7 @@ def test_filters_keep_the_channel_axis():
 def test_bad_images_are_refused(name):
     call = partial(IMAGE_CALLS[name], getattr(imgproc, name))
     argument = "edges" if name.startswith("hough_lines") else "image"
-    with pytest.raises(TypeError, match=f"^{argument}: expected dtype uint8 .* got dtype float64"):
+    with pytest.raises(TypeError, match=f"^{argument}: expected dtype uint8.* got dtype float64"):
         call(GRAY.astype(np.float64))
     with pytest.raises(TypeError, match=f"^{argument}: expected a numpy.ndarray .* got list"):
         call([[1, 2], [3, 4]])

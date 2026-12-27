@@ -26,6 +26,15 @@ through the entries marked **Breaking** before an update.
 - `cv-hal` (`cubecl`): `cubecl_volume::rgbd_odometry`, the solver of the WGSL odometry
   with a CubeCL kernel: 4.1 ms on CUDA against 7.1 ms at 640x480.
 - `cv-calib3d` has the features `cubecl` and `cubecl-cuda`, which pass on to `cv-hal`.
+- 16-bit and float images: blurs, `convolve`, separable filters, Sobel, Scharr, Laplacian,
+  morphology, `threshold`, `resize`, warps, `remap` and the pyramids of `cv-imgproc` take
+  `u8`, `u16` and `f32` pixels with any number of channels (trait `Sample`). Derivatives of
+  float images keep their sign. The results equal OpenCV 5.1 up to rounding, and are the
+  closer ones where the two differ: a 16-bit area resize of a 6000 pixel wide image is off
+  by 0.5 units at most, `cv2.resize` by 43. `gaussian_size` tells the size of the kernel
+  that `gaussian_blur` takes.
+- Python: the same functions of `cv_native.imgproc` take uint8, uint16 and float32 images of
+  shape (H, W), (H, W, 1) and (H, W, 3). New is `median_blur`.
 - `cv_native.video` in Python: `track_points` (Lucas-Kanade), `dense_flow` (Farnebäck),
   `align_images`, `BackgroundSubtractor`, `ObjectTracker` (KCF, MOSSE), `KalmanFilter`
   and `VideoWriter`. `VideoCapture` reads colour with `color=True`, knows its `size`,
@@ -417,6 +426,9 @@ through the entries marked **Breaking** before an update.
 
 ### Changed
 
+- **Breaking**: `BorderMode` has a type parameter for the value of a constant border. It is
+  `u8` unless stated, so `BorderMode::Constant(0u16)` fits a 16-bit image. The pyramids are at
+  `cv_imgproc::pyr_down`, no longer also in `cv_imgproc::resize`.
 - `cv-calib3d`: `solve_pnp_ransac` and `solve_pnp_ransac_lens` stop once a better pose
   is unlikely. `max_iters` is now an upper limit. `estimate_two_view_geometry` gives up
   unrelated points early.
@@ -930,6 +942,9 @@ through the entries marked **Breaking** before an update.
 
 ### Fixed
 
+- Bilinear, cubic and Lanczos resizes, also of tensors on the CPU and the GPU, compute the
+  position of a pixel from integers. In `f32` it was off by up to 1/2000 of a pixel at
+  column 6000, which is 30 units of a 16-bit image.
 - `cv-sfm` notices when a map is folded at a fast turn. If two parts of a map are linked
   only by image pairs that contradict it, it keeps the larger part, builds the rest from
   another seed, and joins the two or returns them as separate maps.
@@ -1614,6 +1629,8 @@ through the entries marked **Breaking** before an update.
 
 ### Performance
 
+- `pyr_down` of a 1920x1080 image takes 0.06 ms instead of 1.5 ms and `pyr_up` 0.2 ms instead
+  of 2.7 ms, with four threads. A warp with Lanczos interpolation takes 19 ms instead of 66 ms.
 - `cv-sfm` needs 1.7 to 3.6 times less processor time for a map, with about the same
   errors on TUM fr1/xyz, fr1/desk and fr3/office. On fr1/room the mean error over 48
   maps fell from 6.5 to 5.6 cm, and 1 of them instead of 8 is worse than 10 cm.

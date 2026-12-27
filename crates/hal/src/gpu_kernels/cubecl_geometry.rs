@@ -587,12 +587,36 @@ mod resample {
             input[((z * src_h + row) * src_w + column) as usize];
     }
 
-    /// Where output index `x` samples an axis: `(x + 0.5) * src / dst - 0.5`
-    /// in `f32`, as the CPU backend computes it. On a long axis the last bit
-    /// of that is a visible part of a pixel, so it has to be the same bit.
+    /// A place on an axis: a pixel, and the fraction of a pixel right of it.
+    #[derive(CubeType)]
+    struct Position {
+        left: i32,
+        fraction: f32,
+    }
+
+    /// Where output index `x` samples an axis: `(x + 0.5) * src / dst - 0.5`, from
+    /// a division of integers. An `f32` is off by up to 1/2000 of a pixel in column
+    /// 6000. The fraction has the bits of the CPU backend's.
     #[cube]
-    fn position(x: u32, src: u32, dst: u32) -> f32 {
-        divide((x as f32 + 0.5f32) * src as f32, dst) - 0.5f32
+    fn position(x: u32, src: u32, dst: u32) -> Position {
+        // The `f32` position gives the pixel, at most one off. The remainder then
+        // fits an `i32`, although the products wrap on long axes.
+        let estimate = (x as f32 + 0.5f32) * src as f32 / dst as f32 - 0.5f32;
+        let mut left = estimate.floor() as i32;
+        let twice = 2i32 * dst as i32;
+        let mut rest = ((2u32 * x + 1u32) * src - dst) as i32 - left * twice;
+        if rest < 0i32 {
+            left -= 1i32;
+            rest += twice;
+        } else if rest >= twice {
+            left += 1i32;
+            rest -= twice;
+        }
+        let mut fraction = 0.0f32;
+        if rest > 0i32 {
+            fraction = divide(rest as f32, twice as u32);
+        }
+        Position { left, fraction }
     }
 
     /// `a / b` rounded to nearest, for `a` from 0.5 on and `b` below `2^24`.
@@ -680,23 +704,22 @@ mod resample {
 
     /// The pixels and weights of a sample at `position`, edge replicated.
     #[cube]
-    fn axis_taps(position: f32, n: u32, #[comptime] taps: usize) -> AxisTaps {
+    fn axis_taps(position: Position, n: u32, #[comptime] taps: usize) -> AxisTaps {
+        let left = position.left;
+        let mut fraction = position.fraction;
         // Two taps of the edge pixel mix to it only up to rounding.
-        let position = if comptime!(taps == 2) {
-            clamp(position, 0.0f32, (n - 1u32) as f32)
-        } else {
-            position
-        };
-        let left = position.floor();
+        if comptime!(taps == 2) {
+            fraction = select(left < 0i32 || left >= n as i32 - 1i32, 0.0f32, fraction);
+        }
         let mut pixels = Array::<u32>::new(taps);
         #[unroll]
         for i in 0..taps {
-            let pixel = left as i32 + comptime!(i as i32 + 1 - (taps / 2) as i32);
+            let pixel = left + comptime!(i as i32 + 1 - (taps / 2) as i32);
             pixels[i] = clamp(pixel, 0i32, n as i32 - 1i32) as u32;
         }
         AxisTaps {
             pixels,
-            weights: tap_weights(position - left, taps),
+            weights: tap_weights(fraction, taps),
         }
     }
 
@@ -759,9 +782,8 @@ pub fn resize(
 ///   with 2, 4 and 8 taps an axis and a replicated border. They are point
 ///   samples: a reduction aliases, as `cv2.INTER_AREA` would not.
 ///
-/// The positions have the bits of the CPU backend's, which computes them in
-/// `f32`. `cv2` does so in `f64`, so on an axis of more than a few thousand
-/// pixels the last bit of some differs.
+/// The positions are quotients of integers with the bits of the CPU backend's.
+/// `cv2` rounds them to `f32`, which shows on an axis of thousands of pixels.
 ///
 /// The CPU backend has `Linear` only and runs it whatever filter is asked for;
 /// the WGSL backend runs `Lanczos` for `Cubic` and declines `Nearest`.

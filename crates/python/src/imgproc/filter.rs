@@ -1,17 +1,22 @@
 //! Smoothing, derivatives, edges and morphology.
 
 use cv_hal::context::MorphologyType;
-use cv_imgproc::{BorderMode, Kernel, MorphShape};
-use image::GrayImage;
+use cv_imgproc::{BorderMode, Kernel, MorphShape, Sample};
+use image::{ImageBuffer, Pixel};
+use num_traits::{Bounded, NumCast};
 use numpy::{PyArray2, PyArrayDyn};
 use pyo3::prelude::*;
 
 use super::border_mode;
 use crate::errors::Result;
-use crate::helpers::{Gray, array2, choice, fits_in_memory, read, require, run, size, value_error};
+use crate::helpers::{
+    Gray, Picture, array2, choice, fits_in_memory, read, require, run, size, value_error,
+};
 use crate::runtime::{self, runner, runner_if};
+use crate::with_pixel;
 
 type Image<'py> = Bound<'py, PyArrayDyn<u8>>;
+type Buffer<P> = ImageBuffer<P, Vec<<P as Pixel>::Subpixel>>;
 
 /// Longest side of a kernel. The one that `gaussian_blur` makes for its largest
 /// sigma fits; anything far beyond an image would only take memory and time.
@@ -24,8 +29,13 @@ fn odd(name: &str, n: usize) -> PyResult<usize> {
 }
 
 /// Run a separable filter on the CPU, the only place it exists.
-fn separable(image: &GrayImage, kx: &[f32], ky: &[f32], border: BorderMode) -> Result<GrayImage> {
-    let mut out = GrayImage::new(image.width(), image.height());
+fn separable<P: Pixel<Subpixel: Sample>>(
+    image: &Buffer<P>,
+    kx: &[f32],
+    ky: &[f32],
+    border: BorderMode<P::Subpixel>,
+) -> Result<Buffer<P>> {
+    let mut out = Buffer::<P>::new(image.width(), image.height());
     cv_imgproc::separable_convolve_into_ctx(image, &mut out, kx, ky, border, &runner_if(false)?);
     Ok(out)
 }
@@ -33,7 +43,7 @@ fn separable(image: &GrayImage, kx: &[f32], ky: &[f32], border: BorderMode) -> R
 /// Replace every pixel by the mean of the window around it, `cv2.blur`.
 ///
 /// Args:
-///     image: (H, W) or (H, W, 1) uint8.
+///     image: (H, W), (H, W, 1) or (H, W, 3) uint8, uint16 or float32.
 ///     ksize: (width, height) of the window, both odd.
 ///     border: what is outside the image: "reflect101", "reflect", "replicate", "wrap" or
 ///         "constant".
@@ -50,36 +60,39 @@ fn separable(image: &GrayImage, kx: &[f32], ky: &[f32], border: BorderMode) -> R
 ///     >>> imgproc.blur(image, (3, 3))[1]
 ///     array([ 0, 10, 10, 10,  0], dtype=uint8)
 #[pyfunction]
-#[pyo3(signature = (image, ksize, border="reflect101", border_value=0))]
+#[pyo3(signature = (image, ksize, border="reflect101", border_value=0.0))]
 fn blur<'py>(
     py: Python<'py>,
     image: &Bound<'py, PyAny>,
     ksize: (usize, usize),
     border: &str,
-    border_value: u8,
-) -> PyResult<Image<'py>> {
-    let image = Gray::read("image", image)?;
-    let border = border_mode(border, border_value)?;
-    let (kw, kh) = (odd("ksize", ksize.0)?, odd("ksize", ksize.1)?);
-    image.filter(py, "blur", |src| {
-        if kw == kh {
-            return Ok(cv_imgproc::box_blur_with_border_ctx(
-                src,
-                kw,
-                border,
-                &runner()?,
-            ));
-        }
-        let mean = |n: usize| vec![1.0 / n as f32; n];
-        separable(src, &mean(kw), &mean(kh), border)
+    border_value: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    with_pixel!("image", image, |P| {
+        let image = Picture::<P>::read("image", image)?;
+        let border = border_mode(border, border_value)?;
+        let (kw, kh) = (odd("ksize", ksize.0)?, odd("ksize", ksize.1)?);
+        image.filter(py, "blur", |src| {
+            if kw == kh {
+                return Ok(cv_imgproc::box_blur_with_border_ctx(
+                    src,
+                    kw,
+                    border,
+                    &runner()?,
+                ));
+            }
+            let mean = |n: usize| vec![1.0 / n as f32; n];
+            separable(src, &mean(kw), &mean(kh), border)
+        })
     })
 }
 
 /// Smooth an image with a Gaussian, `cv2.GaussianBlur`.
 ///
 /// Args:
-///     image: (H, W) or (H, W, 1) uint8.
-///     ksize: (width, height) of the kernel, both odd; (0, 0) uses ceil(6 * sigma_x) | 1,
+///     image: (H, W), (H, W, 1) or (H, W, 3) uint8, uint16 or float32.
+///     ksize: (width, height) of the kernel, both odd; (0, 0) derives it from sigma_x:
+///         as OpenCV does for uint16 and float32, and as ceil(6 * sigma_x) | 1 for uint8,
 ///         which can be one step smaller than OpenCV's choice.
 ///     sigma_x: standard deviation in pixels; 0 derives it from ksize as OpenCV does.
 ///     sigma_y: the same vertically; 0 means equal to sigma_x.
@@ -96,7 +109,7 @@ fn blur<'py>(
 ///     >>> imgproc.gaussian_blur(image, (3, 3))[2]
 ///     array([ 0, 20, 40, 20,  0], dtype=uint8)
 #[pyfunction]
-#[pyo3(signature = (image, ksize, sigma_x=0.0, sigma_y=0.0, border="reflect101", border_value=0))]
+#[pyo3(signature = (image, ksize, sigma_x=0.0, sigma_y=0.0, border="reflect101", border_value=0.0))]
 #[allow(clippy::too_many_arguments)]
 fn gaussian_blur<'py>(
     py: Python<'py>,
@@ -105,49 +118,84 @@ fn gaussian_blur<'py>(
     sigma_x: f32,
     sigma_y: f32,
     border: &str,
-    border_value: u8,
-) -> PyResult<Image<'py>> {
-    let image = Gray::read("image", image)?;
-    let border = border_mode(border, border_value)?;
-    for (name, sigma) in [("sigma_x", sigma_x), ("sigma_y", sigma_y)] {
-        // Beyond this the kernel is far wider than any image it could be used on.
-        require(name, sigma, (0.0..=1e4).contains(&sigma), "0 to 10000")?;
-    }
-    let sigma_y = if sigma_y == 0.0 { sigma_x } else { sigma_y };
-    if ksize == (0, 0) && sigma_x == sigma_y {
-        require(
-            "sigma_x",
-            sigma_x,
-            sigma_x > 0.0,
-            "a positive number when ksize is (0, 0)",
-        )?;
-        return image.filter(py, "gaussian_blur", |src| {
-            Ok(cv_imgproc::gaussian_blur_ctx(
-                src,
-                sigma_x,
-                border,
-                &runner()?,
-            ))
-        });
-    }
-    let taps = |n: usize, sigma: f32| -> PyResult<usize> {
-        match n {
-            0 if sigma > 0.0 => Ok((sigma * 6.0).ceil() as usize | 1),
-            0 => Err(value_error(
-                "ksize",
-                "expected a positive size when sigma is 0",
-            )),
-            n => odd("ksize", n),
+    border_value: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    with_pixel!("image", image, |P| {
+        let image = Picture::<P>::read("image", image)?;
+        let border = border_mode(border, border_value)?;
+        for (name, sigma) in [("sigma_x", sigma_x), ("sigma_y", sigma_y)] {
+            // Beyond this the kernel is far wider than any image it could be used on.
+            require(name, sigma, (0.0..=1e4).contains(&sigma), "0 to 10000")?;
         }
-    };
-    let (kw, kh) = (taps(ksize.0, sigma_x)?, taps(ksize.1, sigma_y)?);
-    image.filter(py, "gaussian_blur", |src| {
-        separable(
-            src,
-            &cv_imgproc::gaussian_kernel_1d(sigma_x, kw),
-            &cv_imgproc::gaussian_kernel_1d(sigma_y, kh),
-            border,
-        )
+        let sigma_y = if sigma_y == 0.0 { sigma_x } else { sigma_y };
+        if ksize == (0, 0) && sigma_x == sigma_y {
+            require(
+                "sigma_x",
+                sigma_x,
+                sigma_x > 0.0,
+                "a positive number when ksize is (0, 0)",
+            )?;
+            let out = image.filter(py, "gaussian_blur", |src| {
+                Ok(cv_imgproc::gaussian_blur_ctx(
+                    src,
+                    sigma_x,
+                    border,
+                    &runner()?,
+                ))
+            });
+            return out.map(Bound::into_any);
+        }
+        let taps = |n: usize, sigma: f32| -> PyResult<usize> {
+            match n {
+                0 if sigma > 0.0 => Ok(cv_imgproc::gaussian_size::<<P as Pixel>::Subpixel>(sigma)),
+                0 => Err(value_error(
+                    "ksize",
+                    "expected a positive size when sigma is 0",
+                )),
+                n => odd("ksize", n),
+            }
+        };
+        let (kw, kh) = (taps(ksize.0, sigma_x)?, taps(ksize.1, sigma_y)?);
+        image.filter(py, "gaussian_blur", |src| {
+            separable(
+                src,
+                &cv_imgproc::gaussian_kernel_1d(sigma_x, kw),
+                &cv_imgproc::gaussian_kernel_1d(sigma_y, kh),
+                border,
+            )
+        })
+    })
+}
+
+/// Replace every pixel by the median of the square around it, `cv2.medianBlur`.
+///
+/// It removes single wrong pixels and keeps edges. Outside the image the edge repeats.
+///
+/// Args:
+///     image: (H, W), (H, W, 1) or (H, W, 3) uint8, uint16 or float32.
+///     ksize: side of the square, odd; at most 5 for uint16 and float32.
+///
+/// Returns:
+///     The filtered image, same shape and dtype.
+///
+/// Example:
+///     >>> import numpy as np
+///     >>> from cv_native import imgproc
+///     >>> depth = np.full((5, 5), 1.5, np.float32)
+///     >>> depth[2, 2] = np.nan
+///     >>> bool((imgproc.median_blur(depth, 3) == 1.5).all())
+///     True
+#[pyfunction]
+fn median_blur<'py>(
+    py: Python<'py>,
+    image: &Bound<'py, PyAny>,
+    ksize: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    odd("ksize", ksize)?;
+    with_pixel!("image", image, |P| {
+        Picture::<P>::read("image", image)?.filter(py, "median_blur", |src| {
+            Ok(cv_imgproc::median_blur(src, ksize)?)
+        })
     })
 }
 
@@ -195,12 +243,12 @@ fn bilateral_filter<'py>(
 /// Correlate an image with a kernel, `cv2.filter2D` with depth -1.
 ///
 /// Args:
-///     image: (H, W) or (H, W, 1) uint8.
+///     image: (H, W), (H, W, 1) or (H, W, 3) uint8, uint16 or float32.
 ///     kernel: (KH, KW) float32, both sides odd; its centre is the anchor.
 ///     border, border_value: see `blur`.
 ///
 /// Returns:
-///     The result rounded and clipped to 0..255, same shape and dtype.
+///     The result, same shape and dtype; rounded and clipped to the range of integers.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -212,36 +260,38 @@ fn bilateral_filter<'py>(
 ///            [4, 5, 0],
 ///            [7, 8, 0]], dtype=uint8)
 #[pyfunction]
-#[pyo3(signature = (image, kernel, border="reflect101", border_value=0))]
+#[pyo3(signature = (image, kernel, border="reflect101", border_value=0.0))]
 fn filter2d<'py>(
     py: Python<'py>,
     image: &Bound<'py, PyAny>,
     kernel: &Bound<'py, PyAny>,
     border: &str,
-    border_value: u8,
-) -> PyResult<Image<'py>> {
-    let image = Gray::read("image", image)?;
-    let kernel = read::<f32>("kernel", kernel, "(KH, KW)")?;
-    let (kh, kw) = (
-        odd("kernel", kernel.shape[0])?,
-        odd("kernel", kernel.shape[1])?,
-    );
-    let border = border_mode(border, border_value)?;
-    image.filter(py, "filter2d", |src| {
-        let kernel = Kernel::new(kernel.data, kw, kh);
-        Ok(cv_imgproc::convolve_ctx(src, &kernel, border, &runner()?))
+    border_value: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    with_pixel!("image", image, |P| {
+        let image = Picture::<P>::read("image", image)?;
+        let kernel = read::<f32>("kernel", kernel, "(KH, KW)")?;
+        let (kh, kw) = (
+            odd("kernel", kernel.shape[0])?,
+            odd("kernel", kernel.shape[1])?,
+        );
+        let border = border_mode(border, border_value)?;
+        image.filter(py, "filter2d", |src| {
+            let kernel = Kernel::new(kernel.data, kw, kh);
+            Ok(cv_imgproc::convolve_ctx(src, &kernel, border, &runner()?))
+        })
     })
 }
 
 /// Correlate the rows with one kernel and the columns with another, `cv2.sepFilter2D`.
 ///
 /// Args:
-///     image: (H, W) or (H, W, 1) uint8.
+///     image: (H, W), (H, W, 1) or (H, W, 3) uint8, uint16 or float32.
 ///     kernel_x, kernel_y: (KW,) and (KH,) float32, odd lengths.
 ///     border, border_value: see `blur`.
 ///
 /// Returns:
-///     The result rounded and clipped to 0..255, same shape and dtype.
+///     The result, same shape and dtype; rounded and clipped to the range of integers.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -251,36 +301,38 @@ fn filter2d<'py>(
 ///     >>> int(imgproc.sep_filter2d(image, half, half)[0, 0])
 ///     100
 #[pyfunction]
-#[pyo3(signature = (image, kernel_x, kernel_y, border="reflect101", border_value=0))]
+#[pyo3(signature = (image, kernel_x, kernel_y, border="reflect101", border_value=0.0))]
 fn sep_filter2d<'py>(
     py: Python<'py>,
     image: &Bound<'py, PyAny>,
     kernel_x: &Bound<'py, PyAny>,
     kernel_y: &Bound<'py, PyAny>,
     border: &str,
-    border_value: u8,
-) -> PyResult<Image<'py>> {
-    let image = Gray::read("image", image)?;
-    let kx = read::<f32>("kernel_x", kernel_x, "(KW,)")?.data;
-    let ky = read::<f32>("kernel_y", kernel_y, "(KH,)")?.data;
-    odd("kernel_x", kx.len())?;
-    odd("kernel_y", ky.len())?;
-    let border = border_mode(border, border_value)?;
-    image.filter(py, "sep_filter2d", |src| separable(src, &kx, &ky, border))
+    border_value: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    with_pixel!("image", image, |P| {
+        let image = Picture::<P>::read("image", image)?;
+        let kx = read::<f32>("kernel_x", kernel_x, "(KW,)")?.data;
+        let ky = read::<f32>("kernel_y", kernel_y, "(KH,)")?.data;
+        odd("kernel_x", kx.len())?;
+        odd("kernel_y", ky.len())?;
+        let border = border_mode(border, border_value)?;
+        image.filter(py, "sep_filter2d", |src| separable(src, &kx, &ky, border))
+    })
 }
 
 /// Compute a derivative with a Sobel kernel, `cv2.Sobel` with depth -1.
 ///
 /// Args:
-///     image: (H, W) or (H, W, 1) uint8.
+///     image: (H, W), (H, W, 1) or (H, W, 3) uint8, uint16 or float32.
 ///     dx, dy: order of the derivative in x and in y, not both 0 and each below ksize.
 ///     ksize: 3, 5 or 7.
 ///     scale, delta: the result is derivative * scale + delta.
 ///     border, border_value: see `blur`.
 ///
 /// Returns:
-///     uint8, same shape. Negative derivatives become 0; use delta=128 and a scale to see
-///     both signs.
+///     The derivative, same shape and dtype. Integers cannot hold negative ones, which become
+///     0: use float32, or delta=128 and a scale.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -290,7 +342,7 @@ fn sep_filter2d<'py>(
 ///     80
 #[pyfunction]
 #[pyo3(signature = (
-    image, dx, dy, ksize=3, scale=1.0, delta=0.0, border="reflect101", border_value=0
+    image, dx, dy, ksize=3, scale=1.0, delta=0.0, border="reflect101", border_value=0.0
 ))]
 #[allow(clippy::too_many_arguments)]
 fn sobel<'py>(
@@ -302,33 +354,35 @@ fn sobel<'py>(
     scale: f32,
     delta: f32,
     border: &str,
-    border_value: u8,
-) -> PyResult<Image<'py>> {
-    let border = border_mode(border, border_value)?;
-    Gray::read("image", image)?.filter(py, "sobel", |src| {
-        Ok(cv_imgproc::sobel_ex_ctx(
-            src,
-            dx,
-            dy,
-            ksize,
-            scale,
-            delta,
-            border,
-            &runner()?,
-        )?)
+    border_value: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    with_pixel!("image", image, |P| {
+        let border = border_mode(border, border_value)?;
+        Picture::<P>::read("image", image)?.filter(py, "sobel", |src| {
+            Ok(cv_imgproc::sobel_ex_ctx(
+                src,
+                dx,
+                dy,
+                ksize,
+                scale,
+                delta,
+                border,
+                &runner()?,
+            )?)
+        })
     })
 }
 
 /// Compute a first derivative with the 3 x 3 Scharr kernel, `cv2.Scharr` with depth -1.
 ///
 /// Args:
-///     image: (H, W) or (H, W, 1) uint8.
+///     image: (H, W), (H, W, 1) or (H, W, 3) uint8, uint16 or float32.
 ///     dx, dy: (1, 0) or (0, 1).
 ///     scale, delta: the result is derivative * scale + delta.
 ///     border, border_value: see `blur`.
 ///
 /// Returns:
-///     uint8, same shape. Negative derivatives become 0.
+///     The derivative, same shape and dtype. Negative ones become 0 in integers.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -337,7 +391,7 @@ fn sobel<'py>(
 ///     >>> int(imgproc.scharr(ramp, 1, 0)[2, 2])
 ///     32
 #[pyfunction]
-#[pyo3(signature = (image, dx, dy, scale=1.0, delta=0.0, border="reflect101", border_value=0))]
+#[pyo3(signature = (image, dx, dy, scale=1.0, delta=0.0, border="reflect101", border_value=0.0))]
 #[allow(clippy::too_many_arguments)]
 fn scharr<'py>(
     py: Python<'py>,
@@ -347,37 +401,39 @@ fn scharr<'py>(
     scale: f32,
     delta: f32,
     border: &str,
-    border_value: u8,
-) -> PyResult<Image<'py>> {
-    let image = Gray::read("image", image)?;
-    let border = border_mode(border, border_value)?;
-    if !matches!((dx, dy), (1, 0) | (0, 1)) {
-        return Err(value_error(
-            "(dx, dy)",
-            format!("expected (1, 0) or (0, 1), got ({dx}, {dy})"),
-        ));
-    }
-    image.filter(py, "scharr", |src| {
-        Ok(cv_imgproc::scharr_ex_ctx(
-            src,
-            dx,
-            dy,
-            scale,
-            delta,
-            border,
-            &runner()?,
-        )?)
+    border_value: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    with_pixel!("image", image, |P| {
+        let image = Picture::<P>::read("image", image)?;
+        let border = border_mode(border, border_value)?;
+        if !matches!((dx, dy), (1, 0) | (0, 1)) {
+            return Err(value_error(
+                "(dx, dy)",
+                format!("expected (1, 0) or (0, 1), got ({dx}, {dy})"),
+            ));
+        }
+        image.filter(py, "scharr", |src| {
+            Ok(cv_imgproc::scharr_ex_ctx(
+                src,
+                dx,
+                dy,
+                scale,
+                delta,
+                border,
+                &runner()?,
+            )?)
+        })
     })
 }
 
 /// Compute the sum of the second derivatives, `cv2.Laplacian` with depth -1 and ksize 1.
 ///
 /// Args:
-///     image: (H, W) or (H, W, 1) uint8.
+///     image: (H, W), (H, W, 1) or (H, W, 3) uint8, uint16 or float32.
 ///     border, border_value: see `blur`.
 ///
 /// Returns:
-///     uint8, same shape. Negative values become 0.
+///     The sum, same shape and dtype. Negative values become 0 in integers.
 ///
 /// Example:
 ///     >>> import numpy as np
@@ -387,20 +443,22 @@ fn scharr<'py>(
 ///     >>> int(imgproc.laplacian(image)[1, 1])
 ///     80
 #[pyfunction]
-#[pyo3(signature = (image, border="reflect101", border_value=0))]
+#[pyo3(signature = (image, border="reflect101", border_value=0.0))]
 fn laplacian<'py>(
     py: Python<'py>,
     image: &Bound<'py, PyAny>,
     border: &str,
-    border_value: u8,
-) -> PyResult<Image<'py>> {
-    let border = border_mode(border, border_value)?;
-    Gray::read("image", image)?.filter(py, "laplacian", |src| {
-        Ok(cv_imgproc::laplacian_with_border_ctx(
-            src,
-            border,
-            &runner()?,
-        ))
+    border_value: f64,
+) -> PyResult<Bound<'py, PyAny>> {
+    with_pixel!("image", image, |P| {
+        let border = border_mode(border, border_value)?;
+        Picture::<P>::read("image", image)?.filter(py, "laplacian", |src| {
+            Ok(cv_imgproc::laplacian_with_border_ctx(
+                src,
+                border,
+                &runner()?,
+            ))
+        })
     })
 }
 
@@ -477,22 +535,23 @@ fn read_element(kernel: Option<&Bound<'_, PyAny>>) -> PyResult<Offsets> {
 }
 
 /// Erode or dilate, ignoring what is outside the image, as OpenCV does by default.
-fn morph(
-    src: &GrayImage,
+fn morph<P: Pixel<Subpixel: Sample>>(
+    src: &Buffer<P>,
     typ: MorphologyType,
     element: &[(i32, i32)],
     iterations: u32,
-) -> Result<GrayImage> {
-    let outside = match typ {
-        MorphologyType::Erode => 255,
-        _ => 0,
-    };
+) -> Result<Buffer<P>> {
+    // Every number wins over NaN, which integers do not have.
+    let ignored = NumCast::from(f64::NAN).unwrap_or(match typ {
+        MorphologyType::Erode => P::Subpixel::max_value(),
+        _ => P::Subpixel::min_value(),
+    });
     Ok(cv_imgproc::morphology_ctx(
         src,
         typ,
         element,
         iterations,
-        BorderMode::Constant(outside),
+        BorderMode::Constant(ignored),
         &*runtime::group()?,
     ))
 }
@@ -540,7 +599,7 @@ fn structuring_element<'py>(
 /// Replace every pixel by the minimum under the kernel, `cv2.erode`.
 ///
 /// Args:
-///     image: (H, W) or (H, W, 1) uint8.
+///     image: (H, W), (H, W, 1) or (H, W, 3) uint8, uint16 or float32.
 ///     kernel: (KH, KW) uint8, cells that are not 0 are used; 3 x 3 ones when omitted.
 ///     iterations: how many times to erode.
 ///
@@ -561,17 +620,19 @@ fn erode<'py>(
     image: &Bound<'py, PyAny>,
     kernel: Option<&Bound<'py, PyAny>>,
     iterations: u32,
-) -> PyResult<Image<'py>> {
-    let element = read_element(kernel)?;
-    Gray::read("image", image)?.filter(py, "erode", |src| {
-        morph(src, MorphologyType::Erode, &element, iterations)
+) -> PyResult<Bound<'py, PyAny>> {
+    with_pixel!("image", image, |P| {
+        let element = read_element(kernel)?;
+        Picture::<P>::read("image", image)?.filter(py, "erode", |src| {
+            morph(src, MorphologyType::Erode, &element, iterations)
+        })
     })
 }
 
 /// Replace every pixel by the maximum under the kernel, `cv2.dilate`.
 ///
 /// Args:
-///     image: (H, W) or (H, W, 1) uint8.
+///     image: (H, W), (H, W, 1) or (H, W, 3) uint8, uint16 or float32.
 ///     kernel: (KH, KW) uint8, cells that are not 0 are used; 3 x 3 ones when omitted.
 ///     iterations: how many times to dilate.
 ///
@@ -592,10 +653,12 @@ fn dilate<'py>(
     image: &Bound<'py, PyAny>,
     kernel: Option<&Bound<'py, PyAny>>,
     iterations: u32,
-) -> PyResult<Image<'py>> {
-    let element = read_element(kernel)?;
-    Gray::read("image", image)?.filter(py, "dilate", |src| {
-        morph(src, MorphologyType::Dilate, &element, iterations)
+) -> PyResult<Bound<'py, PyAny>> {
+    with_pixel!("image", image, |P| {
+        let element = read_element(kernel)?;
+        Picture::<P>::read("image", image)?.filter(py, "dilate", |src| {
+            morph(src, MorphologyType::Dilate, &element, iterations)
+        })
     })
 }
 
@@ -619,7 +682,7 @@ const MORPH_OPS: &[(&str, MorphOp)] = &[
 /// Combine erosion and dilation, `cv2.morphologyEx`.
 ///
 /// Args:
-///     image: (H, W) or (H, W, 1) uint8.
+///     image: (H, W), (H, W, 1) or (H, W, 3) uint8, uint16 or float32.
 ///     op: "open" removes small bright spots, "close" small dark ones. "gradient" is dilated
 ///         minus eroded, "tophat" what opening removes, "blackhat" what closing adds.
 ///     kernel: (KH, KW) uint8; 3 x 3 ones when omitted.
@@ -643,25 +706,30 @@ fn morphology_ex<'py>(
     op: &str,
     kernel: Option<&Bound<'py, PyAny>>,
     iterations: u32,
-) -> PyResult<Image<'py>> {
-    let element = read_element(kernel)?;
-    let op = choice("op", op, MORPH_OPS)?;
-    Gray::read("image", image)?.filter(py, "morphology_ex", |src| {
-        let erode = |image: &GrayImage| morph(image, MorphologyType::Erode, &element, iterations);
-        let dilate = |image: &GrayImage| morph(image, MorphologyType::Dilate, &element, iterations);
-        Ok(match op {
-            MorphOp::Open => dilate(&erode(src)?)?,
-            MorphOp::Close => erode(&dilate(src)?)?,
-            MorphOp::Gradient => minus(dilate(src)?, &erode(src)?),
-            MorphOp::TopHat => minus(src.clone(), &dilate(&erode(src)?)?),
-            MorphOp::BlackHat => minus(erode(&dilate(src)?)?, src),
+) -> PyResult<Bound<'py, PyAny>> {
+    with_pixel!("image", image, |P| {
+        let element = read_element(kernel)?;
+        let op = choice("op", op, MORPH_OPS)?;
+        Picture::<P>::read("image", image)?.filter(py, "morphology_ex", |src| {
+            let erode =
+                |image: &Buffer<P>| morph(image, MorphologyType::Erode, &element, iterations);
+            let dilate =
+                |image: &Buffer<P>| morph(image, MorphologyType::Dilate, &element, iterations);
+            Ok(match op {
+                MorphOp::Open => dilate(&erode(src)?)?,
+                MorphOp::Close => erode(&dilate(src)?)?,
+                MorphOp::Gradient => minus(dilate(src)?, &erode(src)?),
+                MorphOp::TopHat => minus(src.clone(), &dilate(&erode(src)?)?),
+                MorphOp::BlackHat => minus(erode(&dilate(src)?)?, src),
+            })
         })
     })
 }
 
-fn minus(mut a: GrayImage, b: &GrayImage) -> GrayImage {
+/// `a - b`, where no sample of `b` is larger.
+fn minus<P: Pixel>(mut a: Buffer<P>, b: &Buffer<P>) -> Buffer<P> {
     for (a, b) in a.iter_mut().zip(b.iter()) {
-        *a = a.saturating_sub(*b);
+        *a = *a - *b;
     }
     a
 }
@@ -693,6 +761,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m,
         blur,
         gaussian_blur,
+        median_blur,
         bilateral_filter,
         filter2d,
         sep_filter2d,

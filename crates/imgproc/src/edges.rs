@@ -2,15 +2,19 @@ use cv_core::{Tensor, storage::Storage};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::tensor_ext::{TensorToCpu, TensorToGpu};
 use cv_runtime::orchestrator::RuntimeRunner;
-use image::GrayImage;
+use image::{GrayImage, Pixel};
 use rayon::prelude::*;
 use tracing::{info, warn};
 
-use crate::channels::{RowPadding, border_value, map_coord, round_to_u8};
+use crate::Sample;
+use crate::channels::{
+    Image, RowPadding, border_value, from_planes, map_coord, round_to_u8, to_planes,
+};
 use crate::convolve::{
     BorderMode, Kernel, convolve_with_border_into_ctx, gaussian_blur_with_border_into_ctx,
     hal_border, separable_convolve_linear_into_ctx,
 };
+use crate::sample::Rows;
 
 /// OpenCV's `getSobelKernels` for one axis: the `ksize`-tap binomial
 /// smoothing kernel differentiated `order` times, i.e. the coefficients of
@@ -69,28 +73,29 @@ fn validate_sobel_order(dx: i32, dy: i32, ksize: usize) -> crate::Result<(usize,
 }
 
 /// Compute a Sobel derivative image with an explicit kernel size,
-/// `cv2.Sobel(src, CV_8U, dx, dy, ksize, scale, delta, border)`.
+/// `cv2.Sobel(src, -1, dx, dy, ksize, scale, delta, border)`.
 ///
 /// `dx` and `dy` are derivative orders and `ksize` must be one of
 /// [`SOBEL_SUPPORTED_KSIZES`] (3, 5, 7). The output is
-/// `gradient * scale + delta` rounded and saturated to `u8`; the transform is
-/// applied to the signed gradient, so `scale = 0.25, delta = 128` keeps both
-/// signs of a 3x3 first derivative.
+/// `gradient * scale + delta` in the type of `src`; the transform is applied to
+/// the signed gradient before that is rounded and saturated, so
+/// `scale = 0.25, delta = 128` keeps both signs of a 3x3 first derivative in
+/// `u8`. An `f32` image keeps them as they are.
 ///
 /// # Errors
 /// Returns [`crate::ImgprocError::InvalidInput`] if `ksize` is not supported,
 /// instead of silently substituting the 3x3 kernel, or if an order is
 /// negative, not below `ksize`, or both are zero (OpenCV raises there too).
 #[allow(clippy::too_many_arguments)]
-pub fn sobel_ex(
-    src: &GrayImage,
+pub fn sobel_ex<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     dx: i32,
     dy: i32,
     ksize: usize,
     scale: f32,
     delta: f32,
-    border: BorderMode,
-) -> crate::Result<GrayImage> {
+    border: BorderMode<P::Subpixel>,
+) -> crate::Result<Image<P>> {
     validate_sobel_ksize(ksize)?;
     match cv_runtime::best_runner().map(|(r, _)| r) {
         Ok(runner) => sobel_ex_ctx(src, dx, dy, ksize, scale, delta, border, &runner),
@@ -118,16 +123,16 @@ pub fn sobel_ex(
 /// [`SOBEL_SUPPORTED_KSIZES`] or the derivative orders are invalid; see
 /// [`sobel_ex`].
 #[allow(clippy::too_many_arguments)]
-pub fn sobel_ex_ctx(
-    src: &GrayImage,
+pub fn sobel_ex_ctx<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     dx: i32,
     dy: i32,
     ksize: usize,
     scale: f32,
     delta: f32,
-    border: BorderMode,
+    border: BorderMode<P::Subpixel>,
     group: &RuntimeRunner,
-) -> crate::Result<GrayImage> {
+) -> crate::Result<Image<P>> {
     validate_sobel_ksize(ksize)?;
     let (order_x, order_y) = validate_sobel_order(dx, dy, ksize)?;
     if let Ok(ComputeDevice::Gpu(gpu)) = group.device() {
@@ -138,6 +143,7 @@ pub fn sobel_ex_ctx(
         // accept f32 storage buffers, or (b) packing u8 pixels into u32 on the host before
         // upload.  Until then, all other cases fall through to the CPU separable path.
         if ksize == 3
+            && P::CHANNEL_COUNT == 1
             && ((dx == 1 && dy == 0) || (dx == 0 && dy == 1))
             && let Ok(result) = sobel_gpu(gpu, src, ksize, scale, delta, border)
         {
@@ -152,7 +158,7 @@ pub fn sobel_ex_ctx(
         }
     }
 
-    let mut out = GrayImage::new(src.width(), src.height());
+    let mut out = Image::<P>::new(src.width(), src.height());
     let kx = sobel_kernel_1d(order_x, ksize);
     let ky = sobel_kernel_1d(order_y, ksize);
 
@@ -161,67 +167,49 @@ pub fn sobel_ex_ctx(
     Ok(out)
 }
 
-fn sobel_gpu(
+fn sobel_gpu<P: Pixel<Subpixel: Sample>>(
     gpu: &cv_hal::gpu::GpuContext,
-    src: &GrayImage,
+    src: &Image<P>,
     ksize: usize,
     scale: f32,
     delta: f32,
-    border: BorderMode,
-) -> cv_hal::Result<(GrayImage, GrayImage)> {
+    border: BorderMode<P::Subpixel>,
+) -> cv_hal::Result<(Image<P>, Image<P>)> {
     use cv_hal::context::ComputeContext;
-    let src_f32: Vec<f32> = src.as_raw().iter().map(|&p| p as f32).collect();
-    let input_tensor = cv_core::CpuTensor::from_vec(
-        src_f32,
-        cv_core::TensorShape::new(1, src.height() as usize, src.width() as usize),
-    )
-    .map_err(|e| cv_hal::Error::RuntimeError(e.to_string()))?;
-    let input_gpu = input_tensor.to_gpu_ctx(gpu)?;
+    let input_gpu = to_planes::<_, f32>(src.as_raw(), src.dimensions())?.to_gpu_ctx(gpu)?;
 
     let (gx_gpu, gy_gpu) = gpu.sobel_with_border(&input_gpu, 1, 1, ksize, hal_border(border))?;
 
     let gx_cpu: Tensor<f32, cv_core::CpuStorage<f32>> = gx_gpu.to_cpu()?;
     let gy_cpu: Tensor<f32, cv_core::CpuStorage<f32>> = gy_gpu.to_cpu()?;
 
-    let gx_data: Vec<u8> = gx_cpu
-        .storage
-        .as_slice()
-        .unwrap()
-        .iter()
-        .map(|&v| (v * scale + delta).round_ties_even().clamp(0.0, 255.0) as u8)
-        .collect();
-    let gy_data: Vec<u8> = gy_cpu
-        .storage
-        .as_slice()
-        .unwrap()
-        .iter()
-        .map(|&v| (v * scale + delta).round_ties_even().clamp(0.0, 255.0) as u8)
-        .collect();
-
-    let gx = GrayImage::from_raw(src.width(), src.height(), gx_data)
-        .ok_or_else(|| cv_hal::Error::MemoryError("Failed to create image from tensor".into()))?;
-    let gy = GrayImage::from_raw(src.width(), src.height(), gy_data)
-        .ok_or_else(|| cv_hal::Error::MemoryError("Failed to create image from tensor".into()))?;
+    let image = |planes: &[f32]| {
+        from_planes(planes, src.width(), src.height(), |v: f32| {
+            P::Subpixel::round(v * scale + delta)
+        })
+    };
+    let gx = image(gx_cpu.storage.as_slice().unwrap())?;
+    let gy = image(gy_cpu.storage.as_slice().unwrap())?;
 
     Ok((gx, gy))
 }
 
-/// Scharr derivative, `cv2.Scharr(src, CV_8U, dx, dy, scale, delta, border)`.
+/// Scharr derivative, `cv2.Scharr(src, -1, dx, dy, scale, delta, border)`.
 ///
 /// Like [`sobel_ex`], `scale` and `delta` are applied to the signed gradient
-/// before it is saturated to `u8`.
+/// before it is stored in the type of `src`.
 ///
 /// # Errors
 /// Returns [`crate::ImgprocError::InvalidInput`] unless `(dx, dy)` is `(1, 0)`
 /// or `(0, 1)`, the only derivatives the kernel has.
-pub fn scharr_ex(
-    src: &GrayImage,
+pub fn scharr_ex<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     dx: i32,
     dy: i32,
     scale: f32,
     delta: f32,
-    border: BorderMode,
-) -> crate::Result<GrayImage> {
+    border: BorderMode<P::Subpixel>,
+) -> crate::Result<Image<P>> {
     match cv_runtime::best_runner().map(|(r, _)| r) {
         Ok(runner) => scharr_ex_ctx(src, dx, dy, scale, delta, border, &runner),
         Err(_) => {
@@ -243,15 +231,15 @@ pub fn scharr_ex(
 ///
 /// # Errors
 /// See [`scharr_ex`].
-pub fn scharr_ex_ctx(
-    src: &GrayImage,
+pub fn scharr_ex_ctx<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
     dx: i32,
     dy: i32,
     scale: f32,
     delta: f32,
-    border: BorderMode,
+    border: BorderMode<P::Subpixel>,
     group: &RuntimeRunner,
-) -> crate::Result<GrayImage> {
+) -> crate::Result<Image<P>> {
     let (deriv, smooth) = scharr_kernels_1d();
     let (kx, ky) = match (dx, dy) {
         (1, 0) => (deriv, smooth),
@@ -263,12 +251,15 @@ pub fn scharr_ex_ctx(
             )));
         }
     };
-    let mut out = GrayImage::new(src.width(), src.height());
+    let mut out = Image::<P>::new(src.width(), src.height());
     separable_convolve_linear_into_ctx(src, &mut out, &kx, &ky, scale, delta, border, group);
     Ok(out)
 }
 
-pub fn sobel_with_border(src: &GrayImage, border: BorderMode) -> (GrayImage, GrayImage) {
+pub fn sobel_with_border<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    border: BorderMode<P::Subpixel>,
+) -> (Image<P>, Image<P>) {
     let runner = cv_runtime::default_runner().unwrap_or_else(|_| {
         // Fallback: use CPU registry if available
         cv_runtime::registry()
@@ -285,14 +276,17 @@ pub fn sobel_with_border(src: &GrayImage, border: BorderMode) -> (GrayImage, Gra
 /// [`BorderMode::Reflect101`] (it used to be `Replicate`). Use
 /// [`sobel_with_border`] for any other border.
 ///
-/// The images hold `u8`, so negative derivatives, the edges from bright to
-/// dark, are 0. Use [`sobel_i16`] for signed ones and [`gradient_magnitude`]
+/// The images have the type of `src`, so in `u8` and `u16` negative derivatives,
+/// the edges from bright to dark, are 0. Use [`sobel_i16`] for signed ones and [`gradient_magnitude`]
 /// for the strength of all edges.
-pub fn sobel(src: &GrayImage) -> (GrayImage, GrayImage) {
+pub fn sobel<P: Pixel<Subpixel: Sample>>(src: &Image<P>) -> (Image<P>, Image<P>) {
     sobel_with_border(src, BorderMode::Reflect101)
 }
 
-pub fn scharr_with_border(src: &GrayImage, border: BorderMode) -> (GrayImage, GrayImage) {
+pub fn scharr_with_border<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    border: BorderMode<P::Subpixel>,
+) -> (Image<P>, Image<P>) {
     let runner = cv_runtime::default_runner().unwrap_or_else(|_| {
         // Fallback: use CPU registry if available
         cv_runtime::registry()
@@ -308,7 +302,7 @@ pub fn scharr_with_border(src: &GrayImage, border: BorderMode) -> (GrayImage, Gr
 /// Scharr `(dx, dy)` pair with OpenCV's default border,
 /// [`BorderMode::Reflect101`] (it used to be `Replicate`). Use
 /// [`scharr_with_border`] for any other border.
-pub fn scharr(src: &GrayImage) -> (GrayImage, GrayImage) {
+pub fn scharr<P: Pixel<Subpixel: Sample>>(src: &Image<P>) -> (Image<P>, Image<P>) {
     scharr_with_border(src, BorderMode::Reflect101)
 }
 
@@ -432,16 +426,19 @@ pub fn sobel_magnitude_ctx(gx: &GrayImage, gy: &GrayImage, group: &RuntimeRunner
     })
 }
 
-/// `cv2.Laplacian(src, CV_8U, ksize=1)`: the 4-neighbour kernel
-/// `[0 1 0; 1 -4 1; 0 1 0]`, saturated to `u8`, with OpenCV's default border
+/// `cv2.Laplacian(src, -1, ksize=1)`: the 4-neighbour kernel
+/// `[0 1 0; 1 -4 1; 0 1 0]`, in the type of `src`, with OpenCV's default border
 /// [`BorderMode::Reflect101`] (it used to be `Replicate`). Use
 /// [`laplacian_with_border`] for any other border.
-pub fn laplacian(src: &GrayImage) -> GrayImage {
+pub fn laplacian<P: Pixel<Subpixel: Sample>>(src: &Image<P>) -> Image<P> {
     laplacian_with_border(src, BorderMode::Reflect101)
 }
 
 /// [`laplacian`] with an explicit border.
-pub fn laplacian_with_border(src: &GrayImage, border: BorderMode) -> GrayImage {
+pub fn laplacian_with_border<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    border: BorderMode<P::Subpixel>,
+) -> Image<P> {
     let runner = cv_runtime::default_runner().unwrap_or_else(|_| {
         // Fallback: use CPU registry if available
         cv_runtime::registry()
@@ -453,18 +450,21 @@ pub fn laplacian_with_border(src: &GrayImage, border: BorderMode) -> GrayImage {
 }
 
 /// [`laplacian`] on an explicit runner (reflect-101 border).
-pub fn laplacian_ctx(src: &GrayImage, group: &RuntimeRunner) -> GrayImage {
+pub fn laplacian_ctx<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    group: &RuntimeRunner,
+) -> Image<P> {
     laplacian_with_border_ctx(src, BorderMode::Reflect101, group)
 }
 
 /// [`laplacian_with_border`] on an explicit runner.
-pub fn laplacian_with_border_ctx(
-    src: &GrayImage,
-    border: BorderMode,
+pub fn laplacian_with_border_ctx<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    border: BorderMode<P::Subpixel>,
     group: &RuntimeRunner,
-) -> GrayImage {
+) -> Image<P> {
     let kernel = Kernel::from_slice(&[0.0, 1.0, 0.0, 1.0, -4.0, 1.0, 0.0, 1.0, 0.0], 3, 3);
-    let mut out = GrayImage::new(src.width(), src.height());
+    let mut out = Image::<P>::new(src.width(), src.height());
     convolve_with_border_into_ctx(src, &mut out, &kernel, border, group);
     out
 }

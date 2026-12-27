@@ -1,5 +1,7 @@
-use image::GrayImage;
-use wide::*;
+use crate::Sample;
+use crate::channels::Image;
+use fearless_simd::{Level, dispatch};
+use image::{GrayImage, Pixel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThresholdType {
@@ -16,56 +18,67 @@ pub enum AdaptiveMethod {
     GaussianC,
 }
 
-pub fn threshold(src: &GrayImage, thresh: u8, max_value: u8, typ: ThresholdType) -> GrayImage {
+/// Compare every sample with `thresh`, `cv2.threshold(src, thresh, max_value,
+/// typ)`. Any pixel type of a [`Sample`] works. NaN is not above any threshold.
+///
+/// ```
+/// use cv_imgproc::{ThresholdType, threshold};
+/// use image::{ImageBuffer, Luma};
+///
+/// let depth = ImageBuffer::from_raw(3, 1, vec![0.5f32, 2.0, 7.5]).unwrap();
+/// let near: ImageBuffer<Luma<f32>, _> = threshold(&depth, 2.0, 0.0, ThresholdType::ToZeroInv);
+/// assert_eq!(near.into_raw(), [0.5, 2.0, 0.0]);
+/// ```
+pub fn threshold<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    thresh: P::Subpixel,
+    max_value: P::Subpixel,
+    typ: ThresholdType,
+) -> Image<P> {
     threshold_cpu(src, thresh, max_value, typ)
 }
 
-pub fn threshold_cpu(src: &GrayImage, thresh: u8, max_value: u8, typ: ThresholdType) -> GrayImage {
+pub fn threshold_cpu<P: Pixel<Subpixel: Sample>>(
+    src: &Image<P>,
+    thresh: P::Subpixel,
+    max_value: P::Subpixel,
+    typ: ThresholdType,
+) -> Image<P> {
     use rayon::prelude::*;
-    let mut dst = GrayImage::new(src.width(), src.height());
+    let mut dst = Image::<P>::new(src.width(), src.height());
     if src.width() == 0 || src.height() == 0 {
         return dst;
     }
-    let width = src.width() as usize;
-    let src_raw = src.as_raw();
-    let dst_raw = dst.as_mut();
-
-    dst_raw
-        .par_chunks_mut(width)
-        .enumerate()
-        .for_each(|(y, row_dst)| {
-            let row_src = &src_raw[y * width..(y + 1) * width];
-
-            // Every threshold type is an unsigned compare-and-select (or a
-            // min) on the bytes themselves, so the vector loop stays in u8:
-            // 32 pixels per step, no widening to f32 and back.
-            let thresh_v = u8x32::splat(thresh);
-            let max_v = u8x32::splat(max_value);
-            let zero_v = u8x32::ZERO;
-
-            let mut src_chunks = row_src.chunks_exact(32);
-            let mut dst_chunks = row_dst.chunks_exact_mut(32);
-            for (s, d) in (&mut src_chunks).zip(&mut dst_chunks) {
-                let s_v = u8x32::from_array(s.try_into().expect("chunk is 32 bytes"));
-                let res = match typ {
-                    ThresholdType::Binary => s_v.simd_gt(thresh_v).select(max_v, zero_v),
-                    ThresholdType::BinaryInv => s_v.simd_gt(thresh_v).select(zero_v, max_v),
-                    ThresholdType::Trunc => s_v.min(thresh_v),
-                    ThresholdType::ToZero => s_v.simd_gt(thresh_v).select(s_v, zero_v),
-                    ThresholdType::ToZeroInv => s_v.simd_gt(thresh_v).select(zero_v, s_v),
-                };
-                d.copy_from_slice(&res.to_array());
-            }
-            for (s, d) in src_chunks
-                .remainder()
-                .iter()
-                .zip(dst_chunks.into_remainder())
-            {
-                *d = apply_threshold(*s, thresh, max_value, typ);
+    let row_len = src.width() as usize * usize::from(P::CHANNEL_COUNT);
+    let out: &mut [P::Subpixel] = &mut dst;
+    out.par_chunks_mut(row_len)
+        .zip(src.as_raw().par_chunks(row_len))
+        .for_each(|(out, row)| {
+            let zero = P::Subpixel::default();
+            match typ {
+                ThresholdType::Binary => {
+                    map_row(row, out, |v| if v > thresh { max_value } else { zero })
+                }
+                ThresholdType::BinaryInv => {
+                    map_row(row, out, |v| if v > thresh { zero } else { max_value })
+                }
+                ThresholdType::Trunc => map_row(row, out, |v| if v > thresh { thresh } else { v }),
+                ThresholdType::ToZero => map_row(row, out, |v| if v > thresh { v } else { zero }),
+                ThresholdType::ToZeroInv => {
+                    map_row(row, out, |v| if v > thresh { zero } else { v })
+                }
             }
         });
-
     dst
+}
+
+/// `out[i] = f(row[i])` in vectors.
+fn map_row<S: Sample>(row: &[S], out: &mut [S], f: impl Fn(S) -> S) {
+    dispatch!(Level::new(), _simd => {
+        for (out, &v) in out.iter_mut().zip(row) {
+            *out = f(v);
+        }
+    });
 }
 
 pub fn threshold_otsu(src: &GrayImage, max_value: u8, typ: ThresholdType) -> (u8, GrayImage) {
@@ -172,40 +185,6 @@ pub fn adaptive_threshold(
             }
         });
     dst
-}
-
-fn apply_threshold(value: u8, thresh: u8, max_value: u8, typ: ThresholdType) -> u8 {
-    match typ {
-        ThresholdType::Binary => {
-            if value > thresh {
-                max_value
-            } else {
-                0
-            }
-        }
-        ThresholdType::BinaryInv => {
-            if value > thresh {
-                0
-            } else {
-                max_value
-            }
-        }
-        ThresholdType::Trunc => value.min(thresh),
-        ThresholdType::ToZero => {
-            if value > thresh {
-                value
-            } else {
-                0
-            }
-        }
-        ThresholdType::ToZeroInv => {
-            if value > thresh {
-                0
-            } else {
-                value
-            }
-        }
-    }
 }
 
 fn histogram(src: &GrayImage) -> [u32; 256] {
@@ -402,7 +381,41 @@ mod tests {
         assert_eq!(out.as_raw(), &[0, 128]);
     }
 
-    /// The 32-lane loop and the scalar tail must agree with `apply_threshold`
+    fn apply_threshold(value: u8, thresh: u8, max_value: u8, typ: ThresholdType) -> u8 {
+        match typ {
+            ThresholdType::Binary => {
+                if value > thresh {
+                    max_value
+                } else {
+                    0
+                }
+            }
+            ThresholdType::BinaryInv => {
+                if value > thresh {
+                    0
+                } else {
+                    max_value
+                }
+            }
+            ThresholdType::Trunc => value.min(thresh),
+            ThresholdType::ToZero => {
+                if value > thresh {
+                    value
+                } else {
+                    0
+                }
+            }
+            ThresholdType::ToZeroInv => {
+                if value > thresh {
+                    0
+                } else {
+                    value
+                }
+            }
+        }
+    }
+
+    /// The vector loop and its tail must agree with `apply_threshold`
     /// for every byte value and every threshold, including the 127/128
     /// boundary where an unsigned compare done as a signed one would flip.
     #[test]

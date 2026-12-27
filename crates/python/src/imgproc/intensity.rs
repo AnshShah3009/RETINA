@@ -7,10 +7,11 @@ use pyo3::prelude::*;
 
 use crate::errors::Error;
 use crate::helpers::{
-    Gray, array1, array2, choice, gray_to_py, positive, read_rgb, require, rgb_to_py, run, size,
-    value_error,
+    Gray, Picture, array1, array2, choice, gray_to_py, positive, read_rgb, require, rgb_to_py, run,
+    sample, size, value_error,
 };
 use crate::runtime::runner;
+use crate::with_pixel;
 
 type Image<'py> = Bound<'py, PyArrayDyn<u8>>;
 
@@ -31,8 +32,8 @@ const BINARY_THRESHOLDS: &[(&str, ThresholdType)] = &[
 /// Compare every pixel with a fixed value, `cv2.threshold`.
 ///
 /// Args:
-///     image: (H, W) or (H, W, 1) uint8.
-///     thresh: threshold, 0 to 255.
+///     image: (H, W), (H, W, 1) or (H, W, 3) uint8, uint16 or float32.
+///     thresh: threshold, a whole number for integer images.
 ///     max_value: the value for "binary" and "binary_inv".
 ///     kind: "binary" sets pixels above thresh to max_value and others to 0, "binary_inv" the
 ///         reverse, "trunc" lowers pixels to thresh, "tozero" keeps only pixels above it,
@@ -47,17 +48,21 @@ const BINARY_THRESHOLDS: &[(&str, ThresholdType)] = &[
 ///     >>> imgproc.threshold(np.array([[10, 100, 200]], np.uint8), 100)
 ///     array([[  0,   0, 255]], dtype=uint8)
 #[pyfunction]
-#[pyo3(signature = (image, thresh, max_value=255, kind="binary"))]
+#[pyo3(signature = (image, thresh, max_value=255.0, kind="binary"))]
 fn threshold<'py>(
     py: Python<'py>,
     image: &Bound<'py, PyAny>,
-    thresh: u8,
-    max_value: u8,
+    thresh: f64,
+    max_value: f64,
     kind: &str,
-) -> PyResult<Image<'py>> {
-    let kind = choice("kind", kind, THRESHOLDS)?;
-    Gray::read("image", image)?.filter(py, "threshold", |src| {
-        Ok(cv_imgproc::threshold(src, thresh, max_value, kind))
+) -> PyResult<Bound<'py, PyAny>> {
+    with_pixel!("image", image, |P| {
+        let kind = choice("kind", kind, THRESHOLDS)?;
+        let thresh = sample("thresh", thresh)?;
+        let max_value = sample("max_value", max_value)?;
+        Picture::<P>::read("image", image)?.filter(py, "threshold", |src| {
+            Ok(cv_imgproc::threshold(src, thresh, max_value, kind))
+        })
     })
 }
 

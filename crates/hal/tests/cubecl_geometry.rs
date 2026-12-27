@@ -456,6 +456,7 @@ fn resize_matches_the_cpu_backend_at_every_pixel() {
         // Long axes, where the position has few bits left for its fraction.
         for (h, w, nw, nh) in [
             (2, 1920, 1283, 3),
+            (2, 6001, 7003, 3),
             (1080, 2, 3, 1441),
             (1, 70_000, 65_537, 1),
         ] {
