@@ -126,13 +126,14 @@ use cv_features::matcher::{DescriptorKind, Matcher};
 use nalgebra::{Matrix3, Matrix3x4, Point2, Point3, Vector3};
 use rayon::prelude::*;
 
-use cv_optimize::bundle_adjustment::{BundleOptions, BundleProblem};
+use cv_optimize::bundle_adjustment::{BundleOptions, BundleProblem, IntrinsicsRefinement};
 use cv_optimize::robust_kernel::RobustKernel;
 
 mod loops;
 mod map_matching;
 mod partners;
 mod parts;
+mod photos;
 mod placement;
 mod revision;
 mod sides;
@@ -147,6 +148,7 @@ use partners::{
     agreeing, confidence, explained, limits, other_motions, partners_of, place_by_pairs,
 };
 use parts::join;
+pub use photos::{CameraRefinement, PhotoConfig, PhotoMapping, map_photos};
 use revision::revise_views;
 use sides::{add_unreached, is_refuted};
 
@@ -244,6 +246,19 @@ pub enum PairSelection {
         /// Number of visual words the vocabulary is trained with (at least 1).
         vocab_size: usize,
         /// Number of most similar views added per view (at least 1).
+        neighbours: usize,
+        /// Deterministic seed for the vocabulary's k-means++ initialization.
+        seed: u64,
+    },
+    /// Every view with every other. The time grows with the square of their number, so
+    /// this is for up to a few hundred views in any order.
+    Exhaustive,
+    /// Every view with those that look most like it, by visual words: for many views in
+    /// any order.
+    Retrieval {
+        /// Number of visual words the vocabulary is trained with (at least 1).
+        vocab_size: usize,
+        /// Number of most similar views each view is paired with (at least 1).
         neighbours: usize,
         /// Deterministic seed for the vocabulary's k-means++ initialization.
         seed: u64,
@@ -1426,10 +1441,11 @@ fn select_pairs(views: &[View], config: &MapperConfig) -> Vec<(usize, usize)> {
     let mut pairs: Vec<(usize, usize)> = Vec::new();
 
     let window = match &config.pair_selection {
-        PairSelection::Sequential { window } => *window,
-        PairSelection::SequentialWithRetrieval { window, .. } => *window,
-    }
-    .max(1);
+        PairSelection::Sequential { window }
+        | PairSelection::SequentialWithRetrieval { window, .. } => (*window).max(1),
+        PairSelection::Exhaustive => n,
+        PairSelection::Retrieval { .. } => 0,
+    };
 
     for i in 0..n {
         for j in i + 1..(i + 1).saturating_add(window).min(n) {
@@ -1442,6 +1458,11 @@ fn select_pairs(views: &[View], config: &MapperConfig) -> Vec<(usize, usize)> {
         neighbours,
         seed,
         ..
+    }
+    | PairSelection::Retrieval {
+        vocab_size,
+        neighbours,
+        seed,
     } = &config.pair_selection
     {
         pairs.extend(retrieval_pairs(views, *vocab_size, *neighbours, *seed));
@@ -1570,6 +1591,18 @@ struct VerifiedPair {
 /// ratio test dropped. Only then does [`MapperConfig::min_pair_inliers`] apply.
 const MIN_FIRST_INLIERS: usize = 15;
 
+/// The features of two views that are most alike, and clearly more so than the next.
+fn descriptor_matches(a: &View, b: &View, config: &MapperConfig) -> Vec<(usize, usize)> {
+    Matcher::new(DescriptorKind::of(&a.descriptors).match_type())
+        .with_ratio_test(config.ratio)
+        .with_cross_check()
+        .match_descriptors(&a.descriptors, &b.descriptors)
+        .matches
+        .iter()
+        .filter_map(|m| Some((m.query_idx.try_into().ok()?, m.train_idx.try_into().ok()?)))
+        .collect()
+}
+
 /// Match, ratio-test, cross-check and RANSAC-verify one pair.
 ///
 /// Returns the number of descriptor matches (after the ratio test and
@@ -1587,11 +1620,8 @@ fn verify_pair(
         return (0, None);
     }
 
-    let matcher = Matcher::new(DescriptorKind::of(&va.descriptors).match_type())
-        .with_ratio_test(config.ratio)
-        .with_cross_check();
-    let matches = matcher.match_descriptors(&va.descriptors, &vb.descriptors);
-    let match_count = matches.matches.len();
+    let matches = descriptor_matches(va, vb, config);
+    let match_count = matches.len();
 
     let min_required = config.min_pair_matches.max(8);
     if match_count < min_required {
@@ -1603,10 +1633,7 @@ fn verify_pair(
     let mut indices: Vec<(usize, usize)> = Vec::with_capacity(match_count);
     let lim_a = va.len();
     let lim_b = vb.len();
-    for m in &matches.matches {
-        let (Ok(ai), Ok(bi)) = (usize::try_from(m.query_idx), usize::try_from(m.train_idx)) else {
-            continue;
-        };
+    for (ai, bi) in matches {
         if ai >= lim_a || bi >= lim_b {
             continue;
         }
