@@ -324,8 +324,8 @@ The second list has the WEAKER rows that matter most. The tables say what is mis
    one run only.
 2. **Stereo**: tracking from stereo pairs exists but has no measured result on a real
    sequence.
-3. **SfM**: one incremental mapper with one shared camera. No global or hierarchical
-   mapper, no mapping with several cameras.
+3. **SfM**: one incremental mapper, for one calibrated camera or for several that need no
+   calibration. No global or hierarchical mapper.
 4. **Bundle adjustment**: no marginalisation, no solver on the GPU.
 5. **Loop checks**: no pairwise consistency matrix.
 6. **Learned features**: the networks run, but mapper, tracker and localizer do not take

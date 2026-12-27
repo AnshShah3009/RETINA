@@ -56,7 +56,7 @@ pub struct PhotoMapping {
     pub cameras: Vec<PinholeModel>,
     /// How many times the views were mapped.
     pub rounds: usize,
-    /// Whether the last round left the cameras as they were, to within a pixel.
+    /// Whether the last round left the cameras as they were, to within two pixels.
     pub converged: bool,
 }
 
@@ -84,12 +84,30 @@ pub fn map_photos(
     cameras: &[Option<PinholeModel>],
     config: &PhotoConfig,
 ) -> Result<PhotoMapping> {
-    let mut cameras = first_guess(views, camera_of, cameras, config)?;
+    let (mut cameras, unknown) = first_cameras(views, camera_of, cameras, config)?;
+    // Better cameras move the features, but do not change what they look like.
+    let matches: Matches = select_pairs(views, &config.mapper)
+        .into_par_iter()
+        .map(|(a, b)| {
+            let matches = descriptor_matches(&views[a], &views[b], &config.mapper);
+            ((a, b), matches)
+        })
+        .collect();
+    if !unknown.is_empty() {
+        guess_focals(
+            views,
+            camera_of,
+            &mut cameras,
+            &unknown,
+            &matches,
+            &config.mapper,
+        );
+    }
     let mut rounds = 0;
     loop {
         rounds += 1;
         let (seen, ideal) = as_seen_by_one(views, camera_of, &cameras);
-        let mut mapping = map_views(&seen, &ideal, &config.mapper);
+        let mut mapping = map_matched_views(&seen, &ideal, &config.mapper, Some(&matches));
         let mut converged = config.refine == CameraRefinement::None;
         let mut better = None;
         if !converged {
@@ -119,8 +137,9 @@ pub fn map_photos(
     }
 }
 
-/// Two cameras that see every pixel in directions this close together are the same.
-const SAME_CAMERA_PX: f64 = 1.0;
+/// Two cameras that see every pixel in directions this close together are the same. The
+/// last adjustment leaves less than that between the cameras and the map.
+const SAME_CAMERA_PX: f64 = 2.0;
 
 /// The usual focal length, in units of the longer side of an image.
 const USUAL_FOCAL: f64 = 1.2;
@@ -134,12 +153,14 @@ fn is_focal(camera: &PinholeModel) -> bool {
     FOCAL_RANGE.contains(&(k.fx / side)) && FOCAL_RANGE.contains(&(k.fy / side))
 }
 
-fn first_guess(
+/// The cameras as they are given, with the usual focal length for those that are not. The
+/// numbers of these are returned as well.
+fn first_cameras(
     views: &[View],
     camera_of: &[usize],
     given: &[Option<PinholeModel>],
     config: &PhotoConfig,
-) -> Result<Vec<PinholeModel>> {
+) -> Result<(Vec<PinholeModel>, Vec<usize>)> {
     let fail = |what: String| Err(Error::InvalidInput(format!("map_photos: {what}")));
     if camera_of.len() != views.len() {
         return fail(format!(
@@ -187,11 +208,8 @@ fn first_guess(
             Distortion::none(),
         ));
     }
-    let unknown: Vec<usize> = (0..given.len()).filter(|&i| given[i].is_none()).collect();
-    if !unknown.is_empty() {
-        guess_focals(views, camera_of, &mut cameras, &unknown, &config.mapper);
-    }
-    Ok(cameras)
+    let unknown = (0..given.len()).filter(|&i| given[i].is_none()).collect();
+    Ok((cameras, unknown))
 }
 
 /// Pairs of views that take part in the first guess of the focal lengths, at most.
@@ -208,11 +226,15 @@ fn guess_focals(
     camera_of: &[usize],
     cameras: &mut [PinholeModel],
     unknown: &[usize],
+    matches: &Matches,
     config: &MapperConfig,
 ) {
-    let all = select_pairs(views, config);
+    let least = config.min_pair_matches.max(8);
+    let all: Vec<_> = (matches.iter())
+        .filter(|(_, matches)| matches.len() >= least)
+        .collect();
     let step = all.len().div_ceil(GUESS_PAIRS).max(1);
-    let some: Vec<(usize, usize)> = all.into_iter().step_by(step).collect();
+    let some: Vec<_> = all.into_iter().step_by(step).collect();
     // In coordinates whose origin is the principal point, without a known distortion.
     let place = |view: usize, keypoint: usize| -> Option<Point2<f64>> {
         let camera = &cameras[camera_of[view]];
@@ -225,13 +247,11 @@ fn guess_focals(
     };
     let geometry: Vec<(usize, usize, Matrix3<f64>, f64)> = some
         .par_iter()
-        .filter_map(|&(a, b)| {
-            let (first, second): (Vec<_>, Vec<_>) =
-                descriptor_matches(&views[a], &views[b], config)
-                    .into_iter()
-                    .filter_map(|(i, j)| Some((place(a, i)?, place(b, j)?)))
-                    .unzip();
-            if first.len() < config.min_pair_matches.max(8) {
+        .filter_map(|&&((a, b), ref matches)| {
+            let (first, second): (Vec<_>, Vec<_>) = (matches.iter())
+                .filter_map(|&(i, j)| Some((place(a, i)?, place(b, j)?)))
+                .unzip();
+            if first.len() < least {
                 return None;
             }
             let options = UsacOptions {

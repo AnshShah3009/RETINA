@@ -28,7 +28,9 @@ use cv_core::{CameraIntrinsics, Distortion, Pose};
 use cv_eval::{Alignment, Trajectory};
 use cv_features::orb::Orb;
 use cv_io::datasets::tum;
-use cv_sfm::mapper::{MapperConfig, Mapping, PairSelection, View, map_views};
+use cv_sfm::mapper::{
+    MapperConfig, Mapping, PairSelection, PhotoConfig, PhotoMapping, View, map_photos, map_views,
+};
 use nalgebra::{Point3, UnitQuaternion, Vector3};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -59,7 +61,8 @@ OPTIONS:
     --ratio <R>           Lowe ratio-test threshold
                           [default: 0.8 for sift, 0.75 for orb]
     --window <W>          sequential pair window: view i pairs with
-                          i+1..=i+W                             [default: 3]
+                          i+1..=i+W; 0 with --retrieval pairs similar views
+                          only                                  [default: 3]
     --f-threshold <P>     essential RANSAC Sampson threshold, px
                           [default: 1.5]
     --map-ratio <R>       Lowe ratio test for query-to-landmark map matching
@@ -113,6 +116,9 @@ OPTIONS:
     --strongest           take the strongest corners instead of spreading the
                           features over the image (orb)
     --ignore-lens         do not correct the features for the lens
+    --uncalibrated        find the focal length and the lens from the images
+    --shuffle             hand the views to the mapper in no order
+    --exhaustive          match every view with every other
     --fx --fy --cx --cy   camera intrinsics overrides
                           [default: those of the TUM series in the name of --dir]
     --repeat-check        run the mapper twice and report whether the two
@@ -179,6 +185,9 @@ struct Args {
     repeat_check: bool,
     outcomes: bool,
     pairs: bool,
+    uncalibrated: bool,
+    shuffle: bool,
+    exhaustive: bool,
 }
 
 fn main() {
@@ -246,10 +255,14 @@ fn run(args: &mut Args) -> Result<(), String> {
         args.intrinsics = k;
         args.lens = None;
     }
-    let indices: Vec<usize> = (0..args.frames)
+    let mut indices: Vec<usize> = (0..args.frames)
         .map(|k| k * args.stride)
         .take_while(|&i| i < files.len())
         .collect();
+    if args.shuffle {
+        // By the bits of a multiple of the golden ratio: no two neighbours stay together.
+        indices.sort_by_key(|&i| (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    }
     if indices.len() < 2 {
         return Err(format!(
             "only {} view(s) selected from {} associated frames; increase --frames, lower \
@@ -278,6 +291,12 @@ fn run(args: &mut Args) -> Result<(), String> {
     let config = MapperConfig {
         ratio: args.ratio,
         pair_selection: match args.retrieval {
+            _ if args.exhaustive => PairSelection::Exhaustive,
+            Some(vocab) if args.window == 0 => PairSelection::Retrieval {
+                vocab_size: vocab,
+                neighbours: args.neighbours,
+                seed: args.seed,
+            },
             Some(vocab) => PairSelection::SequentialWithRetrieval {
                 window: args.window,
                 vocab_size: vocab,
@@ -319,7 +338,18 @@ fn run(args: &mut Args) -> Result<(), String> {
     };
 
     let map_started = Instant::now();
-    let mapping = map_views(&views, &args.intrinsics, &config);
+    let mapping = if args.uncalibrated {
+        let config = PhotoConfig {
+            mapper: config.clone(),
+            ..PhotoConfig::default()
+        };
+        let found = map_photos(&views, &vec![0; views.len()], &[None], &config)
+            .map_err(|e| e.to_string())?;
+        print_camera(&found, args);
+        found.mapping
+    } else {
+        map_views(&views, &args.intrinsics, &config)
+    };
     let map_time = map_started.elapsed();
 
     let repeat = if args.repeat_check {
@@ -358,6 +388,26 @@ fn run(args: &mut Args) -> Result<(), String> {
     );
 
     Ok(())
+}
+
+/// The camera that was found, and how far it moves the pixels compared with the given one.
+fn print_camera(found: &PhotoMapping, args: &Args) {
+    let camera = &found.cameras[0];
+    let (k, d) = (&camera.intrinsics, &camera.distortion);
+    println!(
+        "camera: focal length {:.2} (calibrated: {:.1}, {:.1}), k1 {:.4}, k2 {:.4}, {} rounds, {}",
+        k.fx,
+        args.intrinsics.fx,
+        args.intrinsics.fy,
+        d.k1,
+        d.k2,
+        found.rounds,
+        if found.converged {
+            "stable"
+        } else {
+            "NOT stable"
+        }
+    );
 }
 
 /// Compare two reconstructions exactly (poses, points and observations).
@@ -466,6 +516,12 @@ fn print_config(
 ) {
     let pairs = match &config.pair_selection {
         PairSelection::Sequential { window } => format!("sequential, window {window}"),
+        PairSelection::Exhaustive => "every view with every other".to_string(),
+        PairSelection::Retrieval {
+            vocab_size,
+            neighbours,
+            ..
+        } => format!("{neighbours} most similar of {vocab_size} words"),
         PairSelection::SequentialWithRetrieval {
             window,
             vocab_size,
@@ -1386,7 +1442,7 @@ fn extract_view(filename: &str, args: &Args) -> Result<View, String> {
     } else {
         orb.detect_and_describe(&gray).1
     };
-    if let Some(lens) = &args.lens {
+    if let Some(lens) = args.lens.as_ref().filter(|_| !args.uncalibrated) {
         cv_calib3d::undistort_features(&mut descriptors, &args.intrinsics, lens)
             .map_err(|e| e.to_string())?;
     }
@@ -1450,6 +1506,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut repeat_check = false;
     let mut outcomes = false;
     let mut pairs = false;
+    let (mut uncalibrated, mut shuffle, mut exhaustive) = (false, false, false);
 
     let mut i = 0;
     while i < argv.len() {
@@ -1522,6 +1579,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--repeat-check" => repeat_check = true,
             "--outcomes" => outcomes = true,
             "--pairs" => pairs = true,
+            "--uncalibrated" => uncalibrated = true,
+            "--shuffle" => shuffle = true,
+            "--exhaustive" => exhaustive = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
         i += 1;
@@ -1542,8 +1602,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     if !(ratio > 0.0 && ratio <= 1.0) {
         return Err("--ratio must be in (0, 1]".to_string());
     }
-    if window == 0 {
-        return Err("--window must be at least 1".to_string());
+    if window == 0 && retrieval.is_none() {
+        return Err("--window must be at least 1 without --retrieval".to_string());
     }
     if !(h_ransac_threshold_px.is_finite() && h_ransac_threshold_px > 0.0) {
         return Err("--h-threshold must be positive".to_string());
@@ -1633,6 +1693,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         repeat_check,
         outcomes,
         pairs,
+        uncalibrated,
+        shuffle,
+        exhaustive,
     })
 }
 
