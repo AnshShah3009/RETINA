@@ -705,11 +705,14 @@ mod resample {
     /// The pixels and weights of a sample at `position`, edge replicated.
     #[cube]
     fn axis_taps(position: Position, n: u32, #[comptime] taps: usize) -> AxisTaps {
-        let left = position.left;
+        let mut left = position.left;
         let mut fraction = position.fraction;
-        // Two taps of the edge pixel mix to it only up to rounding.
+        // Two taps of the edge pixel mix to it only up to rounding. Left of the
+        // image the second one is the neighbour, as in the CPU backend: an
+        // infinite edge pixel times 0 would be NaN.
         if comptime!(taps == 2) {
             fraction = select(left < 0i32 || left >= n as i32 - 1i32, 0.0f32, fraction);
+            left = select(left < 0i32, 0i32, left);
         }
         let mut pixels = Array::<u32>::new(taps);
         #[unroll]
