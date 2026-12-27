@@ -266,14 +266,15 @@ fn build_map(
     })
 }
 
-/// Make a map from what `sfm.map_views` found, to locate more images in it.
+/// Make a map from what `sfm.map_views` found, or `sfm.map_photos` with photos of one camera,
+/// to locate more images in it.
 ///
 /// Args:
-///     reconstruction: one of the results of `sfm.map_views`.
-///     features: the features given to `sfm.map_views`.
-///     size: the size given to it.
-///     camera_matrix: the camera matrix given to it.
-///     dist_coeffs: the distortion given to it.
+///     reconstruction: one of the maps.
+///     features: the features it was made from.
+///     size: the size given with them.
+///     camera_matrix: the camera matrix given to `map_views` or found by `map_photos`.
+///     dist_coeffs: the distortion, likewise.
 ///     fisheye: the same as there.
 ///
 /// Returns:
