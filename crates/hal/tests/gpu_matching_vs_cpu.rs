@@ -278,7 +278,10 @@ fn semi_global_matching_checks_its_input() {
     assert!(matches!(result, Err(cv_hal::Error::NotSupported(_))));
 
     // Nothing to match: no pixels, no disparities, no column that sees them all.
-    assert_eq!(sgm(&ctx, &image(0, 5), &image(0, 5), &SGM).unwrap(), []);
+    assert_eq!(
+        sgm(&ctx, &image(0, 5), &image(0, 5), &SGM).unwrap(),
+        Vec::<f32>::new()
+    );
     for (min_disparity, max_disparity) in [(3, 2), (0, 30), (-30, 0), (i32::MIN, i32::MAX)] {
         let params = StereoSgmParams {
             min_disparity,
