@@ -10,6 +10,8 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
 In short: every area was compared with OpenCV 5, Open3D, SciPy or COLMAP, and more than
 250 defects were repaired ([docs/bug-log.md](docs/bug-log.md)). New are barcodes, rigs of several cameras,
 an inertial preintegration, panoramas, learned features through ONNX, training and

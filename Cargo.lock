@@ -1758,7 +1758,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "cv-3d"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -1784,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "cv-calib3d"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "cv-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-core",
  "cv-eval",
@@ -1816,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "cv-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "half",
@@ -1832,7 +1832,7 @@ dependencies = [
 
 [[package]]
 name = "cv-distributed"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "atomic-wait",
  "cv-hal",
@@ -1843,7 +1843,7 @@ dependencies = [
 
 [[package]]
 name = "cv-dnn"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-core",
  "cv-imgproc",
@@ -1858,7 +1858,7 @@ dependencies = [
 
 [[package]]
 name = "cv-eval"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-core",
  "nalgebra",
@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "cv-examples"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-3d",
  "cv-core",
@@ -1888,7 +1888,7 @@ dependencies = [
 
 [[package]]
 name = "cv-features"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -1907,7 +1907,7 @@ dependencies = [
 
 [[package]]
 name = "cv-geometry2d"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "geo",
  "i_overlay",
@@ -1916,7 +1916,7 @@ dependencies = [
 
 [[package]]
 name = "cv-hal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "approx",
  "bytemuck",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "cv-imgproc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "cv-core",
@@ -1966,7 +1966,7 @@ dependencies = [
 
 [[package]]
 name = "cv-io"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-3d",
  "cv-core",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "cv-localization"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-calib3d",
  "cv-core",
@@ -1994,7 +1994,7 @@ dependencies = [
 
 [[package]]
 name = "cv-math"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-core",
  "geo",
@@ -2007,7 +2007,7 @@ dependencies = [
 
 [[package]]
 name = "cv-objdetect"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "cv-calib3d",
@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "cv-optimize"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-core",
  "cv-hal",
@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "cv-photo"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-calib3d",
  "cv-core",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "cv-plot"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "png",
  "tempfile",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "cv-pointcloud"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-core",
  "cv-math",
@@ -2072,7 +2072,7 @@ dependencies = [
 
 [[package]]
 name = "cv-python"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-3d",
  "cv-calib3d",
@@ -2107,7 +2107,7 @@ dependencies = [
 
 [[package]]
 name = "cv-registration"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "cv-3d",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "cv-rendering"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-3d",
  "cv-core",
@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "cv-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "core_affinity",
@@ -2162,7 +2162,7 @@ dependencies = [
 
 [[package]]
 name = "cv-sfm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-calib3d",
  "cv-core",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "cv-signal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-math",
  "rustfft",
@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "cv-slam"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-calib3d",
  "cv-core",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "cv-video"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-core",
  "cv-hal",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "cv-videoio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cv-core",
  "ffmpeg-next",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "cv-viewer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "cv-core",
@@ -6315,7 +6315,7 @@ dependencies = [
 
 [[package]]
 name = "rust-cv-native"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "criterion",
