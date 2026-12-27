@@ -120,7 +120,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -171,33 +171,33 @@ tract-onnx = "0.23.9"
 rustfft = "6.4"
 
 # Internal Workspace Crates
-cv-core = { version = "0.2.0", path = "./crates/core" }
-cv-hal = { version = "0.2.0", path = "./crates/hal" }
-cv-imgproc = { version = "0.2.0", path = "./crates/imgproc" }
-cv-features = { version = "0.2.0", path = "./crates/features" }
-cv-video = { version = "0.2.0", path = "./crates/video" }
-cv-3d = { version = "0.2.0", path = "./crates/3d" }
-cv-calib3d = { version = "0.2.0", path = "./crates/calib3d" }
-cv-sfm = { version = "0.2.0", path = "./crates/sfm" }
-cv-slam = { version = "0.2.0", path = "./crates/slam" }
-cv-runtime = { version = "0.2.0", path = "./crates/runtime", features = ["tracing"] }
-cv-optimize = { version = "0.2.0", path = "./crates/optimize" }
-cv-videoio = { version = "0.2.0", path = "./crates/videoio" }
-cv-photo = { version = "0.2.0", path = "./crates/photo" }
-cv-io = { version = "0.2.0", path = "./crates/io" }
-cv-dnn = { version = "0.2.0", path = "./crates/dnn" }
-cv-rendering = { version = "0.2.0", path = "./crates/rendering" }
-cv-registration = { version = "0.2.0", path = "./crates/registration" }
-cv-plot = { version = "0.2.0", path = "./crates/plot" }
-cv-viewer = { version = "0.2.0", path = "./crates/viewer" }
-cv-math = { version = "0.2.0", path = "./crates/math" }
-cv-geometry2d = { version = "0.2.0", path = "./crates/geometry2d" }
-cv-signal = { version = "0.2.0", path = "./crates/signal_proc" }
-cv-pointcloud = { version = "0.2.0", path = "./crates/pointcloud" }
-cv-distributed = { version = "0.2.0", path = "./crates/distributed", features = ["tracing"] }
-cv-eval = { version = "0.2.0", path = "./crates/eval" }
-cv-localization = { version = "0.2.0", path = "./crates/localization" }
-cv-objdetect = { version = "0.2.0", path = "./crates/objdetect" }
+cv-core = { version = "0.3.0", path = "./crates/core" }
+cv-hal = { version = "0.3.0", path = "./crates/hal" }
+cv-imgproc = { version = "0.3.0", path = "./crates/imgproc" }
+cv-features = { version = "0.3.0", path = "./crates/features" }
+cv-video = { version = "0.3.0", path = "./crates/video" }
+cv-3d = { version = "0.3.0", path = "./crates/3d" }
+cv-calib3d = { version = "0.3.0", path = "./crates/calib3d" }
+cv-sfm = { version = "0.3.0", path = "./crates/sfm" }
+cv-slam = { version = "0.3.0", path = "./crates/slam" }
+cv-runtime = { version = "0.3.0", path = "./crates/runtime", features = ["tracing"] }
+cv-optimize = { version = "0.3.0", path = "./crates/optimize" }
+cv-videoio = { version = "0.3.0", path = "./crates/videoio" }
+cv-photo = { version = "0.3.0", path = "./crates/photo" }
+cv-io = { version = "0.3.0", path = "./crates/io" }
+cv-dnn = { version = "0.3.0", path = "./crates/dnn" }
+cv-rendering = { version = "0.3.0", path = "./crates/rendering" }
+cv-registration = { version = "0.3.0", path = "./crates/registration" }
+cv-plot = { version = "0.3.0", path = "./crates/plot" }
+cv-viewer = { version = "0.3.0", path = "./crates/viewer" }
+cv-math = { version = "0.3.0", path = "./crates/math" }
+cv-geometry2d = { version = "0.3.0", path = "./crates/geometry2d" }
+cv-signal = { version = "0.3.0", path = "./crates/signal_proc" }
+cv-pointcloud = { version = "0.3.0", path = "./crates/pointcloud" }
+cv-distributed = { version = "0.3.0", path = "./crates/distributed", features = ["tracing"] }
+cv-eval = { version = "0.3.0", path = "./crates/eval" }
+cv-localization = { version = "0.3.0", path = "./crates/localization" }
+cv-objdetect = { version = "0.3.0", path = "./crates/objdetect" }
 
 [profile.release]
 opt-level = 3
