@@ -104,7 +104,7 @@ here.
 
 | Where | What is missing or different | How you notice | Severity |
 |---|---|---|---|
-| `crates/sfm` (`map_photos`) | Finds the focal length, `k1` and `k2` of each camera. The principal point is not refined, neither are tangential distortion, `k3` and fisheye lenses; give these cameras calibrated. The views are mapped again with better cameras two to four times, COLMAP refines them while a single map grows. | A cropped photo gets a wrong principal point. Photos without calibration take two to three times as long. | Medium |
+| `crates/sfm` (`map_photos`) | Finds the focal length, `k1` and `k2` of each camera. The principal point is not refined, neither are tangential distortion, `k3` and fisheye lenses; give these cameras calibrated. The views are mapped again with better cameras two to four times, COLMAP refines them while a single map grows. | A cropped photo gets a wrong principal point. Photos without calibration take two to three times as long. COLMAP 4.2.1 needs a third of the time for matching and mapping (5.7 against 17.0 s for 45 images of fr3/office, 6.3 against 19.5 s for 40 of fr1/desk, four threads, all pairs). | Medium |
 | `crates/sfm` | Not found: dense multi-view stereo, global mapping, the COLMAP database, focal length from EXIF (it follows from the matches instead), alignment to GPS. | The result is a sparse model. Use another tool for a dense one. | Medium |
 | `crates/slam` | The tracker uses ORB features only and no IMU. IMU preintegration exists in `cv-optimize`, but it is not connected. | Tracking is lost more easily in fast motion, and the scale stays unknown with a single camera. | High |
 
