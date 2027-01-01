@@ -16,7 +16,9 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
   photos in any order, of several cameras, of which nobody has to know the focal length or
   the distortion. 45 shuffled images of the TUM sequence fr3/office gave a focal length of
   535.6 pixels (calibrated: 535.4 and 539.2), and cameras 0.9 cm from the truth, as with the
-  calibration.
+  calibration. COLMAP 4.2.1 places 42 of these images, 1.1 cm from the truth; of 40 images
+  of fr1/desk it places 37 (2.2 cm), `map_photos` all 40 (2.2 cm). COLMAP is three times
+  faster.
 - `PairSelection::Exhaustive` and `PairSelection::Retrieval` of the mapper compare all views
   with each other, or each with those that look most like it.
 - `IntrinsicsRefinement::FocalAndRadial`: `BundleProblem` refines the radial distortion
