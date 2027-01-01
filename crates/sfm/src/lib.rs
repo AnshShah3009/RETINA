@@ -32,8 +32,8 @@ pub mod mapper;
 pub mod triangulation;
 
 pub use mapper::{
-    MapperConfig, Mapping, MappingReport, PairSelection, Reconstruction, RegistrationFailure, View,
-    ViewOutcome, map_views,
+    CameraRefinement, MapperConfig, Mapping, MappingReport, PairSelection, PhotoConfig,
+    PhotoMapping, Reconstruction, RegistrationFailure, View, ViewOutcome, map_photos, map_views,
 };
 pub use triangulation::*;
 

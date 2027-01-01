@@ -10,7 +10,7 @@
 
 #![allow(dead_code)]
 
-use cv_core::{CameraIntrinsics, Pose};
+use cv_core::{CameraIntrinsics, Distortion, PinholeModel, Pose};
 use image::GrayImage;
 use nalgebra::{Matrix3, Vector3};
 use rayon::prelude::*;
@@ -100,6 +100,12 @@ impl<'a> Caster<'a> {
 
 /// Render `rects` from a world-to-camera pose. Rays that hit nothing are black.
 pub fn render(rects: &[Rect], pose_cw: &Pose, k: &CameraIntrinsics) -> GrayImage {
+    render_through(rects, pose_cw, &PinholeModel::new(*k, Distortion::none()))
+}
+
+/// Like [`render`], seen through a lens.
+pub fn render_through(rects: &[Rect], pose_cw: &Pose, camera: &PinholeModel) -> GrayImage {
+    let k = &camera.intrinsics;
     let (w, h) = (k.width as usize, k.height as usize);
     let caster = Caster::new(rects, pose_cw, k);
     let mut pixels = vec![0u8; w * h];
@@ -111,7 +117,12 @@ pub fn render(rects: &[Rect], pose_cw: &Pose, k: &CameraIntrinsics) -> GrayImage
                     // Pixel centres are at integer coordinates.
                     let px = x as f64 + (sx as f64 - 1.0) / 3.0;
                     let py = y as f64 + (sy as f64 - 1.0) / 3.0;
-                    sum += caster.cast(px, py).map_or(0.0, |(_, value)| value);
+                    let (x, y) = camera
+                        .distortion
+                        .remove_checked((px - k.cx) / k.fx, (py - k.cy) / k.fy)
+                        .expect("a lens without a fold");
+                    let hit = caster.cast(x * k.fx + k.cx, y * k.fy + k.cy);
+                    sum += hit.map_or(0.0, |(_, value)| value);
                 }
             }
             *pixel = (sum / 9.0 * 255.0).round() as u8;

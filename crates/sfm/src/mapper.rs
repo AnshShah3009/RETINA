@@ -1,10 +1,12 @@
 //! Incremental Structure-from-Motion.
 //!
-//! [`map_views`] turns an *ordered* list of [`View`]s (keypoints + descriptors +
+//! [`map_views`] turns a list of [`View`]s (keypoints + descriptors +
 //! image size) and one shared set of [`CameraIntrinsics`] into a
 //! [`Reconstruction`] — estimated camera poses and 3D points — **without ever
 //! using a ground-truth pose**. Every other SfM entry point in this crate takes
-//! poses as an input; this module is the piece that produces them.
+//! poses as an input; this module is the piece that produces them. [`map_photos`] does
+//! the same for photos of several cameras, and finds focal lengths and distortions that
+//! are not known.
 //!
 //! # Pipeline
 //!
@@ -13,6 +15,8 @@
 //!    [`PairSelection::SequentialWithRetrieval`] a bag-of-words widening adds,
 //!    for every view, its `neighbours` most similar views, which is how a real
 //!    system keeps non-adjacent (loop-closing) pairs in the covisibility graph.
+//!    Views in no order need [`PairSelection::Exhaustive`], or
+//!    [`PairSelection::Retrieval`] if there are too many for that.
 //!
 //! 2. **Pair verification.** Descriptors are matched (binary ones by Hamming
 //!    distance, SIFT by L2) with Lowe's ratio test and a mutual-consistency
@@ -126,13 +130,14 @@ use cv_features::matcher::{DescriptorKind, Matcher};
 use nalgebra::{Matrix3, Matrix3x4, Point2, Point3, Vector3};
 use rayon::prelude::*;
 
-use cv_optimize::bundle_adjustment::{BundleOptions, BundleProblem};
+use cv_optimize::bundle_adjustment::{BundleOptions, BundleProblem, IntrinsicsRefinement};
 use cv_optimize::robust_kernel::RobustKernel;
 
 mod loops;
 mod map_matching;
 mod partners;
 mod parts;
+mod photos;
 mod placement;
 mod revision;
 mod sides;
@@ -147,6 +152,7 @@ use partners::{
     agreeing, confidence, explained, limits, other_motions, partners_of, place_by_pairs,
 };
 use parts::join;
+pub use photos::{CameraRefinement, PhotoConfig, PhotoMapping, map_photos};
 use revision::revise_views;
 use sides::{add_unreached, is_refuted};
 
@@ -244,6 +250,19 @@ pub enum PairSelection {
         /// Number of visual words the vocabulary is trained with (at least 1).
         vocab_size: usize,
         /// Number of most similar views added per view (at least 1).
+        neighbours: usize,
+        /// Deterministic seed for the vocabulary's k-means++ initialization.
+        seed: u64,
+    },
+    /// Every view with every other. The time grows with the square of their number, so
+    /// this is for up to a few hundred views in any order.
+    Exhaustive,
+    /// Every view with those that look most like it, by visual words: for many views in
+    /// any order.
+    Retrieval {
+        /// Number of visual words the vocabulary is trained with (at least 1).
+        vocab_size: usize,
+        /// Number of most similar views each view is paired with (at least 1).
         neighbours: usize,
         /// Deterministic seed for the vocabulary's k-means++ initialization.
         seed: u64,
@@ -655,10 +674,24 @@ fn progress(args: std::fmt::Arguments<'_>) {
 /// Features beyond [`View::len`], and those with a position that is not finite or that no
 /// camera with these intrinsics can see, take no part.
 pub fn map_views(views: &[View], intrinsics: &CameraIntrinsics, config: &MapperConfig) -> Mapping {
+    map_matched_views(views, intrinsics, config, None)
+}
+
+/// The pairs of views to look at, in ascending order, with their [`descriptor_matches`].
+type Matches = Vec<((usize, usize), Vec<(usize, usize)>)>;
+
+/// [`map_views`], with the `matches` if they are known already.
+fn map_matched_views(
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+    config: &MapperConfig,
+    matches: Option<&Matches>,
+) -> Mapping {
     let Some((usable, number)) = without_unusable_features(views, intrinsics) else {
-        return map_usable_views(views, intrinsics, config);
+        return map_usable_views(views, intrinsics, config, matches);
     };
-    let mut mapping = map_usable_views(&usable, intrinsics, config);
+    let matches = matches.map(|matches| renumbered(matches, &number));
+    let mut mapping = map_usable_views(&usable, intrinsics, config, matches.as_ref());
     for map in std::iter::once(&mut mapping.reconstruction).chain(&mut mapping.others) {
         for (view, keypoint) in map.observations.iter_mut().flatten() {
             *keypoint = number[*view][*keypoint];
@@ -704,25 +737,45 @@ fn without_unusable_features(
     Some(views.iter().map(clean).unzip())
 }
 
+/// The matches of the features that are left, `number` tells for each which it was.
+fn renumbered(matches: &Matches, number: &[Vec<usize>]) -> Matches {
+    let new = |view: usize, old: usize| number[view].binary_search(&old).ok();
+    let left = |&((a, b), ref matches): &((usize, usize), Vec<(usize, usize)>)| {
+        let left = (matches.iter())
+            .filter_map(|&(i, j)| Some((new(a, i)?, new(b, j)?)))
+            .collect();
+        ((a, b), left)
+    };
+    matches.iter().map(left).collect()
+}
+
 /// [`map_views`] for views whose keypoints and descriptors are parallel and usable.
 fn map_usable_views(
     views: &[View],
     intrinsics: &CameraIntrinsics,
     config: &MapperConfig,
+    matches: Option<&Matches>,
 ) -> Mapping {
     let n = views.len();
     progress(format_args!("map_views: {n} views"));
 
     // ---- 1. Pair selection ----
-    let pairs = select_pairs(views, config);
+    let pairs: Vec<(usize, usize)> = match matches {
+        Some(matches) => matches.iter().map(|&(pair, _)| pair).collect(),
+        None => select_pairs(views, config),
+    };
     progress(format_args!("pair selection: {} pairs", pairs.len()));
 
     // ---- 2. Pairwise verification ----
     let done = std::sync::atomic::AtomicUsize::new(0);
     let outcomes: Vec<(usize, Option<VerifiedPair>)> = pairs
         .par_iter()
-        .map(|&(a, b)| {
-            let outcome = verify_pair(a, b, views, intrinsics, config);
+        .enumerate()
+        .map(|(i, &(a, b))| {
+            let outcome = match matches {
+                Some(matches) => verify_matches(a, b, &matches[i].1, views, intrinsics, config),
+                None => verify_pair(a, b, views, intrinsics, config),
+            };
             let done = 1 + done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if done.is_multiple_of(10) {
                 progress(format_args!("verify: {done}/{} pairs", pairs.len()));
@@ -1426,10 +1479,11 @@ fn select_pairs(views: &[View], config: &MapperConfig) -> Vec<(usize, usize)> {
     let mut pairs: Vec<(usize, usize)> = Vec::new();
 
     let window = match &config.pair_selection {
-        PairSelection::Sequential { window } => *window,
-        PairSelection::SequentialWithRetrieval { window, .. } => *window,
-    }
-    .max(1);
+        PairSelection::Sequential { window }
+        | PairSelection::SequentialWithRetrieval { window, .. } => (*window).max(1),
+        PairSelection::Exhaustive => n,
+        PairSelection::Retrieval { .. } => 0,
+    };
 
     for i in 0..n {
         for j in i + 1..(i + 1).saturating_add(window).min(n) {
@@ -1442,6 +1496,11 @@ fn select_pairs(views: &[View], config: &MapperConfig) -> Vec<(usize, usize)> {
         neighbours,
         seed,
         ..
+    }
+    | PairSelection::Retrieval {
+        vocab_size,
+        neighbours,
+        seed,
     } = &config.pair_selection
     {
         pairs.extend(retrieval_pairs(views, *vocab_size, *neighbours, *seed));
@@ -1570,6 +1629,18 @@ struct VerifiedPair {
 /// ratio test dropped. Only then does [`MapperConfig::min_pair_inliers`] apply.
 const MIN_FIRST_INLIERS: usize = 15;
 
+/// The features of two views that are most alike, and clearly more so than the next.
+fn descriptor_matches(a: &View, b: &View, config: &MapperConfig) -> Vec<(usize, usize)> {
+    Matcher::new(DescriptorKind::of(&a.descriptors).match_type())
+        .with_ratio_test(config.ratio)
+        .with_cross_check()
+        .match_descriptors(&a.descriptors, &b.descriptors)
+        .matches
+        .iter()
+        .filter_map(|m| Some((m.query_idx.try_into().ok()?, m.train_idx.try_into().ok()?)))
+        .collect()
+}
+
 /// Match, ratio-test, cross-check and RANSAC-verify one pair.
 ///
 /// Returns the number of descriptor matches (after the ratio test and
@@ -1581,17 +1652,25 @@ fn verify_pair(
     intrinsics: &CameraIntrinsics,
     config: &MapperConfig,
 ) -> (usize, Option<VerifiedPair>) {
-    let va = &views[a];
-    let vb = &views[b];
-    if va.is_empty() || vb.is_empty() {
+    if views[a].is_empty() || views[b].is_empty() {
         return (0, None);
     }
+    let matches = descriptor_matches(&views[a], &views[b], config);
+    verify_matches(a, b, &matches, views, intrinsics, config)
+}
 
-    let matcher = Matcher::new(DescriptorKind::of(&va.descriptors).match_type())
-        .with_ratio_test(config.ratio)
-        .with_cross_check();
-    let matches = matcher.match_descriptors(&va.descriptors, &vb.descriptors);
-    let match_count = matches.matches.len();
+/// [`verify_pair`] with the descriptor matches of the pair.
+fn verify_matches(
+    a: usize,
+    b: usize,
+    matches: &[(usize, usize)],
+    views: &[View],
+    intrinsics: &CameraIntrinsics,
+    config: &MapperConfig,
+) -> (usize, Option<VerifiedPair>) {
+    let va = &views[a];
+    let vb = &views[b];
+    let match_count = matches.len();
 
     let min_required = config.min_pair_matches.max(8);
     if match_count < min_required {
@@ -1603,10 +1682,7 @@ fn verify_pair(
     let mut indices: Vec<(usize, usize)> = Vec::with_capacity(match_count);
     let lim_a = va.len();
     let lim_b = vb.len();
-    for m in &matches.matches {
-        let (Ok(ai), Ok(bi)) = (usize::try_from(m.query_idx), usize::try_from(m.train_idx)) else {
-            continue;
-        };
+    for &(ai, bi) in matches {
         if ai >= lim_a || bi >= lim_b {
             continue;
         }

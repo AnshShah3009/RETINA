@@ -10,6 +10,23 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ## [Unreleased]
 
+### Added
+
+- `map_photos` in `cv-sfm`, `cv_native.sfm.map_photos` in Python: structure from motion with
+  photos in any order, of several cameras, of which nobody has to know the focal length or
+  the distortion. 45 shuffled images of the TUM sequence fr3/office gave a focal length of
+  535.6 pixels (calibrated: 535.4 and 539.2), and cameras 0.9 cm from the truth, as with the
+  calibration.
+- `PairSelection::Exhaustive` and `PairSelection::Retrieval` of the mapper compare all views
+  with each other, or each with those that look most like it.
+- `IntrinsicsRefinement::FocalAndRadial`: `BundleProblem` refines the radial distortion
+  (new field `radial`) along with the focal length, for each camera.
+
+### Changed
+
+- **Breaking**: `BundleProblem`, `PairSelection` and `IntrinsicsRefinement` have the new
+  field and variants above, which exhaustive matches and struct literals must name.
+
 ## [0.3.0] - 2026-12-27
 
 In short: every area was compared with OpenCV 5, Open3D, SciPy or COLMAP, and more than

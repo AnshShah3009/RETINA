@@ -141,3 +141,98 @@ def test_bad_arguments_are_named():
         sfm.map_views(views, SIZE, np.zeros((3, 3)))
     with pytest.raises(ValueError, match="dist_coeffs"):
         sfm.map_views(views, SIZE, CAMERA, np.zeros(3))
+
+
+def make_photos(cameras, n_views=10, seed=3):
+    """Photos around a scene, in no order: of each camera (focal, size, k1, k2) in turn."""
+    rng = np.random.default_rng(seed)
+    points = rng.uniform([-2, -1.5, -2], [2, 1.5, 2], (400, 3))
+    descriptors = rng.integers(0, 256, (400, 32), np.uint8)
+    photos, sizes, poses = [], [], []
+    for i in range(n_views):
+        focal, (width, height), k1, k2 = cameras[i % len(cameras)]
+        angle = 0.14 * (i * 3 % n_views) - 0.6
+        c, s = np.cos(angle), np.sin(angle)
+        pose = np.eye(4)
+        pose[:3, :3] = [[c, 0, s], [0, 1, 0], [-s, 0, c]]
+        pose[:3, 3] = [0.1 * np.sin(5 * angle), 0.2 * np.cos(3 * angle), 6]
+        p = points @ pose[:3, :3].T + pose[:3, 3]
+        x, y = p[:, 0] / p[:, 2], p[:, 1] / p[:, 2]
+        r2 = x * x + y * y
+        stretch = focal * (1 + k1 * r2 + k2 * r2 * r2)
+        xy = np.stack([stretch * x + (width - 1) / 2, stretch * y + (height - 1) / 2], axis=1)
+        photos.append((features.KeyPoints(xy), descriptors))
+        sizes.append((width, height))
+        poses.append(pose)
+    return photos, sizes, np.array(poses)
+
+
+PHONES = [(700.0, (640, 480), -0.2, 0.05), (1300.0, (1000, 750), 0.08, 0.0)]
+
+
+def test_photos_tell_their_cameras():
+    photos, sizes, truth = make_photos(PHONES)
+    found = sfm.map_photos(photos, sizes)
+    (world,) = found.maps
+    assert found.converged and "1 maps, 2 cameras" in repr(found)
+    assert found.camera_of.tolist() == [0, 1] * 5
+    assert world.views.tolist() == list(range(10))
+    assert aligned_error(centers(world.poses), centers(truth)) < 1e-3
+    assert found.camera_matrices.shape == (2, 3, 3) and found.dist_coeffs.shape == (2, 5)
+    for k, d, (focal, size, k1, k2) in zip(found.camera_matrices, found.dist_coeffs, PHONES):
+        np.testing.assert_allclose([k[0, 0], k[1, 1]], focal, rtol=1e-3)
+        np.testing.assert_array_equal(k[:2, 2], (np.array(size) - 1) / 2)
+        np.testing.assert_allclose(d, [k1, k2, 0, 0, 0], atol=2e-2)
+
+
+def test_known_cameras_stay_as_they_are():
+    photos, sizes, truth = make_photos(PHONES)
+    matrices = np.array(
+        [[[f, 0, (w - 1) / 2], [0, f, (h - 1) / 2], [0, 0, 1]] for f, (w, h), _, _ in PHONES]
+    )
+    lenses = np.array([[k1, k2] for *_, k1, k2 in PHONES])
+    found = sfm.map_photos(
+        photos, sizes, camera_matrices=matrices, dist_coeffs=lenses, refine="none", similar=4
+    )
+    np.testing.assert_array_equal(found.camera_matrices, matrices)
+    np.testing.assert_array_equal(found.dist_coeffs[:, :2], lenses)
+    assert len(found.maps[0].views) == 10
+    assert aligned_error(centers(found.maps[0].poses), centers(truth)) < 1e-3
+    # A focal length that is 20 % off is corrected.
+    wrong = matrices * [[1.2, 1, 1], [1, 1.2, 1], [1, 1, 1]]
+    found = sfm.map_photos(
+        photos, sizes, camera_matrices=wrong, dist_coeffs=lenses, refine="focal"
+    )
+    np.testing.assert_allclose(found.camera_matrices[:, 0, 0], [700, 1300], rtol=1e-3)
+    np.testing.assert_array_equal(found.dist_coeffs[:, :2], lenses)
+
+
+def test_no_photos_give_no_map():
+    found = sfm.map_photos([], (640, 480))
+    assert found.maps == [] and found.camera_matrices.shape == (0, 3, 3)
+    photos, sizes, _ = make_photos(PHONES, n_views=2)
+    found = sfm.map_photos(photos[:1], sizes[:1])
+    assert found.maps == [] and not found.converged
+
+
+def test_bad_photo_arguments_are_named():
+    photos, sizes, _ = make_photos(PHONES, n_views=2)
+    matrices = np.array([CAMERA, CAMERA])
+    for name, kwargs in [
+        ("sizes", {"sizes": sizes[:1]}),
+        ("sizes", {"sizes": (0, 480)}),
+        ("camera_of", {"camera_of": [0]}),
+        ("camera_of", {"camera_of": [0, 2**40]}),
+        ("refine", {"refine": "all"}),
+        ("similar", {"similar": 0}),
+        ("camera_matrices", {"refine": "none"}),
+        ("camera_matrices", {"camera_matrices": matrices[:1]}),
+        ("camera_matrices", {"camera_matrices": 0 * matrices}),
+        ("dist_coeffs", {"dist_coeffs": np.zeros((2, 2))}),
+        ("dist_coeffs", {"camera_matrices": matrices, "dist_coeffs": np.zeros((2, 3))}),
+        ("distortion", {"camera_matrices": matrices, "dist_coeffs": np.ones((2, 5))}),
+    ]:
+        with pytest.raises(ValueError, match=name):
+            sfm.map_photos(photos, **{"sizes": sizes, **kwargs})
+    with pytest.raises(TypeError, match="sizes"):
+        sfm.map_photos(photos, 640)

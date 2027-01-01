@@ -45,7 +45,8 @@ db.build();                       // BoW inverted index + LSH index
 For images with known poses, `Triangulation` makes the landmarks: it matches each view
 with its neighbours along their epipolar lines, joins the matches to tracks and
 triangulates them robustly. In Python this is `cv_native.localization.build_map`, and
-`map_from_reconstruction` takes the result of `cv_native.sfm.map_views`:
+`map_from_reconstruction` takes a map of `cv_native.sfm.map_views`, or of `map_photos` if one
+camera took the photos:
 
 ```python
 from cv_native import localization

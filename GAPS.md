@@ -104,9 +104,8 @@ here.
 
 | Where | What is missing or different | How you notice | Severity |
 |---|---|---|---|
-| `crates/sfm` (`map_views`) | All views share one `CameraIntrinsics`, which is not refined. Lens distortion must be removed from the features first. `cv-optimize` can refine intrinsics, but the mapper does not use it. | You need a calibrated camera. A wrong focal length bends the model. | High |
-| `crates/sfm` (`PairSelection`) | Pairs are chosen for ordered images, optionally with a search for similar views. There is no matching of all pairs. | Unordered photo collections may fall apart into several maps. | High |
-| `crates/sfm` | Not found: dense multi-view stereo, global mapping, the COLMAP database, focal length from EXIF, alignment to GPS. | The result is a sparse model. Use another tool for a dense one. | Medium |
+| `crates/sfm` (`map_photos`) | Finds the focal length, `k1` and `k2` of each camera. The principal point is not refined, neither are tangential distortion, `k3` and fisheye lenses; give these cameras calibrated. The views are mapped again with better cameras two to four times, COLMAP refines them while a single map grows. | A cropped photo gets a wrong principal point. Photos without calibration take two to three times as long. | Medium |
+| `crates/sfm` | Not found: dense multi-view stereo, global mapping, the COLMAP database, focal length from EXIF (it follows from the matches instead), alignment to GPS. | The result is a sparse model. Use another tool for a dense one. | Medium |
 | `crates/slam` | The tracker uses ORB features only and no IMU. IMU preintegration exists in `cv-optimize`, but it is not connected. | Tracking is lost more easily in fast motion, and the scale stays unknown with a single camera. | High |
 
 ## Compared with SciPy and Shapely
