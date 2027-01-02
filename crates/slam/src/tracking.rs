@@ -1,3 +1,4 @@
+use crate::inertial::Inertial;
 use crate::local_map::{Expected, Refined};
 use crate::loop_closure;
 use crate::mapping::MapExt;
@@ -12,7 +13,7 @@ use cv_features::{Descriptors, Orb, detect_and_compute_ctx};
 use cv_hal::compute::ComputeDevice;
 use cv_hal::cpu::CpuBackend;
 use cv_runtime::orchestrator::ResourceGroup;
-use nalgebra::{Matrix3x4, Point2, Point3, Similarity3, Vector3};
+use nalgebra::{Matrix3x4, Matrix6, Point2, Point3, Similarity3, Vector3};
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
@@ -113,6 +114,13 @@ const WIDE_SEARCH_RADIUS: f64 = 60.0;
 /// agree with it. On TUM fr1/desk a wider search then found over 10 % more points in one
 /// of 789 frames, and below it in 56 of 419.
 const SURE_AGREEMENT: f64 = 0.4;
+/// A camera with an IMU has moved if it is this part of the depth of the scene, or this many
+/// degrees, from the last keyframe.
+const MIN_MOVED_RATIO: f64 = 0.005;
+const MIN_MOVED_DEG: f64 = 1.0;
+/// A pose that an IMU predicted is taken as the coarse one if so many points agree with the
+/// pose refined from it, as a part of those that the last frame saw.
+const SURE_PREDICTION: f64 = 0.7;
 /// RANSAC samples for a coarse pose, and for a second attempt if that is not sure. When
 /// one match in ten is right, one sample in 1000 has three right ones.
 const COARSE_SAMPLES: usize = 100;
@@ -207,6 +215,8 @@ pub struct Tracker {
     /// A keyframe of the place where the camera is, by its index in the map: the newest one,
     /// unless the camera has come back to where it needs no new one.
     pub(crate) keyframe: usize,
+    /// See [`crate::Slam::set_imu`].
+    pub(crate) inertial: Option<Inertial>,
     /// Frames without a pose since the last one with.
     lost_frames: usize,
     /// The map points of the last tracked frame.
@@ -216,6 +226,8 @@ pub struct Tracker {
 /// Result of matching a frame against the map.
 struct MapTrack {
     pose: Pose,
+    /// See [`Refined::information`].
+    information: Matrix6<f64>,
     /// The part of the map the frame is in.
     part: usize,
     /// Map-point index of every PnP inlier.
@@ -264,6 +276,7 @@ impl Tracker {
             restart_after: None,
             lens: None,
             keyframe: 0,
+            inertial: None,
             lost_frames: 0,
             tracked_points: Vec::new(),
         }
@@ -299,6 +312,22 @@ impl Tracker {
     }
 
     fn track<S: Storage<u8> + cv_core::StorageFactory<u8> + 'static>(
+        &mut self,
+        image: &Tensor<u8, S>,
+        depth: Option<Depth>,
+        map: &mut WorldMap,
+    ) -> Result<(Pose, Vec<usize>), String> {
+        if let Some(inertial) = &mut self.inertial {
+            inertial.start_frame();
+        }
+        let tracked = self.track_frame(image, depth, map);
+        if let Some(inertial) = &mut self.inertial {
+            inertial.finish_frame(tracked.is_ok(), map);
+        }
+        tracked
+    }
+
+    fn track_frame<S: Storage<u8> + cv_core::StorageFactory<u8> + 'static>(
         &mut self,
         image: &Tensor<u8, S>,
         mut depth: Option<Depth>,
@@ -383,6 +412,7 @@ impl Tracker {
             // Its pose cannot be compared with that of this frame.
             self.current_frame = None;
         }
+        self.tell_inertial(&tracked, part, map);
         let mut unit_is_new = false;
         if depth.is_some() && !map.is_metric(tracked.part) {
             if let Some(metres) = metres_per_unit(&frame, &tracked, map) {
@@ -404,7 +434,8 @@ impl Tracker {
         };
 
         // The keyframe keeps the depth, which is how the map remembers its unit.
-        let known = same_view(&tracked, map, depth.is_none()).filter(|_| !unit_is_new);
+        let known = same_view(&tracked, map, depth.is_none())
+            .filter(|_| !unit_is_new && !self.is_time_for_keyframe(&tracked, map));
         self.keyframe = known.unwrap_or(map.keyframes.len());
         if known.is_none() {
             match depth {
@@ -428,16 +459,17 @@ impl Tracker {
                 Some(_) => self.local_ba_window,
                 None => MONO_LOCAL_BA_FACTOR * self.local_ba_window,
             };
-            if ba_window > 0
-                && local_ba::local_bundle_adjust(
-                    &self.intrinsics,
-                    map,
-                    ba_window,
-                    1,
-                    LOCAL_BA_ITERATIONS,
-                )
-                .is_some()
-            {
+            let newest = map.keyframes.len() - 1;
+            if let Some(inertial) = &mut self.inertial {
+                inertial.add_to(map, newest, false);
+            }
+            if ba_window > 0 && self.adjust(map, ba_window) {
+                if let Some(motion) = self.initialize_inertial(map, ba_window) {
+                    self.move_frames(&motion);
+                }
+                if let Some(inertial) = &mut self.inertial {
+                    inertial.adjusted(map, newest);
+                }
                 // The new keyframe is this frame: report its adjusted pose.
                 if let Some(kf) = map.keyframes.last() {
                     let kf = kf.read().unwrap_or_else(|e| e.into_inner());
@@ -505,16 +537,76 @@ impl Tracker {
         }
     }
 
-    /// Constant-velocity prediction of the next frame's pose, while tracking.
+    /// Adjust the newest keyframes, with what the IMU measured between them.
+    fn adjust(&self, map: &mut WorldMap, window: usize) -> bool {
+        let rig = self.inertial.as_ref().map(|inertial| &inertial.rig);
+        let k = &self.intrinsics;
+        local_ba::adjust(k, map, window, 1, LOCAL_BA_ITERATIONS, rig).is_some()
+    }
+
+    /// Find scale, gravity and speeds if it is time for that, and adjust the newest keyframes
+    /// with them. Returns how the world has moved.
+    ///
+    /// Adjusting all of them took up to 10 s for 110 keyframes of TUM-VI, and gained nothing:
+    /// 0.5 and 0.9 cm of error in two recordings either way.
+    fn initialize_inertial(
+        &mut self,
+        map: &mut WorldMap,
+        window: usize,
+    ) -> Option<Similarity3<f64>> {
+        let motion = self.inertial.as_mut()?.initialize(map)?;
+        self.adjust(map, window);
+        Some(motion)
+    }
+
+    /// Let the filter know what the image told.
+    fn tell_inertial(&mut self, tracked: &MapTrack, part: usize, map: &WorldMap) {
+        let Some(inertial) = &mut self.inertial else {
+            return;
+        };
+        if tracked.part != part {
+            let around = local_map::keyframes_that_see(map, &tracked.map_indices, 1);
+            let around = around.first().copied().unwrap_or(0);
+            inertial.moved_to(map, around, &tracked.pose);
+            return;
+        }
+        let newest = map.keyframes.len().checked_sub(1);
+        let distance = newest.and_then(|i| local_map::keyframe_median_depth(map, i));
+        inertial.measured(&tracked.pose, &tracked.information, distance.unwrap_or(1.0));
+    }
+
+    /// Whether the last keyframe is so long ago that the IMU needs another one. A camera
+    /// that stands still does not.
+    fn is_time_for_keyframe(&self, tracked: &MapTrack, map: &WorldMap) -> bool {
+        let Some(newest) = map.keyframes.len().checked_sub(1) else {
+            return false;
+        };
+        let moved = || {
+            local_map::distance_to_keyframe(map, newest, &tracked.pose).is_none_or(|d| {
+                d.baseline_ratio > MIN_MOVED_RATIO || d.rotation_deg > MIN_MOVED_DEG
+            })
+        };
+        let wants = |inertial: &Inertial| inertial.wants_keyframe(map, newest);
+        self.inertial.as_ref().is_some_and(wants) && moved()
+    }
+
+    /// Where the next frame should be: what the IMU says, as long as it can be trusted, or
+    /// else, while tracking, a motion at constant speed.
     fn predicted_pose(&self) -> Option<Pose> {
+        if let Some(expected) = self.inertial.as_ref().and_then(Inertial::expected) {
+            return Some(*expected.pose());
+        }
         if self.state != TrackingState::Tracking {
             return None;
         }
         let last = self.current_frame.as_ref()?.pose;
-        Some(match &self.velocity {
+        let steady = match &self.velocity {
             Some(v) => v.compose(&last),
             None => last,
-        })
+        };
+        let inertial = self.inertial.as_ref();
+        let turned = inertial.and_then(|inertial| inertial.turned(&last, &steady));
+        Some(turned.unwrap_or(steady))
     }
 
     /// How far the camera can be from [`Self::predicted_pose`]. Not without depth: there it
@@ -525,6 +617,9 @@ impl Tracker {
         map: &WorldMap,
         predicted: &Pose,
     ) -> Option<Expected> {
+        if let Some(expected) = self.inertial.as_ref().and_then(Inertial::expected) {
+            return Some(expected);
+        }
         let velocity = self.velocity.filter(|_| !frame.depths.is_empty())?;
         let last = self.current_frame.as_ref()?.pose;
         let newest = map.keyframes.len().checked_sub(1);
@@ -532,11 +627,11 @@ impl Tracker {
         let way = SURPRISING_WAY * depth.unwrap_or(1.0);
         let step = predicted.inverse().translation - last.inverse().translation;
         let turn = velocity.rotation.angle();
-        Some(Expected {
-            pose: *predicted,
-            sigma_place: way.hypot(SURPRISING_CHANGE * step.norm()),
-            sigma_turn: SURPRISING_TURN.hypot(SURPRISING_CHANGE * turn),
-        })
+        Some(Expected::with_sigmas(
+            *predicted,
+            SURPRISING_TURN.hypot(SURPRISING_CHANGE * turn),
+            way.hypot(SURPRISING_CHANGE * step.norm()),
+        ))
     }
 
     /// The points to match a frame against, or `None` for the whole map.
@@ -576,6 +671,9 @@ impl Tracker {
         }
         if let Some(v) = &mut self.velocity {
             v.translation *= motion.scaling();
+        }
+        if let Some(inertial) = &mut self.inertial {
+            inertial.moved_by(motion);
         }
     }
 
@@ -633,7 +731,13 @@ impl Tracker {
             }
         };
         let Fit {
-            refined: Refined { pose, inliers, .. },
+            refined:
+                Refined {
+                    pose,
+                    inliers,
+                    information,
+                    ..
+                },
             pairs,
         } = fit;
         let (mut map_indices, mut query_indices) = (Vec::new(), Vec::new());
@@ -653,6 +757,7 @@ impl Tracker {
         }
         Ok(MapTrack {
             pose,
+            information,
             part,
             map_indices,
             query_indices,
@@ -685,12 +790,22 @@ impl Tracker {
             &|| self.coarse_by_projection(frame, map, local, predicted, WIDE_SEARCH_RADIUS),
             &|| self.coarse_by_last_points(frame),
         ];
+        let expected = self.expected_pose(frame, map, predicted);
+        // What an IMU measured is always worth something, a guess is not.
+        let measured = self.inertial.as_ref().and_then(Inertial::expected);
+        if measured.is_some() {
+            // And it is mostly so close that no search is needed.
+            let fit = self.fit(frame, map, part, local, predicted, measured.as_ref());
+            let known = self.tracked_points.len().max(2 * MIN_TRACKED_INLIERS) as f64;
+            if fit.count() as f64 >= SURE_PREDICTION * known {
+                return Some(fit);
+            }
+        }
         let first = searches[0]();
         if let Some(coarse) = first.as_ref().filter(|c| c.agreement >= SURE_AGREEMENT) {
-            let fit = self.fit(frame, map, part, local, &coarse.pose, None);
+            let fit = self.fit(frame, map, part, local, &coarse.pose, measured.as_ref());
             return Some(fit).filter(|fit| fit.count() >= MIN_TRACKED_INLIERS);
         }
-        let expected = self.expected_pose(frame, map, predicted);
         let fit = |pose: &Pose| self.fit(frame, map, part, local, pose, expected.as_ref());
         let with_fit = |coarse: Option<Coarse>| coarse.map(|c| fit(&c.pose));
         let (as_before, ((first, second), third)) = rayon::join(
@@ -745,6 +860,7 @@ impl Tracker {
         } else {
             Refined {
                 pose: *coarse,
+                information: Matrix6::zeros(),
                 inliers: vec![false; pairs.len()],
                 score: 0.0,
             }
@@ -896,6 +1012,7 @@ impl Tracker {
         frame.pose = self.start_pose(map);
         let empty = MapTrack {
             pose: frame.pose,
+            information: Matrix6::zeros(),
             part: next_part(map),
             map_indices: Vec::new(),
             query_indices: Vec::new(),
@@ -912,6 +1029,10 @@ impl Tracker {
             ));
         }
         let created = add_keyframe(&frame, &empty, candidates, map);
+        if let Some(inertial) = &mut self.inertial {
+            inertial.start_part();
+            inertial.add_to(map, map.keyframes.len() - 1, false);
+        }
         self.state = TrackingState::Tracking;
         self.init_reference = None;
         // The last one is in another part of the map, if there is one.
@@ -920,6 +1041,14 @@ impl Tracker {
         self.remember_points(map, &created);
         self.push_frame(frame);
         Ok((pose, created))
+    }
+
+    /// Keep a frame to start a map from.
+    fn hold_reference(&mut self, frame: TrackingFrame<CpuStorage<u8>>) {
+        self.init_reference = Some(frame);
+        if let Some(inertial) = &mut self.inertial {
+            inertial.hold_reference();
+        }
     }
 
     /// Monocular two-view initialisation.
@@ -932,7 +1061,7 @@ impl Tracker {
         let start = self.start_pose(map);
         let Some(mut reference) = self.init_reference.take() else {
             let n = frame.descriptors.len();
-            self.init_reference = Some(frame);
+            self.hold_reference(frame);
             self.state = TrackingState::Initializing;
             return Err(format!(
                 "Monocular initialisation: no pose yet. This frame ({n} features) is held \
@@ -948,6 +1077,11 @@ impl Tracker {
                 frame.pose = init.pose.compose(&start);
                 let second = map.keyframes.len() + 1;
                 let mut created = insert_two_view_map(&reference, &frame, &init, map);
+                if let Some(inertial) = &mut self.inertial {
+                    inertial.start_part();
+                    inertial.add_to(map, second - 1, true);
+                    inertial.add_to(map, second, false);
+                }
                 // The init matched features by descriptor alone; with both
                 // poses known, an epipolar-guided search finds more.
                 created.extend(local_map::triangulate_new_points(&self.intrinsics, map, 1));
@@ -975,7 +1109,7 @@ impl Tracker {
             Err(InitFailure { reason, replace }) => {
                 self.state = TrackingState::Initializing;
                 let kept = if replace {
-                    self.init_reference = Some(frame);
+                    self.hold_reference(frame);
                     "this frame replaces the reference"
                 } else {
                     self.init_reference = Some(reference);
@@ -1772,6 +1906,7 @@ fn insert_two_view_map(
 ) -> Vec<usize> {
     let none = MapTrack {
         pose: reference.pose,
+        information: Matrix6::zeros(),
         part: next_part(map),
         map_indices: Vec::new(),
         query_indices: Vec::new(),
@@ -1800,6 +1935,7 @@ fn insert_two_view_map(
     // Current keyframe observes the same points.
     let tracked = MapTrack {
         pose: frame.pose,
+        information: Matrix6::zeros(),
         part: none.part,
         map_indices: created.clone(),
         query_indices,
@@ -2131,6 +2267,7 @@ mod two_view_map_tests {
             }
             let tracked = MapTrack {
                 pose: Pose::identity(),
+                information: Matrix6::zeros(),
                 part: 0,
                 map_indices: (0..n).collect(),
                 query_indices: (0..n).collect(),

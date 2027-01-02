@@ -17,7 +17,7 @@ python -c "import cv_native; print(cv_native.__version__)"
 | `objdetect` | ArUco and AprilTag markers, ChArUco boards, QR codes, barcodes |
 | `calib` | chessboards, camera and fisheye calibration, undistortion, PnP, camera rigs, hand-eye calibration, homography, epipolar geometry, triangulation |
 | `stereo` | calibration and rectification of two cameras, disparity maps, points from disparities |
-| `slam` | RGB-D, stereo and monocular SLAM |
+| `slam` | RGB-D, stereo and monocular SLAM, also with an IMU |
 | `sfm` | structure from motion: cameras and points from the features of a series of images, or of photos in any order from cameras that nobody calibrated |
 | `localization` | the pose of a new image in a map of images |
 | `optimize` | factor graphs, iSAM2, IMU preintegration, Nelder-Mead, conjugate gradients |

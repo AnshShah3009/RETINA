@@ -12,6 +12,17 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 
 ### Added
 
+- SLAM with an IMU: `Slam::set_imu`, `Slam::feed_imu` and `Slam::inertial_state`, in Python
+  `set_imu`, `feed_imu` and `inertial_state`. The map of a single camera gets the metre as its
+  unit after two to four seconds of motion, and the pose is known for up to two seconds without
+  a view. On three recordings of EuRoC and two of TUM-VI the trajectory is 0.7 to 2.6 cm from
+  the truth, with a scale error of 0.2 to 1.2 %; the images alone give 4.1 to 7.7 cm with the
+  scale fitted to the truth. Design and measurements:
+  [docs/superpowers/specs/2027-01-02-slam-imu-design.md](docs/superpowers/specs/2027-01-02-slam-imu-design.md).
+- `ImuConstraint` and `ImuState` in `cv-optimize`: error and derivatives of two states with an
+  IMU between them, for solvers of one's own. `PreintegratedImu::followed_by` joins two
+  measurements, `with_noise` gives one another noise (also in Python).
+- Example `euroc_slam` of `cv-slam`: scores recordings of EuRoC and TUM-VI.
 - `map_photos` in `cv-sfm`, `cv_native.sfm.map_photos` in Python: structure from motion with
   photos in any order, of several cameras, of which nobody has to know the focal length or
   the distortion. 45 shuffled images of the TUM sequence fr3/office gave a focal length of

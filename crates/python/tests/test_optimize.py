@@ -282,6 +282,7 @@ def test_preintegrated_motion_and_its_bias():
     np.testing.assert_allclose(covariance[2, 2], 1e-6 * 0.4, rtol=1e-6)
     np.testing.assert_allclose(np.diag(covariance)[12:], 4e-6 * 0.4, rtol=1e-9)
     assert np.linalg.eigvalsh(covariance).min() > 0
+    np.testing.assert_allclose(other.with_noise(noise).covariance, covariance, rtol=1e-9, atol=1e-20)
 
 
 def test_flight_from_camera_poses_and_an_imu():

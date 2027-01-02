@@ -19,7 +19,7 @@ fn read_bias(name: &str, bias: Option<&Bound<'_, PyAny>>) -> PyResult<ImuBias> {
     Ok(ImuBias::new(vector(&v[..3]), vector(&v[3..])))
 }
 
-fn bias_to_py<'py>(py: Python<'py>, bias: &ImuBias) -> Bound<'py, PyArray1<f64>> {
+pub fn bias_to_py<'py>(py: Python<'py>, bias: &ImuBias) -> Bound<'py, PyArray1<f64>> {
     array1(py, bias.to_variable().to_vector().as_slice().to_vec())
 }
 
@@ -36,7 +36,7 @@ fn vector(v: &[f64]) -> Vector3<f64> {
     Vector3::from_column_slice(v)
 }
 
-fn vector_to_py<'py>(py: Python<'py>, v: &Vector3<f64>) -> Bound<'py, PyArray1<f64>> {
+pub fn vector_to_py<'py>(py: Python<'py>, v: &Vector3<f64>) -> Bound<'py, PyArray1<f64>> {
     array1(py, v.as_slice().to_vec())
 }
 
@@ -88,7 +88,7 @@ impl ImuNoise {
 }
 
 impl ImuNoise {
-    fn inner(&self) -> imu::ImuNoise {
+    pub fn inner(&self) -> imu::ImuNoise {
         imu::ImuNoise {
             gyro: self.gyro,
             accel: self.accel,
@@ -162,6 +162,19 @@ impl PreintegratedImu {
         Ok(Self { inner })
     }
 
+    /// The same samples with another noise, for example a larger one where errors count that
+    /// are not noise, like a wrong scale factor of the sensor.
+    ///
+    /// Args:
+    ///     noise: an ImuNoise.
+    fn with_noise(&self, py: Python<'_>, noise: PyRef<'_, ImuNoise>) -> PyResult<Self> {
+        let noise = noise.inner();
+        let inner = run(py, "PreintegratedImu.with_noise", || {
+            Ok(self.inner.with_noise(noise)?)
+        })?;
+        Ok(Self { inner })
+    }
+
     /// Pose and velocity at the end for those at the start.
     ///
     /// Args:
@@ -195,6 +208,31 @@ impl PreintegratedImu {
             vector_to_py(py, &velocity),
         ))
     }
+}
+
+/// An IMU log from `(N,)` times and two `(N, 3)` arrays.
+pub fn read_log(
+    times: &Bound<'_, PyAny>,
+    gyro: &Bound<'_, PyAny>,
+    accel: &Bound<'_, PyAny>,
+) -> PyResult<Vec<ImuReading>> {
+    let times = finite("times", times, "(N,)")?;
+    let gyro = finite("gyro", gyro, "(N, 3)")?;
+    let accel = finite("accel", accel, "(N, 3)")?;
+    same_length("gyro", gyro.len() / 3, times.len())?;
+    same_length("accel", accel.len() / 3, times.len())?;
+    if times.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(value_error("times", "expected rising times"));
+    }
+    Ok(times
+        .iter()
+        .zip(gyro.as_chunks::<3>().0.iter().zip(accel.as_chunks::<3>().0))
+        .map(|(&time, (&gyro, &accel))| ImuReading {
+            time,
+            gyro: gyro.into(),
+            accel: accel.into(),
+        })
+        .collect())
 }
 
 /// Integrate an IMU log between keyframes.
@@ -233,29 +271,13 @@ fn preintegrate_imu(
     noise: Option<PyRef<'_, ImuNoise>>,
     bias: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Vec<PreintegratedImu>> {
-    let times = finite("times", times, "(N,)")?;
-    let gyro = finite("gyro", gyro, "(N, 3)")?;
-    let accel = finite("accel", accel, "(N, 3)")?;
-    same_length("gyro", gyro.len() / 3, times.len())?;
-    same_length("accel", accel.len() / 3, times.len())?;
-    if times.windows(2).any(|w| w[0] >= w[1]) {
-        return Err(value_error("times", "expected rising times"));
-    }
+    let readings = read_log(times, gyro, accel)?;
     let keyframes = finite("keyframes", keyframes, "(K,)")?;
     if keyframes.len() < 2 || keyframes.windows(2).any(|w| w[0] >= w[1]) {
         return Err(value_error("keyframes", "expected at least 2 rising times"));
     }
     let noise = noise.map(|n| n.inner()).unwrap_or_default();
     let bias = read_bias("bias", bias)?;
-    let readings: Vec<ImuReading> = times
-        .iter()
-        .zip(gyro.as_chunks::<3>().0.iter().zip(accel.as_chunks::<3>().0))
-        .map(|(&time, (&gyro, &accel))| ImuReading {
-            time,
-            gyro: gyro.into(),
-            accel: accel.into(),
-        })
-        .collect();
     run(py, "preintegrate_imu", || {
         keyframes
             .windows(2)
