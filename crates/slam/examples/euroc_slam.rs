@@ -6,7 +6,8 @@
 //!     /data/euroc/V1_01_easy [more sequences] [options]
 //! ```
 //!
-//! A sequence is the folder that holds `mav0`. One line per sequence:
+//! A sequence is the folder that holds `mav0`, and for TUM-VI also the calibration in `dso`.
+//! One line per sequence:
 //!
 //! * **tracked**: images that got a pose, of all images. If the map ended up in parts that
 //!   could not be joined, the scores are those of the largest;
@@ -21,7 +22,7 @@
 
 use cv_core::{CameraIntrinsics, FisheyeDistortion, Pose};
 use cv_eval::{Alignment, Trajectory};
-use cv_io::datasets::{euroc, tum};
+use cv_io::datasets::{euroc, kalibr, tum};
 use cv_optimize::imu::{ImuNoise, ImuReading};
 use cv_runtime::orchestrator::{GroupPolicy, ResourceGroup};
 use cv_slam::{ImuRig, Lens, Slam};
@@ -33,6 +34,7 @@ const USAGE: &str = "\
 USAGE: euroc_slam <sequence folder>... [options]
 
     --no-imu             use the images alone
+    --camera <n>         0 (default) or 1
     --features <n>       ORB features per image (default: the tracker's own)
     --frames <n>         stop after n images
     --skip <n>           leave out the first n images
@@ -46,6 +48,7 @@ USAGE: euroc_slam <sequence folder>... [options]
 
 struct Options {
     imu: bool,
+    camera: usize,
     features: Option<usize>,
     frames: usize,
     skip: usize,
@@ -60,6 +63,7 @@ struct Options {
 fn main() {
     let mut options = Options {
         imu: true,
+        camera: 0,
         features: None,
         frames: usize::MAX,
         skip: 0,
@@ -80,6 +84,7 @@ fn main() {
         };
         match arg.as_str() {
             "--no-imu" => options.imu = false,
+            "--camera" => options.camera = number(),
             "--features" => options.features = Some(number()),
             "--frames" => options.frames = number(),
             "--skip" => options.skip = number(),
@@ -122,10 +127,19 @@ struct Sensors {
     noise: ImuNoise,
 }
 
-fn sensors(mav: &Path) -> Result<Sensors, String> {
+fn sensors(dir: &Path, camera: usize) -> Result<Sensors, String> {
     let text = |e: cv_core::Error| e.to_string();
-    let camera = euroc::read_camera_sensor(mav.join("cam0/sensor.yaml")).map_err(text)?;
-    let imu = euroc::read_imu_sensor(mav.join("imu0/sensor.yaml")).map_err(text)?;
+    let (chain, mav) = (dir.join("dso/camchain.yaml"), dir.join("mav0"));
+    let (camera, imu) = if chain.exists() {
+        let cameras = kalibr::read_camera_chain(chain).map_err(text)?;
+        let camera = cameras.into_iter().nth(camera).ok_or("no such camera")?;
+        let imu = kalibr::read_imu_config(dir.join("dso/imu_config.yaml"));
+        (camera.sensor, imu.map_err(text)?)
+    } else {
+        let camera = euroc::read_camera_sensor(mav.join(format!("cam{camera}/sensor.yaml")));
+        let imu = euroc::read_imu_sensor(mav.join("imu0/sensor.yaml"));
+        (camera.map_err(text)?, imu.map_err(text)?)
+    };
     let fisheye = camera.fisheye().map(|l: FisheyeDistortion| Lens::from(l));
     Ok(Sensors {
         k: camera.intrinsics.ok_or("the camera is not a pinhole")?,
@@ -154,12 +168,13 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mav = dir.join("mav0");
+    let images_at = mav.join(format!("cam{}", options.camera));
     let Sensors {
         k,
         lens,
         body_from_camera,
         mut noise,
-    } = sensors(&mav)?;
+    } = sensors(dir, options.camera)?;
     let factor = options.noise as f64 / 100.0;
     for sigma in [
         &mut noise.gyro,
@@ -175,7 +190,7 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
         .find(|path| path.exists())
         .ok_or("there is no ground truth")?;
     let truth = euroc::read_trajectory(truth).map_err(|e| text(&e))?;
-    let images = euroc::read_image_index(mav.join("cam0/data.csv")).map_err(|e| text(&e))?;
+    let images = euroc::read_image_index(images_at.join("data.csv")).map_err(|e| text(&e))?;
     // Nanoseconds since 1970 have more digits than a number has.
     let start = images.first().ok_or("there are no images")?.timestamp_ns;
     let log: Vec<ImuReading> = euroc::read_imu(mav.join("imu0/data.csv"))
@@ -193,7 +208,7 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
         .step_by(options.every)
         .take(options.frames)
         .map(|i| {
-            let path = mav.join("cam0/data").join(&i.filename);
+            let path = images_at.join("data").join(&i.filename);
             (seconds(i.timestamp_ns - start), path)
         })
         .collect();
