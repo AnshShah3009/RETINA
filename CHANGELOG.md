@@ -40,6 +40,14 @@ also get a row in [docs/bug-log.md](docs/bug-log.md).
 - **Breaking**: `BundleProblem`, `PairSelection` and `IntrinsicsRefinement` have the new
   field and variants above, which exhaustive matches and struct literals must name.
 
+### Fixed
+
+- Opening the GPU no longer opens OpenGL beside Vulkan, Metal or DirectX 12. With NVIDIA's driver
+  on Linux a program sometimes hung there for ever, and opening the GPU now takes 0.26 instead
+  of 0.36 s. OpenGL is still used where nothing else has a GPU. `GpuContext::enumerate_adapters`
+  therefore lists each GPU once; an index for `DeviceSelector::Index` that counted the
+  repetitions may have to change.
+
 ## [0.3.0] - 2026-12-27
 
 In short: every area was compared with OpenCV 5, Open3D, SciPy or COLMAP, and more than

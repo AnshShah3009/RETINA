@@ -23,6 +23,7 @@ test, and the "found by" column says which.
 
 | Defect | Found by | Fix |
 | --- | ---: | --- |
+| Opening the GPU also opened OpenGL, which was not used then; NVIDIA's driver 620.85 sometimes never came back from closing it, and 1 to 9 tests of a whole run hung | stacks of hanging tests, 1 of 4 rounds of 588 tests | OpenGL is asked for only if Vulkan, Metal and DirectX 12 have no GPU; no hang in 12 rounds. Stalls of 11 s inside the driver remain, in 1 of 300 starts |
 | A compute dispatch ran in one piece however long it took, so on an integrated GPU a brute-force k-NN blocked the compositor for seconds and the amdgpu driver reset the GPU, ending the desktop session | kernel log (`ring gfx timeout`, victim `gnome-shell`) while timing kernels on a Radeon 890M | `GpuContext::run_kernel` splits every dispatch by measured time (4 ms per submission on GPUs with shared memory, 10 ms on others) and is the only launch path, which `tests/gpu_pacing.rs` checks |
 | One workgroup of a brute-force kernel visited every target: 90 to 170 ms at 1M points on an RTX 5070 Ti, which no split between workgroups can shorten | timing single workgroups | k-NN, ICP search, descriptor matching, ray casting, vertex normals and brute-force normals visit 16384 targets per pass and keep their state in the output |
 | `mesh_gpu::compute_bounds` reduced all vertices in a single invocation | search for kernels that cannot be split | uses the parallel point cloud bounds kernel |
