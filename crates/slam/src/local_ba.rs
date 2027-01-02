@@ -456,6 +456,72 @@ fn linearise(problem: &Problem, poses: &[Pose], pts: &[Vector3<f64>]) -> Linear 
     Linear { cameras, points }
 }
 
+/// Solve `s x = rhs` for a symmetric `s`, of which only the lower triangle counts. The
+/// unknowns from `cameras` on are the speeds and biases, 9 for each keyframe and in their
+/// order. They are tied to their neighbours only, so they are eliminated first, one keyframe
+/// after the other.
+fn solve(mut s: DMatrix<f64>, mut rhs: DVector<f64>, cameras: usize) -> Option<DVector<f64>> {
+    type Matrix9 = SMatrix<f64, 9, 9>;
+    let n = s.nrows();
+    // For each: the inverse of its block, and what follows from the one before.
+    let mut inverses: Vec<Matrix9> = Vec::with_capacity((n - cameras) / 9);
+    let mut steps: Vec<Matrix9> = Vec::with_capacity((n - cameras) / 9);
+    for at in (cameras..n).step_by(9) {
+        let mut step = Matrix9::zeros();
+        if let Some(inverse) = inverses.last() {
+            let before = at - 9;
+            step = s.fixed_view::<9, 9>(at, before) * inverse;
+            let (mut upper, mut lower) = s.rows_range_pair_mut(before..at, at..at + 9);
+            lower.columns_mut(0, cameras).gemm(
+                -1.0,
+                &step,
+                &upper.columns_mut(0, cameras),
+                1.0,
+            );
+            let change = step * s.fixed_view::<9, 9>(at, before).transpose();
+            let mut block = s.fixed_view_mut::<9, 9>(at, at);
+            block -= change;
+            let change = step * rhs.fixed_rows::<9>(before);
+            let mut rows = rhs.fixed_rows_mut::<9>(at);
+            rows -= change;
+        }
+        let inverse = s.fixed_view::<9, 9>(at, at).into_owned().cholesky()?.inverse();
+        inverses.push(inverse);
+        steps.push(step);
+    }
+    let mut reduced = s.view((0, 0), (cameras, cameras)).into_owned();
+    let mut right = rhs.rows(0, cameras).into_owned();
+    // All at once: one large product is several times as fast as many small ones.
+    let rows = s.view((cameras, 0), (n - cameras, cameras)).into_owned();
+    let mut weighted = rows.clone();
+    for (k, inverse) in inverses.iter().enumerate() {
+        let product = inverse * rows.fixed_rows::<9>(9 * k);
+        weighted.fixed_rows_mut::<9>(9 * k).copy_from(&product);
+    }
+    reduced.gemm(-1.0, &rows.transpose(), &weighted, 1.0);
+    right.gemv_tr(-1.0, &weighted, &rhs.rows(cameras, n - cameras), 1.0);
+    reduced.fill_upper_triangle_with_lower_triangle();
+    let x = match reduced.clone().cholesky() {
+        Some(c) => c.solve(&right),
+        None => reduced.lu().solve(&right)?,
+    };
+    let mut out = DVector::zeros(n);
+    out.rows_mut(0, cameras).copy_from(&x);
+    // Backwards: each from its own equation and the one after it.
+    let mut after = SVector::<f64, 9>::zeros();
+    for k in (0..inverses.len()).rev() {
+        let at = cameras + 9 * k;
+        let free = rhs.fixed_rows::<9>(at) - s.view((at, 0), (9, cameras)) * &x;
+        let mut own = inverses[k] * free;
+        if let Some(step) = steps.get(k + 1) {
+            own -= step.transpose() * after;
+        }
+        out.fixed_rows_mut::<9>(at).copy_from(&own);
+        after = own;
+    }
+    Some(out)
+}
+
 /// The links that lead to the keyframes `local`, where the states at both ends are known.
 fn known_links(rig: &ImuRig, map: &WorldMap, local: &[usize]) -> Vec<Link> {
     local
@@ -489,7 +555,7 @@ struct InertialPart<'a> {
     states: Vec<ImuState>,
     /// The state at the first end of each link, by its place in `keyframes`. The other end
     /// is the next one.
-    links: Vec<(usize, Link)>,
+    links: Vec<(usize, ImuConstraint<'a>)>,
     /// States that no link leads to, held by what was known of them.
     free: Vec<usize>,
     unknowns: usize,
@@ -508,7 +574,7 @@ impl<'a> InertialPart<'a> {
     fn new(
         rig: &'a ImuRig,
         map: &WorldMap,
-        links: Vec<Link>,
+        links: &'a [Link],
         slots: &HashMap<u64, usize>,
         cam_param: &[Option<usize>],
         first_local: usize,
@@ -543,7 +609,8 @@ impl<'a> InertialPart<'a> {
                 part.unknowns += if moves { 9 } else { 0 };
                 part.states.push(inertial::state_of(rig, map, i)?);
             }
-            part.links.push((part.keyframes.len() - 2, link));
+            let constraint = ImuConstraint::new(&link.imu, part.gravity).ok()?;
+            part.links.push((part.keyframes.len() - 2, constraint));
         }
         Some(part)
     }
@@ -557,10 +624,6 @@ impl<'a> InertialPart<'a> {
             pose: self.rig.body(&poses[self.keyframes[i].cam]),
             ..states[i]
         }
-    }
-
-    fn constraint<'b>(&self, link: &'b Link) -> Option<ImuConstraint<'b>> {
-        ImuConstraint::new(&link.imu, self.gravity).ok()
     }
 
     /// Velocity and biases of a free state against what was known, in standard deviations.
@@ -579,10 +642,9 @@ impl<'a> InertialPart<'a> {
     }
 
     fn cost(&self, poses: &[Pose], states: &[ImuState]) -> f64 {
-        let of_link = |(i, link): &(usize, Link)| {
+        let of_link = |(i, constraint): &(usize, ImuConstraint)| {
             let ends = [*i, i + 1].map(|i| self.state(i, poses, states));
-            let error = self.constraint(link).map(|c| c.error(&ends[0], &ends[1]));
-            let r = error.map_or(0.0, |e| e.norm());
+            let r = constraint.error(&ends[0], &ends[1]).norm();
             if r <= HUBER_IMU {
                 r * r
             } else {
@@ -605,10 +667,7 @@ impl<'a> InertialPart<'a> {
         poses: &[Pose],
         states: &[ImuState],
     ) {
-        for (i, link) in &self.links {
-            let Some(constraint) = self.constraint(link) else {
-                continue;
-            };
+        for (i, constraint) in &self.links {
             let ends = [*i, i + 1].map(|i| self.state(i, poses, states));
             let linear = constraint.linearize(&ends[0], &ends[1]);
             let weight = (HUBER_IMU / linear.error.norm()).min(1.0);
@@ -850,7 +909,7 @@ pub(crate) fn adjust(
     let problem = Problem::new(k, &obs, &depths, pts.len(), &cam_param);
     let inertial = match rig {
         Some(rig) if !links.is_empty() => {
-            InertialPart::new(rig, map, links, &kf_slot, &cam_param, first_local)
+            InertialPart::new(rig, map, &links, &kf_slot, &cam_param, first_local)
         }
         _ => None,
     };
@@ -926,12 +985,7 @@ pub(crate) fn adjust(
             s.view_mut((6 * ca, 0), row.shape()).copy_from(row);
             rhs.fixed_rows_mut::<6>(6 * ca).copy_from(r);
         }
-        s.fill_upper_triangle_with_lower_triangle();
-        let Some(dc) = s
-            .clone()
-            .cholesky()
-            .map(|c| c.solve(&rhs))
-            .or_else(|| s.lu().solve(&rhs))
+        let Some(dc) = solve(s, rhs, 6 * n_opt)
         else {
             lambda *= 10.0;
             continue;
@@ -1112,6 +1166,32 @@ pub(crate) fn adjust(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eliminating_the_chain_gives_the_same_solution() {
+        for (cameras, links) in [(18, 4), (12, 0), (0, 3)] {
+            let n = cameras + 9 * links;
+            let mut state = 1u32;
+            let mut random = || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                f64::from(state) / f64::from(u32::MAX) - 0.5
+            };
+            let mut s = DMatrix::from_fn(n, n, |_, _| random());
+            s = &s + s.transpose() + DMatrix::identity(n, n) * 40.0;
+            for i in cameras..n {
+                for j in cameras..n {
+                    if (i - cameras) / 9 > (j - cameras) / 9 + 1 {
+                        (s[(i, j)], s[(j, i)]) = (0.0, 0.0);
+                    }
+                }
+            }
+            let rhs = DVector::from_fn(n, |_, _| random());
+            let whole = s.clone().cholesky().unwrap().solve(&rhs);
+            let parts = solve(s, rhs, cameras).unwrap();
+            assert!((whole - parts).norm() < 1e-12);
+        }
+    }
+
     use crate::mapping::MapExt;
     use crate::types::{KeyFrame, MapPoint};
     use cv_core::{Descriptor, Descriptors, KeyPoint, KeyPoints};

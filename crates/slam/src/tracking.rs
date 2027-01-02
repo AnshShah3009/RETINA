@@ -118,6 +118,9 @@ const SURE_AGREEMENT: f64 = 0.4;
 /// degrees, from the last keyframe.
 const MIN_MOVED_RATIO: f64 = 0.005;
 const MIN_MOVED_DEG: f64 = 1.0;
+/// A pose that an IMU predicted is taken as the coarse one if so many points agree with the
+/// pose refined from it, as a part of those that the last frame saw.
+const SURE_PREDICTION: f64 = 0.7;
 /// RANSAC samples for a coarse pose, and for a second attempt if that is not sure. When
 /// one match in ten is right, one sample in 1000 has three right ones.
 const COARSE_SAMPLES: usize = 100;
@@ -541,15 +544,18 @@ impl Tracker {
         local_ba::adjust(k, map, window, 1, LOCAL_BA_ITERATIONS, rig).is_some()
     }
 
-    /// Find scale, gravity and speeds if it is time for that, and adjust all keyframes
+    /// Find scale, gravity and speeds if it is time for that, and adjust the newest keyframes
     /// with them. Returns how the world has moved.
+    ///
+    /// Adjusting all of them took up to 10 s for 110 keyframes of TUM-VI, and gained nothing:
+    /// 0.5 and 0.9 cm of error in two recordings either way.
     fn initialize_inertial(
         &mut self,
         map: &mut WorldMap,
         window: usize,
     ) -> Option<Similarity3<f64>> {
-        let (motion, keyframes) = self.inertial.as_mut()?.initialize(map)?;
-        self.adjust(map, window.max(keyframes));
+        let motion = self.inertial.as_mut()?.initialize(map)?;
+        self.adjust(map, window);
         Some(motion)
     }
 
@@ -784,11 +790,19 @@ impl Tracker {
             &|| self.coarse_by_projection(frame, map, local, predicted, WIDE_SEARCH_RADIUS),
             &|| self.coarse_by_last_points(frame),
         ];
-        let first = searches[0]();
         let expected = self.expected_pose(frame, map, predicted);
+        // What an IMU measured is always worth something, a guess is not.
+        let measured = self.inertial.as_ref().and_then(Inertial::expected);
+        if measured.is_some() {
+            // And it is mostly so close that no search is needed.
+            let fit = self.fit(frame, map, part, local, predicted, measured.as_ref());
+            let known = self.tracked_points.len().max(2 * MIN_TRACKED_INLIERS) as f64;
+            if fit.count() as f64 >= SURE_PREDICTION * known {
+                return Some(fit);
+            }
+        }
+        let first = searches[0]();
         if let Some(coarse) = first.as_ref().filter(|c| c.agreement >= SURE_AGREEMENT) {
-            // What an IMU measured is always worth something, a guess is not.
-            let measured = self.inertial.as_ref().and_then(Inertial::expected);
             let fit = self.fit(frame, map, part, local, &coarse.pose, measured.as_ref());
             return Some(fit).filter(|fit| fit.count() >= MIN_TRACKED_INLIERS);
         }
