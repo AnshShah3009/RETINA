@@ -308,3 +308,19 @@ fn one_sample_has_a_usable_covariance() {
         covariance[(0, 0)]
     );
 }
+
+/// Another noise changes the covariance and nothing else.
+#[test]
+fn another_noise_is_as_if_it_had_been_there_from_the_start() {
+    let mut noise = ImuNoise::default();
+    let (readings, _) = log(5.0, 200.0, some_bias(), &noise, None);
+    let between = |noise| PreintegratedImu::between(noise, some_bias(), &readings, 0.3, 1.1);
+    let imu = between(noise).unwrap();
+    (noise.gyro, noise.accel_walk) = (10.0 * noise.gyro, 3.0 * noise.accel_walk);
+    let changed = imu.with_noise(noise).unwrap();
+    assert_eq!(changed.covariance(), between(noise).unwrap().covariance());
+    assert_ne!(changed.covariance(), imu.covariance());
+    assert_eq!(changed.delta().position, imu.delta().position);
+    noise.accel = 0.0;
+    assert!(imu.with_noise(noise).is_err());
+}

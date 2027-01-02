@@ -162,6 +162,19 @@ impl PreintegratedImu {
         Ok(Self { inner })
     }
 
+    /// The same samples with another noise, for example a larger one where errors count that
+    /// are not noise, like a wrong scale factor of the sensor.
+    ///
+    /// Args:
+    ///     noise: an ImuNoise.
+    fn with_noise(&self, py: Python<'_>, noise: PyRef<'_, ImuNoise>) -> PyResult<Self> {
+        let noise = noise.inner();
+        let inner = run(py, "PreintegratedImu.with_noise", || {
+            Ok(self.inner.with_noise(noise)?)
+        })?;
+        Ok(Self { inner })
+    }
+
     /// Pose and velocity at the end for those at the start.
     ///
     /// Args:

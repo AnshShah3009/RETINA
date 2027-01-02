@@ -56,7 +56,16 @@ const MAX_SCALE_SIGMA: f64 = 0.05;
 const POSITION_SIGMA: f64 = 0.002;
 /// Seconds of motion after which everything is estimated again. Without that the scale of
 /// TUM-VI room3 was 4.6 % off after 35 s, and 0.6 % with it.
-const AGAIN_AFTER: [f64; 5] = [5.0, 7.0, 10.0, 15.0, 20.0];
+const AGAIN_AFTER: [f64; 9] = [5.0, 7.0, 10.0, 15.0, 20.0, 30.0, 40.0, 60.0, 80.0];
+/// That ends once the scale is known this well, as a relative standard deviation. In fast
+/// motion it is after 15 s. The slow flight of EuRoC V1_01 takes 60 s; after 20 s its scale was
+/// 4 to 5 % off.
+const SURE_SCALE_SIGMA: f64 = 0.007;
+/// The estimate takes the IMU as this many times noisier than it is. Errors of a real one that
+/// are not noise, like a wrong scale factor, count more when seconds are added up. With the
+/// noise alone the estimates on EuRoC and TUM-VI were wrong by 9 of their standard deviations,
+/// and with this by 2.5; the early ones were also nearer to the truth.
+const START_NOISE: f64 = 10.0;
 /// Error of a pose from the images that its features do not know of: radians, and metres
 /// per metre of distance to the scene.
 const POSE_FLOOR_TURN: f64 = 5e-4;
@@ -626,9 +635,19 @@ impl Inertial {
             // Once is enough, whatever comes out.
             self.repeated += 1;
         }
+        let noise = ImuNoise {
+            gyro: START_NOISE * self.rig.noise.gyro,
+            accel: START_NOISE * self.rig.noise.accel,
+            ..self.rig.noise
+        };
+        let noisier = imu.iter().map(|imu| imu.with_noise(noise));
+        let imu: Vec<_> = noisier.collect::<Result<_, _>>().ok()?;
         let found = initialize_imu(&cameras, &imu, &config).ok()?;
         if found.scale_sigma > MAX_SCALE_SIGMA {
             return None;
+        }
+        if known && found.scale_sigma < SURE_SCALE_SIGMA {
+            self.repeated = AGAIN_AFTER.len();
         }
         let motion = loop_closure::change_unit(map, part, found.scale);
         let mut velocity = found.velocities[0];

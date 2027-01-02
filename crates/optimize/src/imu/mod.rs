@@ -394,6 +394,21 @@ impl PreintegratedImu {
         out
     }
 
+    /// The same samples with another noise, for example a larger one where errors that are not
+    /// noise count: a scale factor of the sensor, or axes that are not quite at right angles.
+    ///
+    /// # Errors
+    /// If a number of `noise` is not positive.
+    pub fn with_noise(&self, noise: ImuNoise) -> Result<Self> {
+        noise.validate()?;
+        let mut out = Self::empty(noise, self.bias);
+        out.samples.reserve(self.samples.len());
+        for &sample in &self.samples {
+            out.add(sample);
+        }
+        Ok(out)
+    }
+
     /// This measurement and then `next`, which begins where this one ends, as one. The bias
     /// is that of this one.
     ///
