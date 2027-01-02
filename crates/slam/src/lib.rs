@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub(crate) mod depth_refine;
+pub(crate) mod inertial;
 pub mod local_ba;
 pub(crate) mod local_map;
 pub mod loop_closure;
@@ -13,12 +14,14 @@ pub use cv_video::kalman;
 pub use cv_video::kalman::{
     DynamicKalmanFilter, ExtendedKalmanFilter, KalmanFilter, KalmanFilterState,
 };
+pub use inertial::{ImuRig, InertialState};
 pub use loop_closure::{LoopCloser, LoopClosure};
 pub use stereo::StereoRig;
 pub use types::{KeyFrame, Lens, MapPoint, WorldMap};
 
 use crate::tracking::Tracker;
 use cv_core::{CameraIntrinsics, Pose, Tensor, storage::CpuStorage};
+use cv_optimize::imu::ImuReading;
 use std::sync::{Arc, RwLock, RwLockReadGuard, Weak};
 
 /// Frames without a pose after which [`Slam`] starts another part of the map: a third
@@ -117,6 +120,66 @@ impl Slam {
             loops_in_background: true,
             frames: Vec::new(),
         }
+    }
+
+    /// Use an IMU that is fixed to the camera, from the next frame on. Before each frame,
+    /// [`Slam::feed_imu`] takes what it measured.
+    ///
+    /// It predicts where the camera goes, so a fast turn or a moment without a view is
+    /// survived more often. After two seconds or more of motion with changing speed the map of
+    /// a single camera gets the metre as its unit of length: then the poses so far move, see
+    /// [`Slam::trajectory`], and [`Slam::inertial_state`] is no longer `None`.
+    ///
+    /// ```
+    /// use cv_core::{CameraIntrinsics, Pose};
+    /// use cv_optimize::imu::{ImuNoise, ImuReading};
+    /// use cv_runtime::orchestrator::{GroupPolicy, ResourceGroup};
+    /// use cv_slam::{ImuRig, Slam};
+    ///
+    /// let group = ResourceGroup::new("slam", cv_hal::DeviceId(0), 1, None, GroupPolicy::default())?;
+    /// let intrinsics = CameraIntrinsics::new(300.0, 300.0, 160.0, 120.0, 320, 240);
+    /// let mut slam = Slam::new(group.into(), intrinsics);
+    /// // From a calibration, and from the data sheet.
+    /// slam.set_imu(ImuRig::new(Pose::identity(), ImuNoise::default()));
+    ///
+    /// let frames: Vec<(f64, image::GrayImage, Vec<ImuReading>)> = Vec::new(); // from the sensors
+    /// for (time, image, readings) in &frames {
+    ///     slam.feed_imu(readings, *time)?;
+    ///     if slam.process_image(image).is_ok() {
+    ///         if let Some(state) = slam.inertial_state() {
+    ///             println!("{:.2} m/s", state.velocity.norm());
+    ///         }
+    ///     }
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn set_imu(&mut self, rig: ImuRig) {
+        self.tracker.inertial = Some(inertial::Inertial::new(rig));
+    }
+
+    /// What the IMU measured up to the next frame, which is taken at `time` in seconds, on
+    /// the same clock.
+    ///
+    /// The readings have to go on from those before, and reach to `time`; the last one may
+    /// be later. Some may be given twice. A frame for which this is not called interrupts the
+    /// chain of measurements, and the speeds are found anew after it.
+    ///
+    /// # Errors
+    /// Without [`Slam::set_imu`], if the readings are not finite or not in order of time, or
+    /// if `time` is not later than that of the last frame.
+    pub fn feed_imu(&mut self, readings: &[ImuReading], time: f64) -> Result<(), String> {
+        let inertial = self.tracker.inertial.as_mut();
+        inertial
+            .ok_or("call Slam::set_imu before feed_imu")?
+            .feed(readings, time)
+    }
+
+    /// Pose, speed, biases and gravity at the last frame, in metres and seconds. `None` until
+    /// there was enough motion to find them.
+    ///
+    /// For up to two seconds without a pose from the images, this goes on with the IMU alone.
+    pub fn inertial_state(&self) -> Option<InertialState> {
+        self.tracker.inertial.as_ref()?.state()
     }
 
     /// Where every frame so far was, in order, with all that has been learned

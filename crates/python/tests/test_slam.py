@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from cv_native import runtime, slam
+from cv_native import optimize, runtime, slam
 
 CAMERA = np.array([[400.0, 0, 160], [0, 400, 120], [0, 0, 1]])
 
@@ -133,6 +133,81 @@ def test_the_first_frame_without_depth_has_no_pose():
     tracker = slam.Slam((320, 240), CAMERA)
     with pytest.raises(RuntimeError, match="no pose yet"):
         tracker.process_frame(render(np.zeros(3), 0)[0])
+
+
+def test_an_imu_gives_a_single_camera_the_metre():
+    """The camera swings before the wall; y points down, and the IMU is turned about z."""
+    mount = np.array([[0.0, -1, 0, 0.04], [1, 0, 0, -0.02], [0, 0, 1, 0.01], [0, 0, 0, 1]])
+    bias = np.array([0.01, -0.02, 0.015, 0.05, -0.03, 0.04])
+
+    def center(t):
+        return np.stack(
+            [0.35 * np.sin(1.9 * t), 0.2 * np.sin(2.6 * t), 0.3 * np.sin(1.4 * t)], axis=-1
+        )
+
+    def angle(t):
+        return 0.1 * np.sin(1.7 * t)
+
+    times = np.arange(901) / 200
+    c, s = np.cos(angle(times)), np.sin(angle(times))
+    zero, one = np.zeros_like(c), np.ones_like(c)
+    world_from_camera = np.stack([c, zero, s, zero, one, zero, -s, zero, c], axis=-1)
+    world_from_body = world_from_camera.reshape(-1, 3, 3) @ mount[:3, :3].T
+    step = 1e-3
+
+    def body(t):
+        c, s = np.cos(angle(t)), np.sin(angle(t))
+        arm = -mount[:3, :3].T @ mount[:3, 3]  # the IMU seen from the camera
+        return center(t) + np.stack(
+            [c * arm[0] + s * arm[2], 0 * t + arm[1], -s * arm[0] + c * arm[2]], axis=-1
+        )
+
+    accel = (body(times + step) - 2 * body(times) + body(times - step)) / step**2
+    accel -= [0, 9.81, 0]
+    rate = (angle(times + step) - angle(times - step)) / (2 * step)
+    gyro = np.stack([zero, rate, zero], axis=-1) @ mount[:3, :3].T + bias[:3]
+    accel = np.einsum("nji,nj->ni", world_from_body, accel) + bias[3:]
+
+    tracker = slam.Slam((320, 240), CAMERA)
+    tracker.set_imu(mount, optimize.ImuNoise())
+    for i in range(90):
+        t = i / 20
+        log = slice(max(0, 10 * (i - 1)), 10 * i + 1)
+        tracker.feed_imu(times[log], gyro[log], accel[log], t)
+        try:
+            tracker.process_frame(render(center(t), angle(t))[0])
+        except RuntimeError:
+            assert i < 20
+    state = tracker.inertial_state
+    assert state.time == t and state.pose.shape == (4, 4) and state.velocity.shape == (3,)
+    poses, _ = tracker.trajectory()
+    known = np.flatnonzero(~np.isnan(poses[:, 0, 0]))
+    way = np.linalg.inv(poses[known])[:, :3, 3]
+    truth = center(known / 20)
+    spread = np.linalg.norm(way - way.mean(0)) / np.linalg.norm(truth - truth.mean(0))
+    assert abs(spread - 1) < 0.03
+    assert abs(np.linalg.norm(state.gravity) - 9.81) < 0.01
+    # Down, seen from the camera.
+    assert (state.pose[:3, :3] @ state.gravity)[1] > 9.8
+    np.testing.assert_allclose(state.bias[:3], bias[:3], atol=3e-3)
+
+
+def test_an_imu_needs_its_place_and_time():
+    tracker = slam.Slam((320, 240), CAMERA)
+    log = np.arange(3) / 100, np.zeros((3, 3)), np.zeros((3, 3))
+    with pytest.raises(RuntimeError, match="set_imu"):
+        tracker.feed_imu(*log, 0.02)
+    with pytest.raises(ValueError, match="^gravity"):
+        tracker.set_imu(gravity=0)
+    with pytest.raises(ValueError, match="^body_from_camera"):
+        tracker.set_imu(np.ones((4, 4)))
+    tracker.set_imu()
+    with pytest.raises(ValueError, match="^times"):
+        tracker.feed_imu(log[0][::-1].copy(), *log[1:], 0.02)
+    tracker.feed_imu(*log, 0.02)
+    with pytest.raises(RuntimeError, match="must increase"):
+        tracker.feed_imu(*log, 0.01)
+    assert tracker.inertial_state is None
 
 
 def test_bad_input():

@@ -191,7 +191,7 @@ This comparison is therefore area by area, not a verdict on either project.
 | **Ordered view graph** | WEAKER | WS: `crates/sfm/src/mapper.rs` (`PairSelection`) | REF: `pipelines/slam/src/ordered_view_graph.rs` | **How reduced:** in visloc-rs this is a generator of image pairs for a sequence: neighbours in time, fixed larger steps, similar images, and pairs that follow from other pairs, each marked with its source. The workspace has the neighbours and the similar images only, and does not mark them. |
 | Loop gating / geometric consistency matrix (PCM) | WEAKER | WS: `crates/slam/src/loop_closure.rs` (`verify`), `crates/sfm/src/mapper/loops.rs` (`same_drift`) | REF: `pipelines/slam/src/pcm.rs`; `pipelines/slam/src/loop_gating.rs`; cross-session `consistent_session_bridges` (see `crates/vision/src/place_recognition/mod.rs:9-10`) | **How reduced:** SLAM asks for enough inliers, spread over the image, and for the same result in both directions. The mapper corrects drift only if a neighbouring view finds the same drift, and undoes a correction that costs observations. Loops are not checked against each other in a consistency matrix. |
 | Sim(3) submap / multi-session map merge | WEAKER | WS: `crates/slam/src/types.rs` (`WorldMap`), `crates/slam/src/loop_closure.rs` (`LoopCloser`), `crates/sfm/src/mapper/parts.rs` (`join`) | REF: `pipelines/slam/src/map_atlas.rs:2462` lines, `local_submap.rs`, `submap_alignment.rs`, `submap_overlap.rs`, `submap_partition.rs` | **How reduced:** after a loss, the tracker starts a new part of the map, and a loop joins the parts. The mapper joins maps that share views. Both work within one run: a SLAM map cannot be saved, loaded or merged with that of another session. |
-| Online SLAM driver (push frame → track → map → loop) | WEAKER | WS: `crates/slam/src/lib.rs` (`Slam`, `process_image`, `process_image_with_depth`, `process_stereo_images`, `trajectory`, `finish`), `crates/slam/src/tracking.rs` (`Tracker`) | REF: `pipelines/slam/src/online_slam.rs:7707` lines, `OnlineSlam` `:2775`, `process_frame` `:3010`, `scan_appearance_loops` `:2941`, `reset_sequence_state` `:5620`; **134** tests in `pipelines/slam/tests/online_slam.rs` | **How reduced:** it takes images, RGB-D and stereo, adjusts locally, closes loops in the background and starts again after a loss. It takes no IMU data and has no handling of sessions. cv-slam has 9,415 lines in `src` and 117 tests; the reference's driver alone has 7,707 lines and 134 tests. |
+| Online SLAM driver (push frame → track → map → loop) | WEAKER | WS: `crates/slam/src/lib.rs` (`Slam`, `process_image`, `process_image_with_depth`, `process_stereo_images`, `trajectory`, `finish`), `crates/slam/src/tracking.rs` (`Tracker`) | REF: `pipelines/slam/src/online_slam.rs:7707` lines, `OnlineSlam` `:2775`, `process_frame` `:3010`, `scan_appearance_loops` `:2941`, `reset_sequence_state` `:5620`; **134** tests in `pipelines/slam/tests/online_slam.rs` | **How reduced:** it takes images, RGB-D and stereo, adjusts locally, closes loops in the background and starts again after a loss. It takes IMU data, but has no handling of sessions. cv-slam has 9,415 lines in `src` and 117 tests; the reference's driver alone has 7,707 lines and 134 tests. |
 | Feature VO | PRESENT and comparable | WS: `crates/slam/src/tracking.rs` (`Tracker`), `crates/slam/src/local_map.rs` | REF: `pipelines/tracking/src/tracker.rs:2595` lines, `pipelines/tracking/src/trajectory.rs:2715` lines; `crates/vision/src/stereo_vo.rs:2004` `StereoVoFrontend` | Measured on TUM RGB-D, see [performance.md](performance.md#slam-on-tum-rgb-d). The two projects have not been run on the same data. |
 | Calibration-time triangulation / global SfM | WEAKER | WS: `crates/sfm/src/mapper.rs` (`map_views`), `crates/sfm/examples/tum_sfm.rs`; 103 tests in `crates/sfm` | REF: `pipelines/slam/src/incremental_sfm.rs:18506` lines, `global_sfm.rs:5831` lines, `hierarchical_sfm.rs:2799` lines | **How reduced:** there is one incremental mapper, and all images share one camera. There is no global and no hierarchical SfM. A comparison with COLMAP on the same images is in [localization.md](localization.md#mapping-results). |
 
@@ -213,8 +213,8 @@ This comparison is therefore area by area, not a verdict on either project.
 | IMU factor (whitened, 9-DOF) | PRESENT and comparable | WS: `crates/optimize/src/imu/factor.rs` (`ImuFactor` with 9 residuals, `CombinedImuFactor` with 15); `crates/optimize/tests/imu_trajectory.rs` (8) | REF: `pipelines/basalt/src/imu/factors.rs:58` `WhitenedImuFactor`, `:95` `whitened_preintegration_factor`, `:1548` `sqrt_information`, `:154` `ImuFactorError` | The factors work in the batch solver and in iSAM2. |
 | IMU bias random-walk factor | PRESENT and comparable | WS: `crates/optimize/src/imu/factor.rs` (`bias_walk_factor`) | REF: `pipelines/basalt/src/imu/factors.rs:73` `BiasRandomWalkNoise`, `:88` `WhitenedBiasWalkFactor`, `:1394` `whitened_bias_random_walk_factor` | |
 | IMU bias initialisation / scale-gyro | PRESENT and comparable | WS: `crates/optimize/src/imu/init.rs` (`initialize_imu`) | REF: `pipelines/basalt/src/initialization.rs`; `pipelines/slam/src/vi_initializer.rs` | Finds the gyroscope bias, gravity, the velocities and the scale from given camera poses. |
-| VI frontend (visual + inertial, Basalt port) | ABSENT | WS: no visual-inertial tracker in `crates/`. The IMU parts of `crates/optimize/src/imu/mod.rs` have no user in `crates/slam` | REF: `pipelines/basalt/src/vio/aom.rs:21486` lines, `window.rs:14564`, `estimator.rs:7228`; `pipelines/basalt/` totals >50k lines | visloc-rs's largest subsystem by far. |
-| IMU measurement ingestion into the SLAM driver | ABSENT | WS: `crates/slam/src/lib.rs` (`Slam`) takes images and depth only | REF: `pipelines/slam/src/online_slam.rs:2846` `push_imu_measurement`, `:2872` `push_vi_initialization_measurement`, `:2898` `take_pending_imu_factor` | |
+| VI frontend (visual + inertial, Basalt port) | WEAKER | WS: `crates/slam/src/inertial.rs` (`ImuRig`, `InertialState`), `crates/slam/src/local_ba.rs`; `crates/slam/tests/imu.rs` (3) | REF: `pipelines/basalt/src/vio/aom.rs:21486` lines, `window.rs:14564`, `estimator.rs:7228`; `pipelines/basalt/` totals >50k lines | **How reduced:** the tracker of the map takes the prediction of a filter, and the local adjustment ties the keyframes by the IMU. There is no window with marginalisation, and the time offset and the mounting are not estimated. Scores on EuRoC and TUM-VI are in the [design record](superpowers/specs/2027-01-02-slam-imu-design.md); the two projects have not been run against each other on them. It is visloc-rs's largest subsystem by far. |
+| IMU measurement ingestion into the SLAM driver | PRESENT and comparable | WS: `crates/slam/src/lib.rs` (`Slam::set_imu`, `feed_imu`, `inertial_state`) | REF: `pipelines/slam/src/online_slam.rs:2846` `push_imu_measurement`, `:2872` `push_vi_initialization_measurement`, `:2898` `take_pending_imu_factor` | |
 | KITTI-OxTS IMU/pose log parsing | PRESENT and comparable | WS: `crates/io/src/datasets/kitti/oxts.rs` (`read_oxts`, `read_timestamps`, `oxts_poses`); `crates/io/tests/kitti_calibration_and_oxts.rs` | REF: `crates/io/src/kitti_imu.rs:99` `read_kitti_oxts_dir`, `:148` `parse_kitti_oxts_sample`, `:214` `parse_kitti_oxts_timestamps_txt`; 10 tests in `crates/io/tests/kitti_imu.rs` | |
 | EuRoC IMU CSV + sensor YAML parsing | PRESENT and comparable | WS: `crates/io/src/datasets/euroc.rs` (`read_imu`), `crates/io/src/datasets/euroc/sensor.rs` (`read_camera_sensor`, `read_imu_sensor`); `crates/io/tests/visual_inertial_files.rs` | REF: `crates/io/src/euroc.rs:127` `read_euroc_imu_csv`, `:289` `read_euroc_camera_sensor_yaml`, `:338` `read_euroc_imu_sensor_yaml`, `:381` `read_euroc_dataset_dir` | The workspace also reads Kalibr's files (`crates/io/src/datasets/kalibr.rs`). |
 | Kalman filter (single-sensor smoothing) | PRESENT and comparable | WS: `crates/video/src/kalman.rs` (`KalmanFilter`, `ExtendedKalmanFilter`, `DynamicKalmanFilter`); `crates/video/tests/kalman_singular_innovation.rs` | REF: `pipelines/basalt/src/stream.rs` uses a fixed-size state stream, not an EKF surface | Workspace ahead on the general filter. |
@@ -283,12 +283,12 @@ This comparison is therefore area by area, not a verdict on either project.
 
 | Verdict | Rows | Before this check |
 |---|---|---|
-| PRESENT and comparable | **112** | 79 |
-| ABSENT | **12** | 62, and 1 in both projects |
-| WEAKER | **28** | 11 |
+| PRESENT and comparable | **113** | 79 |
+| ABSENT | **10** | 62, and 1 in both projects |
+| WEAKER | **29** | 11 |
 | **Total rows** | **152** | **153** |
 
-One of the 12 ABSENT rows (structured light) is missing in both projects. The
+One of the 10 ABSENT rows (structured light) is missing in both projects. The
 earlier version printed 79 / 57 / 10 = 146, which was a wrong count of its own rows; the last column
 is a new count of them. One of them stood twice (splat metrics) and is now one row.
 
@@ -297,31 +297,27 @@ is a new count of them. One of them stood twice (splat metrics) and is now one r
 Ordered by how useful it would be to someone who does SLAM, SfM or localization. The first
 list has the rows that say ABSENT.
 
-1. **Visual-inertial tracking.** Two rows: the front-end (`pipelines/basalt/src/vio/`) and
-   the IMU input of the SLAM driver (`online_slam.rs`, `push_imu_measurement`). The
-   workspace has the preintegration, the factors, the initialisation and the dataset
-   readers. What is missing is a tracker that uses them, and a sliding window for it.
-2. **GNSS measurements.** `crates/io/src/sensors.rs` reads a log of them, and
+1. **GNSS measurements.** `crates/io/src/sensors.rs` reads a log of them, and
    `pipelines/fusion/` and `pipelines/slam/src/bundle.rs` use them. The workspace has no
    reader and no ready factor for them. `PosePrior` can hold a position, but only for one pose.
-3. **Text formats for query features, landmark descriptors and matches**
+2. **Text formats for query features, landmark descriptors and matches**
    (`crates/io/src/query_features.rs`, `descriptors.rs`, `two_view_matches.rs`) and
    **features computed by other programs** (`external_deep.rs`). They let a user bring
    their own features or matches without writing Rust.
-4. **Hamming embedding** for retrieval (`vocab_tree/index.rs`), which makes the scores of a
+3. **Hamming embedding** for retrieval (`vocab_tree/index.rs`), which makes the scores of a
    bag of words sharper.
-5. **DPVO**, a learned visual odometry (`crates/vision/src/dpvo/`,
+4. **DPVO**, a learned visual odometry (`crates/vision/src/dpvo/`,
    `crates/dpvo-cuda-runtime/`). It needs a trained network and, for its speed, CUDA.
-6. **LSSD patches and the Basalt flow front-end** (`optical_flow/lssd.rs`,
-   `optical_flow/config.rs`). Useful mainly together with item 1.
-7. **Splatting on the GPU** (`crates/gsplat-render/`). It matters for splat training and
+5. **LSSD patches and the Basalt flow front-end** (`optical_flow/lssd.rs`,
+   `optical_flow/config.rs`). Useful mainly for visual-inertial odometry.
+6. **Splatting on the GPU** (`crates/gsplat-render/`). It matters for splat training and
    viewing, less for localization.
-8. **HOG-like deep feature adapters** (`features/deep.rs`).
+7. **HOG-like deep feature adapters** (`features/deep.rs`).
 
 The second list has the WEAKER rows that matter most. The tables say what is missing in each.
 
-1. **The SLAM driver**: no IMU, no saved maps, no sessions. Submaps exist within
-   one run only.
+1. **The SLAM driver**: no saved maps, no sessions. Submaps exist within one run only. With
+   an IMU there is no window with marginalisation and no calibration on the way.
 2. **Stereo**: tracking from stereo pairs exists but has no measured result on a real
    sequence.
 3. **SfM**: one incremental mapper, for one calibrated camera or for several that need no
@@ -388,12 +384,13 @@ all of `crates/slam/`; `crates/vision/src/features/sift.rs` has 46 in-file tests
 
 For someone deciding which project to build on, in order of consequence:
 
-**1. The reference has visual-inertial SLAM; the workspace has visual SLAM and, next to it,
-IMU parts.** `cv_slam::Slam` tracks images, RGB-D and stereo, adjusts locally, closes loops
-with a similarity pose graph and starts again after a loss. Its results on TUM RGB-D are in
-[performance.md](performance.md#slam-on-tum-rgb-d). It takes no IMU measurement, although
-`crates/optimize/src/imu/` has the factors for it. The reference has a port of Basalt and an
-online driver with IMU input and sessions. For a drone or a headset, this decides.
+**1. The reference has more visual-inertial SLAM.** `cv_slam::Slam` tracks images, RGB-D and
+stereo, with or without an IMU, adjusts locally, closes loops with a similarity pose graph and
+starts again after a loss. Its results on TUM RGB-D are in
+[performance.md](performance.md#slam-on-tum-rgb-d), those with an IMU in the
+[design record](superpowers/specs/2027-01-02-slam-imu-design.md). The reference has a port of
+Basalt, with a window of frames and marginalisation, and an online driver with sessions. For a
+drone that sees no place twice, this can decide.
 
 **2. The reference works on larger and more varied problems.** It has incremental, global and
 hierarchical SfM, a map atlas with submaps, marginalisation, and bundle adjustment on the

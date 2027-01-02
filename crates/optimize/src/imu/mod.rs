@@ -11,6 +11,7 @@
 //!
 //! - [`CombinedImuFactor`] joins two keyframes with a bias each,
 //!   [`ImuFactor`] two keyframes with one bias, and [`bias_walk_factor`] two biases.
+//! - [`ImuConstraint`] is the first of these for solvers without a factor graph.
 //! - [`initialize_imu`] finds the gyroscope bias, gravity, the velocities and the
 //!   scale of a camera trajectory, which the factors need as a first estimate.
 //!
@@ -51,10 +52,12 @@
 //! # Ok::<(), cv_core::Error>(())
 //! ```
 
+mod constraint;
 mod factor;
 mod init;
 mod so3;
 
+pub use constraint::{ImuConstraint, ImuState, LinearImu};
 pub use factor::{CombinedImuFactor, ImuFactor, bias_walk_factor};
 pub use init::{ImuInitConfig, ImuInitialization, initialize_imu};
 
@@ -386,6 +389,42 @@ impl PreintegratedImu {
         let mut out = Self::empty(self.noise, bias);
         out.samples.reserve(self.samples.len());
         for &sample in &self.samples {
+            out.add(sample);
+        }
+        out
+    }
+
+    /// The same samples with another noise, for example a larger one where errors that are not
+    /// noise count: a scale factor of the sensor, or axes that are not quite at right angles.
+    ///
+    /// # Errors
+    /// If a number of `noise` is not positive.
+    pub fn with_noise(&self, noise: ImuNoise) -> Result<Self> {
+        noise.validate()?;
+        let mut out = Self::empty(noise, self.bias);
+        out.samples.reserve(self.samples.len());
+        for &sample in &self.samples {
+            out.add(sample);
+        }
+        Ok(out)
+    }
+
+    /// This measurement and then `next`, which begins where this one ends, as one. The bias
+    /// is that of this one.
+    ///
+    /// ```
+    /// # use cv_optimize::imu::{ImuBias, ImuNoise, PreintegratedImu};
+    /// # use nalgebra::Vector3;
+    /// let mut half = PreintegratedImu::new(ImuNoise::default(), ImuBias::default())?;
+    /// half.integrate(Vector3::zeros(), Vector3::x(), 0.5)?;
+    /// let whole = half.followed_by(&half);
+    /// assert!((whole.delta().position.x - 0.5).abs() < 1e-12);
+    /// # Ok::<(), cv_core::Error>(())
+    /// ```
+    pub fn followed_by(&self, next: &Self) -> Self {
+        let mut out = self.clone();
+        out.samples.reserve(next.samples.len());
+        for &sample in &next.samples {
             out.add(sample);
         }
         out
