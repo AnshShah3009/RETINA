@@ -16,12 +16,14 @@
 //! alone cannot see scale, and on an RGB-D map it slid keyframes off the
 //! points that depth had just placed.
 
+use crate::inertial::{self, ImuRig, Link};
 use crate::local_map::feature_sigma;
 use crate::types::{FeatureDepth, WorldMap};
 use cv_core::{CameraIntrinsics, FrameConvention, Pose, TypedPose};
+use cv_optimize::imu::{ImuConstraint, ImuState};
 use nalgebra::{
     DMatrix, DVector, Matrix2x3, Matrix2x6, Matrix3, Matrix6, Matrix6x3, Point2, Point3, Rotation3,
-    SMatrix, Vector2, Vector3, Vector6,
+    SMatrix, SVector, Vector2, Vector3, Vector6,
 };
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -454,6 +456,216 @@ fn linearise(problem: &Problem, poses: &[Pose], pts: &[Vector3<f64>]) -> Linear 
     Linear { cameras, points }
 }
 
+/// The links that lead to the keyframes `local`, where the states at both ends are known.
+fn known_links(rig: &ImuRig, map: &WorldMap, local: &[usize]) -> Vec<Link> {
+    local
+        .iter()
+        .filter_map(|&i| {
+            let link = inertial::link_to(map, i)?;
+            let first = inertial::state_of(rig, map, i - 1)?;
+            inertial::state_of(rig, map, i)?;
+            Some(link.with_bias(map, &first.bias))
+        })
+        .collect()
+}
+
+/// A state in an [`InertialPart`].
+struct InertialKeyFrame {
+    keyframe: usize,
+    /// Slot of its pose.
+    cam: usize,
+    /// Place of its pose among the unknowns, if that moves.
+    pose_at: Option<usize>,
+    /// The same of velocity and biases.
+    rest_at: Option<usize>,
+}
+
+/// Speeds and biases of the keyframes, and what the IMU measured between them.
+struct InertialPart<'a> {
+    rig: &'a ImuRig,
+    gravity: Vector3<f64>,
+    keyframes: Vec<InertialKeyFrame>,
+    /// At the start. The poses in them are not used: those of the cameras count.
+    states: Vec<ImuState>,
+    /// The state at the first end of each link, by its place in `keyframes`. The other end
+    /// is the next one.
+    links: Vec<(usize, Link)>,
+    /// States that no link leads to, held by what was known of them.
+    free: Vec<usize>,
+    unknowns: usize,
+}
+
+/// Standard deviations of speed and biases (m/s, rad/s, m/s²) around the last estimate, for
+/// a keyframe without one before it.
+const PRIOR_VELOCITY: f64 = 1.0;
+const PRIOR_GYRO: f64 = 0.01;
+const PRIOR_ACCEL: f64 = 0.1;
+/// Beyond this many standard deviations, for its 15 numbers together, a link is less and less
+/// trusted. Chance gives more than 5.5 once in a hundred times.
+const HUBER_IMU: f64 = 5.5;
+
+impl<'a> InertialPart<'a> {
+    fn new(
+        rig: &'a ImuRig,
+        map: &WorldMap,
+        links: Vec<Link>,
+        slots: &HashMap<u64, usize>,
+        cam_param: &[Option<usize>],
+        first_local: usize,
+    ) -> Option<Self> {
+        let newest = links.last()?.keyframe;
+        let mut part = Self {
+            rig,
+            gravity: inertial::gravity_at(map, newest)?,
+            keyframes: Vec::new(),
+            states: Vec::new(),
+            links: Vec::new(),
+            free: Vec::new(),
+            unknowns: 0,
+        };
+        let cameras_end = 6 * cam_param.iter().flatten().count();
+        for link in links {
+            for i in [link.keyframe - 1, link.keyframe] {
+                if part.keyframes.last().is_some_and(|last| last.keyframe >= i) {
+                    continue;
+                }
+                let cam = *slots.get(&(i as u64))?;
+                let moves = i >= first_local;
+                if moves && i < link.keyframe {
+                    part.free.push(part.keyframes.len());
+                }
+                part.keyframes.push(InertialKeyFrame {
+                    keyframe: i,
+                    cam,
+                    pose_at: cam_param[cam].map(|c| 6 * c),
+                    rest_at: moves.then_some(cameras_end + part.unknowns),
+                });
+                part.unknowns += if moves { 9 } else { 0 };
+                part.states.push(inertial::state_of(rig, map, i)?);
+            }
+            part.links.push((part.keyframes.len() - 2, link));
+        }
+        Some(part)
+    }
+
+    fn unknowns(&self) -> usize {
+        self.unknowns
+    }
+
+    fn state(&self, i: usize, poses: &[Pose], states: &[ImuState]) -> ImuState {
+        ImuState {
+            pose: self.rig.body(&poses[self.keyframes[i].cam]),
+            ..states[i]
+        }
+    }
+
+    fn constraint<'b>(&self, link: &'b Link) -> Option<ImuConstraint<'b>> {
+        ImuConstraint::new(&link.imu, self.gravity).ok()
+    }
+
+    /// Velocity and biases of a free state against what was known, in standard deviations.
+    fn off_prior(&self, i: usize, states: &[ImuState]) -> SVector<f64, 9> {
+        let (now, was) = (&states[i], &self.states[i]);
+        let mut off = SVector::<f64, 9>::zeros();
+        let parts = [
+            (now.velocity - was.velocity) / PRIOR_VELOCITY,
+            (now.bias.gyro - was.bias.gyro) / PRIOR_GYRO,
+            (now.bias.accel - was.bias.accel) / PRIOR_ACCEL,
+        ];
+        for (k, part) in parts.iter().enumerate() {
+            off.fixed_rows_mut::<3>(3 * k).copy_from(part);
+        }
+        off
+    }
+
+    fn cost(&self, poses: &[Pose], states: &[ImuState]) -> f64 {
+        let of_link = |(i, link): &(usize, Link)| {
+            let ends = [*i, i + 1].map(|i| self.state(i, poses, states));
+            let error = self.constraint(link).map(|c| c.error(&ends[0], &ends[1]));
+            let r = error.map_or(0.0, |e| e.norm());
+            if r <= HUBER_IMU {
+                r * r
+            } else {
+                HUBER_IMU * (2.0 * r - HUBER_IMU)
+            }
+        };
+        let links: f64 = self.links.iter().map(of_link).sum();
+        let free = self.free.iter();
+        links + free.map(|&i| self.off_prior(i, states).norm_squared()).sum::<f64>()
+    }
+
+    /// Add what the IMU says to the normal equations.
+    fn add_to(
+        &self,
+        h: &mut DMatrix<f64>,
+        b: &mut DVector<f64>,
+        poses: &[Pose],
+        states: &[ImuState],
+    ) {
+        for (i, link) in &self.links {
+            let Some(constraint) = self.constraint(link) else {
+                continue;
+            };
+            let ends = [*i, i + 1].map(|i| self.state(i, poses, states));
+            let linear = constraint.linearize(&ends[0], &ends[1]);
+            let weight = (HUBER_IMU / linear.error.norm()).min(1.0);
+            // The blocks of the unknowns that take part, with the place of each.
+            let mut blocks: Vec<(usize, DMatrix<f64>)> = Vec::with_capacity(4);
+            for (i, j) in [(*i, &linear.first), (i + 1, &linear.second)] {
+                let kf = &self.keyframes[i];
+                if let Some(at) = kf.pose_at {
+                    let step = self.rig.step_of_body(&poses[kf.cam]);
+                    let by_pose = j.fixed_view::<15, 6>(0, 0) * step;
+                    blocks.push((at, DMatrix::from_column_slice(15, 6, by_pose.as_slice())));
+                }
+                if let Some(at) = kf.rest_at {
+                    blocks.push((at, j.view((0, 6), (15, 9)).into_owned()));
+                }
+            }
+            for (at, j) in &blocks {
+                let jt = weight * j.transpose();
+                let mut part = b.rows_mut(*at, j.ncols());
+                part -= &jt * linear.error;
+                for (to, other) in &blocks {
+                    let mut block = h.view_mut((*at, *to), (j.ncols(), other.ncols()));
+                    block += &jt * other;
+                }
+            }
+        }
+        for &i in &self.free {
+            let Some(at) = self.keyframes[i].rest_at else {
+                continue;
+            };
+            let off = self.off_prior(i, states);
+            for k in 0..9 {
+                let weight = 1.0 / [PRIOR_VELOCITY, PRIOR_GYRO, PRIOR_ACCEL][k / 3];
+                h[(at + k, at + k)] += weight * weight;
+                b[at + k] -= weight * off[k];
+            }
+        }
+    }
+
+    fn step(&self, states: &[ImuState], step: &DVector<f64>) -> Vec<ImuState> {
+        let moved = |(state, kf): (&ImuState, &InertialKeyFrame)| {
+            let Some(at) = kf.rest_at else { return *state };
+            let mut full = SVector::<f64, 15>::zeros();
+            full.fixed_rows_mut::<9>(6)
+                .copy_from(&step.fixed_rows::<9>(at));
+            state.retract(&full)
+        };
+        states.iter().zip(&self.keyframes).map(moved).collect()
+    }
+
+    /// After the poses have been written.
+    fn write_back(&self, map: &WorldMap, states: &[ImuState]) {
+        for (state, kf) in states.iter().zip(&self.keyframes) {
+            if kf.rest_at.is_some() {
+                inertial::set_state(map, kf.keyframe, state, &self.gravity);
+            }
+        }
+    }
+}
+
 /// Adjust the newest `window` keyframes and every map point they observe.
 ///
 /// Keyframes outside the window that observe those points are held fixed, and
@@ -481,6 +693,21 @@ pub fn local_bundle_adjust(
     window: usize,
     min_fixed: usize,
     iterations: usize,
+) -> Option<LocalBaReport> {
+    adjust(k, map, window, min_fixed, iterations, None)
+}
+
+/// [`local_bundle_adjust`], in which the keyframes are also tied to each other by what an
+/// IMU measured between them, if `rig` is given and their speeds are known.
+///
+/// Speeds and biases are then adjusted too. The IMU knows lengths, so nothing is rescaled.
+pub(crate) fn adjust(
+    k: &CameraIntrinsics,
+    map: &mut WorldMap,
+    window: usize,
+    min_fixed: usize,
+    iterations: usize,
+    rig: Option<&ImuRig>,
 ) -> Option<LocalBaReport> {
     let n_kf = map.keyframes.len();
     if n_kf < 2 {
@@ -578,6 +805,20 @@ pub fn local_bundle_adjust(
         }
     }
 
+    // What an IMU has measured, also from the last keyframe before the window on.
+    let links = rig.map_or_else(Vec::new, |rig| known_links(rig, map, local));
+    for link in &links {
+        for kf_id in [link.keyframe as u64 - 1, link.keyframe as u64] {
+            kf_slot.entry(kf_id).or_insert_with(|| {
+                kf_ids.push(kf_id);
+                let kf = map.keyframes[kf_id as usize].read();
+                let kf = kf.unwrap_or_else(|e| e.into_inner());
+                poses.push(world_to_camera(&kf.pose));
+                kf_ids.len() - 1
+            });
+        }
+    }
+
     // Which cameras move. Keyframe ids are their indices in `map.keyframes`.
     let mut fixed: Vec<bool> = kf_ids
         .iter()
@@ -604,12 +845,24 @@ pub fn local_bundle_adjust(
     }
 
     let problem = Problem::new(k, &obs, &depths, pts.len(), &cam_param);
+    let inertial = match rig {
+        Some(rig) if !links.is_empty() => {
+            InertialPart::new(rig, map, links, &kf_slot, &cam_param, first_local)
+        }
+        _ => None,
+    };
+    let mut states = inertial
+        .as_ref()
+        .map_or_else(Vec::new, |part| part.states.clone());
 
     let rms_before = rms(k, &poses, &pts, &obs);
     let poses_before = poses.clone();
-    let mut cost = robust_cost(k, &poses, &pts, &obs, &depths);
+    let imu_cost = |poses: &[Pose], states: &[ImuState]| {
+        inertial.as_ref().map_or(0.0, |part| part.cost(poses, states))
+    };
+    let mut cost = robust_cost(k, &poses, &pts, &obs, &depths) + imu_cost(&poses, &states);
     let mut lambda = 1e-3;
-    let nc = 6 * n_opt;
+    let nc = 6 * n_opt + inertial.as_ref().map_or(0, InertialPart::unknowns);
 
     let mut linear: Option<Linear> = None;
 
@@ -622,6 +875,9 @@ pub fn local_bundle_adjust(
         for (c, OfCamera { h, b, .. }) in cameras.iter().enumerate() {
             s.fixed_view_mut::<6, 6>(6 * c, 6 * c).copy_from(h);
             rhs.fixed_rows_mut::<6>(6 * c).copy_from(b);
+        }
+        if let Some(part) = &inertial {
+            part.add_to(&mut s, &mut rhs, &poses, &states);
         }
         for d in 0..nc {
             s[(d, d)] *= 1.0 + lambda;
@@ -700,12 +956,17 @@ pub fn local_bundle_adjust(
                 *pose = Pose::new(r, pose.translation + v);
             }
         }
-        let new_cost = robust_cost(k, &new_poses, &new_pts, &obs, &depths);
+        let new_states = inertial
+            .as_ref()
+            .map_or_else(Vec::new, |part| part.step(&states, &dc));
+        let new_cost = robust_cost(k, &new_poses, &new_pts, &obs, &depths)
+            + imu_cost(&new_poses, &new_states);
 
         if new_cost < cost {
             let converged = (cost - new_cost) < 1e-6 * cost;
             poses = new_poses;
             pts = new_pts;
+            states = new_states;
             linear = None;
             cost = new_cost;
             lambda = (lambda / 10.0).max(1e-9);
@@ -728,8 +989,9 @@ pub fn local_bundle_adjust(
     // depth is not a residual, but the back-projection below uses the pose
     // written here; rescaling first would place the point at the old z on
     // the rescaled ray.
-    let scale_pinned =
-        !depths.is_empty() || once_seen_depth_on_optimised_camera(map, &kf_ids, &fixed);
+    let scale_pinned = inertial.is_some()
+        || !depths.is_empty()
+        || once_seen_depth_on_optimised_camera(map, &kf_ids, &fixed);
     if !scale_pinned && fixed.iter().filter(|&&f| f).count() == 1 {
         let f = fixed.iter().position(|&f| f).expect("one fixed");
         let r = (0..kf_ids.len())
@@ -763,6 +1025,9 @@ pub fn local_bundle_adjust(
                 .unwrap_or_else(|e| e.into_inner());
             kf.pose = typed_pose(&poses[c]);
         }
+    }
+    if let Some(part) = &inertial {
+        part.write_back(map, &states);
     }
     for (slot, &pid) in point_ids.iter().enumerate() {
         let mut p = map.points[pid].write().unwrap_or_else(|e| e.into_inner());

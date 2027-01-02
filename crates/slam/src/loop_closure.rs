@@ -1436,7 +1436,21 @@ fn refine_map(
         drop(p);
         Some(f64::from(metres) / depth_from(map, &from.pose, i))
     };
-    let metres = common_ratio(adjusted.iter().filter_map(measured), MIN_SCALE_PAIRS);
+    let mut metres = common_ratio(adjusted.iter().filter_map(measured), MIN_SCALE_PAIRS);
+    if metres.is_none() && map.is_inertial(map.part_of(query)) {
+        // The images do not hold the scale that the IMU gave. Steps between keyframes do.
+        let keyframes = map.keyframes_of(map.part_of(query));
+        let steps = keyframes.windows(2).filter_map(|pair| {
+            let way = |poses: [&Pose; 2]| {
+                let [a, b] = poses.map(|p| p.inverse().translation);
+                (b - a).norm()
+            };
+            let was = way([&before[pair[0]], &before[pair[1]]]);
+            let now = way([0, 1].map(|i| &problem.cameras[pair[i]].pose));
+            (was > 0.0 && now > 0.0).then(|| was / now)
+        });
+        metres = common_ratio(steps, 1);
+    }
     let mut unit = vec![1.0; map.keyframes.len()];
     if let Some((metres, ..)) = metres {
         let part = map.part_of(query);

@@ -11,6 +11,7 @@
 //!
 //! - [`CombinedImuFactor`] joins two keyframes with a bias each,
 //!   [`ImuFactor`] two keyframes with one bias, and [`bias_walk_factor`] two biases.
+//! - [`ImuConstraint`] is the first of these for solvers without a factor graph.
 //! - [`initialize_imu`] finds the gyroscope bias, gravity, the velocities and the
 //!   scale of a camera trajectory, which the factors need as a first estimate.
 //!
@@ -51,10 +52,12 @@
 //! # Ok::<(), cv_core::Error>(())
 //! ```
 
+mod constraint;
 mod factor;
 mod init;
 mod so3;
 
+pub use constraint::{ImuConstraint, ImuState, LinearImu};
 pub use factor::{CombinedImuFactor, ImuFactor, bias_walk_factor};
 pub use init::{ImuInitConfig, ImuInitialization, initialize_imu};
 

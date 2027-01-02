@@ -364,14 +364,29 @@ const HUBER_MOTION: f64 = 3.0;
 /// Where a camera should be that goes on as before.
 #[derive(Clone, Copy)]
 pub(crate) struct Expected {
-    pub pose: Pose,
-    /// Standard deviation of the position along each axis.
-    pub sigma_place: f64,
-    /// Standard deviation of the direction about each axis, in radians.
-    pub sigma_turn: f64,
+    pose: Pose,
+    /// Turns the difference between two poses, the turn first and then the way, into one
+    /// with unit covariance.
+    whiten: Matrix6<f64>,
 }
 
 impl Expected {
+    pub fn new(pose: Pose, whiten: Matrix6<f64>) -> Self {
+        Self { pose, whiten }
+    }
+
+    pub fn pose(&self) -> &Pose {
+        &self.pose
+    }
+
+    /// With the standard deviations of the direction about each axis, in radians, and of the
+    /// position along each.
+    pub fn with_sigmas(pose: Pose, turn: f64, place: f64) -> Self {
+        let weight = |i: usize| 1.0 / if i < 3 { turn } else { place };
+        let whiten = Matrix6::from_diagonal(&Vector6::from_fn(|i, _| weight(i)));
+        Self { pose, whiten }
+    }
+
     /// How far away `pose` is in standard deviations, turn and way, with the gradient for
     /// the update of [`refine_pose`] near this pose.
     fn residual(&self, pose: &Pose) -> (Vector6<f64>, Matrix6<f64>) {
@@ -380,13 +395,8 @@ impl Expected {
         let (w, v) = (turn.scaled_axis(), pose.translation - from);
         let mut j = Matrix6::identity();
         j.fixed_view_mut::<3, 3>(3, 0).copy_from(&skew(&from));
-        let mut r = Vector6::new(w.x, w.y, w.z, v.x, v.y, v.z);
-        for i in 0..6 {
-            let sigma = [self.sigma_turn, self.sigma_place][i / 3];
-            r[i] /= sigma;
-            j.row_mut(i).scale_mut(1.0 / sigma);
-        }
-        (r, j)
+        let r = Vector6::new(w.x, w.y, w.z, v.x, v.y, v.z);
+        (self.whiten * r, self.whiten * j)
     }
 
     /// People stop and bump into things, so a large surprise counts less than it would
@@ -410,6 +420,9 @@ pub(crate) struct Refined {
     /// from the expected one is taken off. An error in depth costs at most that square, so an
     /// inlier that is much too near or too far speaks against the pose.
     pub score: f64,
+    /// How well the inliers alone fix the pose, without what was expected: the inverse of its
+    /// covariance, for a difference as [`Expected`] has it.
+    pub information: Matrix6<f64>,
 }
 
 /// The pose that agrees best with `sightings`, and with what is `expected`: Gauss-Newton
@@ -479,6 +492,54 @@ pub(crate) fn refine_pose_with_rays(
             .sum();
         points + rays + surprise(pose)
     };
+    // What the image says at `pose`: the normal equations of a step of it.
+    let normal = |pose: &Pose, inliers: &[bool], ray_inliers: &[bool]| {
+        let mut h = Matrix6::<f64>::zeros();
+        let mut g = Vector6::<f64>::zeros();
+        let used = sightings.iter().zip(&whiten).zip(inliers);
+        for ((s, whiten), _) in used.filter(|(_, ok)| **ok) {
+            let turned = pose.rotation * s.point;
+            let c = turned + pose.translation;
+            if c.z <= 1e-9 {
+                continue;
+            }
+            // R <- exp(w) R, t <- t + v moves c by w x turned + v.
+            let mut add = |row: Vector3<f64>, r: f64, w: f64| {
+                let m = turned.cross(&row);
+                let j = Vector6::new(m.x, m.y, m.z, row.x, row.y, row.z);
+                h += w * j * j.transpose();
+                g += w * r * j;
+            };
+            let (fx, fy) = (k.fx / s.sigma, k.fy / s.sigma);
+            let rx = fx * c.x / c.z + (k.cx - s.uv.x) / s.sigma;
+            let ry = fy * c.y / c.z + (k.cy - s.uv.y) / s.sigma;
+            let ju = Vector3::new(fx, 0.0, -fx * c.x / c.z) / c.z;
+            let jv = Vector3::new(0.0, fy, -fy * c.y / c.z) / c.z;
+            let r = whiten * Vector2::new(rx, ry);
+            let w = (HUBER_PIXEL / r.x.hypot(r.y)).min(1.0);
+            add(ju * whiten.m11 + jv * whiten.m12, r.x, w);
+            add(ju * whiten.m21 + jv * whiten.m22, r.y, w);
+            if let Some(d) = &s.depth {
+                let (r, scale) = depth_error(&c, d);
+                add(
+                    Vector3::new(0.0, 0.0, scale),
+                    r,
+                    (HUBER_DEPTH / r.abs()).min(1.0),
+                );
+            }
+        }
+        for (ray, _) in rays.iter().zip(ray_inliers).filter(|(_, ok)| **ok) {
+            let Some(parts) = ray.residuals(k, pose) else {
+                continue;
+            };
+            let w = ray.weight * (HUBER_PIXEL / parts[0].0.hypot(parts[1].0)).min(1.0);
+            for (r, j) in parts {
+                h += w * j * j.transpose();
+                g += w * r * j;
+            }
+        }
+        (h, g)
+    };
     let mut pose = *initial;
     let mut inliers = agree(&pose);
     let mut ray_inliers = rays_agree(&pose, 0);
@@ -489,50 +550,7 @@ pub(crate) fn refine_pose_with_rays(
         let mut lambda = 1e-4;
         let mut now = cost(&pose, &inliers, &ray_inliers);
         for _ in 0..10 {
-            let mut h = Matrix6::<f64>::zeros();
-            let mut g = Vector6::<f64>::zeros();
-            let used = sightings.iter().zip(&whiten).zip(&inliers);
-            for ((s, whiten), _) in used.filter(|(_, ok)| **ok) {
-                let turned = pose.rotation * s.point;
-                let c = turned + pose.translation;
-                if c.z <= 1e-9 {
-                    continue;
-                }
-                // R <- exp(w) R, t <- t + v moves c by w x turned + v.
-                let mut add = |row: Vector3<f64>, r: f64, w: f64| {
-                    let m = turned.cross(&row);
-                    let j = Vector6::new(m.x, m.y, m.z, row.x, row.y, row.z);
-                    h += w * j * j.transpose();
-                    g += w * r * j;
-                };
-                let (fx, fy) = (k.fx / s.sigma, k.fy / s.sigma);
-                let rx = fx * c.x / c.z + (k.cx - s.uv.x) / s.sigma;
-                let ry = fy * c.y / c.z + (k.cy - s.uv.y) / s.sigma;
-                let ju = Vector3::new(fx, 0.0, -fx * c.x / c.z) / c.z;
-                let jv = Vector3::new(0.0, fy, -fy * c.y / c.z) / c.z;
-                let r = whiten * Vector2::new(rx, ry);
-                let w = (HUBER_PIXEL / r.x.hypot(r.y)).min(1.0);
-                add(ju * whiten.m11 + jv * whiten.m12, r.x, w);
-                add(ju * whiten.m21 + jv * whiten.m22, r.y, w);
-                if let Some(d) = &s.depth {
-                    let (r, scale) = depth_error(&c, d);
-                    add(
-                        Vector3::new(0.0, 0.0, scale),
-                        r,
-                        (HUBER_DEPTH / r.abs()).min(1.0),
-                    );
-                }
-            }
-            for (ray, _) in rays.iter().zip(&ray_inliers).filter(|(_, ok)| **ok) {
-                let Some(parts) = ray.residuals(k, &pose) else {
-                    continue;
-                };
-                let w = ray.weight * (HUBER_PIXEL / parts[0].0.hypot(parts[1].0)).min(1.0);
-                for (r, j) in parts {
-                    h += w * j * j.transpose();
-                    g += w * r * j;
-                }
-            }
+            let (mut h, mut g) = normal(&pose, &inliers, &ray_inliers);
             if let Some(expected) = expected {
                 let (r, j) = expected.residual(&pose);
                 let w = (HUBER_MOTION / r.norm()).min(1.0);
@@ -583,8 +601,16 @@ pub(crate) fn refine_pose_with_rays(
         .filter(|(_, ok)| **ok)
         .map(|((s, w), _)| gain(s, w))
         .sum();
+    // A step turns the camera and then moves it, the difference between two poses also moves
+    // it by the turn.
+    let mut of_step = Matrix6::identity();
+    of_step
+        .fixed_view_mut::<3, 3>(3, 0)
+        .copy_from(&-skew(&pose.translation));
+    let (h, _) = normal(&pose, &inliers, &ray_inliers);
     Refined {
         score: gains - surprise(&pose),
+        information: of_step.transpose() * h * of_step,
         pose,
         inliers,
     }
@@ -2168,11 +2194,7 @@ mod tests {
         let pairs: Vec<_> = (0..known).map(|i| (i, i)).collect();
         let truth = moved(0.1);
         let place = |pose: &Pose| pose.inverse().translation;
-        let expected = Expected {
-            pose: moved(0.103),
-            sigma_place: 0.005,
-            sigma_turn: 0.006,
-        };
+        let expected = Expected::with_sigmas(moved(0.103), 0.006, 0.005);
         let (mut without, mut with) = (0.0, 0.0);
         for _ in 0..16 {
             let frame = room.see(&truth, 1.0);
@@ -2197,11 +2219,7 @@ mod tests {
         let frame = room.see(&truth, 1.0);
         let pairs: Vec<_> = (0..known).map(|i| (i, i)).collect();
         let seen = sightings(&room.map, &frame, &[], &pairs);
-        let expected = Expected {
-            pose: moved(0.4),
-            sigma_place: 0.005,
-            sigma_turn: 0.006,
-        };
+        let expected = Expected::with_sigmas(moved(0.4), 0.006, 0.005);
         let off = |expected: Option<&Expected>| {
             let pose = refine_pose(&room.k, &truth, expected, &seen, 5.0).pose;
             (pose.inverse().translation - truth.inverse().translation).norm()
@@ -2223,11 +2241,7 @@ mod tests {
         let score = |expected: Option<&Expected>| {
             refine_pose(&room.k, &moved(0.1), expected, &seen, 5.0).score
         };
-        let at = |x: f64, y: f64| Expected {
-            pose: Pose::from_quat_translation(UnitQuaternion::identity(), Vector3::new(-x, y, 0.0)),
-            sigma_place: 1e3,
-            sigma_turn: 1.0,
-        };
+        let at = |x: f64, y: f64| Expected::with_sigmas(Pose::from_quat_translation(UnitQuaternion::identity(), Vector3::new(-x, y, 0.0)), 1.0, 1e3);
         let most = 25.0 * known as f64;
         let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-3, "{a} and not {b}");
         near(score(None), most);
@@ -2253,11 +2267,7 @@ mod tests {
             });
         }
         seen[2].uv.y += 3.0 * seen[2].sigma;
-        let held = Expected {
-            pose: truth,
-            sigma_place: 1e-9,
-            sigma_turn: 1e-9,
-        };
+        let held = Expected::with_sigmas(truth, 1e-9, 1e-9);
         let refined = refine_pose(&room.k, &truth, Some(&held), &seen, 5.0);
         let score = 25.0 * known as f64 - 4.0 - 25.0 - (25.0 + 9.0);
         assert!((refined.score - score).abs() < 1e-2, "{}", refined.score);
@@ -2272,11 +2282,7 @@ mod tests {
                 Vector3::from(t),
             )
         };
-        let expected = Expected {
-            pose: turned([0.3, -0.5, 0.2], [1.0, 2.0, -0.5]),
-            sigma_place: 0.01,
-            sigma_turn: 0.02,
-        };
+        let expected = Expected::with_sigmas(turned([0.3, -0.5, 0.2], [1.0, 2.0, -0.5]), 0.02, 0.01);
         let pose = turned([0.3, -0.5, 0.2], [1.02, 1.97, -0.51]);
         let (_, j) = expected.residual(&pose);
         for i in 0..6 {

@@ -1,4 +1,5 @@
 pub use cv_calib3d::Lens;
+use crate::inertial::KeyFrameImu;
 use cv_core::{Descriptors, KeyPoints, TypedPose};
 use nalgebra::Point3;
 use rayon::prelude::*;
@@ -81,6 +82,8 @@ pub struct KeyFrame {
     /// How much longer everything around the keyframe has become since it was made: loops
     /// in a monocular map correct its scale too, and the first depth image its unit.
     pub(crate) scale: f64,
+    /// Without an IMU, `None`.
+    pub(crate) imu: Option<KeyFrameImu>,
 }
 
 impl KeyFrame {
@@ -101,6 +104,7 @@ impl KeyFrame {
             map_points: vec![None; num_kps],
             depths: Arc::default(),
             scale: 1.0,
+            imu: None,
         }
     }
 }
@@ -114,7 +118,8 @@ impl KeyFrame {
 /// recognises a place of one in the other.
 ///
 /// The unit of length of a part is the metre as soon as one of its frames came with depth
-/// (see [`crate::tracking::Tracker::process_frame_with_depth`]). Until then it is the
+/// (see [`crate::tracking::Tracker::process_frame_with_depth`]), or as an IMU has told how
+/// long it is (see [`crate::Slam::set_imu`]). Until then it is the
 /// distance between the first two keyframes of the part.
 #[derive(Debug, Default)]
 pub struct WorldMap {
@@ -190,8 +195,22 @@ impl WorldMap {
         self.keyframes.get(born).map_or(0, |_| self.part_of(born))
     }
 
-    /// Whether the unit of length of a part is the metre: some depth in it was measured.
+    /// Whether the unit of length of a part is the metre: some depth in it was measured, or
+    /// an IMU told.
     pub(crate) fn is_metric(&self, part: usize) -> bool {
+        self.is_inertial(part) || self.has_depth(part)
+    }
+
+    /// Whether the IMU has told the scale and the speeds of a part.
+    pub(crate) fn is_inertial(&self, part: usize) -> bool {
+        self.keyframes.iter().rev().any(|kf| {
+            let kf = kf.read().unwrap_or_else(|e| e.into_inner());
+            kf.part == part && kf.imu.as_ref().is_some_and(|imu| imu.motion.is_some())
+        })
+    }
+
+    /// Whether some depth in a part was measured.
+    pub(crate) fn has_depth(&self, part: usize) -> bool {
         let by_keyframe = |kf: &Arc<RwLock<KeyFrame>>| {
             let kf = kf.read().unwrap_or_else(|e| e.into_inner());
             kf.part == part && kf.depths.iter().any(Option::is_some)
