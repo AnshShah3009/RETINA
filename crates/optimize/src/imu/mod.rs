@@ -394,6 +394,27 @@ impl PreintegratedImu {
         out
     }
 
+    /// This measurement and then `next`, which begins where this one ends, as one. The bias
+    /// is that of this one.
+    ///
+    /// ```
+    /// # use cv_optimize::imu::{ImuBias, ImuNoise, PreintegratedImu};
+    /// # use nalgebra::Vector3;
+    /// let mut half = PreintegratedImu::new(ImuNoise::default(), ImuBias::default())?;
+    /// half.integrate(Vector3::zeros(), Vector3::x(), 0.5)?;
+    /// let whole = half.followed_by(&half);
+    /// assert!((whole.delta().position.x - 0.5).abs() < 1e-12);
+    /// # Ok::<(), cv_core::Error>(())
+    /// ```
+    pub fn followed_by(&self, next: &Self) -> Self {
+        let mut out = self.clone();
+        out.samples.reserve(next.samples.len());
+        for &sample in &next.samples {
+            out.add(sample);
+        }
+        out
+    }
+
     /// Seconds from the first to the last instant.
     pub fn duration(&self) -> f64 {
         self.duration

@@ -472,12 +472,9 @@ fn solve(mut s: DMatrix<f64>, mut rhs: DVector<f64>, cameras: usize) -> Option<D
             let before = at - 9;
             step = s.fixed_view::<9, 9>(at, before) * inverse;
             let (mut upper, mut lower) = s.rows_range_pair_mut(before..at, at..at + 9);
-            lower.columns_mut(0, cameras).gemm(
-                -1.0,
-                &step,
-                &upper.columns_mut(0, cameras),
-                1.0,
-            );
+            lower
+                .columns_mut(0, cameras)
+                .gemm(-1.0, &step, &upper.columns_mut(0, cameras), 1.0);
             let change = step * s.fixed_view::<9, 9>(at, before).transpose();
             let mut block = s.fixed_view_mut::<9, 9>(at, at);
             block -= change;
@@ -485,7 +482,11 @@ fn solve(mut s: DMatrix<f64>, mut rhs: DVector<f64>, cameras: usize) -> Option<D
             let mut rows = rhs.fixed_rows_mut::<9>(at);
             rows -= change;
         }
-        let inverse = s.fixed_view::<9, 9>(at, at).into_owned().cholesky()?.inverse();
+        let inverse = s
+            .fixed_view::<9, 9>(at, at)
+            .into_owned()
+            .cholesky()?
+            .inverse();
         inverses.push(inverse);
         steps.push(step);
     }
@@ -985,8 +986,7 @@ pub(crate) fn adjust(
             s.view_mut((6 * ca, 0), row.shape()).copy_from(row);
             rhs.fixed_rows_mut::<6>(6 * ca).copy_from(r);
         }
-        let Some(dc) = solve(s, rhs, 6 * n_opt)
-        else {
+        let Some(dc) = solve(s, rhs, 6 * n_opt) else {
             lambda *= 10.0;
             continue;
         };

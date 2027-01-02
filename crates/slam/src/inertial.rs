@@ -15,7 +15,7 @@
 //! stay right when a loop turns or moves a part of the map, and the two copies of it that
 //! the loop closer works with need no care.
 
-use crate::local_map::{Expected, keyframe_world_to_camera};
+use crate::local_map::{Expected, keyframe_median_depth, keyframe_world_to_camera};
 use crate::loop_closure;
 use crate::types::WorldMap;
 use cv_core::Pose;
@@ -44,9 +44,16 @@ const KEYFRAME_EVERY: f64 = 0.5;
 const MIN_START_KEYFRAMES: usize = 8;
 const MIN_START: f64 = 2.0;
 const MIN_START_WITH_DEPTH: f64 = 1.0;
+/// Seconds between two poses that an estimate uses, at least. A small error of a position
+/// looks like a large acceleration if the next one follows soon, and then the scale comes out
+/// too small: by 10 % in a piece of TUM-VI room3, where every image became a keyframe.
+const MIN_START_STEP: f64 = 0.2;
 /// Relative standard deviation of the scale that the first estimate may have. The later ones
 /// make it better.
 const MAX_SCALE_SIGMA: f64 = 0.05;
+/// Standard deviation of the position of a keyframe, as a part of its distance to the scene.
+/// Much less, and the noise of the positions counts as motion, which makes the map too small.
+const POSITION_SIGMA: f64 = 0.002;
 /// Seconds of motion after which everything is estimated again. Without that the scale of
 /// TUM-VI room3 was 4.6 % off after 35 s, and 0.6 % with it.
 const AGAIN_AFTER: [f64; 5] = [5.0, 7.0, 10.0, 15.0, 20.0];
@@ -247,6 +254,12 @@ struct Motion {
     gravity: Vector3<f64>,
     /// When the last pose was measured.
     seen: f64,
+}
+
+fn median(values: impl Iterator<Item = f64>) -> Option<f64> {
+    let mut values: Vec<f64> = values.collect();
+    values.sort_by(f64::total_cmp);
+    values.get(values.len() / 2).copied()
 }
 
 fn diagonal(way: f64, turn: f64, velocity: f64, gyro: f64, accel: f64) -> Matrix15 {
@@ -573,22 +586,40 @@ impl Inertial {
             (false, true) => MIN_START_WITH_DEPTH,
             (false, false) => MIN_START,
         };
-        if span < enough || links.len() < MIN_START_KEYFRAMES {
+        if span < enough {
             return None;
         }
         let first = newest - links.len();
-        let cameras: Vec<Isometry3<f64>> = (first..=newest)
-            .map(|i| {
-                let kf = map.keyframes[i].read().unwrap_or_else(|e| e.into_inner());
-                keyframe_world_to_camera(&kf.pose).inverse().into()
-            })
+        let pose_of = |i: usize| {
+            let kf = map.keyframes[i].read().unwrap_or_else(|e| e.into_inner());
+            keyframe_world_to_camera(&kf.pose)
+        };
+        // In a fast motion there is a keyframe every few hundredths of a second.
+        let mut chosen = vec![first];
+        let mut imu: Vec<PreintegratedImu> = Vec::new();
+        for link in &links {
+            match imu.last_mut() {
+                Some(last) if last.duration() < MIN_START_STEP => {
+                    *last = last.followed_by(&link.imu);
+                    chosen.pop();
+                }
+                _ => imu.push(link.imu.with_bias(self.bias)),
+            }
+            chosen.push(link.keyframe);
+        }
+        let cameras: Vec<Isometry3<f64>> = chosen
+            .iter()
+            .map(|&i| pose_of(i).inverse().into())
             .collect();
-        let mut imu: Vec<PreintegratedImu> = links.iter().map(|l| (*l.imu).clone()).collect();
-        imu[0] = imu[0].with_bias(self.bias);
+        if cameras.len() <= MIN_START_KEYFRAMES {
+            return None;
+        }
+        let distance = median((first..=newest).filter_map(|i| keyframe_median_depth(map, i)))?;
         let config = ImuInitConfig {
             body_from_camera: self.rig.body_from_camera(),
             gravity: self.rig.gravity,
             estimate_scale: !with_depth,
+            position_sigma: Some(POSITION_SIGMA * distance),
             ..ImuInitConfig::default()
         };
         if known {
@@ -600,18 +631,25 @@ impl Inertial {
             return None;
         }
         let motion = loop_closure::change_unit(map, part, found.scale);
-        for (k, velocity) in found.velocities.iter().enumerate() {
-            let keyframe = first + k;
-            let pose = {
-                let kf = map.keyframes[keyframe].read();
-                keyframe_world_to_camera(&kf.unwrap_or_else(|e| e.into_inner()).pose)
-            };
+        let mut velocity = found.velocities[0];
+        for keyframe in first..=newest {
+            if let Ok(k) = chosen.binary_search(&keyframe) {
+                velocity = found.velocities[k];
+            }
+            let kf = map.keyframes[keyframe].read();
+            let pose = keyframe_world_to_camera(&kf.unwrap_or_else(|e| e.into_inner()).pose);
             let state = ImuState {
                 pose: self.rig.body(&pose),
-                velocity: *velocity,
+                velocity,
                 bias: found.bias,
             };
             set_state(map, keyframe, &state, &found.gravity);
+            // The one after it goes on from there, unless it was chosen itself.
+            if let Some(link) = links.get(keyframe - first) {
+                let imu = link.imu.with_bias(found.bias);
+                let (_, next) = imu.predict(&state.pose, &velocity, &found.bias, &found.gravity);
+                velocity = next;
+            }
         }
         self.bias = found.bias;
         let time = self.now?;
