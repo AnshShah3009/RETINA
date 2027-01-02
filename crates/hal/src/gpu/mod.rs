@@ -52,6 +52,23 @@ pub enum DeviceSelector {
     Index(usize),
 }
 
+/// Opens the given backends. OpenGL is asked for only if the others have no GPU: NVIDIA's driver
+/// 620.85 on Linux sometimes never came back from closing it, although it was not used.
+fn instance_of(backends: Backends) -> Instance {
+    Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        // Conservative, to avoid driver panics on integrated GPUs.
+        flags: wgpu::InstanceFlags::default()
+            .difference(wgpu::InstanceFlags::DEBUG | wgpu::InstanceFlags::VALIDATION),
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    })
+}
+
+/// Whether it is more than a program that stands in for a GPU.
+fn is_gpu(adapter: &wgpu::Adapter) -> bool {
+    adapter.get_info().device_type != wgpu::DeviceType::Cpu
+}
+
 /// Order in which [`DeviceSelector::Default`] prefers the kinds of adapter.
 fn default_rank(kind: wgpu::DeviceType) -> u32 {
     match kind {
@@ -414,26 +431,21 @@ impl GpuContext {
     }
 
     pub async fn new_with_policy(preference: PowerPreference) -> crate::Result<Self> {
-        // Create instance with conservative flags to avoid driver panics on integrated GPUs
-        let instance = Instance::new(wgpu::InstanceDescriptor {
-            backends: Backends::all(),
-            flags: wgpu::InstanceFlags::default()
-                .difference(wgpu::InstanceFlags::DEBUG | wgpu::InstanceFlags::VALIDATION),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-
-        // Request adapter
-        let adapter = instance
-            .request_adapter(&RequestAdapterOptions {
+        let request = |backends| async move {
+            let options = RequestAdapterOptions {
                 power_preference: preference,
                 compatible_surface: None,
                 force_fallback_adapter: false,
                 apply_limit_buckets: false,
-            })
-            .await
-            .map_err(|e| {
+            };
+            instance_of(backends).request_adapter(&options).await
+        };
+        let adapter = match request(Backends::PRIMARY).await {
+            Ok(adapter) if is_gpu(&adapter) => adapter,
+            _ => request(Backends::all()).await.map_err(|e| {
                 crate::Error::InitError(format!("Failed to find a suitable GPU adapter: {}", e))
-            })?;
+            })?,
+        };
 
         Self::from_adapter(adapter).await
     }
@@ -503,23 +515,21 @@ impl GpuContext {
 
     /// Check if a GPU is available asynchronously.
     pub async fn is_available_async() -> bool {
-        let instance = Instance::new(wgpu::InstanceDescriptor {
-            backends: Backends::all(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        !instance
-            .enumerate_adapters(Backends::all())
-            .await
-            .is_empty()
+        !Self::enumerate_adapters().await.is_empty()
     }
 
-    /// Enumerate all available adapters.
+    /// Enumerate the available adapters. Those of OpenGL are only among them if Vulkan, Metal
+    /// and DirectX 12 have no GPU: otherwise they are the same GPUs once more.
     pub async fn enumerate_adapters() -> Vec<wgpu::Adapter> {
-        let instance = Instance::new(wgpu::InstanceDescriptor {
-            backends: Backends::all(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        instance.enumerate_adapters(Backends::all()).await
+        let found = |backends| async move {
+            let instance = instance_of(backends);
+            instance.enumerate_adapters(backends).await
+        };
+        let adapters = found(Backends::PRIMARY).await;
+        if adapters.iter().any(is_gpu) {
+            return adapters;
+        }
+        found(Backends::all()).await
     }
 
     /// Resolve a selector to a concrete adapter.
