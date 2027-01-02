@@ -463,6 +463,11 @@ fn linearise(problem: &Problem, poses: &[Pose], pts: &[Vector3<f64>]) -> Linear 
 fn solve(mut s: DMatrix<f64>, mut rhs: DVector<f64>, cameras: usize) -> Option<DVector<f64>> {
     type Matrix9 = SMatrix<f64, 9, 9>;
     let n = s.nrows();
+    if n == cameras {
+        s.fill_upper_triangle_with_lower_triangle();
+        let factor = s.clone().cholesky();
+        return factor.map_or_else(|| s.lu().solve(&rhs), |c| Some(c.solve(&rhs)));
+    }
     // For each: the inverse of its block, and what follows from the one before.
     let mut inverses: Vec<Matrix9> = Vec::with_capacity((n - cameras) / 9);
     let mut steps: Vec<Matrix9> = Vec::with_capacity((n - cameras) / 9);
