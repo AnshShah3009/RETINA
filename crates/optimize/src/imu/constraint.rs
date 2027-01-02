@@ -76,7 +76,10 @@ pub struct LinearImu {
 impl<'a> ImuConstraint<'a> {
     /// An error when `imu` has no samples.
     pub fn new(imu: &'a PreintegratedImu, gravity: Vector3<f64>) -> Result<Self> {
-        let whiten = imu.covariance().cholesky().and_then(|c| c.l().try_inverse());
+        let whiten = imu
+            .covariance()
+            .cholesky()
+            .and_then(|c| c.l().try_inverse());
         let singular = || {
             Error::InvalidInput(
                 "the covariance of the IMU measurement is singular: it has no samples, or its \
@@ -124,7 +127,9 @@ impl<'a> ImuConstraint<'a> {
         let d = factor::jacobians(self.imu, &i, &j, &first.bias, &self.gravity);
         let mut by_first = SMatrix::<f64, 15, 15>::zeros();
         by_first.fixed_view_mut::<9, 6>(0, 0).copy_from(&d.pose_i);
-        by_first.fixed_view_mut::<9, 3>(0, 6).copy_from(&d.velocity_i);
+        by_first
+            .fixed_view_mut::<9, 3>(0, 6)
+            .copy_from(&d.velocity_i);
         by_first.fixed_view_mut::<9, 6>(0, 9).copy_from(&d.bias);
         let mut by_second = SMatrix::<f64, 15, 15>::zeros();
         by_second.fixed_view_mut::<9, 6>(0, 0).copy_from(&d.pose_j);
@@ -158,7 +163,10 @@ mod tests {
     use crate::imu::ImuNoise;
 
     fn measured() -> (PreintegratedImu, ImuState) {
-        let bias = ImuBias::new(Vector3::new(0.01, -0.02, 0.03), Vector3::new(0.1, 0.05, -0.1));
+        let bias = ImuBias::new(
+            Vector3::new(0.01, -0.02, 0.03),
+            Vector3::new(0.1, 0.05, -0.1),
+        );
         let mut imu = PreintegratedImu::new(ImuNoise::default(), bias).unwrap();
         for k in 0..60 {
             let t = f64::from(k) * 0.005;
@@ -190,8 +198,8 @@ mod tests {
             let mut step = SVector::<f64, 15>::zeros();
             step[k] = h;
             let (ahead, back) = (first.retract(&step), first.retract(&-step));
-            let of_first = (constraint.error(&ahead, &second) - constraint.error(&back, &second))
-                / (2.0 * h);
+            let of_first =
+                (constraint.error(&ahead, &second) - constraint.error(&back, &second)) / (2.0 * h);
             let (ahead, back) = (second.retract(&step), second.retract(&-step));
             let of_second =
                 (constraint.error(&first, &ahead) - constraint.error(&first, &back)) / (2.0 * h);

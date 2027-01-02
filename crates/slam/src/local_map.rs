@@ -2241,7 +2241,13 @@ mod tests {
         let score = |expected: Option<&Expected>| {
             refine_pose(&room.k, &moved(0.1), expected, &seen, 5.0).score
         };
-        let at = |x: f64, y: f64| Expected::with_sigmas(Pose::from_quat_translation(UnitQuaternion::identity(), Vector3::new(-x, y, 0.0)), 1.0, 1e3);
+        let at = |x: f64, y: f64| {
+            Expected::with_sigmas(
+                Pose::from_quat_translation(UnitQuaternion::identity(), Vector3::new(-x, y, 0.0)),
+                1.0,
+                1e3,
+            )
+        };
         let most = 25.0 * known as f64;
         let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-3, "{a} and not {b}");
         near(score(None), most);
@@ -2282,7 +2288,8 @@ mod tests {
                 Vector3::from(t),
             )
         };
-        let expected = Expected::with_sigmas(turned([0.3, -0.5, 0.2], [1.0, 2.0, -0.5]), 0.02, 0.01);
+        let expected =
+            Expected::with_sigmas(turned([0.3, -0.5, 0.2], [1.0, 2.0, -0.5]), 0.02, 0.01);
         let pose = turned([0.3, -0.5, 0.2], [1.02, 1.97, -0.51]);
         let (_, j) = expected.residual(&pose);
         for i in 0..6 {

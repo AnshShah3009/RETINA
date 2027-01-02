@@ -289,10 +289,7 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
         .collect();
     let pairs = tum::associate(&times, &truth_times, 0.01);
     let stamps = || pairs.iter().map(|&(i, _)| tracked[i].0).collect::<Vec<_>>();
-    let ours = Trajectory::new(
-        pairs.iter().map(|&(i, _)| tracked[i].2).collect(),
-        stamps(),
-    );
+    let ours = Trajectory::new(pairs.iter().map(|&(i, _)| tracked[i].2).collect(), stamps());
     let truth = Trajectory::new(
         pairs.iter().map(|&(_, j)| truth[j].pose).collect(),
         stamps(),
@@ -318,7 +315,7 @@ fn run(dir: &Path, options: &Options) -> Result<(), String> {
         frames.len(),
         rigid.rmse,
         similar.rmse,
-        (similar.transform.scale - 1.0) * 100.0,
+        (similar.scale - 1.0) * 100.0,
         truth.path_length(),
         slam.map.keyframes.len(),
         slam.map.points.len(),

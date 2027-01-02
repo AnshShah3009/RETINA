@@ -1447,7 +1447,7 @@ fn refine_map(
             };
             let was = way([&before[pair[0]], &before[pair[1]]]);
             let now = way([0, 1].map(|i| &problem.cameras[pair[i]].pose));
-            (was > 0.0 && now > 0.0).then(|| was / now)
+            (was > 0.0 && now > 0.0).then_some(was / now)
         });
         metres = common_ratio(steps, 1);
     }

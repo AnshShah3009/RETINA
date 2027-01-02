@@ -34,7 +34,10 @@ fn scene() -> Vec<Aabb> {
 }
 
 fn bias() -> ImuBias {
-    ImuBias::new(Vector3::new(0.02, -0.03, 0.01), Vector3::new(0.05, -0.04, 0.06))
+    ImuBias::new(
+        Vector3::new(0.02, -0.03, 0.01),
+        Vector3::new(0.05, -0.04, 0.06),
+    )
 }
 
 fn body_from_camera() -> Pose {
@@ -77,7 +80,9 @@ fn readings(end: f64) -> Vec<ImuReading> {
         // The sum of 12 uniform numbers.
         let sum: f64 = (0..12)
             .map(|_| {
-                state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+                state = state
+                    .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                    .wrapping_add(0x1405_7b7e_f767_814f);
                 (state >> 33) as f64 / (1u64 << 31) as f64
             })
             .sum();
@@ -182,7 +187,9 @@ fn a_single_camera_learns_the_metre_gravity_and_its_speed() {
             known_since.get_or_insert(frame.time);
         }
     }
-    let state = slam.inertial_state().expect("six seconds of motion are enough");
+    let state = slam
+        .inertial_state()
+        .expect("six seconds of motion are enough");
     let last = frames.last().unwrap().time;
     let onto = camera(last).compose(&state.world_to_camera);
     let speed = (onto.rotation * state.velocity - velocity(last)).norm();
@@ -210,17 +217,28 @@ fn black_images_for_a_moment_do_not_stop_it() {
     let hidden = |t: f64| (4.5..5.1).contains(&t);
     for frame in &frames {
         feed(&mut slam, &log, frame.time);
-        let image = if hidden(frame.time) { &black } else { &frame.image };
+        let image = if hidden(frame.time) {
+            &black
+        } else {
+            &frame.image
+        };
         let tracked = slam.process_image_with_depth(image, &frame.depth);
         if hidden(frame.time) {
             assert!(tracked.is_err());
-            let guess = slam.inertial_state().expect("the IMU goes on").world_to_camera;
+            let guess = slam
+                .inertial_state()
+                .expect("the IMU goes on")
+                .world_to_camera;
             let first = slam.trajectory()[0].unwrap().world_to_camera;
             let truth = camera(frame.time).inverse().compose(&camera(0.0));
             let off = (guess.compose(&first.inverse()).inverse().translation
                 - truth.inverse().translation)
                 .norm();
-            assert!(off < 0.05, "at {} s the guess is off by {off} m", frame.time);
+            assert!(
+                off < 0.05,
+                "at {} s the guess is off by {off} m",
+                frame.time
+            );
         } else {
             tracked.unwrap_or_else(|e| panic!("at {} s: {e}", frame.time));
         }

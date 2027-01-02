@@ -1,5 +1,5 @@
-pub use cv_calib3d::Lens;
 use crate::inertial::KeyFrameImu;
+pub use cv_calib3d::Lens;
 use cv_core::{Descriptors, KeyPoints, TypedPose};
 use nalgebra::Point3;
 use rayon::prelude::*;

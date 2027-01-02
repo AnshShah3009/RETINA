@@ -259,7 +259,8 @@ impl Motion {
         let state = constraint.predict(&self.state);
         let linear = constraint.linearize(&self.state, &state);
         let back = linear.second.try_inverse()?;
-        let moved = linear.first * self.covariance * linear.first.transpose() + Matrix15::identity();
+        let moved =
+            linear.first * self.covariance * linear.first.transpose() + Matrix15::identity();
         Some(Self {
             time,
             state,
@@ -274,10 +275,7 @@ impl Motion {
         let pose = self.covariance.fixed_view::<6, 6>(0, 0).into_owned();
         let covariance = symmetric6(to_camera * pose * to_camera.transpose());
         let whiten = covariance.cholesky()?.l().try_inverse()?;
-        Some(Expected::new(
-            rig.world_to_camera(&self.state.pose),
-            whiten,
-        ))
+        Some(Expected::new(rig.world_to_camera(&self.state.pose), whiten))
     }
 
     /// Take over a pose that was found with [`Self::expected`] as a prior. `information` is
@@ -430,7 +428,10 @@ impl Inertial {
     fn between(&self, start: f64, end: f64) -> Option<PreintegratedImu> {
         let to = self.readings.partition_point(|r| r.time < end);
         let from = self.readings.partition_point(|r| r.time <= start).max(1) - 1;
-        let mut log = self.readings.get(from..(to + 1).min(self.readings.len()))?.to_vec();
+        let mut log = self
+            .readings
+            .get(from..(to + 1).min(self.readings.len()))?
+            .to_vec();
         let last = *log.last()?;
         if last.time < end && end - last.time <= MAX_LATE {
             log.push(ImuReading { time: end, ..last });

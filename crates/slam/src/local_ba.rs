@@ -591,7 +591,10 @@ impl<'a> InertialPart<'a> {
         };
         let links: f64 = self.links.iter().map(of_link).sum();
         let free = self.free.iter();
-        links + free.map(|&i| self.off_prior(i, states).norm_squared()).sum::<f64>()
+        links
+            + free
+                .map(|&i| self.off_prior(i, states).norm_squared())
+                .sum::<f64>()
     }
 
     /// Add what the IMU says to the normal equations.
@@ -858,7 +861,9 @@ pub(crate) fn adjust(
     let rms_before = rms(k, &poses, &pts, &obs);
     let poses_before = poses.clone();
     let imu_cost = |poses: &[Pose], states: &[ImuState]| {
-        inertial.as_ref().map_or(0.0, |part| part.cost(poses, states))
+        inertial
+            .as_ref()
+            .map_or(0.0, |part| part.cost(poses, states))
     };
     let mut cost = robust_cost(k, &poses, &pts, &obs, &depths) + imu_cost(&poses, &states);
     let mut lambda = 1e-3;
@@ -959,8 +964,8 @@ pub(crate) fn adjust(
         let new_states = inertial
             .as_ref()
             .map_or_else(Vec::new, |part| part.step(&states, &dc));
-        let new_cost = robust_cost(k, &new_poses, &new_pts, &obs, &depths)
-            + imu_cost(&new_poses, &new_states);
+        let new_cost =
+            robust_cost(k, &new_poses, &new_pts, &obs, &depths) + imu_cost(&new_poses, &new_states);
 
         if new_cost < cost {
             let converged = (cost - new_cost) < 1e-6 * cost;

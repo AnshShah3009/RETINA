@@ -8,9 +8,10 @@ use pyo3::prelude::*;
 
 use crate::errors::{Error, Result};
 use crate::helpers::{
-    Gray, index_array, lens, matrix_to_py, pinhole, poses_to_py, read, require, run, run_locked,
-    size as checked_size, value_error,
+    Gray, index_array, lens, matrix_to_py, pinhole, pose, poses_to_py, positive, read, require,
+    run, run_locked, size as checked_size, value_error,
 };
+use crate::imu::{ImuNoise, bias_to_py, read_log, vector_to_py};
 use crate::runtime;
 
 /// What the getters report.
@@ -42,8 +43,8 @@ impl Counts {
 ///         undistorted then. Stereo pairs are rectified and have none.
 ///     fisheye: `dist_coeffs` are the four of OpenCV's `fisheye` model.
 ///
-/// Without depth the map has no known scale: its unit is arbitrary. The first depth image that
-/// fits makes it metric, with all that `trajectory` returns; poses returned before that stay in
+/// Without depth or an IMU (`set_imu`) the map has no known scale: its unit is arbitrary. The first
+/// depth image that fits makes it metric, with all that `trajectory` returns; poses returned before that stay in
 /// the old unit. With depth, a tracker made while `runtime.set_device` selects a GPU also aligns
 /// each depth image with the last one there, which refines the returned pose; everything else
 /// runs on the CPU.
@@ -181,6 +182,91 @@ impl Slam {
         Ok((matrix_to_py(py, &pose.matrix())?, index_array(py, tracked)))
     }
 
+    /// Use an IMU that is fixed to the camera, from the next frame on.
+    ///
+    /// Call `feed_imu` before each frame then. The IMU predicts where the camera goes, so a
+    /// fast turn or a moment without a view is survived more often. After two seconds or more
+    /// of motion with changing speed, the map of a single camera gets the metre as its unit,
+    /// with all that `trajectory` returns; poses returned before that stay in the old unit.
+    ///
+    /// Args:
+    ///     body_from_camera: pose of the camera in the IMU frame, (4, 4) float64: takes points
+    ///         from the camera to the IMU. The identity if missing.
+    ///     noise: an `optimize.ImuNoise`; its defaults if missing.
+    ///     gravity: its length, m/s^2.
+    ///
+    /// Example:
+    ///     >>> import numpy as np
+    ///     >>> from cv_native import optimize, slam
+    ///     >>> K = np.array([[300.0, 0, 160], [0, 300.0, 120], [0, 0, 1]])
+    ///     >>> tracker = slam.Slam((320, 240), K)
+    ///     >>> tracker.set_imu(np.eye(4), optimize.ImuNoise(gyro=2e-4))
+    ///     >>> times = np.arange(11) / 200
+    ///     >>> accel = np.tile([0.0, -9.81, 0.0], (11, 1))  # at rest, y points down
+    ///     >>> tracker.feed_imu(times, np.zeros((11, 3)), accel, 0.05)
+    ///     >>> tracker.inertial_state is None  # no image yet
+    ///     True
+    #[pyo3(signature = (body_from_camera=None, noise=None, gravity=9.81))]
+    fn set_imu(
+        &self,
+        py: Python<'_>,
+        body_from_camera: Option<&Bound<'_, PyAny>>,
+        noise: Option<PyRef<'_, ImuNoise>>,
+        gravity: f64,
+    ) -> PyResult<()> {
+        let camera = body_from_camera.map(|p| pose("body_from_camera", p));
+        let rig = cv_slam::ImuRig {
+            gravity: positive("gravity", gravity)?,
+            ..cv_slam::ImuRig::new(
+                camera.transpose()?.unwrap_or_default(),
+                noise.map(|n| n.inner()).unwrap_or_default(),
+            )
+        };
+        self.work(py, "Slam.set_imu", |slam| {
+            slam.set_imu(rig);
+            Ok(())
+        })
+    }
+
+    /// Hand over what the IMU measured up to the next frame.
+    ///
+    /// The readings go on from those before and reach to `frame_time`; the last one may be
+    /// later, and some may be given twice. A frame without this call interrupts the chain of
+    /// measurements.
+    ///
+    /// Args:
+    ///     times: rising time of each reading in seconds, (N,) float64.
+    ///     gyro: angular velocity in the IMU frame, (N, 3) float64, rad/s.
+    ///     accel: specific force in the IMU frame, (N, 3) float64, m/s^2. At rest it is
+    ///         gravity, pointing up.
+    ///     frame_time: when the next frame was taken, on the same clock.
+    ///
+    /// Raises:
+    ///     RuntimeError: without `set_imu`, or if `frame_time` is not after the last one.
+    fn feed_imu(
+        &self,
+        py: Python<'_>,
+        times: &Bound<'_, PyAny>,
+        gyro: &Bound<'_, PyAny>,
+        accel: &Bound<'_, PyAny>,
+        frame_time: f64,
+    ) -> PyResult<()> {
+        let readings = read_log(times, gyro, accel)?;
+        self.work(py, "Slam.feed_imu", |slam| {
+            slam.feed_imu(&readings, frame_time).map_err(Error::Runtime)
+        })
+    }
+
+    /// Pose, speed, biases and gravity at the last frame, an InertialState. None until there
+    /// was enough motion to find them.
+    ///
+    /// For up to two seconds without a pose from the images, this goes on with the IMU alone.
+    #[getter]
+    fn inertial_state(&self, py: Python<'_>) -> PyResult<Option<InertialState>> {
+        let state = self.work(py, "Slam.inertial_state", |slam| Ok(slam.inertial_state()))?;
+        Ok(state.map(|inner| InertialState { inner }))
+    }
+
     /// Poses of all frames so far, corrected by everything learned since.
     ///
     /// The map moves when it is adjusted and when a loop is closed, and the frames move with
@@ -287,6 +373,47 @@ impl Slam {
     }
 }
 
+/// What the IMU beside a camera has found out, in the world of the map, in metres and seconds.
+#[pyclass(module = "cv_native.slam", frozen)]
+pub struct InertialState {
+    inner: cv_slam::InertialState,
+}
+
+#[pymethods]
+impl InertialState {
+    /// Time of the last frame in seconds.
+    #[getter]
+    fn time(&self) -> f64 {
+        self.inner.time
+    }
+
+    /// World-to-camera transform at that time, (4, 4) float64. For a frame that got no pose
+    /// from its image, this is what the IMU says.
+    #[getter]
+    fn pose<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        matrix_to_py(py, &self.inner.world_to_camera.matrix())
+    }
+
+    /// Velocity of the IMU, (3,) float64, m/s.
+    #[getter]
+    fn velocity<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vector_to_py(py, &self.inner.velocity)
+    }
+
+    /// Bias, (6,) float64: gyroscope (rad/s), accelerometer (m/s^2).
+    #[getter]
+    fn bias<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        bias_to_py(py, &self.inner.bias)
+    }
+
+    /// Acceleration of a falling body, (3,) float64, m/s^2. It points down.
+    #[getter]
+    fn gravity<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        vector_to_py(py, &self.inner.gravity)
+    }
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<InertialState>()?;
     m.add_class::<Slam>()
 }
